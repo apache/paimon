@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
@@ -30,7 +31,7 @@ from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.native.write.native_write import native_runtime_available
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 
 
@@ -40,8 +41,7 @@ def test_row_sidecar_options_keep_batch_and_stream_writes_native(tmp_path, strea
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
-        'file.format': 'parquet', 'write.native.enabled': 'true',
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+        'file.format': 'parquet', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'data-evolution.row-sidecar.enabled': 'true'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -68,8 +68,7 @@ def _table(tmp_path, schema=None, options=None, partition_keys=None):
     catalog.create_database('default', True)
     if schema is None:
         schema = pa.schema([('id', pa.int32()), ('value', pa.string())])
-    settings = {'file.format': 'parquet', 'write.native.enabled': 'true',
-                'read.native.enabled': 'true', 'row-tracking.enabled': 'true',
+    settings = {'file.format': 'parquet', 'row-tracking.enabled': 'true',
                 'data-evolution.enabled': 'true', 'deletion-vectors.enabled': 'true',
                 'data-evolution.row-sidecar.enabled': 'true'}
     settings.update(options or {})
@@ -101,14 +100,14 @@ def _append(table, start=0, count=100):
         writer.close()
 
 
-def _read(table, projection, row_id, native=True):
+def _read(table, projection, row_id):
     builder = table.new_read_builder().with_projection(projection)
     predicate = (table.new_read_builder().with_projection(['_ROW_ID'])
                  .new_predicate_builder().equal('_ROW_ID', row_id))
     builder.with_filter(predicate)
     read = builder.new_read()
     splits = builder.new_scan().plan().splits()
-    if native:
+    if isinstance(table, RustTable):
         # Fail if a successful assertion actually used Python's ROW decoder.
         with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -124,26 +123,20 @@ def _remove_primaries(messages):
             os.remove(file.external_path or file.file_path)
 
 
-@pytest.mark.parametrize('native_write', [False, True])
-@pytest.mark.parametrize('native_read', [False, True])
-def test_row_sidecars_interoperate_between_python_and_rust(tmp_path, native_write, native_read):
-    table = _table(tmp_path, options={'write.native.enabled': str(native_write).lower()})
+def test_row_sidecars_interoperate_between_python_and_rust(tmp_path):
+    table = _table(tmp_path)
     _append(table, -20, 20)
     messages = _append(table)
     _remove_primaries(messages)
-    read_table = table.copy({'read.native.enabled': str(native_read).lower(),
-                             'data-evolution.row-sidecar.enabled': 'false'})
-    assert _read(read_table, ['id', 'value', '_ROW_ID'], 25, native_read).to_pydict() == {
+    read_table = table.copy({'data-evolution.row-sidecar.enabled': 'false'})
+    assert _read(read_table, ['id', 'value', '_ROW_ID'], 25).to_pydict() == {
         'id': [5], 'value': ['v5'], '_ROW_ID': [25]}
 
 
-@pytest.mark.python_write
-@pytest.mark.parametrize('native_read', [False, True])
-def test_escaped_partition_sidecar_reads_do_not_require_the_primary_file(tmp_path, native_read):
+@pytest.mark.python_only
+def test_escaped_partition_sidecar_reads_do_not_require_the_primary_file(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('value', pa.string()), ('p', pa.string())])
-    table = _table(tmp_path, schema=schema, partition_keys=['p'], options={
-        'write.native.enabled': 'false', 'read.native.enabled': str(native_read).lower(),
-        'scan.native-plan.enabled': 'false'})
+    table = _table(tmp_path, schema=schema, partition_keys=['p'])
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     try:
@@ -154,20 +147,19 @@ def test_escaped_partition_sidecar_reads_do_not_require_the_primary_file(tmp_pat
     finally:
         writer.close()
     _remove_primaries(messages)
-    if native_read:
+    if isinstance(table, RustTable):
         table = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True}).get_table('default.t')
-    assert _read(table, ['id', 'value', '_ROW_ID'], 25, native_read).to_pydict() == {
+    assert _read(table, ['id', 'value', '_ROW_ID'], 25).to_pydict() == {
         'id': [25], 'value': ['v25'], '_ROW_ID': [25]}
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize('file_uri', [False, True])
 def test_serialized_abort_deletes_escaped_data_and_sidecars_but_preserves_committed_files(tmp_path, file_uri):
     from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
 
     schema = pa.schema([('id', pa.int32()), ('value', pa.string()), ('p', pa.string())])
-    table = _table(tmp_path.as_uri() if file_uri else tmp_path, schema=schema, partition_keys=['p'], options={
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    table = _table(tmp_path.as_uri() if file_uri else tmp_path, schema=schema, partition_keys=['p'])
     paths = []
     for row_id in [1, 2]:
         builder = table.new_batch_write_builder()
@@ -395,13 +387,12 @@ def test_bitmap_and_limit_select_expected_source_without_requested_row_ranges(tm
 
 
 @pytest.mark.parametrize('option', ['blob-descriptor-field', 'blob.stored-descriptor-fields'])
-@pytest.mark.parametrize('native_read', [False, True])
-def test_sidecars_materialize_inline_blob_references(tmp_path, option, native_read):
+def test_sidecars_materialize_inline_blob_references(tmp_path, option):
     from pypaimon.table.row.blob import BlobDescriptor
 
     schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary()), ('value', pa.string())])
     table = _table(tmp_path, schema, {
-        option: 'payload', 'read.native.enabled': str(native_read).lower()})
+        option: 'payload'})
     # Actual bytes may themselves look exactly like a reference. ROW decoding
     # must return them intact, without resolving that inner descriptor.
     payload = BlobDescriptor(str(tmp_path / 'must-not-read'), 0, 1).serialize()
@@ -421,16 +412,16 @@ def test_sidecars_materialize_inline_blob_references(tmp_path, option, native_re
     finally:
         writer.close()
     descriptor_table = table.copy({'blob-as-descriptor': 'true'})
-    assert _read(descriptor_table, ['payload'], 5, native=native_read).to_pydict() == {'payload': [reference]}
+    assert _read(descriptor_table, ['payload'], 5).to_pydict() == {'payload': [reference]}
     read = descriptor_table.new_read_builder().with_projection(['payload'])
     assert read.new_read().to_arrow(read.new_scan().plan().splits())['payload'][5].as_py() == reference
-    update_builder = table.copy({'write.native.enabled': 'true'}).new_batch_write_builder()
+    update_builder = table.new_batch_write_builder()
     with patch.object(TableUpdateByRowId, 'update_columns', side_effect=AssertionError('Python update')):
         updates = update_builder.new_update().update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [5], 'value': ['changed-5']}))
     _commit(update_builder, updates)
     source.unlink()
     _remove_primaries(messages + updates)
-    assert _read(table, ['id', 'payload', 'value', '_ROW_ID'], 5, native=native_read).to_pydict() == {
+    assert _read(table, ['id', 'payload', 'value', '_ROW_ID'], 5).to_pydict() == {
         'id': [5], 'payload': [payload], 'value': ['changed-5'], '_ROW_ID': [5]}
-    assert _read(table, ['payload'], 6, native=native_read).to_pydict() == {'payload': [None]}
+    assert _read(table, ['payload'], 6).to_pydict() == {'payload': [None]}

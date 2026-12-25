@@ -25,6 +25,7 @@ from unittest.mock import patch
 import pytest
 import pyarrow as pa
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
 from pypaimon.execution.python.read.search.full_text_scan import DataEvolutionFullTextScan
@@ -39,30 +40,25 @@ from pypaimon.tests import native_pk_full_text_search_test as text
 from pypaimon.tests import native_sorted_index_build_test as indexes
 from pypaimon.tests import native_vector_search_test as vectors
 
-rest_catalog = indexes.rest_catalog
 golden_catalog = text.golden_catalog
 source = text.source
 pk_vector_table = vectors.pk_vector_table
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 
 
 @pytest.fixture
 def table(rest_catalog):
-    table = hybrid._table(rest_catalog[0], options={
-        'write.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-    }, partial=True)
+    table = hybrid._table(rest_catalog[0], options={}, partial=True)
     table.create_global_index('label', index_type='btree')
     # Count actual table planning/reading in the native CI lanes, in addition
     # to the separate search APIs exercised below.
-    read = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}).new_read_builder()
+    read = table.new_read_builder()
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).num_rows == 12
     return table
 
 
-def _builder(table, family, *, native=False, filtered=False, partition=False, limit=3):
-    table = table.copy({'read.native.enabled': str(native).lower(),
-                        'scan.native-plan.enabled': str(native).lower()})
+def _builder(table, family, *, filtered=False, partition=False, limit=3):
     if family == 'full-text':
         builder = text._builder(table, text='paimon', limit=limit)
     elif family == 'batch':
@@ -86,7 +82,7 @@ def _scan(builder, family):
 def _python_reader(builder, family):
     # Use the captured query with an explicitly selected Python reader.
     builder = pickle.loads(pickle.dumps(builder))
-    builder._table = builder._table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    builder._table = builder._table
     return _reader(builder, family)
 
 
@@ -130,10 +126,10 @@ def _native_only():
 @pytest.mark.parametrize('filtered,partition', [(False, False), (True, False), (False, True)])
 def test_explicit_native_plan_and_read_avoid_python_search(table, family, mode, filtered, partition):
     table = table.copy({'vector-index.search-mode': mode, 'full-text-index.search-mode': mode})
-    classic = _builder(table, family, filtered=filtered, partition=partition)
+    classic = _builder(python_table(table), family, filtered=filtered, partition=partition)
     expected_plan = _scan(classic, family).scan()
     expected = _read(_reader(classic, family), family, expected_plan)
-    native = _builder(table, family, native=True, filtered=filtered, partition=partition)
+    native = _builder(table, family, filtered=filtered, partition=partition)
     with _native_only():
         plan = _scan(native, family).scan()
         actual = _read(_reader(native, family), family, plan)
@@ -146,8 +142,8 @@ def test_explicit_native_plan_and_read_avoid_python_search(table, family, mode, 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
 @pytest.mark.parametrize('transport', ['pickle-plan', 'pickle-reader', 'pickle-both', 'python-plan'])
 def test_transported_plan_uses_captured_snapshot_without_replanning(table, family, transport):
-    native = _builder(table, family, native=True, limit=20)
-    planner = _builder(table, family, limit=20) if transport == 'python-plan' else native
+    native = _builder(table, family, limit=20)
+    planner = _builder(python_table(table), family, limit=20) if transport == 'python-plan' else native
     plan = _scan(planner, family).scan()
     reader = _reader(native, family)
     expected = _read(reader, family, plan)
@@ -167,7 +163,7 @@ def test_transported_plan_uses_captured_snapshot_without_replanning(table, famil
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
 def test_modified_plan_and_shallow_alias_observe_current_split_selection(table, family):
-    builder = _builder(table, family, native=True)
+    builder = _builder(table, family)
     plan = _scan(builder, family).scan()
     alias = copy(plan)
     alias.splits().clear()
@@ -179,13 +175,13 @@ def test_modified_plan_and_shallow_alias_observe_current_split_selection(table, 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
 def test_subset_of_python_sources_remains_authoritative_for_native(table, family):
-    classic = _builder(table, family, limit=20)
+    classic = _builder(python_table(table), family, limit=20)
     plan = _scan(classic, family).scan()
     assert len(plan.splits()) > 1
     plan.splits()[:] = plan.splits()[:1]
     expected = _read(_reader(classic, family), family, plan)
     sources = pickle.dumps(plan.splits())
-    reader = _reader(_builder(table, family, native=True, limit=20), family)
+    reader = _reader(_builder(table, family, limit=20), family)
     with _native_only():
         actual = _read(pickle.loads(pickle.dumps(reader)), family, pickle.loads(pickle.dumps(plan)))
     _assert_results(actual, expected)
@@ -194,10 +190,10 @@ def test_subset_of_python_sources_remains_authoritative_for_native(table, family
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
 def test_reader_filter_applies_to_explicit_sources_without_replanning(table, family):
-    plan = _scan(_builder(table, family, native=True, limit=20), family).scan()
+    plan = _scan(_builder(table, family, limit=20), family).scan()
     captured_sources = pickle.dumps(plan.splits())
-    expected = _read(_reader(_builder(table, family, filtered=True, limit=20), family), family, plan)
-    reader = _reader(_builder(table, family, native=True, filtered=True, limit=20), family)
+    expected = _read(_reader(_builder(python_table(table), family, filtered=True, limit=20), family), family, plan)
+    reader = _reader(_builder(table, family, filtered=True, limit=20), family)
     with _native_only():
         actual = _read(reader, family, pickle.loads(pickle.dumps(plan)))
     _assert_results(actual, expected)
@@ -207,9 +203,9 @@ def test_reader_filter_applies_to_explicit_sources_without_replanning(table, fam
 @pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
 def test_reader_modes_do_not_expand_the_captured_plan(table, family):
     fast = table.copy({'vector-index.search-mode': 'fast', 'full-text-index.search-mode': 'fast'})
-    native = _builder(fast, family, native=True, limit=20)
+    native = _builder(fast, family, limit=20)
     plan = _scan(native, family).scan()
-    read_builder = _builder(table, family, native=True, limit=20)
+    read_builder = _builder(table, family, limit=20)
     if family != 'full-text':
         read_builder.with_options({'vector-index.search-mode': 'full'})
     reader = _reader(read_builder, family)
@@ -222,12 +218,11 @@ def test_reader_modes_do_not_expand_the_captured_plan(table, family):
 
 @pytest.mark.parametrize('family', ['vector', 'batch'])
 def test_reader_table_options_apply_to_captured_sources(rest_catalog, family):
-    table = hybrid._table(rest_catalog[0], indexed=False, options={
-        'write.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
-    scan_builder = _builder(table.copy({'fields.embedding.distance.metric': 'l2'}), family, native=True, limit=2)
+    table = hybrid._table(rest_catalog[0], indexed=False)
+    scan_builder = _builder(table.copy({'fields.embedding.distance.metric': 'l2'}), family, limit=2)
     plan = _scan(scan_builder, family).scan()
     read_builder = _builder(table.copy({'fields.embedding.distance.metric': 'inner_product'}),
-                            family, native=True, limit=2)
+                            family, limit=2)
     if family == 'vector':
         read_builder.with_query_vector([1., 0.])
     else:
@@ -243,14 +238,12 @@ def test_reader_table_options_apply_to_captured_sources(rest_catalog, family):
 @pytest.mark.parametrize('index_type', ['ivf-flat', 'diskann'])
 def test_raw_native_plans_use_java_configured_indexer_default(rest_catalog, family, metric, index_type):
     options = {
-        'global-index.%s.index-columns' % index_type: 'embedding', 'write.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-        'fields.other.distance.metric': 'l2',
+        'global-index.%s.index-columns' % index_type: 'embedding', 'fields.other.distance.metric': 'l2',
     }
     if metric is not None:
         options[index_type.strip().lower() + '.distance.metric'] = metric
     table = hybrid._table(rest_catalog[0], indexed=False, options=options)
-    builder = _builder(table, family, native=True, limit=2)
+    builder = _builder(table, family, limit=2)
     builder.with_options({'fields.other.metric': 'l2'})
     if family == 'vector':
         builder.with_query_vector([1., 0.])
@@ -268,11 +261,11 @@ def test_raw_native_plans_use_java_configured_indexer_default(rest_catalog, fami
 def test_native_scan_and_execute_reject_mixed_persisted_vector_formats(table):
     table.create_global_index('embedding', index_type='ivf-sq', options={
         'ivf-sq.dimension': '2', 'ivf-sq.nlist': '1', 'ivf-sq.distance.metric': 'l2'})
-    classic = _builder(table, 'vector')
+    classic = _builder(python_table(table), 'vector')
     with pytest.raises(ValueError, match='multiple index types'):
         classic.new_vector_search_scan().scan()
     for family in ('vector', 'batch'):
-        builder = _builder(table, family, native=True)
+        builder = _builder(table, family)
         with _native_only(), pytest.raises(Exception, match='multiple index types'):
             builder.new_vector_search_scan().scan()
         with _native_only(), pytest.raises(Exception, match='multiple index types'):
@@ -282,7 +275,7 @@ def test_native_scan_and_execute_reject_mixed_persisted_vector_formats(table):
 @pytest.mark.parametrize('family', ['vector', 'batch'])
 def test_persisted_vector_family_ignores_other_columns_metric(table, family):
     assert table.options.options.to_map().get('fields.embedding.index-type') is None
-    builder = _builder(table, family, native=True, limit=20).with_options({
+    builder = _builder(table, family, limit=20).with_options({
         'fields.other.metric': 'inner_product', 'ivf-flat.distance.metric': 'l2'})
     with _native_only():
         plan = _scan(builder, family).scan()
@@ -297,7 +290,7 @@ def test_persisted_vector_family_ignores_other_columns_metric(table, family):
 def test_empty_native_plans_remain_transportable(rest_catalog, family):
     catalog, _ = rest_catalog
     table = indexes._create(catalog, schema=hybrid.SCHEMA)
-    builder = _builder(table, family, native=True)
+    builder = _builder(table, family)
     with _native_only():
         plan = _scan(builder, family).scan()
         results = _read(_reader(builder, family), family, plan)
@@ -310,7 +303,7 @@ def test_empty_native_plans_remain_transportable(rest_catalog, family):
 
 
 def test_vector_scan_does_not_require_query_or_limit(table):
-    builder = table.copy({'read.native.enabled': 'true'}).new_vector_search_builder().with_vector_column('embedding')
+    builder = table.new_vector_search_builder().with_vector_column('embedding')
     with _native_only():
         plan = builder.new_vector_search_scan().scan()
     assert plan.snapshot() is not None and plan.splits()
@@ -320,7 +313,7 @@ def test_vector_scan_does_not_require_query_or_limit(table):
 
 
 def test_full_text_scan_does_not_require_limit(table):
-    builder = text._builder(table.copy({'read.native.enabled': 'true'}), limit=None)
+    builder = text._builder(table, limit=None)
     with _native_only():
         plan = builder.new_full_text_scan().scan()
     assert plan.snapshot() is not None and plan.splits()
@@ -331,7 +324,7 @@ def test_full_text_scan_does_not_require_limit(table):
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
 def test_native_plan_is_query_independent_and_pickle_keeps_plain_sources(table, family):
-    builder = _builder(table, family, native=True, limit=1)
+    builder = _builder(table, family, limit=1)
     plan = _scan(builder, family).scan()
     captured = pickle.dumps(plan)
     assert not hasattr(plan, '_native_plan')
@@ -362,7 +355,7 @@ def test_ray_accepts_native_reader_and_transports_captured_sources(table, family
         'batch': (batch_vector_search, batch_vector_search._execute_batch_vector_search),
         'full-text': (full_text_search, full_text_search._execute_full_text_search),
     }[family]
-    classic = _builder(table, family, limit=20)
+    classic = _builder(python_table(table), family, limit=20)
     expected = _read(_reader(classic, family), family, _scan(classic, family).scan())
     appended = []
 
@@ -378,7 +371,7 @@ def test_ray_accepts_native_reader_and_transports_captured_sources(table, family
                 yield ordinal, transported.execute()
 
     with _native_only(), patch.object(module, 'RaySearchTaskExecutor', return_value=SerializedExecutor()):
-        actual = execute(_builder(table, family, native=True, limit=20))
+        actual = execute(_builder(table, family, limit=20))
     _assert_results(actual if family == 'batch' else [actual], expected)
     assert appended
 
@@ -388,17 +381,16 @@ def test_ray_accepts_native_reader_and_transports_captured_sources(table, family
 def test_pk_plans_round_trip_between_backends(source, pk_vector_table, family, filtered):
     table = source[0] if family == 'full-text' else pk_vector_table
 
-    def builder(native):
-        value = table.copy({'read.native.enabled': str(native).lower(), 'scan.native-plan.enabled': 'false'})
+    def builder(value):
         query = text._builder(value) if family == 'full-text' else vectors._single(value, [1., 0., 0., 0.], 2)
         if filtered and family == 'vector':
             query.with_filter(value.new_read_builder().new_predicate_builder().equal('id', 3))
         return query
 
-    classic = builder(False)
+    classic = builder(python_table(table))
     python_plan = _scan(classic, family).scan()
     expected = _read(_reader(classic, family), family, python_plan)
-    native = builder(True)
+    native = builder(table)
     with _native_only():
         _assert_results(_read(_reader(native, family), family, pickle.loads(pickle.dumps(python_plan))), expected)
         plan = _scan(native, family).scan()
@@ -414,7 +406,7 @@ def test_pk_native_search_uses_one_metric(pk_vector_table):
     from pypaimon.tests.primary_key_global_index_golden_test import _append_unindexed_vector
 
     table = pk_vector_table.copy({
-        'write.native.enabled': 'false', 'read.native.enabled': 'true', 'vector-index.search-mode': 'full'})
+        'vector-index.search-mode': 'full'})
     _append_unindexed_vector(table)
     predicate = table.new_read_builder().new_predicate_builder().is_in('id', [2, 5])
     search = vectors._single(table, [.1, 0., 0., 0.], 2).with_filter(predicate)
@@ -439,11 +431,9 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
         PrimaryKeyVectorSearchSplit,
     )
 
-    def builder(native, filtered=True):
-        value = pk_vector_table.copy({
+    def builder(source, filtered=True):
+        value = source.copy({
             'vector-index.search-mode': mode,
-            'read.native.enabled': str(native).lower(),
-            'scan.native-plan.enabled': 'false',
         })
         search = vectors._single(value, [1., 0., 0., 0.], 2)
         if filtered:
@@ -451,7 +441,7 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
                 value.new_read_builder().new_predicate_builder().equal('id', 3))
         return search
 
-    classic = builder(False)
+    classic = builder(python_table(pk_vector_table))
     base_plan = classic.new_vector_search_scan().scan()
     assert len(base_plan.splits()) == 1
     base_split = base_plan.splits()[0]
@@ -486,7 +476,7 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
     for name in [k for k in sys.modules if k == 'paimon_vindex' or k.startswith('paimon_vindex.')]:
         monkeypatch.setitem(sys.modules, name, None)
     monkeypatch.setitem(sys.modules, 'paimon_vindex', None)
-    native_reader = pickle.loads(pickle.dumps(builder(True, filtered=False).new_vector_search_read()))
+    native_reader = pickle.loads(pickle.dumps(builder(pk_vector_table, filtered=False).new_vector_search_read()))
     with _native_only():
         actual = native_reader.read_plan(transported)
         actual_from_splits = native_reader.read(transported.splits())
@@ -498,7 +488,7 @@ def test_pk_transported_pruned_plan_preserves_coverage_in_fast_and_detail(
 @pytest.mark.parametrize('family', ['vector', 'full-text'])
 def test_pk_plan_retains_snapshot_and_sources_after_primary_key_update(source, pk_vector_table, family):
     table = source[0] if family == 'full-text' else pk_vector_table
-    native = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'false'})
+    native = table
     builder = text._builder(native) if family == 'full-text' else vectors._single(native, [1., 0., 0., 0.], 2)
     plan = _scan(builder, family).scan()
     expected = _read(_reader(builder, family), family, plan)
@@ -511,7 +501,7 @@ def test_pk_plan_retains_snapshot_and_sources_after_primary_key_update(source, p
         schema = pa.schema([pa.field('id', pa.int32(), False),
                             pa.field('embedding', pa.list_(pa.float32(), 4))])
         rows = [{'id': 1, 'embedding': [0., 0., 0., 1.]}, {'id': 100, 'embedding': [0., 0., 0., 1.]}]
-    write = table.copy({'write.native.enabled': 'true', 'pk-vector.index.columns': None,
+    write = table.copy({'pk-vector.index.columns': None,
                         'pk-full-text.index.columns': None}).new_batch_write_builder()
     writer, commit = write.new_write(), write.new_commit()
     try:
@@ -537,7 +527,7 @@ def test_public_sdk_plan_constructs_from_typed_sources_and_snapshot(table, famil
     from pypaimon_rust import datafusion as sdk
     from pypaimon.execution.native.read.native_search_plan import _plan_from_native, _plan_to_native
 
-    builder = _builder(table, family, native=True)
+    builder = _builder(table, family)
     with _native_only():
         source = _scan(builder, family).scan()
         reader = _reader(builder, family)

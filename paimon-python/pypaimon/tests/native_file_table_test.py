@@ -28,9 +28,8 @@ from pypaimon.table.format import FormatTable
 from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
 from pypaimon.table.rust_table import RustTable
 from pypaimon.table.table import Table
-from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _format_table(tmp_path, schema, partition_keys=None, **options):

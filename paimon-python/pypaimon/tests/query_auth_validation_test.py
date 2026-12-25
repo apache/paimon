@@ -803,7 +803,7 @@ def _exploding_metadata_reader():
     return SimpleNamespace(latest_schema=boom)
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
 
     def _table(self, cached, latest):
@@ -862,7 +862,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
             read.to_arrow([QueryAuthSplit(object(), auth)], parallelism=1)
         self.assertEqual(table.catalog_environment.get_table_calls, 3)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_a_read_without_rules_never_asks_the_catalog(self):
         fields = [_string_field(0, "id"), _string_field(1, "email")]
         table = self._table(fields, fields)
@@ -880,7 +880,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
         pickle.dumps(read._auth_schema)
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class TestReaderAppliesTheRules(unittest.TestCase):
 
     def _read(self, fields, data, latest=None, projected=None):

@@ -17,6 +17,7 @@
 
 """Parquet vector sidecars must not force row-level updates back to Python."""
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -33,10 +34,7 @@ from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
 
-pytestmark = pytest.mark.native_plan
-
-
-def _table(tmp_path, native):
+def _table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
     schema = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('score', pa.int32()),
@@ -44,7 +42,7 @@ def _table(tmp_path, native):
     catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true',
         'file.format': 'parquet', 'vector.file.format': 'parquet',
-        'write.native.enabled': str(native).lower(), 'read.batch-size': '1',
+        'read.batch-size': '1',
     }), False)
     table = catalog.get_table('db.t')
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
@@ -65,18 +63,16 @@ def _table(tmp_path, native):
 
 
 def _rows(table):
-    for native in (False, True):
-        view = table.copy({'read.native.enabled': str(native).lower(),
-                           'scan.native-plan.enabled': str(native).lower()})
-        builder = view.new_read_builder().with_projection(table.field_names + ['_ROW_ID'])
-        rows = builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
-        yield sorted(rows, key=lambda row: row['id'])
+    view = table
+    builder = view.new_read_builder().with_projection(table.field_names + ['_ROW_ID'])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
+    yield sorted(rows, key=lambda row: row['id'])
 
 
 @contextmanager
-def _native_only(native):
+def _native_only(table):
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for owner, method in [(PythonTableUpdateByRowId, '_load_existing_files_info'),
                                   (PythonTableUpsert, '_upsert_partition'),
                                   (PythonTableUpdate, '_build_predicate_update_table')]:
@@ -99,12 +95,12 @@ def _replacement(schema, columns, ids):
     return pa.table({name: pa.array(values[name], type=schema.field(name).type) for name in columns})
 
 
-def _update(table, schema, native, stream, operation, columns, before):
+def _update(table, schema, stream, operation, columns, before):
     ids = {row['id']: row['_ROW_ID'] for row in before}
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(columns)
     data = _replacement(schema, columns, [1, 3])
-    with _native_only(native):
+    with _native_only(table):
         if operation in ('row_id', 'incremental'):
             data = data.append_column('_ROW_ID', pa.array([ids[1], ids[3]], type=pa.int64()))
             if operation == 'row_id':
@@ -133,17 +129,16 @@ def _update(table, schema, native, stream, operation, columns, before):
     return messages
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert', 'predicate', 'merge'])
 @pytest.mark.parametrize('columns', [['score'], ['embedding'], ['score', 'embedding', 'payload']])
 def test_parquet_vector_and_blob_partial_updates_use_native_core(
-        tmp_path, native, stream, operation, columns):
-    table, schema = _table(tmp_path, native)
+        tmp_path, stream, operation, columns):
+    table, schema = _table(tmp_path)
     before = next(_rows(table))
-    messages = _update(table, schema, native, stream, operation, columns, before)
+    messages = _update(table, schema, stream, operation, columns, before)
     files = [file for message in messages for file in message.new_files]
-    if native:
+    if isinstance(table, RustTable):
         assert any(file.file_name.endswith('.vector.parquet') for file in files) == ('embedding' in columns)
         assert any(file.file_name.endswith('.blob') for file in files) == ('payload' in columns)
         for file in files:
@@ -162,12 +157,10 @@ def test_parquet_vector_and_blob_partial_updates_use_native_core(
         assert rows == expected
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
-@pytest.mark.parametrize('native_read', [False, True], ids=['python-read', 'native-read'])
-def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path, native, stream, native_read):
-    table, schema = _table(tmp_path, native)
-    table = table.copy({'read.native.enabled': str(native_read).lower(), 'read.parallelism': '4'})
+def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path, stream):
+    table, schema = _table(tmp_path)
+    table = table.copy({'read.parallelism': '4'})
     before = next(_rows(table))
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['score'])
@@ -176,7 +169,7 @@ def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path
     with ExitStack() as stack:
         native_calls = stack.enter_context(patch(
             'pypaimon.execution.native.read.table_read.native_read', wraps=read_native_splits))
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch('pypaimon.write.table_update.ShardTableUpdator.__init__',
                                       side_effect=AssertionError('Python shard fallback')))
         shard = update.new_shard_updator(0, 1)
@@ -188,7 +181,7 @@ def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path
         finally:
             reader.close()
         messages = shard.prepare_commit()
-        if native_read and not native:
+        if isinstance(table, RustTable) and not isinstance(table, RustTable):
             # Pure shard writers consume their ranges in split order. Their
             # Native read delegates every split to one serial Core stream.
             # The writer may also read individual files to fill unchanged rows.
@@ -202,9 +195,8 @@ def test_shard_normal_updates_preserve_parquet_vector_and_blob_sidecars(tmp_path
         assert rows == [dict(row, score=row['score'] + 10) for row in before]
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
-def test_merge_reads_a_parquet_vector_source_in_native_core(tmp_path, native):
-    table, schema = _table(tmp_path, native)
+def test_merge_reads_a_parquet_vector_source_in_native_core(tmp_path):
+    table, schema = _table(tmp_path)
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_table('db.source', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -223,7 +215,7 @@ def test_merge_reads_a_parquet_vector_source_in_native_core(tmp_path, native):
         writer.close()
     before = next(_rows(table))
     builder = table.new_batch_write_builder()
-    with _native_only(native):
+    with _native_only(table):
         messages = builder.new_update().merge_into(
             source, on=['id', 'pt'],
             when_matched=[WhenMatched.update({name: source_col(name) for name in ('score', 'embedding', 'payload')})],

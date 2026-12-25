@@ -25,12 +25,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 
-
-pytestmark = pytest.mark.native_plan
 
 _VALUES = [Decimal(value) for value in ['-1.24', '-1.23', '0.00', '1.23', '1.24']] + [None]
 _PREDICATES = [
@@ -57,13 +56,12 @@ def _predicate(method, literals):
     return Predicate(method, 1, 'amount', [Decimal(value) if value is not None else None for value in literals])
 
 
-def _table(tmp_path, native=True, evolution=False, indexed=None, precision=10):
+def _table(tmp_path, evolution=False, indexed=None, precision=10):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('amount', pa.decimal128(precision, 2)), ('value', pa.int32())])
     evolution = evolution or indexed is not None
-    options = {'write.native.enabled': str(native).lower(),
-               'row-tracking.enabled': str(evolution).lower(),
+    options = {'row-tracking.enabled': str(evolution).lower(),
                'deletion-vectors.enabled': str(evolution).lower(),
                'data-evolution.enabled': str(evolution).lower()}
     if indexed is not None:
@@ -96,18 +94,16 @@ def _table(tmp_path, native=True, evolution=False, indexed=None, precision=10):
     return table
 
 
-def _read(table, predicate, native_plan, native_read, projection=('id',)):
-    table = table.copy({'scan.native-plan.enabled': str(native_plan).lower(),
-                        'read.native.enabled': str(native_read).lower()})
+def _read(table, predicate, projection=('id',)):
     builder = table.new_read_builder().with_projection(list(projection))
     if predicate is not None:
         builder.with_filter(predicate)
     plan = builder.new_scan().plan()
-    if native_plan:
+    if isinstance(table, RustTable):
         assert plan.stats().native_planned
     reader = builder.new_read()
     with ExitStack() as stack:
-        if native_read:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python split reader')
@@ -116,35 +112,33 @@ def _read(table, predicate, native_plan, native_read, projection=('id',)):
     return sorted(rows, key=lambda row: row['id'])
 
 
-@pytest.mark.parametrize('native_plan,native_read', [(False, False), (True, False), (False, True), (True, True)])
 @pytest.mark.parametrize('indexed', [None, 'btree', 'bitmap'])
 @pytest.mark.parametrize('precision', [10, 38], ids=['compact', 'wide'])
 def test_decimal_predicates_preserve_literal_value_in_scan_and_read(
-        tmp_path, native_plan, native_read, indexed, precision):
+        tmp_path, indexed, precision):
     table = _table(tmp_path, indexed=indexed, precision=precision)
     # Literal construction and conversion must not depend on Decimal context.
     with localcontext() as context:
         context.prec = 3
         for method, literals, expected in _PREDICATES:
-            assert _read(table, _predicate(method, literals), native_plan, native_read) == [
+            assert _read(table, _predicate(method, literals)) == [
                 {'id': i} for i in expected], (method, literals)
         fine = _predicate('lessThan', ['1.235'])
         exact = Predicate('equal', 1, 'amount', [Decimal('1.24')])
         for method, expected in [('and', []), ('or', list(range(5)))]:
             combined = Predicate(method, None, None, [fine, exact])
-            assert _read(table, combined, native_plan, native_read) == [{'id': i} for i in expected]
+            assert _read(table, combined) == [{'id': i} for i in expected]
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['literal', 'callable', 'delete'])
-def test_decimal_predicates_select_the_same_rows_for_updates_and_deletes(tmp_path, native, stream, operation):
-    table = _table(tmp_path, native=native, evolution=True)
+def test_decimal_predicates_select_the_same_rows_for_updates_and_deletes(tmp_path, stream, operation):
+    table = _table(tmp_path, evolution=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update()
     predicate = _predicate('between', ['-1.235', '1.235'])
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for method in ['_build_predicate_update_table', '_matched_delete_row_ids']:
                 stack.enter_context(patch.object(PythonTableUpdate, method,
                                                  side_effect=AssertionError('Python matching fallback')))
@@ -168,18 +162,16 @@ def test_decimal_predicates_select_the_same_rows_for_updates_and_deletes(tmp_pat
     ids = [0, 4, 5] if operation == 'delete' else list(range(6))
     expected = [{'id': i, 'amount': _VALUES[i], 'value': (
         (i + 10 if operation == 'callable' else 42) if i in (1, 2, 3) else 0)} for i in ids]
-    for read_native in [False, True]:
-        assert _read(table, None, read_native, read_native, ('id', 'amount', 'value')) == expected
+    assert _read(table, None, ('id', 'amount', 'value')) == expected
 
 
 @pytest.mark.parametrize('engine', ['deduplicate', 'partial-update'])
-@pytest.mark.parametrize('native_plan,native_read', [(False, False), (True, False), (False, True), (True, True)])
-def test_decimal_filter_observes_merged_primary_key_values(tmp_path, engine, native_plan, native_read):
+def test_decimal_filter_observes_merged_primary_key_values(tmp_path, engine):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('amount', pa.decimal128(10, 2)), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, primary_keys=['id'], options={
-        'bucket': '1', 'merge-engine': engine, 'write.native.enabled': 'true',
+        'bucket': '1', 'merge-engine': engine,
     }), False)
     table = catalog.get_table('default.t')
     batches = [
@@ -199,5 +191,5 @@ def test_decimal_filter_observes_merged_primary_key_values(tmp_path, engine, nat
             commit.close()
     for method, literals, expected in _PREDICATES:
         expected = sorted(4 if i == 3 else 3 if i == 4 else i for i in expected)
-        rows = _read(table, _predicate(method, literals), native_plan, native_read, ('id', 'value'))
+        rows = _read(table, _predicate(method, literals), ('id', 'value'))
         assert rows == [{'id': i, 'value': 42 if i == 3 else 43 if i == 4 else 0} for i in expected]

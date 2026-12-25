@@ -24,31 +24,23 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.write.commit_message import CommitMessage
 
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed'))]
 _SCHEMA = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('region', pa.string())])
 _ROWS = [dict(id=1, pt='a', region='us'), dict(id=2, pt='b', region='eu')]
 
 
-def _table(catalog, use_native, ignore_empty, primary_key=False):
+def _table(catalog, ignore_empty, primary_key=False):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         _SCHEMA, primary_keys=['id'] if primary_key else [],
         partition_keys=[] if primary_key else ['pt', 'region'], options={
             'query-auth.enabled': 'true', 'bucket': '1' if primary_key else '-1',
             'changelog-producer': 'input' if primary_key else 'none',
-            'write.native.enabled': 'false', 'read.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false',
-            'commit.native.enabled': str(use_native).lower(),
             'snapshot.ignore-empty-commit': str(ignore_empty).lower(),
             'commit.min-retry-wait': '0 ms', 'commit.max-retry-wait': '0 ms',
         }), False)
@@ -65,7 +57,7 @@ def _prepare(builder, rows, identifier=None):
 
 
 @contextmanager
-def _publication(server, commit, use_native, lose_response=False):
+def _publication(server, commit, lose_response=False):
     original = server._table_commit_handle
     attempts = []
 
@@ -82,7 +74,7 @@ def _publication(server, commit, use_native, lose_response=False):
             patch('pypaimon.execution.python.write.file_store_commit.'
                   'FileStoreCommit.abort',
                   side_effect=AssertionError('implicit abort')):
-        if use_native:
+        if isinstance(commit.table, RustTable):
             with patch('pypaimon.execution.python.write.file_store_commit.'
                        'FileStoreCommit._try_commit',
                        side_effect=AssertionError('native commit fell back')):
@@ -91,15 +83,14 @@ def _publication(server, commit, use_native, lose_response=False):
             yield attempts
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('ignore_empty', [False, True])
 @pytest.mark.parametrize('target', ['empty-table', 'empty-partition', 'missing-partition', 'partial-spec'])
-def test_truncate_records_empty_overwrite_and_notifies(rest_catalog, use_native, ignore_empty, target):
+def test_truncate_records_empty_overwrite_and_notifies(rest_catalog, ignore_empty, target):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native, ignore_empty)
+    table = _table(catalog, ignore_empty)
     seeded = target in ('missing-partition', 'partial-spec')
     if seeded:
-        builder = table.copy({'commit.native.enabled': 'false'}).new_batch_write_builder()
+        builder = table.new_batch_write_builder()
         seed_commit = builder.new_commit()
         try:
             seed_commit.commit(_prepare(builder, _ROWS))
@@ -109,7 +100,7 @@ def test_truncate_records_empty_overwrite_and_notifies(rest_catalog, use_native,
     callback = Mock()
     commit.add_commit_callback(callback)
     try:
-        with _publication(server, commit, use_native) as attempts:
+        with _publication(server, commit) as attempts:
             if target == 'empty-table':
                 commit.truncate_table()
             else:
@@ -134,14 +125,13 @@ def test_truncate_records_empty_overwrite_and_notifies(rest_catalog, use_native,
     callback.close.assert_called_once()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('ignore_empty', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('lose_response', [False, True])
 def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
-        rest_catalog, use_native, ignore_empty, stream, lose_response):
+        rest_catalog, ignore_empty, stream, lose_response):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native, ignore_empty, primary_key=True)
+    table = _table(catalog, ignore_empty, primary_key=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     prepared = _prepare(builder, _ROWS[:1], 7 if stream else None)
     assert sum(len(message.changelog_files) for message in prepared) == 1
@@ -152,7 +142,7 @@ def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
     callback = Mock()
     commit.add_commit_callback(callback)
     try:
-        with _publication(server, commit, use_native, lose_response) as attempts:
+        with _publication(server, commit, lose_response) as attempts:
             args = (changes, 7) if stream else (changes,)
             commit.commit(*args, snapshot_properties={'source': 'changelog-only'})
         assert attempts == [200], 'lost response recovery must not publish a second snapshot'
@@ -177,7 +167,7 @@ def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
         assert all(table.file_io.exists(path) for path in paths)
 
         if stream:
-            with _publication(server, commit, use_native) as empty_attempts:
+            with _publication(server, commit) as empty_attempts:
                 commit.commit([], 8)
             latest = table.snapshot_manager().get_latest_snapshot()
             if ignore_empty:
@@ -201,11 +191,10 @@ def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
     callback.close.assert_called_once()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('operation', ['truncate-table', 'truncate-partitions', 'changelog-only'])
-def test_zero_data_snapshot_callback_error_preserves_confirmed_publication(rest_catalog, use_native, operation):
+def test_zero_data_snapshot_callback_error_preserves_confirmed_publication(rest_catalog, operation):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native, True, primary_key=operation == 'changelog-only')
+    table = _table(catalog, True, primary_key=operation == 'changelog-only')
     builder = table.new_batch_write_builder()
     paths = []
     changes = []
@@ -223,7 +212,7 @@ def test_zero_data_snapshot_callback_error_preserves_confirmed_publication(rest_
     commit.add_commit_callback(callback)
     commit.add_commit_callback(follower)
     try:
-        with _publication(server, commit, use_native, lose_response=True) as attempts:
+        with _publication(server, commit, lose_response=True) as attempts:
             with pytest.raises(LookupError) as error:
                 if operation == 'truncate-table':
                     commit.truncate_table()

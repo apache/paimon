@@ -37,8 +37,8 @@ _ADVANCED = {
 }
 
 
-def _table(tmp_path, options=None, native=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
+def _table(tmp_path, options=None):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     opts = {'bucket': '1', 'file.format': 'parquet'}
     opts.update(options or {})
@@ -125,7 +125,6 @@ def test_native_merge_setup_failure_does_not_dispatch_raw_splits(
         dispatch.assert_not_called()
 
 
-@pytest.mark.parametrize('native', [False, pytest.param(True, marks=native_reader)])
 @pytest.mark.parametrize('options,match', [
     ({'sequence.field': 'missing'}, 'can not be found'),
     ({'sequence.field': 'seq,seq'}, 'defined repeatedly'),
@@ -133,13 +132,14 @@ def test_native_merge_setup_failure_does_not_dispatch_raw_splits(
      'Should not define aggregation'),
     ({'sequence.field': 'seq', 'merge-engine': 'first-row'}, 'FIRST_ROW'),
 ])
-def test_invalid_sequence_configuration_is_rejected_before_dispatch(tmp_path, native, options, match):
-    table = _table(tmp_path, native=native).copy(options)
+def test_invalid_sequence_configuration_is_rejected_before_dispatch(tmp_path, options, match):
+    table = _table(tmp_path).copy(options)
     with pytest.raises(ValueError, match=match):
         table.new_read_builder().new_read()
 
 
+@pytest.mark.python_only
 def test_python_only_reader_retains_eager_merge_validation(tmp_path):
-    table = _table(tmp_path, _ADVANCED, native=False)
+    table = _table(tmp_path, _ADVANCED)
     with pytest.raises(NotImplementedError, match='sequence-group'):
         table.new_read_builder().new_read()

@@ -404,38 +404,38 @@ class ModelTest(unittest.TestCase):
         )
 
 
-def test_model_crud_round_trip_with_rest_catalog_server(native_rest_catalog):
+def test_model_crud_round_trip_with_rest_catalog_server(rest_client):
     identifier = "default.qwen_vl"
     outputs = [ModelField("result", "STRING")]
 
-    created = native_rest_catalog.create_model(
+    created = rest_client.create_model(
         identifier,
         _definition(outputs),
         comment="Video quality model",
     )
     assert created.full_name == identifier
-    persisted = native_rest_catalog.get_model(identifier).definition
+    persisted = rest_client.get_model(identifier).definition
     assert isinstance(persisted, ProviderModelDefinition)
     assert persisted.outputs == outputs
-    assert [model.name for model in native_rest_catalog.list_models(
+    assert [model.name for model in rest_client.list_models(
         "default")] == ["qwen_vl"]
 
     with pytest.raises(ModelAlreadyExistException):
-        native_rest_catalog.create_model(identifier, _definition())
-    assert native_rest_catalog.create_model(
+        rest_client.create_model(identifier, _definition())
+    assert rest_client.create_model(
         identifier,
         _definition(),
         ignore_if_exists=True,
     ).full_name == identifier
 
-    native_rest_catalog.drop_model(identifier)
+    rest_client.drop_model(identifier)
     with pytest.raises(ModelNotExistException):
-        native_rest_catalog.get_model(identifier)
-    native_rest_catalog.drop_model(identifier, ignore_if_not_exists=True)
+        rest_client.get_model(identifier)
+    rest_client.drop_model(identifier, ignore_if_not_exists=True)
 
-    native_rest_catalog.drop_database("default")
+    rest_client.drop_database("default")
     with pytest.raises(DatabaseNotExistException):
-        native_rest_catalog.get_model(identifier)
+        rest_client.get_model(identifier)
 
 
 if __name__ == "__main__":

@@ -23,17 +23,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_write import native_runtime_available
-
-
-@pytest.fixture(params=[False, pytest.param(True, marks=[
-    pytest.mark.native_plan,
-    pytest.mark.skipif(not native_runtime_available(), reason='native writer required'),
-])], ids=['python', 'native'])
-def native(request):
-    return request.param
 
 
 @pytest.fixture(params=[False, True], ids=['batch', 'stream'])
@@ -42,7 +34,7 @@ def stream(request):
 
 
 @pytest.fixture
-def table_factory(tmp_path, native):
+def table_factory(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
 
@@ -55,9 +47,6 @@ def table_factory(tmp_path, native):
             schema, partition_keys=['p'] if partitioned else None, options={
                 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
                 'deletion-vectors.enabled': 'true',
-                'write.native.enabled': str(native).lower(),
-                'scan.native-plan.enabled': str(native).lower(),
-                'read.native.enabled': str(native).lower(),
             }), False)
         return catalog.get_table('default.t'), schema
 
@@ -75,13 +64,13 @@ def _seed(table, schema, rows):
         commit.close()
 
 
-def _upsert(table, native, stream, rows, columns=('value',)):
+def _upsert(table, stream, rows, columns=('value',)):
     by_name = {field.name: field for field in table.fields}
     rows = [GenericRow(list(row.values()), [by_name[name] for name in row]) for row in rows]
     builder = (table.new_stream_write_builder() if stream else table.new_batch_write_builder())
     update = builder.new_update().with_update_type(list(columns))
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert._upsert_row_partition',
                 side_effect=AssertionError('named-row upsert fell back to Python')))
@@ -114,14 +103,14 @@ def _append_shapes(messages):
 
 
 def test_upsert_deduplicates_across_shapes_before_validating_columns(
-        native, stream, table_factory):
+        stream, table_factory):
     table, schema = table_factory()
     _seed(table, schema, [
         {'id': 1, 'value': 10, 'score': 100},
         {'id': 1, 'value': 11, 'score': 101},
         {'id': 2, 'value': 20, 'score': 200},
     ])
-    messages = _upsert(table, native, stream, [
+    messages = _upsert(table, stream, [
         {'id': 1, 'score': 999}, {'id': 4, 'value': 40},
         {'value': 111, 'id': 1}, {'id': 4, 'score': 400},
         {'id': 2, 'value': 222, 'score': 999},
@@ -135,10 +124,10 @@ def test_upsert_deduplicates_across_shapes_before_validating_columns(
     assert _append_shapes(messages) == {('id', 'score')}
 
 
-def test_upsert_distinguishes_explicit_null_from_an_absent_field(native, stream, table_factory):
+def test_upsert_distinguishes_explicit_null_from_an_absent_field(stream, table_factory):
     table, schema = table_factory()
     _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100}])
-    messages = _upsert(table, native, stream, [
+    messages = _upsert(table, stream, [
         {'id': 1, 'value': None}, {'id': 2, 'score': 200},
     ])
     assert _rows(table) == [
@@ -148,13 +137,13 @@ def test_upsert_distinguishes_explicit_null_from_an_absent_field(native, stream,
     assert _append_shapes(messages) == {('id', 'score')}
 
 
-def test_upsert_allows_different_append_shapes_in_different_partitions(native, stream, table_factory):
+def test_upsert_allows_different_append_shapes_in_different_partitions(stream, table_factory):
     table, schema = table_factory(partitioned=True)
     _seed(table, schema, [
         {'id': 1, 'value': 10, 'score': 100, 'p': 1},
         {'id': 1, 'value': 20, 'score': 200, 'p': 2},
     ])
-    messages = _upsert(table, native, stream, [
+    messages = _upsert(table, stream, [
         {'id': 1, 'value': 111, 'p': 1}, {'id': 4, 'value': 40, 'p': 1},
         {'id': 4, 'score': 400, 'p': 2}, {'id': 1, 'value': 222, 'score': 999, 'p': 2},
         {'id': 4, 'value': 41, 'p': 1},
@@ -173,12 +162,12 @@ def test_upsert_allows_different_append_shapes_in_different_partitions(native, s
     ([{'id': 4, 'value': 40}, {'id': 5, 'score': 500}], 'same field set'),
 ])
 def test_upsert_rejects_missing_winner_columns_and_inconsistent_appends(
-        native, stream, table_factory, input_rows, message):
+        stream, table_factory, input_rows, message):
     table, schema = table_factory()
     original = [{'id': 1, 'value': 10, 'score': 100}, {'id': 2, 'value': 20, 'score': 200}]
     _seed(table, schema, original)
     before = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises(ValueError, match=message):
-        _upsert(table, native, stream, input_rows)
+        _upsert(table, stream, input_rows)
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert _rows(table) == original

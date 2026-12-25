@@ -24,25 +24,20 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_NATIVE = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, _NATIVE])]
 _OPERATIONS = ['upsert_arrow', 'upsert_rows', 'merge']
 
 
-def _table(catalog, native, value_nullable=False):
+def _table(catalog, value_nullable=False):
     schema = pa.schema([pa.field('id', pa.int32(), nullable=False),
                         pa.field('value', pa.int32(), nullable=value_nullable),
                         pa.field('keep', pa.int32(), nullable=False)])
     catalog.create_table('default.updates', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
     }), False)
     table = catalog.get_table('default.updates')
     builder = table.new_batch_write_builder()
@@ -74,12 +69,12 @@ def _source(schema, operation, invalid):
     return source.replace_schema_metadata({'origin': 'external-update'})
 
 
-def _messages(table, source, native, stream, operation):
+def _messages(table, source, stream, operation):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update()
     kwargs = dict(commit_identifier=31) if stream else {}
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for method in ('_upsert_partition', '_upsert_row_partition'):
                 stack.enter_context(patch(
                     'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert.' + method,
@@ -102,14 +97,13 @@ def _rows(table):
     return builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 def test_update_validates_selected_target_values_not_source_transport(
-        native_rest_catalog, native, stream, operation):
-    table, schema = _table(native_rest_catalog, native)
+        rest_client, stream, operation):
+    table, schema = _table(rest_client)
     source = _source(schema, operation, invalid=False)
-    builder, messages = _messages(table, source, native, stream, operation)
+    builder, messages = _messages(table, source, stream, operation)
     commit = builder.new_commit()
     try:
         commit.commit(messages, 31) if stream else commit.commit(messages)
@@ -121,24 +115,22 @@ def test_update_validates_selected_target_values_not_source_transport(
         assert all(not field.nullable for field in source.schema)
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 def test_selected_target_not_null_value_is_still_required(
-        native_rest_catalog, native, stream, operation):
-    table, schema = _table(native_rest_catalog, native)
+        rest_client, stream, operation):
+    table, schema = _table(rest_client)
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises(ValueError, match='(?i)null'):
-        _messages(table, _source(schema, operation, invalid=True), native, stream, operation)
+        _messages(table, _source(schema, operation, invalid=True), stream, operation)
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     assert _rows(table) == [dict(id=1, value=10, keep=100)]
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
-def test_selected_nullable_target_accepts_null(native_rest_catalog, native, operation):
-    table, schema = _table(native_rest_catalog, native, value_nullable=True)
-    builder, messages = _messages(table, _source(schema, operation, invalid=True), native, False, operation)
+def test_selected_nullable_target_accepts_null(rest_client, operation):
+    table, schema = _table(rest_client, value_nullable=True)
+    builder, messages = _messages(table, _source(schema, operation, invalid=True), False, operation)
     commit = builder.new_commit()
     try:
         commit.commit(messages)
@@ -147,12 +139,11 @@ def test_selected_nullable_target_accepts_null(native_rest_catalog, native, oper
     assert _rows(table) == [dict(id=1, value=None, keep=100)]
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('reverse', [False, True], ids=['null-last', 'null-first'])
 def test_merge_chunked_source_keeps_one_transport_schema(
-        native_rest_catalog, native, stream, reverse):
-    table, schema = _table(native_rest_catalog, native)
+        rest_client, stream, reverse):
+    table, schema = _table(rest_client)
     schema = schema.with_metadata({'origin': 'chunked-merge'})
     # Each chunk needs a different relaxed transport field. The NULL key and
     # unmatched value never reach a target assignment, regardless of chunk order.
@@ -168,7 +159,7 @@ def test_merge_chunked_source_keeps_one_transport_schema(
     assert source.column('encoded_unused').null_count == 0
     assert source.column('encoded_unused').to_pylist() == [None, None, None]
     assert len(source.to_batches()) == 3
-    builder, messages = _messages(table, source, native, stream, 'merge')
+    builder, messages = _messages(table, source, stream, 'merge')
     commit = builder.new_commit()
     try:
         commit.commit(messages, 31) if stream else commit.commit(messages)
@@ -178,13 +169,11 @@ def test_merge_chunked_source_keeps_one_transport_schema(
     assert source.schema.equals(schema, check_metadata=True)
 
 
-def _blob_table(catalog, native, payload_type, nullable, before):
+def _blob_table(catalog, payload_type, nullable, before):
     schema = pa.schema([pa.field('id', pa.int32()),
                         pa.field('payload', payload_type, nullable=nullable)])
     catalog.create_table('default.blobs', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
     }), False)
     table = catalog.get_table('default.blobs')
     builder = table.new_batch_write_builder()
@@ -198,16 +187,15 @@ def _blob_table(catalog, native, payload_type, nullable, before):
     return table, schema
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('input_', ['arrow', 'row'])
 @pytest.mark.parametrize('nullable', [False, True], ids=['not-null', 'nullable'])
 def test_selected_blob_nullability_applies_to_dedicated_files(
-        native_rest_catalog, native, input_, nullable):
-    table, schema = _blob_table(native_rest_catalog, native, pa.large_binary(), nullable, b'before')
+        rest_client, input_, nullable):
+    table, schema = _blob_table(rest_client, pa.large_binary(), nullable, b'before')
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.write.table_update_by_row_id.'
                 'PythonTableUpdateByRowId._load_existing_files_info',
@@ -240,19 +228,18 @@ def test_selected_blob_nullability_applies_to_dedicated_files(
     assert _rows(table) == [dict(id=1, payload=None if nullable else b'before')]
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('payload_type,before,after', [
     (pa.list_(pa.large_binary()), [b'before'], [None]),
     (pa.map_(pa.string(), pa.large_binary()), [('key', b'before')], [('key', None)]),
 ], ids=['array', 'map'])
 def test_not_null_blob_containers_keep_nullable_children(
-        native_rest_catalog, native, payload_type, before, after):
-    table, schema = _blob_table(native_rest_catalog, native, payload_type, False, before)
+        rest_client, payload_type, before, after):
+    table, schema = _blob_table(rest_client, payload_type, False, before)
     builder = table.new_batch_write_builder()
     source = pa.Table.from_arrays([pa.array([0], type=pa.int64()), pa.array([after], type=payload_type)],
                                   schema=pa.schema([pa.field('_ROW_ID', pa.int64()), schema.field('payload')]))
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.write.table_update_by_row_id.'
                 'PythonTableUpdateByRowId._load_existing_files_info',

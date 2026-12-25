@@ -23,13 +23,15 @@ from urllib.parse import urlparse
 from unittest.mock import patch
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, ArrayType, DataField, MapType, PyarrowFieldParser
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.tests.native_blob_write_test import _table, _data, _read
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+
+pytestmark = pytest.mark.execution_defaults
 
 
 def test_blob_consumer_keeps_native_writer(tmp_path):
@@ -52,13 +54,13 @@ def test_blob_consumer_keeps_native_writer(tmp_path):
         assert [descriptor.length if descriptor is not None else None
                 for name, descriptor in received if name == 'large'] == [40, None]
         assert [descriptor.length for name, descriptor in received if name == 'small'] == [0, 3]
-        assert _read(table, True, True) == _data().to_pylist()
+        assert _read(table) == _data().to_pylist()
     finally:
         writer.close()
         commit.close()
 
 
-def _collection_table(tmp_path, native, external=False, options=None):
+def _collection_table(tmp_path, external=False, options=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     blob = AtomicType('BLOB')
@@ -67,7 +69,7 @@ def _collection_table(tmp_path, native, external=False, options=None):
               DataField(2, 'items', ArrayType(True, blob)),
               DataField(3, 'attrs', MapType(True, AtomicType('STRING'), blob))]
     settings = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                'write.native.enabled': str(native).lower(), 'target-file-row-num': '2',
+                'target-file-row-num': '2',
                 'blob.target-file-size': '32 B', 'blob.copy-buffer-size': '3 B',
                 'data-file.path-directory': 'data'}
     if external:
@@ -85,12 +87,11 @@ def _payload_at(descriptor):
         return source.read(descriptor.length)
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('external', [False, True])
 @pytest.mark.parametrize('reference', [False, True])
-def test_blob_consumer_ranges_nulls_and_collection_elements(tmp_path, native, stream, external, reference):
-    table = _collection_table(tmp_path, native, external)
+def test_blob_consumer_ranges_nulls_and_collection_elements(tmp_path, stream, external, reference):
+    table = _collection_table(tmp_path, external)
     received = []
 
     def consumer(name, descriptor):
@@ -133,10 +134,8 @@ def test_blob_consumer_ranges_nulls_and_collection_elements(tmp_path, native, st
                         assert _payload_at(descriptor) == payload
                         assert ('/external/' in descriptor.uri) == external
             commit.commit(messages, identifier) if stream else commit.commit(messages)
-            for planner in (False, True):
-                for reader in (False, True):
-                    assert _read(table, planner, reader) == expected
-            if native:
+            assert _read(table) == expected
+            if isinstance(table, RustTable):
                 assert writer._native_writer is not None
     finally:
         writer.close()
@@ -144,7 +143,7 @@ def test_blob_consumer_ranges_nulls_and_collection_elements(tmp_path, native, st
 
 
 def test_blob_consumer_failure_preserves_exception_and_does_not_retry(tmp_path):
-    table = _collection_table(tmp_path, True)
+    table = _collection_table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
     calls = []
     failure = RuntimeError('consumer stopped the write')
@@ -175,11 +174,9 @@ def test_blob_consumer_failure_preserves_exception_and_does_not_retry(tmp_path):
         writer.close()
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('action', ['close', 'abort', 'callback-failure'])
-def test_blob_consumer_preserves_uncommitted_exposed_files(tmp_path, native, action):
-    table = _table(tmp_path, {'write.native.enabled': str(native).lower(),
-                              'target-file-row-num': '1'})
+def test_blob_consumer_preserves_uncommitted_exposed_files(tmp_path, action):
+    table = _table(tmp_path, {'target-file-row-num': '1'})
     writer = table.new_batch_write_builder().new_write()
     received = []
 
@@ -191,7 +188,7 @@ def test_blob_consumer_preserves_uncommitted_exposed_files(tmp_path, native, act
 
     try:
         writer.with_blob_consumer(consumer)
-        if native:
+        if isinstance(table, RustTable):
             assert writer._native_writer is not None
         if action == 'callback-failure':
             with pytest.raises(RuntimeError, match='after exposing'):
@@ -204,7 +201,7 @@ def test_blob_consumer_preserves_uncommitted_exposed_files(tmp_path, native, act
             if descriptor is not None:
                 assert _payload_at(descriptor) in (b'\x01' * 40, b'', b'abc')
         assert list(tmp_path.rglob('*.blob'))
-        if native:
+        if isinstance(table, RustTable):
             assert not list(tmp_path.rglob('*.parquet'))
     finally:
         writer.close()
@@ -225,15 +222,14 @@ def test_blob_consumer_flush_makes_local_payload_visible_before_prepare(tmp_path
         writer.close()
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_blob_consumer_can_be_replaced_and_cleared_before_and_after_write(tmp_path, native, stream):
-    table = _table(tmp_path, {'write.native.enabled': str(native).lower()})
+def test_blob_consumer_can_be_replaced_and_cleared_before_and_after_write(tmp_path, stream):
+    table = _table(tmp_path, {})
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     received = []
     try:
-        if native:
+        if isinstance(table, RustTable):
             assert isinstance(writer, NativeTableWrite)
         writer.with_blob_consumer(lambda name, descriptor: pytest.fail('replaced consumer invoked'))
         with pytest.raises(TypeError, match='callable'):
@@ -250,8 +246,8 @@ def test_blob_consumer_can_be_replaced_and_cleared_before_and_after_write(tmp_pa
             commit.commit(writer.prepare_commit(1), 1)
         else:
             commit.commit(writer.prepare_commit())
-        assert _read(table, True, True) == _data().to_pylist() + _data(2).to_pylist()
-        if native:
+        assert _read(table) == _data().to_pylist() + _data(2).to_pylist()
+        if isinstance(table, RustTable):
             assert writer._native_writer is not None
     finally:
         writer.close()
@@ -288,7 +284,7 @@ def test_blob_consumer_reentrant_native_read_and_write_type_projection(tmp_path)
     received = []
 
     def consumer(name, descriptor):
-        assert _read(table, True, True) == _data().to_pylist()
+        assert _read(table) == _data().to_pylist()
         received.append((name, descriptor))
         return False
 

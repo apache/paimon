@@ -17,6 +17,7 @@
 
 """End-to-end coverage of the optional native batch row-ID update bridge."""
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from unittest.mock import patch
 
@@ -33,7 +34,7 @@ from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.row_id_plan import native_row_id_update_selected
 
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -46,7 +47,6 @@ def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, 
     schema = pa.schema([('id', pa.int32()), ('name', pa.string()), ('age', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     seed = table.new_batch_write_builder()
@@ -99,7 +99,6 @@ def test_partitioned_upsert_and_incremental_update_use_core(tmp_path, stream):
     schema = pa.schema([('p', pa.string()), ('id', pa.int32()), ('v', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['p'], options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     seed = table.new_batch_write_builder()
@@ -154,7 +153,6 @@ def test_batch_row_id_update_uses_rust_and_python_commit(tmp_path):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -207,7 +205,6 @@ def test_batch_row_id_delete_uses_rust_deletion_vectors(tmp_path):
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -253,7 +250,6 @@ def test_stream_update_and_delete_use_native_writers(tmp_path):
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     initial = table.new_batch_write_builder()
@@ -308,7 +304,6 @@ def test_native_batch_update_preserves_input_table_boundaries(tmp_path):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     for ids in ([1, 2], [3, 4]):
@@ -392,7 +387,6 @@ def test_native_predicate_update_invokes_callable_by_file_group(tmp_path):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     for ids in ([1, 2], [3, 4]):
@@ -437,7 +431,6 @@ def test_native_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -529,17 +522,15 @@ def test_native_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     assert set(tmp_path.rglob('*.parquet')) == before
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('values', [
     pa.array(['bad']), pa.array([2147483648], type=pa.int64()),
 ])
-def test_row_id_cast_failure_does_not_write_nulls(tmp_path, native, values):
+def test_row_id_cast_failure_does_not_write_nulls(tmp_path, values):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -558,7 +549,6 @@ def test_row_id_cast_failure_does_not_write_nulls(tmp_path, native, values):
     assert actual.select(['id', 'value']).to_pydict() == {'id': [1], 'value': [10]}
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('values,target', [
     (pa.array([1.0]), pa.string()),
     (pa.array([1e-6], type=pa.float32()), pa.string()),
@@ -616,13 +606,12 @@ def test_row_id_cast_failure_does_not_write_nulls(tmp_path, native, values):
     (pa.array([2.25], type=pa.float32()), pa.decimal128(10, 1)),
     (pa.array([0.1]), pa.decimal128(38, 20)),
 ])
-def test_native_assignment_cast_matches_pyarrow(tmp_path, native, values, target):
+def test_native_assignment_cast_matches_pyarrow(tmp_path, values, target):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', target)])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -647,10 +636,9 @@ def test_native_assignment_cast_matches_pyarrow(tmp_path, native, values, target
     assert actual['value'].to_pylist() == expected
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('callable_assignment', [False, True])
 def test_predicate_assignment_order_with_later_partial_file(
-        tmp_path, native, callable_assignment):
+        tmp_path, callable_assignment):
     from contextlib import nullcontext
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -658,9 +646,6 @@ def test_predicate_assignment_order_with_later_partial_file(
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
-        # Compare against Python's scan order, independently of the CI lane.
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.t')
     for ids in ([1, 2], [3, 4]):
@@ -686,7 +671,7 @@ def test_predicate_assignment_order_with_later_partial_file(
         [[101], [102, 103, 104]], type=pa.int32())
     guard = (patch.object(PythonTableUpdate, '_matched_update_scan_table',
                           side_effect=AssertionError('Python planning selected'))
-             if native else nullcontext())
+             if isinstance(table, RustTable) else nullcontext())
     with guard:
         messages = builder.new_update().update_by_predicate(
             None, {'age': assignment},
@@ -712,7 +697,6 @@ def test_native_row_upsert_uses_public_operation_with_composite_null_keys(tmp_pa
     ])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     seed = table.new_batch_write_builder()
@@ -759,7 +743,6 @@ def test_row_upsert_input_capabilities(tmp_path, case):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, options={
             'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-            'write.native.enabled': 'true',
         }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -801,7 +784,6 @@ def test_row_upsert_input_capabilities(tmp_path, case):
     }
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('grouped', [False, True])
 @pytest.mark.parametrize('empty_chunks', [False, True])
 @pytest.mark.parametrize('values,target,row_id_type', [
@@ -842,13 +824,12 @@ def test_row_upsert_input_capabilities(tmp_path, case):
     (pa.array([0.1]), pa.decimal128(38, 20), pa.int64()),
 ])
 def test_native_row_id_input_conversion_matches_python(
-        tmp_path, native, grouped, empty_chunks, values, target, row_id_type):
+        tmp_path, grouped, empty_chunks, values, target, row_id_type):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', target)])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -877,7 +858,7 @@ def test_native_row_id_input_conversion_matches_python(
         assert set(tmp_path.rglob('*.parquet')) == before
     else:
         # Ensure a native case does not silently exercise the Python fallback.
-        if native:
+        if isinstance(table, RustTable):
             with patch.object(TableUpdateByRowId, 'update_columns',
                               side_effect=AssertionError('Python update selected')):
                 messages = prepare()
@@ -889,15 +870,13 @@ def test_native_row_id_input_conversion_matches_python(
     assert result['value'].to_pylist() == expected
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('duplicate', ['_ROW_ID', 'value', 'unused'])
-def test_row_id_update_rejects_only_referenced_duplicate_columns(tmp_path, native, duplicate):
+def test_row_id_update_rejects_only_referenced_duplicate_columns(tmp_path, duplicate):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -923,7 +902,6 @@ def test_row_id_update_rejects_only_referenced_duplicate_columns(tmp_path, nativ
     assert actual['value'].to_pylist() == ([100, 20] if duplicate == 'unused' else [10, 20])
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('values,target', [
     (pa.array([{'a': 1, 'b': 1.5}], type=pa.struct([('a', pa.int32()), ('b', pa.float64())])),
      pa.struct([('a', pa.string()), ('b', pa.int32())])),
@@ -937,14 +915,13 @@ def test_row_id_update_rejects_only_referenced_duplicate_columns(tmp_path, nativ
     (pa.MapArray.from_arrays([0, 1, 2], pa.array(['a', 'b']), pa.array([1.5, 7.5]),
                              mask=pa.array([True, False])), pa.map_(pa.string(), pa.int32())),
 ])
-def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path, native, values, target):
+def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path, values, target):
     from pypaimon.execution.native.write.native_commit import create_native_write_table
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', target)])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -953,7 +930,7 @@ def test_core_nested_row_update_uses_whole_column_constructor_fallback(tmp_path,
     builder.new_commit().commit(writer.prepare_commit())
     writer.close()
     # Exercise core nested conversion directly even when dispatch would fall back.
-    builder = (create_native_write_table(table) if native else table).new_batch_write_builder()
+    builder = (create_native_write_table(table) if isinstance(table, RustTable) else table).new_batch_write_builder()
     data = pa.table({'_ROW_ID': list(range(len(values))), 'value': values})
     before = set(tmp_path.rglob('*.parquet'))
     try:
@@ -985,7 +962,6 @@ def test_update_dispatch_preserves_existing_partition_paths(tmp_path, layout, op
     schema = pa.schema([('id', pa.int32()), ('part', part_type), ('value', pa.int32())])
     options = {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(layout == 'canonical').lower(),
     }
     if layout == 'directory':
         options['data-file.path-directory'] = 'data'
@@ -1008,7 +984,6 @@ def test_update_dispatch_preserves_existing_partition_paths(tmp_path, layout, op
     builder.new_commit().commit(writer.prepare_commit())
     if layout != 'canonical':
         writer.close()
-    table = table.copy({'write.native.enabled': 'true'})
     native_calls = []
     wrapper = NativeBatchTableUpdate if operation == 'row' else NativePredicateTableUpdate
     method = 'update_by_arrow_with_row_id' if operation == 'row' else 'update'

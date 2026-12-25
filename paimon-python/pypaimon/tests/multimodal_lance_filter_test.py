@@ -56,7 +56,7 @@ def test_export_lance_preserves_blob_predicate_mode(
 
 
 @pytest.mark.parametrize("as_descriptor", [False, True])
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_export_lance_keeps_blob_filter_mode_under_column_masking(conn, tmp_path, as_descriptor):
     table = lance_tests._table(conn, "masked_filter", {
         "id": pa.int32(), "payload": pa.large_binary(), "label": pa.string(),

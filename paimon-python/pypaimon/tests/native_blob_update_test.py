@@ -17,6 +17,8 @@
 
 """Native updates share the Java Blob placeholder and row-id layout."""
 
+from pypaimon.tests.table_utils import python_table
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
@@ -36,7 +38,8 @@ from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
 from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(tmp_path, extra=None, catalog=None, payloads=None, payload_type=None):
@@ -47,8 +50,7 @@ def _table(tmp_path, extra=None, catalog=None, payloads=None, payload_type=None)
               DataField(2, 'value', AtomicType('INT')),
               DataField(3, 'payload', payload_type or AtomicType('BLOB'))]
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-               'write.native.enabled': 'true', 'read.native.enabled': 'true',
-               'scan.native-plan.enabled': 'true', 'deletion-vectors.enabled': 'true',
+               'deletion-vectors.enabled': 'true',
                'blob.target-file-size': '16 B', 'target-file-row-num': '2'}
     options.update(extra or {})
     catalog.create_table('db.t', Schema(fields, partition_keys=['pt'], options=options), False)
@@ -218,34 +220,32 @@ def _inline_table(tmp_path, option, catalog=None):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('option', ['blob-descriptor-field', 'blob.stored-descriptor-fields', 'blob-view-field'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'row', 'rows', 'predicate', 'upsert'])
 def test_native_inline_blob_updates_preserve_references(
-        tmp_path, native_rest_catalog, stream, native, option, operation):
+        tmp_path, rest_client, stream, option, operation):
     # REST views reference an absent table. Updating the local reference must
     # neither resolve it nor read an old upstream payload for unmatched rows.
-    table, schema, references = _inline_table(tmp_path, option, native_rest_catalog)
-    table = table.copy({'write.native.enabled': str(native).lower()})
+    table, schema, references = _inline_table(tmp_path, option, rest_client)
     ids = {row['id']: row['_ROW_ID'] for row in _read(table, projection=['id', '_ROW_ID'])}
     replacement = references[0]
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['payload'])
     data = pa.table({'_ROW_ID': [ids[1], ids[2]],
                      'payload': pa.array([replacement, None], type=pa.large_binary())})
-    with _native_only() if native else ExitStack():
+    with _native_only() if isinstance(table, RustTable) else ExitStack():
         if operation == 'row_id':
             messages = (update.update_by_arrow_with_row_id(data, 7) if stream
                         else update.update_by_arrow_with_row_id(data))
         elif operation == 'incremental':
             updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
-            assert isinstance(updater, NativeTableUpdateByRowId) == native
+            assert isinstance(updater, NativeTableUpdateByRowId) == isinstance(table, RustTable)
             updater.update_columns(data.slice(0, 1), ['payload'])
             updater.update_columns(data.slice(1), ['payload'])
             messages = updater.commit_messages
         elif operation in ('row', 'rows'):
             updater = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
-            assert isinstance(updater, NativeTableUpdateByRowId) == native
+            assert isinstance(updater, NativeTableUpdateByRowId) == isinstance(table, RustTable)
             value = (Blob.from_view(BlobViewStruct.deserialize(replacement)) if option == 'blob-view-field'
                      else Blob.from_descriptor_bytes(replacement, file_io=table.file_io))
             rows = [GenericRow([1, 'a', 999, value], table.fields),
@@ -634,8 +634,8 @@ def test_raw_blob_row_upsert_keeps_streams_lazy_in_core(tmp_path):
     assert [row['payload'] for row in _read(table)] == [b'first', None, b'', b'last', b'last']
 
 
-def test_view_prescan_keeps_inline_descriptor_predicate(tmp_path, native_rest_catalog):
-    source, _ = _table(tmp_path, catalog=native_rest_catalog)
+def test_view_prescan_keeps_inline_descriptor_predicate(tmp_path, rest_client):
+    source, _ = _table(tmp_path, catalog=rest_client)
     expected = _read(source, descriptors=True)[0]['payload']
     row_id = _read(source, projection=['id', '_ROW_ID'])[0]['_ROW_ID']
     file = tmp_path / 'descriptor'
@@ -645,10 +645,9 @@ def test_view_prescan_keeps_inline_descriptor_predicate(tmp_path, native_rest_ca
               DataField(2, 'reference', AtomicType('BLOB')), DataField(3, 'payload', AtomicType('BLOB'))]
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                'blob-descriptor-field': 'reference', 'blob-view-field': 'payload',
-               'write.native.enabled': 'true', 'read.native.enabled': 'true',
-               'scan.native-plan.enabled': 'true', 'blob-as-descriptor': 'true'}
-    native_rest_catalog.create_table('db.mixed', Schema(fields, options=options), False)
-    table = native_rest_catalog.get_table('db.mixed')
+               'blob-as-descriptor': 'true'}
+    rest_client.create_table('db.mixed', Schema(fields, options=options), False)
+    table = rest_client.get_table('db.mixed')
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
@@ -663,9 +662,7 @@ def test_view_prescan_keeps_inline_descriptor_predicate(tmp_path, native_rest_ca
         messages = builder.new_update().update_by_arrow_with_row_id(pa.table({
             '_ROW_ID': [0], 'value': pa.array([100], type=pa.int32())}))
     _commit(builder, messages, False)
-    for native in (False, True):
-        view = table.copy({'read.native.enabled': str(native).lower(),
-                           'scan.native-plan.enabled': str(native).lower()})
+    for view in (python_table(table), table):
         read_builder = view.new_read_builder().with_projection(['id', 'payload']).with_limit(1)
         read_builder.with_filter(PredicateBuilder(view.fields).equal('reference', reference))
         plan = read_builder.new_scan().plan()
@@ -673,7 +670,7 @@ def test_view_prescan_keeps_inline_descriptor_predicate(tmp_path, native_rest_ca
         guard = (patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
             side_effect=AssertionError('Python read fallback')
-        ) if native else ExitStack())
+        ) if isinstance(view, RustTable) else ExitStack())
         with guard:
             rows = read.to_arrow(plan.splits()).to_pylist()
             assert len(rows) == 1 and rows[0]['id'] == 0

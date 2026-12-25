@@ -26,16 +26,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.tests.native_commit_semantics_test import _publication
 
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed'))]
 _SCHEMA = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('value', pa.int64())])
 _SEED = [dict(id=1, pt='a', value=10), dict(id=2, pt='b', value=20)]
 
@@ -49,19 +44,19 @@ def _prepare(builder, rows, identifier=None):
         writer.close()
 
 
-def _read(table, native, snapshot_id=None):
-    options = {'scan.native-plan.enabled': str(native).lower(), 'read.native.enabled': str(native).lower()}
+def _read(table, snapshot_id=None):
+    options = {}
     if snapshot_id is not None:
         options['scan.snapshot-id'] = str(snapshot_id)
     builder = table.copy(options).new_read_builder()
     scan = builder.new_scan()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Python plan fallback')))
         plan = scan.plan()
-        if native:
+        if isinstance(table, RustTable):
             assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -89,19 +84,16 @@ def _assert_codec(table, snapshot, codec, primary_key):
         assert records(snapshot.index_manifest)
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('codec', ['bzip2', 'xz'])
 @pytest.mark.parametrize('primary_key', [False, True], ids=['append', 'dynamic-pk'])
 def test_compressed_manifest_history_survives_native_publication_and_reads(
-        rest_catalog, use_native, codec, primary_key):
+        rest_catalog, codec, primary_key):
     catalog, server = rest_catalog
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         _SCHEMA, partition_keys=['pt'], primary_keys=['id', 'pt'] if primary_key else [], options={
             'manifest.compression': codec, 'bucket': '-1', 'dynamic-bucket.target-row-num': '100',
             'changelog-producer': 'input' if primary_key else 'none',
             'dynamic-partition-overwrite': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
             'commit.min-retry-wait': '0 ms', 'commit.max-retry-wait': '0 ms',
         }), False)
     table = catalog.get_table('default.t')
@@ -113,9 +105,8 @@ def test_compressed_manifest_history_survives_native_publication_and_reads(
         commit.close()
     first = table.snapshot_manager().get_latest_snapshot()
     _assert_codec(table, first, codec, primary_key)
-    assert _read(table, use_native) == _SEED
+    assert _read(table) == _SEED
 
-    table = table.copy({'commit.native.enabled': str(use_native).lower()})
     builder = table.new_stream_write_builder()
     commit = builder.new_commit()
     callback = Mock()
@@ -125,7 +116,7 @@ def test_compressed_manifest_history_survives_native_publication_and_reads(
         for identifier, row in [(11, dict(id=3, pt='a', value=30)),
                                 (12, dict(id=4, pt='c' if primary_key else None, value=40))]:
             messages = _prepare(builder, [row], identifier)
-            with _publication(server, commit, use_native, lose_response=identifier == 12) as attempts:
+            with _publication(server, commit, lose_response=identifier == 12) as attempts:
                 commit.commit(messages, identifier, snapshot_properties={'codec': codec})
             assert attempts == [200]
             expected.append(row)
@@ -133,7 +124,7 @@ def test_compressed_manifest_history_survives_native_publication_and_reads(
             assert snapshot.commit_identifier == identifier
             assert snapshot.properties == {'codec': codec}
             _assert_codec(table, snapshot, codec, primary_key)
-            assert _read(table, use_native) == expected
+            assert _read(table) == expected
         assert callback.call.call_count == 2
     finally:
         commit.close()
@@ -144,30 +135,30 @@ def test_compressed_manifest_history_survives_native_publication_and_reads(
     overwrite = table.new_batch_write_builder().overwrite({'pt': 'a'})
     commit = overwrite.new_commit()
     try:
-        with _publication(server, commit, use_native):
+        with _publication(server, commit):
             commit.commit(_prepare(overwrite, [replacement]))
     finally:
         commit.close()
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot.commit_kind == 'OVERWRITE'
     _assert_codec(table, snapshot, codec, primary_key)
-    assert _read(table, use_native) == [expected[1], expected[3], replacement]
+    assert _read(table) == [expected[1], expected[3], replacement]
 
     commit = table.new_batch_write_builder().new_commit()
     try:
-        with _publication(server, commit, use_native):
+        with _publication(server, commit):
             commit.truncate_partitions([{'pt': 'b'}])
     finally:
         commit.close()
-    assert _read(table, use_native) == [expected[3], replacement]
+    assert _read(table) == [expected[3], replacement]
     _assert_codec(table, table.snapshot_manager().get_latest_snapshot(), codec, primary_key)
 
     commit = table.new_batch_write_builder().new_commit()
     try:
-        with _publication(server, commit, use_native):
+        with _publication(server, commit):
             commit.truncate_table()
     finally:
         commit.close()
-    assert _read(table, use_native) == []
-    assert _read(table, use_native, history.id) == expected
-    assert _read(table, use_native, first.id) == _SEED
+    assert _read(table) == []
+    assert _read(table, history.id) == expected
+    assert _read(table, first.id) == _SEED

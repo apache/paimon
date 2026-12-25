@@ -26,11 +26,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests import native_schema_evolution_cast_test
 
-rest_catalog = native_schema_evolution_cast_test.rest_catalog
 pytestmark = native_schema_evolution_cast_test.pytestmark
 
 _LIST = pa.list_(pa.int32())
@@ -60,12 +60,12 @@ def test_large_list_constructed_strings_use_native_read(
     native_schema_evolution_cast_test._table(catalog, mode, source, values)
     # The original nested schema must also plan through Rust, before changing
     # only the logical type and preserving the old physical data files.
-    original = catalog.get_table('default.t').copy({'scan.native-plan.enabled': 'true'})
+    original = catalog.get_table('default.t')
     original_plan = original.new_read_builder().new_scan().plan()
     assert sum(file.row_count for split in original_plan.splits() for file in split.files) == len(values)
     catalog.alter_table('default.t', [SchemaChange.update_column_type(path, AtomicType(target))], False)
     table = catalog.get_table('default.t')
-    planning = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+    planning = python_table(table)
     splits = planning.new_read_builder().new_scan().plan().splits()
     assert splits
     for split in splits:
@@ -85,12 +85,12 @@ def test_large_list_constructed_strings_use_native_read(
                 assert pq.read_schema(location).field('v').type == physical
             # PyArrow restores LargeList at the top level and inside ROW,
             # while its Parquet reader normalizes MAP values to regular List.
-    for native in (False, True):
-        reader = table.copy({'read.native.enabled': str(native).lower()}).new_read_builder().new_read()
+    for view in (planning, table):
+        reader = view.new_read_builder().new_read()
         guard = patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
             side_effect=AssertionError('Native read fell back')
-        ) if native else ExitStack()
+        ) if view is table else ExitStack()
         with guard:
             result = reader.to_arrow(splits).sort_by([('id', 'ascending')])
         # Java's constructed casts use STRING for children and ignore the

@@ -27,11 +27,9 @@ from pypaimon import Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.tests.native_schema_evolution_cast_test import _read, _table, _write
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Rust reader required')]
 
 # Golden outputs from Java CastExecutors; UTC is also exercised by CI.

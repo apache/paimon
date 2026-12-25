@@ -17,6 +17,7 @@
 
 """Nested Native update dispatch and parity with the Python implementation."""
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -31,8 +32,6 @@ from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
 
-pytestmark = pytest.mark.native_plan
-
 CASES = [
     (pa.list_(pa.struct([('name', pa.string()), ('amount', pa.int32())])),
      [[{'name': 'a', 'amount': 1}, None], [], None, [{'name': None, 'amount': 4}]]),
@@ -45,13 +44,12 @@ CASES = [
 ]
 
 
-def _table(tmp_path, data_type, native):
+def _table(tmp_path, data_type):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', data_type), ('untouched', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -67,9 +65,9 @@ def _table(tmp_path, data_type, native):
 
 
 @contextmanager
-def _native_only(native):
+def _native_only(table):
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for cls, method in [(PythonTableUpdateByRowId, '_load_existing_files_info'),
                                 (PythonTableUpdate, '_build_predicate_update_table'),
                                 (PythonTableUpsert, '_upsert_partition'),
@@ -87,36 +85,32 @@ def _commit(builder, messages, stream):
 
 
 def _check_rows(table, values):
-    for native in (False, True):
-        copy = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                           'read.native.enabled': str(native).lower()})
-        builder = copy.new_read_builder()
-        read = builder.new_read()
-        with ExitStack() as stack:
-            if native:
-                stack.enter_context(patch(
-                    'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
-                    side_effect=AssertionError('Python read fallback')
-                ))
-            actual = read.to_arrow(builder.new_scan().plan().splits()).sort_by('id')
-        assert actual['value'].to_pylist() == values
-        assert actual['untouched'].to_pylist() == list(range(10, 10 + len(values)))
+    builder = table.new_read_builder()
+    read = builder.new_read()
+    with ExitStack() as stack:
+        if isinstance(table, RustTable):
+            stack.enter_context(patch(
+                'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+                side_effect=AssertionError('Python read fallback')
+            ))
+        actual = read.to_arrow(builder.new_scan().plan().splits()).sort_by('id')
+    assert actual['value'].to_pylist() == values
+    assert actual['untouched'].to_pylist() == list(range(10, 10 + len(values)))
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('data_type,values', CASES)
 @pytest.mark.parametrize('operation', [
     'row_id', 'incremental', 'predicate_array', 'predicate_callable', 'predicate_scalar',
 ])
-def test_nested_updates_use_core(tmp_path, native, stream, data_type, values, operation):
-    table, _ = _table(tmp_path, data_type, native)
+def test_nested_updates_use_core(tmp_path, stream, data_type, values, operation):
+    table, _ = _table(tmp_path, data_type)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     # Slices retain nonzero offsets in both the top level and nested buffers.
     array = pa.array([values[0]] + values, type=data_type).slice(1)
     data = pa.table({'_ROW_ID': [0, 1, 2, 3], 'value': array})
-    with _native_only(native):
+    with _native_only(table):
         if operation == 'row_id':
             messages = (update.update_by_arrow_with_row_id(data, 7) if stream
                         else update.update_by_arrow_with_row_id(data))
@@ -142,19 +136,18 @@ def test_nested_updates_use_core(tmp_path, native, stream, data_type, values, op
     _check_rows(table, [values[0]] * 4 if operation == 'predicate_scalar' else values)
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('data_type,values', CASES)
 @pytest.mark.parametrize('row_input', [False, True])
-def test_nested_upsert_updates_and_appends(tmp_path, native, stream, data_type, values, row_input):
-    table, schema = _table(tmp_path, data_type, native)
+def test_nested_upsert_updates_and_appends(tmp_path, stream, data_type, values, row_input):
+    table, schema = _table(tmp_path, data_type)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     ids = [0, 0, 1, 2, 3, 4]
     source_values = [None] + values + [values[0]]
     data = pa.table({'id': ids, 'value': source_values,
                      'untouched': [99, 99, 99, 99, 99, 14]}, schema=schema)
-    with _native_only(native):
+    with _native_only(table):
         if row_input:
             rows = [GenericRow([row[name] for name in schema.names], table.fields)
                     for row in data.to_pylist()]
@@ -169,7 +162,6 @@ def test_nested_upsert_updates_and_appends(tmp_path, native, stream, data_type, 
     _check_rows(table, values + [values[0]])
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('input_values,target', [
     (pa.array([{'a': 1.5, 'b': 2.0}, None]), pa.map_(pa.string(), pa.int32())),
     (pa.array([{'a': 1, 'b': None}, None]), pa.map_(pa.string(), pa.int32())),
@@ -195,8 +187,8 @@ def test_nested_upsert_updates_and_appends(tmp_path, native, stream, data_type, 
                                        pa.array([1, None], type=pa.int32()))], names=['a']),
      pa.map_(pa.string(), pa.int32())),
 ])
-def test_nested_row_id_coercion_matches_python(tmp_path, native, input_values, target):
-    table, _ = _table(tmp_path, target, native)
+def test_nested_row_id_coercion_matches_python(tmp_path, input_values, target):
+    table, _ = _table(tmp_path, target)
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     data = pa.table({'_ROW_ID': list(range(len(input_values))), 'value': input_values})
@@ -204,28 +196,27 @@ def test_nested_row_id_coercion_matches_python(tmp_path, native, input_values, t
     try:
         expected = PythonTableUpdateByRowId._coerce_column(input_values, target).to_pylist()
     except (ValueError, TypeError, pa.ArrowException):
-        with _native_only(native), pytest.raises((ValueError, TypeError, pa.ArrowException)):
+        with _native_only(table), pytest.raises((ValueError, TypeError, pa.ArrowException)):
             update.update_by_arrow_with_row_id(data)
         assert set(tmp_path.rglob('*.parquet')) == before
         expected = [None] * len(input_values)
     else:
-        with _native_only(native):
+        with _native_only(table):
             messages = update.update_by_arrow_with_row_id(data)
         _commit(builder, messages, False)
     _check_rows(table, expected + [None] * (4 - len(input_values)))
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('operation', ['row_id', 'predicate'])
-def test_nested_struct_reordering_uses_operation_cast_rules(tmp_path, native, operation):
+def test_nested_struct_reordering_uses_operation_cast_rules(tmp_path, operation):
     target = pa.struct([('b', pa.int32()), ('a', pa.int32())])
     values = pa.array([{'a': 1, 'b': 2}])
-    table, _ = _table(tmp_path, target, native)
+    table, _ = _table(tmp_path, target)
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     predicate = PredicateBuilder(table.fields).equal('id', 0)
     before = set(tmp_path.rglob('*.parquet'))
-    with _native_only(native):
+    with _native_only(table):
         if operation == 'predicate':
             # Safe assignment casts reject reordering; row-ID coercion retries
             # the whole input as dictionaries and can match ROW fields by name.
@@ -240,33 +231,31 @@ def test_nested_struct_reordering_uses_operation_cast_rules(tmp_path, native, op
     _check_rows(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('layout', ['list_view', 'large_list_view'])
-def test_view_pairs_update_map(tmp_path, native, layout):
+def test_view_pairs_update_map(tmp_path, layout):
     if not hasattr(pa, layout):
         pytest.skip('List view arrays require a newer PyArrow version')
     target = pa.map_(pa.int32(), pa.int32())
-    table, _ = _table(tmp_path, target, native)
+    table, _ = _table(tmp_path, target)
     values = pa.array([[[99, 99, 99]], [[1, 2], [3, None]], None, []],
                       type=getattr(pa, layout)(pa.list_(pa.int64()))).slice(1)
     builder = table.new_batch_write_builder()
-    with _native_only(native):
+    with _native_only(table):
         messages = builder.new_update().update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [0, 1, 2], 'value': values}))
     _commit(builder, messages, False)
     _check_rows(table, [[(1, 2), (3, None)], None, [], None])
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('data_type,values', CASES)
 @pytest.mark.parametrize('overlap', [False, True])
-def test_nested_grouped_updates_preserve_files_on_overlap(tmp_path, native, data_type, values, overlap):
-    table, _ = _table(tmp_path, data_type, native)
+def test_nested_grouped_updates_preserve_files_on_overlap(tmp_path, data_type, values, overlap):
+    table, _ = _table(tmp_path, data_type)
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     data = pa.table({'_ROW_ID': [0, 1, 2, 3], 'value': pa.array(values, type=data_type)})
     before = set(tmp_path.rglob('*.parquet'))
-    with _native_only(native):
+    with _native_only(table):
         if overlap:
             with pytest.raises(ValueError):
                 update.update_by_arrow_batches_with_row_id(iter([data, data]))
@@ -277,10 +266,9 @@ def test_nested_grouped_updates_preserve_files_on_overlap(tmp_path, native, data
     _check_rows(table, [None] * 4 if overlap else values)
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('key_type', ['string', 'large_string', 'string_view', 'binary',
                                       'large_binary', 'binary_view', 'fixed_binary'])
-def test_map_field_name_encodings(tmp_path, native, key_type):
+def test_map_field_name_encodings(tmp_path, key_type):
     if key_type == 'fixed_binary':
         key_type = pa.binary(1)
     elif hasattr(pa, key_type):
@@ -288,16 +276,16 @@ def test_map_field_name_encodings(tmp_path, native, key_type):
     else:
         pytest.skip('View arrays require a newer PyArrow version')
     target = pa.struct([('a', pa.int32()), ('b', pa.int32())])
-    table, _ = _table(tmp_path, target, native)
+    table, _ = _table(tmp_path, target)
     values = pa.array([[('a', 1.5), ('b', 2.5), ('x', float('nan'))], [('a', 3.5)]],
                       type=pa.map_(key_type, pa.float64()))
-    if not native:
+    if not isinstance(table, RustTable):
         try:
             values.take(pa.array([0], type=pa.int32()))
         except pa.ArrowNotImplementedError:
             pytest.skip('This PyArrow version cannot filter MAPs with view keys')
     builder = table.new_batch_write_builder()
-    with _native_only(native):
+    with _native_only(table):
         messages = builder.new_update().update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [0, 1], 'value': values}))
     _commit(builder, messages, False)

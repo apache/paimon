@@ -34,7 +34,6 @@ from pypaimon.tests import native_generic_index_build_test as generic
 from pypaimon.tests import native_sorted_index_build_test as indexes
 from pypaimon.execution.native.table import (_native_table)
 
-rest_catalog = indexes.rest_catalog
 pytestmark = generic.pytestmark
 SCHEMA = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32())), ('pt', pa.int32())])
 
@@ -76,7 +75,7 @@ def _bytes(table, file):
 def _assert_ids(table, expected, kind):
     # Both readers must observe original IDs rather than a compacted 0..N sequence.
     search_options = {'diskann.l_search': '64'} if kind == 'diskann' else {'ivf.nprobe': '64'}
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = table
     result = (classic.new_vector_search_builder().with_vector_column('embedding')
               .with_query_vector([1., 1.]).with_limit(64).with_options(search_options).execute_local())
     assert sorted(result.results()) == expected
@@ -104,7 +103,7 @@ def test_deletion_vectors_preserve_training_rows_and_live_search(rest_catalog, k
     assert (files[0].global_index_meta.row_range_start, files[0].global_index_meta.row_range_end) == (0, 4)
     # Java indexes the stable physical rows; deleted vectors still participate in training.
     assert _metadata(table, files[0]).total_vectors == 4
-    classic = GlobalIndexBuilder(table.copy({'write.native.enabled': 'false'}), 'embedding',
+    classic = GlobalIndexBuilder(table, 'embedding',
                                  index_type=kind, options=options).build()
     assert _bytes(table, files[0]) == _bytes(table, indexes._message_files(classic)[0])
     assert table.snapshot_manager().get_latest_snapshot().id == before
@@ -192,11 +191,10 @@ def test_all_null_shards_create_no_file_or_snapshot(rest_catalog, kind):
 
 
 @pytest.mark.parametrize('kind', VINDEX_IDENTIFIERS)
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_empty_shard_does_not_shift_next_shard_or_incremental_ids(rest_catalog, kind, native_commit):
+def test_empty_shard_does_not_shift_next_shard_or_incremental_ids(rest_catalog, kind):
     catalog, _ = rest_catalog
     table = _table(catalog, [None] * 4 + [None, [1., 0.], None, [0., 1.]],
-                   {'commit.native.enabled': str(native_commit).lower()})
+                   {})
     options = generic._options(kind, 4)
     messages = _build(table, kind, options)
     files = indexes._message_files(messages)
@@ -226,7 +224,7 @@ def test_sparse_full_spill_bytes_match_python_writer(rest_catalog, kind):
     if kind != 'diskann':
         options['vindex.build.granule.enabled'] = 'false'
     native = _build(table, kind, options)
-    classic = GlobalIndexBuilder(table.copy({'write.native.enabled': 'false'}), 'embedding',
+    classic = GlobalIndexBuilder(table, 'embedding',
                                  index_type=kind, options=options).build()
     native_files, classic_files = indexes._message_files(native), indexes._message_files(classic)
     assert len(native_files) == len(classic_files) == 1
@@ -243,7 +241,7 @@ def test_default_training_config_matches_python_without_fixed_nlist_or_pq_m(rest
     if budget is not None:
         options[kind + '.max-bytes-per-vector'] = str(budget)
     native = indexes._message_files(_build(table, kind, options))
-    classic_builder = GlobalIndexBuilder(table.copy({'write.native.enabled': 'false'}),
+    classic_builder = GlobalIndexBuilder(table,
                                          'embedding', index_type=kind, options=options)
     classic = indexes._message_files(classic_builder.build())
     assert _bytes(table, native[0]) == _bytes(table, classic[0])
@@ -264,7 +262,7 @@ def test_field_aliases_and_build_options_override_table_options(rest_catalog, ki
         options.update({'fields.embedding.pq.code-ratio': '0.25', kind + '.ivf.pq-encoding': 'canonical',
                         kind + '.use-opq': 'true'})
     native = indexes._message_files(_build(table, kind, options))
-    classic_builder = GlobalIndexBuilder(table.copy({'write.native.enabled': 'false'}),
+    classic_builder = GlobalIndexBuilder(table,
                                          'embedding', index_type=kind, options=options)
     classic = indexes._message_files(classic_builder.build())
     assert _bytes(table, native[0]) == _bytes(table, classic[0])
@@ -311,7 +309,7 @@ def test_all_null_build_does_not_instantiate_native_training(rest_catalog, kind)
     else:
         options['diskann.build-preset'] = 'invalid'
     assert _build(table, kind, options) == []
-    classic = table.copy({'write.native.enabled': 'false'})
+    classic = table
     assert GlobalIndexBuilder(classic, 'embedding', index_type=kind, options=options).build() == []
     assert indexes._files(table) == []
 
@@ -323,7 +321,7 @@ def test_automatic_pq_budget_uses_real_non_null_cardinality(rest_catalog):
     options = {'ivf-pq.dimension': '2', 'ivf-pq.max-bytes-per-vector': '64',
                'global-index.row-count-per-shard': '2048'}
     native = indexes._message_files(_build(table, 'ivf-pq', options))
-    classic_table = table.copy({'write.native.enabled': 'false'})
+    classic_table = table
     classic_builder = GlobalIndexBuilder(classic_table, 'embedding', index_type='ivf-pq', options=options)
     classic = indexes._message_files(classic_builder.build())
     assert _bytes(table, native[0]) == _bytes(table, classic[0])

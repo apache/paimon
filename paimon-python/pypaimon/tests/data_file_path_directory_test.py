@@ -110,8 +110,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
     @pytest.mark.execution_defaults
     def test_native_write_dispatches_with_configured_directory(self):
         table = self._create_with_options(
-            "db.t_native_write", {"data-file.path-directory": "data",
-                                  "write.native.enabled": "true"})
+            "db.t_native_write", {"data-file.path-directory": "data"})
         from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
         builder = table.new_batch_write_builder()
@@ -140,8 +139,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
     @pytest.mark.execution_defaults
     def test_native_commit_dispatches_with_configured_directory(self):
         table = self._create_with_options(
-            "db.t_native_commit", {"data-file.path-directory": "data",
-                                   "commit.native.enabled": "true"})
+            "db.t_native_commit", {"data-file.path-directory": "data"})
         commit = table.new_batch_write_builder().new_commit()
         sentinel = mock.Mock()
         try:

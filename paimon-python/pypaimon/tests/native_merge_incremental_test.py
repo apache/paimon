@@ -25,10 +25,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.tests.native_merge_into_test import _SCHEMA, _table, _rows, _write_rows
-
-pytestmark = pytest.mark.native_plan
 
 
 def _set_time(table, timestamp):
@@ -44,8 +43,7 @@ def _set_time(table, timestamp):
 def _source(tmp_path, mode='append', options=None, schema=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
-    config = {'write.native.enabled': 'false', 'read.native.enabled': 'false',
-              'scan.native-plan.enabled': 'false'}
+    config = {}
     if mode == 'pk':
         config['bucket'] = '1'
     if mode == 'evolution':
@@ -56,12 +54,11 @@ def _source(tmp_path, mode='append', options=None, schema=None):
     return catalog.get_table('db.source')
 
 
-def _merge(target, source, stream, native, value_column='value'):
-    target = target.copy({'write.native.enabled': str(native).lower()})
+def _merge(target, source, stream, value_column='value'):
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     kwargs = {'commit_identifier': 57} if stream else {}
     with ExitStack() as stack:
-        if native:
+        if isinstance(builder.table, RustTable):
             stack.enter_context(patch.object(source, 'snapshot_manager',
                                              side_effect=AssertionError('Python source snapshot resolution')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
@@ -76,7 +73,6 @@ def _merge(target, source, stream, native, value_column='value'):
     commit.commit(messages, 57) if stream else commit.commit(messages)
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'pk', 'evolution'])
 @pytest.mark.parametrize('window,expected', [
@@ -88,7 +84,7 @@ def _merge(target, source, stream, native, value_column='value'):
     ('350,500', [dict(id=1, value=10, name='old')]),
     ('0,50', [dict(id=1, value=10, name='old')]),
 ])
-def test_timestamp_window_source_merge(tmp_path, native, stream, mode, window, expected):
+def test_timestamp_window_source_merge(tmp_path, stream, mode, window, expected):
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     source = _source(tmp_path / 'source', mode)
     for timestamp, values in [
@@ -98,13 +94,12 @@ def test_timestamp_window_source_merge(tmp_path, native, stream, mode, window, e
         _write_rows(source, _SCHEMA, values)
         _set_time(source, timestamp)
     source = source.copy({'scan.mode': 'incremental', 'incremental-between-timestamp': window})
-    _merge(target, source, stream, native)
+    _merge(target, source, stream)
     assert _rows(target) == expected
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_incremental_source_uses_selected_branch(tmp_path, native, stream):
+def test_incremental_source_uses_selected_branch(tmp_path, stream):
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     source = _source(tmp_path / 'source')
     _write_rows(source, _SCHEMA, [dict(id=1, value=-1, name='base')])
@@ -117,14 +112,13 @@ def test_incremental_source_uses_selected_branch(tmp_path, native, stream):
     _set_time(branch, 200)
     _write_rows(source, _SCHEMA, [dict(id=1, value=99, name='main'), dict(id=3, value=33, name='main-insert')])
     _set_time(source, 200)
-    _merge(target, branch.copy({'incremental-between-timestamp': '100,200'}), stream, native)
+    _merge(target, branch.copy({'incremental-between-timestamp': '100,200'}), stream)
     assert _rows(target) == [dict(id=1, value=11, name='old'), dict(id=2, value=22, name='branch-insert')]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'pk'])
-def test_incremental_source_projects_evolved_field_ids(tmp_path, native, stream, mode):
+def test_incremental_source_projects_evolved_field_ids(tmp_path, stream, mode):
     from pypaimon.schema.schema_change import SchemaChange
     from pypaimon.schema.data_types import AtomicType
 
@@ -140,15 +134,14 @@ def test_incremental_source_projects_evolved_field_ids(tmp_path, native, stream,
     evolved_schema = pa.schema([_SCHEMA.field('id'), pa.field('incoming', pa.int32()), _SCHEMA.field('name')])
     _write_rows(source, evolved_schema, [dict(id=2, incoming=22, name='insert')])
     _set_time(source, 200)
-    _merge(target, source.copy({'incremental-between-timestamp': '0,200'}), stream, native, 'incoming')
+    _merge(target, source.copy({'incremental-between-timestamp': '0,200'}), stream, 'incoming')
     assert _rows(target) == [dict(id=1, value=11, name='old'), dict(id=2, value=22, name='insert')]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('window', ['200,100', '100', 'one,200', '100, 200', '1_00,200',
                                     '0,9223372036854775808'])
-def test_invalid_incremental_source_never_stages_target(tmp_path, native, stream, window):
+def test_invalid_incremental_source_never_stages_target(tmp_path, stream, window):
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     source = _source(tmp_path / 'source')
     _write_rows(source, _SCHEMA, [dict(id=1, value=11, name='new')])
@@ -156,15 +149,14 @@ def test_invalid_incremental_source_never_stages_target(tmp_path, native, stream
     before_snapshot = target.snapshot_manager().get_latest_snapshot().id
     before_files = {path for path in (tmp_path / 'target').rglob('*') if path.is_file()}
     with pytest.raises(ValueError):
-        _merge(target, source.copy({'incremental-between-timestamp': window}), stream, native)
+        _merge(target, source.copy({'incremental-between-timestamp': window}), stream)
     assert target.snapshot_manager().get_latest_snapshot().id == before_snapshot
     assert {path for path in (tmp_path / 'target').rglob('*') if path.is_file()} == before_files
     assert _rows(target) == [dict(id=1, value=10, name='old')]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_incremental_source_auto_uses_changelog(tmp_path, native, stream):
+def test_incremental_source_auto_uses_changelog(tmp_path, stream):
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     source = _source(tmp_path / 'source', 'pk', options={'changelog-producer': 'input'})
     for time, values in [(100, [dict(id=1, value=-1, name='base')]),
@@ -172,11 +164,12 @@ def test_incremental_source_auto_uses_changelog(tmp_path, native, stream):
                          (300, [dict(id=2, value=22, name='insert')])]:
         _write_rows(source, _SCHEMA, values)
         _set_time(source, time)
-    _merge(target, source.copy({'incremental-between-timestamp': '100,300'}), stream, native)
+    _merge(target, source.copy({'incremental-between-timestamp': '100,300'}), stream)
     assert _rows(target) == [dict(id=1, value=11, name='old'), dict(id=2, value=22, name='insert')]
 
 
 @pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.execution_defaults
 def test_missing_source_snapshot_does_not_stage_target(tmp_path, stream):
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     source = _source(tmp_path / 'source')
@@ -187,6 +180,6 @@ def test_missing_source_snapshot_does_not_stage_target(tmp_path, stream):
     before_snapshot = target.snapshot_manager().get_latest_snapshot().id
     before_files = {path for path in (tmp_path / 'target').rglob('*') if path.is_file()}
     with pytest.raises(ValueError, match='Snapshot 2 does not exist'):
-        _merge(target, source.copy({'incremental-between-timestamp': '0,300'}), stream, True)
+        _merge(target, source.copy({'incremental-between-timestamp': '0,300'}), stream)
     assert target.snapshot_manager().get_latest_snapshot().id == before_snapshot
     assert {path for path in (tmp_path / 'target').rglob('*') if path.is_file()} == before_files

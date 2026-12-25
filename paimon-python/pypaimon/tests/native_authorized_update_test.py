@@ -28,19 +28,16 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_update import NativeShardTableUpdator, _native_row_id_table
 
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-_ENGINES = [False, pytest.param(True, marks=native)]
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('name', pa.string())])
 _ROWS = [dict(id=1, value=10, name='a'), dict(id=2, value=20, name='b'), dict(id=3, value=30, name='c')]
 _OPERATIONS = ['row-id', 'grouped', 'incremental', 'predicate', 'upsert', 'row-upsert',
@@ -64,20 +61,18 @@ def _append(table, rows):
         commit.close()
 
 
-def _table(catalog, use_native=False, deletion_vectors=True, partitioned=False, seed=True):
+def _table(catalog, deletion_vectors=True, partitioned=False, seed=True):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         _SCHEMA, partition_keys=['name'] if partitioned else [], options={
             'query-auth.enabled': 'true', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
             'deletion-vectors.enabled': str(deletion_vectors).lower(),
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
         }), False)
     table = catalog.get_table('default.t')
     # Separate anchor files permit grouped updates of the same column.
     if seed:
         _append(table, _ROWS[:2])
         _append(table, _ROWS[2:])
-    return table.copy({'write.native.enabled': str(use_native).lower()})
+    return table
 
 
 def _rows(table):
@@ -85,8 +80,8 @@ def _rows(table):
     return builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id').to_pylist()
 
 
-def _native_only(stack, use_native):
-    if use_native:
+def _native_only(stack, table):
+    if isinstance(table, RustTable):
         for method in (
                 'pypaimon.execution.python.write.table_update_by_row_id.'
                 'PythonTableUpdateByRowId._load_existing_files_info',
@@ -163,15 +158,14 @@ def _expected(operation):
     return rows
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('operation', _OPERATIONS)
-def test_unrestricted_rest_updates_share_python_semantics(rest_catalog, use_native, operation):
+def test_unrestricted_rest_updates_share_python_semantics(rest_catalog, operation):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native)
+    table = _table(catalog)
     builder = table.new_batch_write_builder()
     with patch.object(server, '_table_query_auth_handle', wraps=server._table_query_auth_handle) as authorize:
         with ExitStack() as stack:
-            _native_only(stack, use_native)
+            _native_only(stack, table)
             messages = _operate(builder.new_update(), operation)
         assert messages
         builder.new_commit().commit(messages)
@@ -180,14 +174,13 @@ def test_unrestricted_rest_updates_share_python_semantics(rest_catalog, use_nati
     assert _rows(table) == _expected(operation)
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('operation', ['update', 'delete'])
 @pytest.mark.parametrize('policy', ['whole', 'denied', 'filter', 'mask'])
 @pytest.mark.parametrize('metadata', ['_ROW_ID', '_SEQUENCE_NUMBER'])
 def test_metadata_predicate_mutations_require_whole_table_authorization(
-        rest_catalog, use_native, operation, policy, metadata):
+        rest_catalog, operation, policy, metadata):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native)
+    table = _table(catalog)
     read = table.new_read_builder().with_projection(_SCHEMA.names + [metadata])
     predicate = read.new_predicate_builder().equal(metadata, 0 if metadata == '_ROW_ID' else 1)
     builder = table.new_batch_write_builder()
@@ -205,7 +198,7 @@ def test_metadata_predicate_mutations_require_whole_table_authorization(
         authorize = stack.enter_context(
             patch.object(server, '_table_query_auth_handle', wraps=server._table_query_auth_handle)
             if policy == 'whole' else _restricted(server, table, policy))
-        _native_only(stack, use_native)
+        _native_only(stack, table)
         if policy == 'whole':
             messages = mutate()
             assert messages
@@ -226,14 +219,13 @@ def test_metadata_predicate_mutations_require_whole_table_authorization(
         assert _rows(table) == expected
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('operation', ['row-id', 'incremental', 'predicate', 'upsert', 'row-delete', 'merge'])
-def test_stream_rest_updates_keep_commit_identifier(rest_catalog, use_native, operation):
+def test_stream_rest_updates_keep_commit_identifier(rest_catalog, operation):
     catalog, _ = rest_catalog
-    table = _table(catalog, use_native)
+    table = _table(catalog)
     builder = table.new_stream_write_builder()
     with ExitStack() as stack:
-        _native_only(stack, use_native)
+        _native_only(stack, table)
         messages = _operate(builder.new_update(), operation, stream=True)
     commit = builder.new_commit()
     try:
@@ -277,14 +269,13 @@ def _new_update_executor(table, entrypoint):
 
 @pytest.mark.parametrize('entrypoint', ['batch', 'stream', 'direct-shard', 'direct-update', 'direct-delete'])
 @pytest.mark.parametrize('policy', ['denied', 'filter', 'mask'])
-@pytest.mark.parametrize('use_native', _ENGINES)
-def test_update_authorization_precedes_io(rest_catalog, entrypoint, policy, use_native):
+def test_update_authorization_precedes_io(rest_catalog, entrypoint, policy):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native, seed=False)
+    table = _table(catalog, seed=False)
     before = _files(table)
     with ExitStack() as stack:
         authorize = stack.enter_context(_restricted(server, table, policy))
-        if use_native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch('pypaimon.read.auth_support.authorize',
                                       side_effect=AssertionError('Python authorization ran')))
         snapshot = stack.enter_context(patch.object(table, 'snapshot_manager',
@@ -303,9 +294,10 @@ def test_update_authorization_precedes_io(rest_catalog, entrypoint, policy, use_
     ('batch', 'create_native_shard_updator'), ('stream', 'create_native_shard_updator'),
     ('direct-shard', 'create_native_shard_updator'), ('direct-update', 'create_native_update_by_row_id'),
     ('direct-delete', 'create_native_row_id_delete')])
+@pytest.mark.execution_defaults
 def test_native_preparation_permission_refusal_is_not_retried_in_python(rest_catalog, entrypoint, native_factory):
     catalog, server = rest_catalog
-    table = _table(catalog, True, seed=False)
+    table = _table(catalog, seed=False)
     failure = TableNoPermissionException(table.identifier)
     before = _files(table)
     with ExitStack() as stack:
@@ -332,18 +324,17 @@ def test_native_preparation_permission_refusal_is_not_retried_in_python(rest_cat
     assert _files(table) == before
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('policy', ['denied', 'filter', 'mask'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
-def test_restricted_target_refuses_before_callable_or_staging(rest_catalog, use_native, policy, operation):
+def test_restricted_target_refuses_before_callable_or_staging(rest_catalog, policy, operation):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native)
+    table = _table(catalog)
     before = _files(table)
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
     assignment = Mock(side_effect=AssertionError('assignment ran before authorization'))
     with _restricted(server, table, policy) as authorize:
         with ExitStack() as stack:
-            _native_only(stack, use_native)
+            _native_only(stack, table)
             with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|restrict|[Mm]ask|query.auth'):
                 _operate(table.new_batch_write_builder().new_update(), operation, assignment=assignment)
         assert authorize.call_count >= 1
@@ -352,11 +343,10 @@ def test_restricted_target_refuses_before_callable_or_staging(rest_catalog, use_
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot_id
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('operation', ['row-delete', 'predicate-delete'])
-def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, use_native, operation):
+def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, operation):
     catalog, _ = rest_catalog
-    table = _table(catalog, use_native, deletion_vectors=False)
+    table = _table(catalog, deletion_vectors=False)
     before = _files(table)
     with pytest.raises(NotImplementedError, match='deletion-vectors.enabled'):
         _operate(table.new_batch_write_builder().new_update(), operation)
@@ -364,9 +354,10 @@ def test_authorized_delete_still_requires_deletion_vectors(rest_catalog, use_nat
 
 
 @native
+@pytest.mark.execution_defaults
 def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_python(rest_catalog):
     catalog, _ = rest_catalog
-    table = _table(catalog, True)
+    table = _table(catalog)
     resolved = object()
     with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
             patch(
@@ -376,11 +367,10 @@ def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_p
     create.assert_called_once_with(table)
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('policy', ['whole', 'denied', 'filter', 'mask'])
-def test_partition_delete_optimization_keeps_whole_table_authorization(rest_catalog, use_native, policy):
+def test_partition_delete_optimization_keeps_whole_table_authorization(rest_catalog, policy):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native, partitioned=True)
+    table = _table(catalog, partitioned=True)
     builder = table.new_batch_write_builder()
     predicate = builder.new_update().new_predicate_builder().equal('name', 'a')
     before = _files(table)
@@ -388,7 +378,7 @@ def test_partition_delete_optimization_keeps_whole_table_authorization(rest_cata
         authorize = stack.enter_context(
             patch.object(server, '_table_query_auth_handle', wraps=server._table_query_auth_handle)
             if policy == 'whole' else _restricted(server, table, policy))
-        _native_only(stack, use_native)
+        _native_only(stack, table)
         if policy == 'whole':
             messages = builder.new_update().delete_by_predicate(predicate)
             assert messages
@@ -402,17 +392,16 @@ def test_partition_delete_optimization_keeps_whole_table_authorization(rest_cata
         assert _rows(table) == _ROWS[1:]
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('policy', ['denied', 'filter', 'mask'])
-def test_empty_target_merge_authorizes_before_insert_callable(rest_catalog, use_native, policy):
+def test_empty_target_merge_authorizes_before_insert_callable(rest_catalog, policy):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native, seed=False)
+    table = _table(catalog, seed=False)
     assignment = Mock(side_effect=AssertionError('insert ran before target authorization'))
     source = pa.Table.from_pylist(_ROWS[:1], schema=_SCHEMA)
     before = _files(table)
     with _restricted(server, table, policy) as authorize:
         with ExitStack() as stack:
-            _native_only(stack, use_native)
+            _native_only(stack, table)
             with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|restrict|[Mm]ask|query.auth'):
                 table.new_batch_write_builder().new_update().merge_into(
                     source, on=['id'], when_not_matched=[
@@ -424,24 +413,24 @@ def test_empty_target_merge_authorizes_before_insert_callable(rest_catalog, use_
 
 
 @native
+@pytest.mark.execution_defaults
 def test_native_update_rejects_custom_python_environment_without_running_it(rest_catalog):
     catalog, _ = rest_catalog
-    table = _table(catalog, True)
+    table = _table(catalog)
     with patch.object(table.catalog_environment, 'table_query_auth') as custom_auth:
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             _native_row_id_table(table)
     custom_auth.assert_not_called()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
-def test_unrestricted_empty_target_merge_evaluates_insert_in_rust_or_python(rest_catalog, use_native):
+def test_unrestricted_empty_target_merge_evaluates_insert_in_rust_or_python(rest_catalog):
     catalog, _ = rest_catalog
-    table = _table(catalog, use_native, seed=False)
+    table = _table(catalog, seed=False)
     builder = table.new_batch_write_builder()
     source = pa.Table.from_pylist(_ROWS[:1], schema=_SCHEMA)
     assignment = Mock(side_effect=lambda batch: pc.add(batch['s.value'], 1))
     with ExitStack() as stack:
-        _native_only(stack, use_native)
+        _native_only(stack, table)
         messages = builder.new_update().merge_into(
             source, on=['id'], when_not_matched=[WhenNotMatched({'value': assignment, 'name': source_col('name')})])
     assert assignment.call_count == 1
@@ -449,17 +438,15 @@ def test_unrestricted_empty_target_merge_evaluates_insert_in_rust_or_python(rest
     assert _rows(table) == [dict(id=1, value=11, name='a')]
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('restricted_side,policy', [
     ('source', 'whole'), ('source', 'denied'), ('source', 'filter'), ('source', 'mask'),
     ('target', 'denied'), ('target', 'filter'), ('target', 'mask'),
 ])
-def test_merge_keeps_source_and_target_grants_separate(rest_catalog, use_native, restricted_side, policy):
+def test_merge_keeps_source_and_target_grants_separate(rest_catalog, restricted_side, policy):
     catalog, server = rest_catalog
-    table = _table(catalog, use_native)
+    table = _table(catalog)
     catalog.create_table('default.source', Schema.from_pyarrow_schema(_SCHEMA, options={
-        'query-auth.enabled': 'true', 'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+        'query-auth.enabled': 'true',
     }), False)
     source = catalog.get_table('default.source')
     _append(source, _ROWS[:1])
@@ -479,7 +466,7 @@ def test_merge_keeps_source_and_target_grants_separate(rest_catalog, use_native,
             stack.enter_context(_restricted(server, guarded, policy))
         authorize = stack.enter_context(
             patch.object(server, '_table_query_auth_handle', side_effect=authorization))
-        _native_only(stack, use_native)
+        _native_only(stack, table)
         if policy == 'whole':
             messages = builder.new_update().merge_into(
                 source, on=['id'], when_matched=[WhenMatched.update({'value': assignment})])
@@ -497,16 +484,15 @@ def test_merge_keeps_source_and_target_grants_separate(rest_catalog, use_native,
         assert _rows(table) == [dict(id=1, value=11, name='a')] + _ROWS[1:]
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
-def test_authorized_update_keeps_physical_positions_after_deletion_vectors(rest_catalog, use_native):
+def test_authorized_update_keeps_physical_positions_after_deletion_vectors(rest_catalog):
     catalog, _ = rest_catalog
-    table = _table(catalog, use_native)
+    table = _table(catalog)
     # Rows 1 and 2 share an anchor; deleting the first physical slot must not
     # shift the second slot when a column file is subsequently materialized.
     for operation in ('delete', 'update'):
         builder = table.new_batch_write_builder()
         with ExitStack() as stack:
-            _native_only(stack, use_native)
+            _native_only(stack, table)
             update = builder.new_update()
             messages = (update.delete_by_row_id([0]) if operation == 'delete' else
                         update.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [1], 'value': [22]})))
@@ -514,14 +500,12 @@ def test_authorized_update_keeps_physical_positions_after_deletion_vectors(rest_
     assert _rows(table) == [dict(id=2, value=22, name='b'), _ROWS[2]]
 
 
-def _blob_table(catalog, use_native):
+def _blob_table(catalog):
     from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 
     fields = Schema.from_pyarrow_schema(_SCHEMA).fields + [DataField(3, 'payload', AtomicType('BLOB'))]
     catalog.create_table('default.t', Schema(fields, options={
         'query-auth.enabled': 'true', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
         'blob.target-file-size': '32 B',
     }), False)
     table = catalog.get_table('default.t')
@@ -535,18 +519,17 @@ def _blob_table(catalog, use_native):
     finally:
         writer.close()
         commit.close()
-    return table.copy({'write.native.enabled': str(use_native).lower()}), original
+    return table, original
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('column', ['value', 'payload'])
 @pytest.mark.parametrize('policy', ['whole', 'mask'])
 def test_authorized_blob_row_id_updates_preserve_untouched_payload_references(
-        rest_catalog, use_native, column, policy):
+        rest_catalog, column, policy):
     from pypaimon.table.row.blob import BlobDescriptor
 
     catalog, server = rest_catalog
-    table, original = _blob_table(catalog, use_native)
+    table, original = _blob_table(catalog)
     descriptors = _rows(table.copy({'blob-as-descriptor': 'true'}))
     assert BlobDescriptor.is_blob_descriptor(descriptors[0]['payload'])
     assert BlobDescriptor.is_blob_descriptor(descriptors[1]['payload'])
@@ -558,7 +541,7 @@ def test_authorized_blob_row_id_updates_preserve_untouched_payload_references(
     with ExitStack() as stack:
         if policy == 'mask':
             stack.enter_context(_restricted(server, table, policy))
-        _native_only(stack, use_native)
+        _native_only(stack, table)
         if policy == 'mask':
             with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|restrict|[Mm]ask|query.auth'):
                 builder.new_update().update_by_arrow_with_row_id(data)
@@ -579,8 +562,7 @@ def test_authorized_blob_row_id_updates_preserve_untouched_payload_references(
 
 def _merge_source_view(catalog, view):
     catalog.create_table('default.source', Schema.from_pyarrow_schema(_SCHEMA, options={
-        'query-auth.enabled': 'true', 'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+        'query-auth.enabled': 'true',
     }), False)
     source = catalog.get_table('default.source')
     captured_empty = source._copy_with_snapshot(None)
@@ -601,18 +583,17 @@ def _merge_source_view(catalog, view):
     return selected
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('view', ['snapshot-id', 'captured', 'captured-empty', 'loaded-branch'])
-def test_authorized_merge_keeps_selected_source_view(rest_catalog, use_native, view):
+def test_authorized_merge_keeps_selected_source_view(rest_catalog, view):
     from urllib.parse import unquote
 
     catalog, server = rest_catalog
-    table = _table(catalog, use_native)
+    table = _table(catalog)
     source = _merge_source_view(catalog, view)
     builder = table.new_batch_write_builder()
     with patch.object(server, '_route_request', wraps=server._route_request) as requests:
         with ExitStack() as stack:
-            _native_only(stack, use_native)
+            _native_only(stack, table)
             messages = builder.new_update().merge_into(
                 source, on=['id'], when_matched=[WhenMatched.update({'value': source_col('value')})],
                 when_not_matched=[WhenNotMatched('*')])
@@ -627,13 +608,12 @@ def test_authorized_merge_keeps_selected_source_view(rest_catalog, use_native, v
         assert _rows(table) == [dict(id=1, value=11, name='a')] + _ROWS[1:]
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('policy', ['denied', 'mask'])
-def test_authorized_merge_branch_source_checks_its_own_grant(rest_catalog, use_native, policy):
+def test_authorized_merge_branch_source_checks_its_own_grant(rest_catalog, policy):
     from urllib.parse import unquote
 
     catalog, server = rest_catalog
-    table = _table(catalog, use_native)
+    table = _table(catalog)
     source = _merge_source_view(catalog, 'loaded-branch')
     before = _files(table)
     assignment = Mock(side_effect=AssertionError('branch source was read without authorization'))
@@ -652,7 +632,7 @@ def test_authorized_merge_branch_source_checks_its_own_grant(rest_catalog, use_n
     with patch.object(server, '_table_query_auth_handle', side_effect=authorize), \
             patch.object(server, '_route_request', wraps=server._route_request) as requests:
         with ExitStack() as stack:
-            _native_only(stack, use_native)
+            _native_only(stack, table)
             with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|restrict|[Mm]ask|query.auth'):
                 table.new_batch_write_builder().new_update().merge_into(
                     source, on=['id'], when_matched=[WhenMatched.update({'value': assignment})])
@@ -662,20 +642,19 @@ def test_authorized_merge_branch_source_checks_its_own_grant(rest_catalog, use_n
     assert _files(table) == before
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('policy', ['whole', 'denied', 'filter', 'mask'])
 @pytest.mark.parametrize('operation', [
     'row-id', 'predicate', 'predicate-delete', 'shard', 'matched-merge', 'upsert', 'row-upsert', 'merge'])
 def test_historical_schema_updates_keep_whole_table_authorization(
-        rest_catalog, use_native, policy, operation):
+        rest_catalog, policy, operation):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog
-    original = _table(catalog, use_native)
+    original = _table(catalog)
     snapshot = original.snapshot_manager().get_snapshot_by_id(1)
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
-    latest = catalog.get_table('default.t').copy({'write.native.enabled': str(use_native).lower()})
+    latest = catalog.get_table('default.t')
     historical = latest.copy({'scan.snapshot-id': str(snapshot.id), 'query-auth.enabled': 'on'})
     historical = historical._copy_with_snapshot(snapshot)
     assert historical.table_schema.id != latest.table_schema.id
@@ -694,7 +673,7 @@ def test_historical_schema_updates_keep_whole_table_authorization(
         authorize = stack.enter_context(
             patch.object(server, '_table_query_auth_handle', wraps=server._table_query_auth_handle)
             if policy == 'whole' else _restricted(server, historical, policy))
-        _native_only(stack, use_native)
+        _native_only(stack, historical)
         if policy == 'whole':
             messages = operate()
             assert messages

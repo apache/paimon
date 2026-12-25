@@ -25,7 +25,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _table(tmp_path, native):
@@ -34,8 +34,6 @@ def _table(tmp_path, native):
     catalog.create_table('default.columns', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('value', pa.int32())]), options={
             'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         }), False)
     return catalog.get_table('default.columns')
 

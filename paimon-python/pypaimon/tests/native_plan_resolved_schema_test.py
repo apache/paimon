@@ -27,10 +27,9 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
 
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 
 

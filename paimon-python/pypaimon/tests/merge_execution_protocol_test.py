@@ -33,9 +33,6 @@ from pypaimon.write.merge_types import (
 )
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 @pytest.fixture
 def native_protocol(monkeypatch, request):
     calls = []
@@ -66,7 +63,7 @@ def native_protocol(monkeypatch, request):
             return execute(batch, self.compiled)
 
     datafusion = merge_sdk_module()
-    if request.node.get_closest_marker('native_plan'):
+    if request.node.get_closest_marker('execution_defaults'):
         import pypaimon_rust.datafusion as bindings
         datafusion.__getattr__ = lambda name: getattr(bindings, name)
     else:
@@ -225,7 +222,7 @@ def test_native_transports_coalesced_and_missing_column_assignments(native_proto
     }
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 def test_native_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, native_protocol, stream):
     from pypaimon import CatalogFactory, Schema
@@ -236,8 +233,7 @@ def test_native_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('other', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
-        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'write.native.enabled': 'true',
-        'deletion-vectors.enabled': 'true',
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     native_table = Mock()
@@ -418,7 +414,7 @@ def test_missing_native_runtime_fails_before_consuming_input():
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert', 'self-update', 'self-delete'])
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 def test_native_ray_preparation_does_not_require_python_datafusion(
         tmp_path, monkeypatch, native_protocol, operation):
     from pypaimon import CatalogFactory, Schema
@@ -431,7 +427,7 @@ def test_native_ray_preparation_does_not_require_python_datafusion(
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'true',
+        'deletion-vectors.enabled': 'true',
     }), False)
     source = Mock()
     source.schema.return_value = schema

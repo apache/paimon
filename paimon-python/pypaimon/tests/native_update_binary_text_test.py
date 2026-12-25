@@ -27,9 +27,6 @@ from pypaimon.tests.native_update_container_casts_test import _OPERATIONS, _appl
 from pypaimon.tests.native_update_encoded_inputs_test import _wrap
 
 
-pytestmark = pytest.mark.native_plan
-
-
 def _binary_input(kind, large):
     targets = {'string': pa.string(), 'integer': pa.int32(), 'float': pa.float64(),
                'decimal': pa.decimal128(10, 2), 'boolean': pa.bool_()}
@@ -56,50 +53,46 @@ def _binary_input(kind, large):
     return source, targets[kind], expected
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('shape', ['root', 'row', 'array', 'map'])
 @pytest.mark.parametrize('kind', ['string', 'integer', 'float', 'decimal', 'boolean'])
 @pytest.mark.parametrize('large', [False, True], ids=['binary', 'large_binary'])
-def test_null_binary_bytes_do_not_participate_in_casts(tmp_path, native, stream, operation, shape, kind, large):
+def test_null_binary_bytes_do_not_participate_in_casts(tmp_path, stream, operation, shape, kind, large):
     source, target, expected = _wrap(*_binary_input(kind, large), shape)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, stream, operation)
     _check(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('kind', ['string', 'integer', 'float', 'decimal', 'boolean'])
-def test_dictionary_binary_text_uses_logical_validity(tmp_path, native, operation, kind):
+def test_dictionary_binary_text_uses_logical_validity(tmp_path, operation, kind):
     source, target, expected = _binary_input(kind, True)
     indices = [3, None, 0, 1]
     source = pa.DictionaryArray.from_arrays(pa.array(indices, type=pa.int8()), source)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, False, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, False, operation)
     _check(table, [None if i is None else expected[i] for i in indices])
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
-def test_fixed_binary_text_skips_null_storage(tmp_path, native, operation):
+def test_fixed_binary_text_skips_null_storage(tmp_path, operation):
     source = pa.Array.from_buffers(pa.binary(2), 6, [
         pa.py_buffer(b'\x35'), pa.py_buffer(b'00\xff\xff42\xc3\xff-700')]).slice(1, 4)
-    table = _table(tmp_path, pa.string(), native)
-    _apply(table, source, native, False, operation)
+    table = _table(tmp_path, pa.string())
+    _apply(table, source, False, operation)
     _check(table, [None, '42', None, '-7'])
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('kind', ['string', 'integer', 'float', 'decimal', 'boolean'])
-def test_visible_invalid_binary_text_cannot_change_rows(tmp_path, native, operation, kind):
+def test_visible_invalid_binary_text_cannot_change_rows(tmp_path, operation, kind):
     source, target, _ = _binary_input(kind, False)
     source = pa.array([source[1].as_py(), None, b'\xff', source[3].as_py()])
-    table = _table(tmp_path, target, native)
+    table = _table(tmp_path, target)
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises((ValueError, TypeError)):
-        _apply(table, source, native, False, operation)
+        _apply(table, source, False, operation)
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * 4)

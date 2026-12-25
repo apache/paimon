@@ -25,25 +25,23 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.tests import native_plan_rest_test, native_query_auth_test
+from pypaimon.tests import native_query_auth_test
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 
-rest_catalog = native_plan_rest_test.rest_catalog
 guarded_table = native_query_auth_test.guarded_table
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Rust planner required')]
 
 
 def _create(catalog, schema=None, partition_keys=None, primary_keys=None, options=None):
     schema = schema or pa.schema([('id', pa.int32()), ('value', pa.int32())])
     settings = {'bucket': '-1', 'source.split.target-size': '1b',
-                'source.split.open-file-cost': '1b', 'scan.native-plan.enabled': 'true',
-                'read.native.enabled': 'false', 'write.native.enabled': 'false',
-                'commit.native.enabled': 'false', 'metadata.stats-mode': 'full'}
+                'source.split.open-file-cost': '1b', 'metadata.stats-mode': 'full'}
     settings.update(options or {})
     catalog.create_table('default.scan_stats', Schema.from_pyarrow_schema(
         schema, partition_keys=partition_keys or [], primary_keys=primary_keys or [], options=settings), False)
@@ -103,7 +101,7 @@ def test_native_explain_reports_actual_bucket_then_partition_pruning(rest_catalo
     _append(table, [{'pt': pt, 'id': i, 'value': i} for pt in [1, 2] for i in range(64)], schema)
 
     def explain(native):
-        selected = table.copy({'scan.native-plan.enabled': str(native).lower()}).new_read_builder()
+        selected = table.new_read_builder()
         pb = selected.new_predicate_builder()
         selected.with_filter(pb.and_predicates([pb.equal('pt', 1), pb.equal('id', 7)]))
         return _native_explain(selected) if native else selected.explain()
@@ -226,10 +224,10 @@ def test_native_explain_records_cross_schema_overwrite_netting(rest_catalog):
     schema = schema.append(pa.field('extra', pa.int32()))
     _append(table, [{'id': 2, 'value': 100, 'extra': 3}], schema, overwrite=True)
     outcomes = []
-    for native in [False, True]:
-        reader = table.copy({'scan.native-plan.enabled': str(native).lower()}).new_read_builder()
+    for view in (python_table(table), table):
+        reader = view.new_read_builder()
         reader.with_filter(reader.new_predicate_builder().greater_than('value', 50))
-        outcomes.append(_native_explain(reader) if native else reader.explain())
+        outcomes.append(_native_explain(reader) if view is table else reader.explain())
     expected, actual = outcomes
     assert actual.file_count == expected.file_count == 1
     assert actual.file_skipping is None
@@ -371,7 +369,6 @@ def test_native_explain_preserves_the_authorized_plan_and_captured_policy(guarde
         filter=[native_query_auth_test._filter('id', 'GREATER_THAN', [1])],
         column_masking={'value': json.dumps({
             'name': 'SUBSTRING', 'inputs': [native_query_auth_test._field('source'), 1, 2]})})
-    table = table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
     reader = table.new_read_builder().with_projection(['id', 'value'])
     reader.with_filter(PredicateBuilder(table.fields).equal('value', 'ab')).with_limit(1)
     scan = reader.new_scan()

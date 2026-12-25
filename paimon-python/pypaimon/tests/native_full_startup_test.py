@@ -24,11 +24,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
-from pypaimon.tests import native_plan_rest_test
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = pytest.mark.native_plan
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.string())])
 
 
@@ -44,7 +43,7 @@ def _write(table, rows):
 
 
 def _create(catalog, name, mode):
-    options = {'write.native.enabled': 'false', 'source.split.target-size': '1b'}
+    options = {'source.split.target-size': '1b'}
     if mode == 'pk':
         options['bucket'] = '1'
     elif mode == 'de':
@@ -65,21 +64,19 @@ def source(rest_catalog, request):
     return catalog, table, first
 
 
-def _view(table, mode, first, native):
-    options = {'scan.mode': mode, 'read.native.enabled': str(native).lower(),
-               'scan.native-plan.enabled': str(native).lower()}
+def _view(table, mode, first):
+    options = {'scan.mode': mode}
     if mode == 'from-snapshot-full':
         options['scan.snapshot-id'] = str(first)
     return table.copy(options)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('mode', ['latest', 'latest-full', 'from-snapshot-full'])
 @pytest.mark.parametrize('method', ['arrow', 'batch', 'iterator'])
 @pytest.mark.parametrize('filtered', [False, True])
-def test_full_batch_startup_reads(source, native, mode, method, filtered):
+def test_full_batch_startup_reads(source, mode, method, filtered):
     _, original, first = source
-    table = _view(original, mode, first, native)
+    table = _view(original, mode, first)
     builder = table.new_read_builder()
     if filtered:
         predicate = builder.new_predicate_builder().equal('id', 2)
@@ -88,7 +85,7 @@ def test_full_batch_startup_reads(source, native, mode, method, filtered):
     scan = builder.new_scan()
     read = builder.new_read()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Python scan')))
@@ -115,18 +112,16 @@ def test_full_batch_startup_reads(source, native, mode, method, filtered):
     assert original.snapshot_manager().get_latest_snapshot().id == first + 1
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('mode', ['latest', 'latest-full', 'from-snapshot-full'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch-commit', 'stream-commit'])
-def test_merge_full_startup_table_source(source, native, mode, stream):
+def test_merge_full_startup_table_source(source, mode, stream):
     catalog, original, first = source
     target = _create(catalog, 'target', 'de')
     _write(target, [{'id': 1, 'value': 'old'}])
-    target = target.copy({'write.native.enabled': str(native).lower()})
-    selected = _view(original, mode, first, native)
+    selected = _view(original, mode, first)
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(catalog, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python source materialization')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._build_tables',
@@ -148,15 +143,14 @@ def test_merge_full_startup_table_source(source, native, mode, stream):
     assert original.snapshot_manager().get_latest_snapshot().id == first + 1
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('mode', ['latest', 'latest-full'])
-def test_full_startup_empty_table(rest_catalog, native, mode):
+def test_full_startup_empty_table(rest_catalog, mode):
     table = _create(rest_catalog[0], 'empty', 'append')
-    table = _view(table, mode, 1, native)
+    table = _view(table, mode, 1)
     builder = table.new_read_builder()
     scan, read = builder.new_scan(), builder.new_read()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Python scan')))
@@ -171,22 +165,19 @@ def test_full_startup_empty_table(rest_catalog, native, mode):
         assert list(read.to_iterator(plan.splits())) == []
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('view', ['empty', 'snapshot', 'retained-snapshot', 'latest'])
-def test_merge_keeps_captured_source_view(source, native, view):
+def test_merge_keeps_captured_source_view(source, view):
     catalog, original, first = source
     snapshot = original.snapshot_manager().get_snapshot_by_id(first)
     selected = (original._copy_with_snapshot(None if view == 'empty' else snapshot)
                 if view != 'latest' else original)
-    selected = selected.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
     if view == 'retained-snapshot':
         original.file_io.delete(original.snapshot_manager().get_snapshot_path(first))
     target = _create(catalog, 'target', 'de')
     _write(target, [{'id': 1, 'value': 'old'}])
-    target = target.copy({'write.native.enabled': str(native).lower()})
     builder = target.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(catalog, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python source materialization')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._build_tables',
@@ -206,9 +197,8 @@ def test_merge_keeps_captured_source_view(source, native, view):
     assert sorted(rows, key=lambda row: row['id']) == expected
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('empty', [False, True])
-def test_merge_unrestricted_authorized_source(source, rest_catalog, native, empty):
+def test_merge_unrestricted_authorized_source(source, rest_catalog, empty):
     from pypaimon.api.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
 
@@ -226,10 +216,9 @@ def test_merge_unrestricted_authorized_source(source, rest_catalog, native, empt
     rest_catalog[1].table_query_auth_store[original.identifier.get_full_name()] = authorize
     target = _create(catalog, 'target', 'de')
     _write(target, [{'id': 1, 'value': 'old'}])
-    target = target.copy({'write.native.enabled': str(native).lower()})
     builder = target.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(catalog, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python source materialization')))
         messages = builder.new_update().merge_into(original, on=['id'], when_matched=[
@@ -246,10 +235,9 @@ def test_merge_unrestricted_authorized_source(source, rest_catalog, native, empt
     assert selections and all(select is None or set(select) == set(original.field_names) for select in selections)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('restriction', ['filter', 'mask', 'malformed', 'denied'])
 @pytest.mark.parametrize('empty', [False, True])
-def test_merge_authorized_source_failures_never_modify_target(rest_catalog, native, restriction, empty):
+def test_merge_authorized_source_failures_never_modify_target(rest_catalog, restriction, empty):
     import json
     from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
     from pypaimon.schema.schema_change import SchemaChange
@@ -262,7 +250,6 @@ def test_merge_authorized_source_failures_never_modify_target(rest_catalog, nati
     source = catalog.get_table(source.identifier)
     target = _create(catalog, 'target', 'de')
     _write(target, [{'id': 1, 'value': 'old'}])
-    target = target.copy({'write.native.enabled': str(native).lower()})
     before = target.snapshot_manager().get_latest_snapshot().id
     if restriction == 'mask':
         response = AuthTableQueryResponse(column_masking={'value': json.dumps({
@@ -279,7 +266,7 @@ def test_merge_authorized_source_failures_never_modify_target(rest_catalog, nati
     server.table_query_auth_store[source.identifier.get_full_name()] = response
     builder = target.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(catalog, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python source materialization')))
         if restriction == 'denied':
@@ -296,9 +283,8 @@ def test_merge_authorized_source_failures_never_modify_target(rest_catalog, nati
         {'id': 1, 'value': 'old'}]
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('enabled', ['on', 'yes', '1', ' true '])
-def test_merge_source_preserves_enabled_authorization(rest_catalog, native, enabled):
+def test_merge_source_preserves_enabled_authorization(rest_catalog, enabled):
     import json
     from pypaimon.api.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
@@ -316,9 +302,9 @@ def test_merge_source_preserves_enabled_authorization(rest_catalog, native, enab
     target = _create(catalog, 'target', 'de')
     _write(target, [{'id': 1, 'value': 'old'}])
     before = target.snapshot_manager().get_latest_snapshot().id
-    builder = target.copy({'write.native.enabled': str(native).lower()}).new_batch_write_builder()
+    builder = target.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(catalog, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python source materialization')))
         with pytest.raises(Exception) as caught:

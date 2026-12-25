@@ -85,13 +85,13 @@ def publish(table, catalog, callback=None):
 
 
 @pytest.mark.execution_defaults
-def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
+def test_retry_refreshes_snapshot_under_lease(rest_client, monkeypatch):
     from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
-    catalog = native_rest_catalog
+    catalog = rest_client
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), options={
-            'write.native.enabled': 'false', 'rest.commit.lock-enabled': 'true'}), False)
+            'rest.commit.lock-enabled': 'true'}), False)
     table = catalog.get_table('default.t')
     retrying = table.copy({'rest.commit.retry-acquire-lock': 'true'})
     events = []
@@ -108,7 +108,7 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
             snapshot_id = json.loads(data)['snapshot']['id']
             if not events:
                 events.append(('first', snapshot_id))
-                concurrent = server._get_file_table(identifier).copy({'commit.native.enabled': 'false'})
+                concurrent = server._get_file_table(identifier)
                 write(concurrent, 2)
             else:
                 events.append(('publish', snapshot_id))

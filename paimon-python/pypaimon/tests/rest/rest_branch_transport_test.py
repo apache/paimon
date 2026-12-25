@@ -107,8 +107,6 @@ def transport_catalog(server, **extra):
     options = {
         'metastore': 'rest', 'uri': 'http://localhost:%d' % server.server_port, 'warehouse': 'w',
         'token.provider': 'bear', 'token': 'test-token',
-        'read.native.enabled': 'true', 'write.native.enabled': 'true',
-        # These transport tests deliberately exercise the Python HTTP client.
         'native.enabled': 'false',
     }
     options.update(extra)
@@ -188,9 +186,9 @@ def test_invalid_branch_resource_paths_send_no_requests(transport_server, operat
     assert transport_server.requests == []
 
 
-@pytest.mark.native_plan
-def test_python_rest_branches_preserve_native_shared_data(tmp_path, native_rest_catalog):
-    catalog = native_rest_catalog
+@pytest.mark.execution_defaults
+def test_python_rest_branches_preserve_native_shared_data(tmp_path, rest_client):
+    catalog = rest_client
     catalog, main = _table(tmp_path, catalog, True)
     seed = dict(id=1, value=10, p='a')
     added = dict(id=2, value=20, p='b')
@@ -214,9 +212,9 @@ def test_python_rest_branches_preserve_native_shared_data(tmp_path, native_rest_
     _assert_rows(restored, [seed])
 
 
-@pytest.mark.native_plan
-def test_published_branch_survives_uncertain_response(tmp_path, native_rest_catalog):
-    catalog = native_rest_catalog
+@pytest.mark.execution_defaults
+def test_published_branch_survives_uncertain_response(tmp_path, rest_client):
+    catalog = rest_client
     catalog, table = _table(tmp_path, catalog, True)
     original = RESTCatalogServer._branches_handle
     published = []
@@ -234,13 +232,12 @@ def test_published_branch_survives_uncertain_response(tmp_path, native_rest_cata
     assert published == [table.identifier]
 
 
-@pytest.mark.native_plan
-def test_python_rest_branch_drop_preserves_native_blob_files(tmp_path, native_rest_catalog):
-    catalog = native_rest_catalog
+@pytest.mark.execution_defaults
+def test_python_rest_branch_drop_preserves_native_blob_files(tmp_path, rest_client):
+    catalog = rest_client
     schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
     catalog.create_table('default.blobs', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'blob-field': 'payload',
-        'write.native.enabled': 'true', 'commit.native.enabled': 'true',
     }), False)
     main = catalog.get_table('default.blobs')
 

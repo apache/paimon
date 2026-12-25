@@ -18,7 +18,6 @@
 """Native input execution is chosen before data and remains native on workers."""
 
 import pickle
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -26,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.write.input_routing import NativeInputRouter
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
@@ -34,17 +34,13 @@ from pypaimon.write.bucket_planning import PostponeBucketPlanning
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
-def _table(tmp_path, bucket='4', partition='p', native=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+def _table(tmp_path, bucket='4', partition='p'):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), (partition, pa.string()), ('value', pa.string())]),
         primary_keys=['id', partition], partition_keys=[partition], options={
-            'bucket': bucket, 'write.native.enabled': str(native).lower(),
-            'postpone.target-row-num-per-bucket': '2',
+            'bucket': bucket, 'postpone.target-row-num-per-bucket': '2',
             'postpone.batch-write-fixed-bucket.max-parallelism': '8',
         }), False)
     return catalog.get_table('default.t')
@@ -53,27 +49,29 @@ def _table(tmp_path, bucket='4', partition='p', native=True):
 @pytest.fixture
 def sdk(monkeypatch):
     module = SimpleNamespace(BucketRouter=Mock(), PostponeBucketPlanner=Mock())
-    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', module)
+    import pypaimon_rust.datafusion as sdk
+    monkeypatch.setattr(sdk, 'BucketRouter', module.BucketRouter)
+    monkeypatch.setattr(sdk, 'PostponeBucketPlanner', module.PostponeBucketPlanner)
     return module
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_bucket_router_selection_finishes_before_input(tmp_path, native):
-    table = _table(tmp_path, native=native)
+def test_bucket_router_selection_finishes_before_input(tmp_path):
+    table = _table(tmp_path)
     with patch('pypaimon.execution.native.write.input_routing.create_native_input_router',
                side_effect=RuntimeError('unsupported table environment')) as prepare:
-        if native:
+        if isinstance(table, RustTable):
             with pytest.raises(RuntimeError, match='unsupported table environment'):
                 create_input_router(table)
         else:
             assert isinstance(create_input_router(table), FixedBucketInputRouter)
-    assert prepare.call_count == int(native)
+    assert prepare.call_count == int(isinstance(table, RustTable))
 
 
 @pytest.mark.parametrize('bucket', ['4', '-2'])
 @pytest.mark.parametrize('chunked', [False, True])
+@pytest.mark.python_only
 def test_python_router_returns_arrow_buckets_for_the_shared_route_interface(tmp_path, bucket, chunked):
-    table = _table(tmp_path, bucket=bucket, native=False)
+    table = _table(tmp_path, bucket=bucket)
     plan = PostponeBucketPlan({('west',): 3, ('east',): 2}) if bucket == '-2' else None
     router = create_input_router(table, plan)
     batch = pa.record_batch([['west', 'east', 'west'], [1, 2, 3]], names=['p', 'id'])
@@ -88,6 +86,7 @@ def test_python_router_returns_arrow_buckets_for_the_shared_route_interface(tmp_
     assert len(empty) == 0
 
 
+@pytest.mark.execution_defaults
 def test_native_router_passes_arrow_without_python_row_hashing(tmp_path, sdk):
     table = _table(tmp_path)
     batch = pa.record_batch([['west', 'east'], [1, 2]], names=['p', 'id'])
@@ -118,6 +117,7 @@ def _uncombined_table(batch):
     return data
 
 
+@pytest.mark.execution_defaults
 def test_native_router_preserves_every_batch_of_binary_input(tmp_path, sdk):
     batch = pa.record_batch([['west', 'east', 'west'], [1, 2, 3]], names=['p', 'id'])
     router = NativeInputRouter(_table(tmp_path))
@@ -129,6 +129,7 @@ def test_native_router_preserves_every_batch_of_binary_input(tmp_path, sdk):
     data.combine_chunks.assert_not_called()
 
 
+@pytest.mark.execution_defaults
 def test_native_router_later_batch_failure_is_terminal(tmp_path, sdk):
     router = NativeInputRouter(_table(tmp_path))
     router._router = sdk.BucketRouter.return_value
@@ -141,6 +142,7 @@ def test_native_router_later_batch_failure_is_terminal(tmp_path, sdk):
     assert raised.value is failure
 
 
+@pytest.mark.execution_defaults
 def test_native_router_failure_propagates_without_selecting_python(tmp_path, sdk):
     table = _table(tmp_path)
     router = NativeInputRouter(table)
@@ -153,6 +155,7 @@ def test_native_router_failure_propagates_without_selecting_python(tmp_path, sdk
     assert raised.value is failure
 
 
+@pytest.mark.execution_defaults
 def test_native_router_pickle_discards_sdk_and_restores_bucket_plan(tmp_path, sdk):
     table = _table(tmp_path, bucket='-2')
     plan = PostponeBucketPlan({('west',): 3})
@@ -169,6 +172,7 @@ def test_native_router_pickle_discards_sdk_and_restores_bucket_plan(tmp_path, sd
     assert native.with_bucket_plan.call_args[0][0].equals(plan.to_arrow(table))
 
 
+@pytest.mark.execution_defaults
 def test_native_planner_transports_group_statistics_positionally(tmp_path, sdk):
     table = _table(tmp_path, bucket='-2', partition='row_count')
     native_table = Mock()
@@ -200,6 +204,7 @@ def test_native_planner_transports_group_statistics_positionally(tmp_path, sdk):
     assert grouped.column(1).type == pa.int64() and grouped.column(2).type == pa.int64()
 
 
+@pytest.mark.execution_defaults
 def test_native_planner_combines_partition_statistics_from_all_input_batches(tmp_path, sdk):
     table = _table(tmp_path, bucket='-2')
     planner = NativePostponeBucketPlanner(table, {}, Mock())
@@ -216,6 +221,7 @@ def test_native_planner_combines_partition_statistics_from_all_input_batches(tmp
     data.combine_chunks.assert_not_called()
 
 
+@pytest.mark.execution_defaults
 def test_native_planner_pickle_keeps_resolved_counts_and_worker_failures(tmp_path, sdk):
     table = _table(tmp_path, bucket='-2')
     core = sdk.PostponeBucketPlanner.return_value

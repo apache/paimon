@@ -17,6 +17,8 @@
 
 """Distributed native planning must preserve assignment before reader limits."""
 
+from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import tempfile
 import unittest
@@ -91,12 +93,9 @@ class _DistributionFixture:
         finally:
             commit.close()
 
-    def _read(self, table, native, shard=None, slice_=None, row_ranges=None,
+    def _read(self, table, shard=None, slice_=None, row_ranges=None,
               limit=None, predicate=None, projection=None):
-        builder = table.copy({
-            'scan.native-plan.enabled': str(native).lower(),
-            'read.native.enabled': str(native).lower(),
-        }).new_read_builder()
+        builder = table.new_read_builder()
         if limit is not None:
             builder.with_limit(limit)
         if predicate is not None:
@@ -111,7 +110,7 @@ class _DistributionFixture:
         if row_ranges is not None:
             scan.with_row_ranges(row_ranges)
         with ExitStack() as stack:
-            if native:
+            if isinstance(table, RustTable):
                 stack.enter_context(patch(
                     'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                     side_effect=AssertionError(
@@ -122,7 +121,7 @@ class _DistributionFixture:
                         side_effect=AssertionError(
                             'PK shard LIMIT was applied in Python')))
             plan = scan.plan()
-        if native:
+        if isinstance(table, RustTable):
             self.assertTrue(all(
                 getattr(split, '_native_split', None) is not None
                 for split in plan.splits()))
@@ -139,8 +138,8 @@ class _DistributionFixture:
 
     def _assert_parity(self, table, expected, snapshot_id, ordered=True, **options):
         plans = []
-        for native in (False, True):
-            plan, rows = self._read(table, native, **options)
+        for view in (python_table(table), table):
+            plan, rows = self._read(view, **options)
             self.assertEqual(plan.snapshot_id, snapshot_id)
             if ordered:
                 self.assertEqual(rows, expected)
@@ -157,7 +156,7 @@ class _DistributionFixture:
         rows = [{'k': k, 'v': str(k)} for k in range(9)]
         self._write(table, rows[:6])
         self._write(table, rows[6:])
-        plan, _ = self._read(table, False)
+        plan, _ = self._read(python_table(table))
         first_file = plan.splits()[0].files[0]
         vector = BitmapDeletionVector()
         for position in deleted_positions:
@@ -173,7 +172,7 @@ class _DistributionFixture:
         return table, rows
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @unittest.skipUnless(native_runtime_available(),
                      'pypaimon-rust not installed')
 class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
@@ -277,7 +276,7 @@ class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
         latest = {row['k']: row for row in rows + updates}
         covered = []
         for shard in range(6):
-            normal, expected = self._read(table, False, shard=(shard, 6))
+            normal, expected = self._read(python_table(table), shard=(shard, 6))
             native = self._assert_parity(
                 table, expected, 2, ordered=False, shard=(shard, 6))
             for plan in (normal, native):
@@ -286,7 +285,7 @@ class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
             if expected:
                 # A nonzero shard must still see its rows with a small limit;
                 # applying the limit globally first would silently starve it.
-                _, limited = self._read(table, True, shard=(shard, 6), limit=1)
+                _, limited = self._read(table, shard=(shard, 6), limit=1)
                 self.assertEqual(len(limited), 1)
                 self.assertIn(limited[0], expected)
         self.assertCountEqual(covered, list(latest.values()))
@@ -321,12 +320,12 @@ class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
                         commit.close()
                     expected_rows = [row for row in rows if row['k'] not in (3, 7)]
                     snapshot_id = 13
-                _, expected = self._read(table, False)
+                _, expected = self._read(python_table(table))
                 self.assertCountEqual(expected, expected_rows)
                 covered = []
                 owned_files = set()
                 for shard in range(5):
-                    normal, expected = self._read(table, False, shard=(shard, 5))
+                    normal, expected = self._read(python_table(table), shard=(shard, 5))
                     plan = self._assert_parity(
                         table, expected, snapshot_id, ordered=False, shard=(shard, 5))
                     for candidate in (normal, plan):
@@ -339,7 +338,7 @@ class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
                     owned_files.update(files)
                     covered.extend(expected)
                     if expected:
-                        _, limited = self._read(table, True, shard=(shard, 5), limit=1)
+                        _, limited = self._read(table, shard=(shard, 5), limit=1)
                         self.assertEqual(len(limited), 1)
                         self.assertIn(limited[0], expected)
                 self.assertCountEqual(covered, expected_rows)
@@ -348,7 +347,7 @@ class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
                 old = table.copy({'scan.snapshot-id': '3'})
                 old_rows = []
                 for shard in range(5):
-                    _, expected = self._read(old, False, shard=(shard, 5))
+                    _, expected = self._read(python_table(old), shard=(shard, 5))
                     self._assert_parity(old, expected, 3, ordered=False, shard=(shard, 5))
                     old_rows.extend(expected)
                 self.assertCountEqual(old_rows, rows[:3])
@@ -447,13 +446,12 @@ class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
     def test_invalid_distribution_parameters_fail_before_planning(self):
         table = self._create('invalid')
         self._write(table, [{'k': 1, 'v': 'a'}])
-        for native in (False, True):
-            table_copy = table.copy({'scan.native-plan.enabled': str(native).lower()})
+        for table_copy in (python_table(table), table):
             for shard in ((-1, 2), (0, 0), (0, -1), (2, 2), (0.5, 2), (0, 2.5)):
-                with self.subTest(native=native, shard=shard), self.assertRaises(ValueError):
+                with self.subTest(table_type=type(table_copy), shard=shard), self.assertRaises(ValueError):
                     table_copy.new_read_builder().new_scan().with_shard(*shard)
             for bounds in ((-1, 2), (0, 0), (2, 1), (0.5, 2), (0, 2.5)):
-                with self.subTest(native=native, bounds=bounds), self.assertRaises(ValueError):
+                with self.subTest(table_type=type(table_copy), bounds=bounds), self.assertRaises(ValueError):
                     table_copy.new_read_builder().new_scan().with_slice(*bounds)
             with self.assertRaisesRegex(ValueError, 'simultaneously'):
                 table_copy.new_read_builder().new_scan().with_shard(0, 2).with_slice(0, 1)
@@ -463,22 +461,22 @@ class NativePlanDistributionTest(_DistributionFixture, unittest.TestCase):
     def test_primary_key_slice_remains_unsupported(self):
         table = self._create('pk_slice', {'bucket': '1'}, primary_keys=['k'])
         self._write(table, [{'k': 1, 'v': 'a'}])
-        for native in (False, True):
+        for view in (python_table(table), table):
             with self.assertRaisesRegex(NotImplementedError, 'Primary key'):
-                self._read(table, native, slice_=(0, 1))
+                self._read(view, slice_=(0, 1))
 
 
-@pytest.mark.python_plan
+@pytest.mark.python_only
 class SlicedDeletionVectorLimitTest(_DistributionFixture, unittest.TestCase):
     """Reader correctness also runs when the optional Rust package is absent."""
 
     def test_partial_dv_split_cannot_be_estimated_or_dropped_by_limit(self):
         for deleted, expected_key in (((2, 3, 4, 5), 6), ((3, 4, 5), 2)):
             table, rows = self._append_dv_table('python_dv_' + str(expected_key), deleted)
-            plan, _ = self._read(table, False, slice_=(2, 9))
+            plan, _ = self._read(python_table(table), slice_=(2, 9))
             sliced = plan.splits()[0]
             self.assertIsNone(sliced.merged_row_count())
-            _, actual = self._read(table, False, slice_=(2, 9), limit=1)
+            _, actual = self._read(python_table(table), slice_=(2, 9), limit=1)
             self.assertEqual(actual, [rows[expected_key]])
 
 

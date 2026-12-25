@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.native.table import (_native_table)
@@ -30,8 +31,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests import native_sorted_index_build_test as index_tests
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
-rest_catalog = index_tests.rest_catalog
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(),
     reason='Common Rust global index builder required')]
 
@@ -94,17 +94,16 @@ def test_native_build_requires_row_tracking_not_read_optimization_options(rest_c
     native = _native_table(table).new_global_index_build_builder().with_index_column(column).with_index_type(kind)
     assert native.with_options({str(key): str(value) for key, value in options.items()}).build() == []
     # Build messages remain usable after the caller enables query optimizations.
-    readable = table.copy({'global-index.enabled': 'true', 'read.native.enabled': 'true'})
+    readable = table.copy({'global-index.enabled': 'true'})
     if kind in ('btree', 'bitmap'):
         predicate = readable.new_read_builder().new_predicate_builder().equal('id', 10)
         assert index_tests._ids(readable, predicate) == [10]
 
 
 @pytest.mark.parametrize('kind', KINDS)
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_prepare_partition_then_commit_and_query(rest_catalog, kind, native_commit):
+def test_prepare_partition_then_commit_and_query(rest_catalog, kind):
     catalog, _ = rest_catalog
-    table = _table(catalog, {'commit.native.enabled': str(native_commit).lower()})
+    table = _table(catalog, {})
     predicate = table.new_read_builder().new_predicate_builder()
     builder = _builder(table, kind, rows_per_shard=4)
     builder.with_partition_filter(_predicate_to_native(predicate.greater_or_equal('pt', 0)))
@@ -122,7 +121,7 @@ def test_prepare_partition_then_commit_and_query(rest_catalog, kind, native_comm
     index_tests._commit(table, messages)
     assert table.snapshot_manager().get_latest_snapshot().id == before + 1
     assert _build(table, builder) == []
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = python_table(table)
     if kind == 'full-text':
         result = (classic.new_full_text_search_builder().with_query('name', '{"match":{"query":"paimon"}}')
                   .with_partition_filter(predicate.equal('pt', 1)).with_limit(64).execute_local())
@@ -150,10 +149,9 @@ def test_all_families_use_external_index_placement(rest_catalog, kind, tmp_path)
 
 
 @pytest.mark.parametrize('kind', ['full-text', 'ivf-flat'])
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_indexed_column_changes_reject_messages_and_preserve_files(rest_catalog, kind, native_commit):
+def test_indexed_column_changes_reject_messages_and_preserve_files(rest_catalog, kind):
     catalog, _ = rest_catalog
-    table = _table(catalog, {'commit.native.enabled': str(native_commit).lower()})
+    table = _table(catalog, {})
     messages = _build(table, _builder(table, kind))
     column = 'name' if kind == 'full-text' else 'embedding'
     changed = 'changed' if kind == 'full-text' else [99., 99.]
@@ -204,7 +202,7 @@ def test_native_full_text_options_match_python_list_encoding(rest_catalog, optio
     result = table.new_full_text_search_builder().with_query('name', query).with_limit(64).execute_local()
     assert not list(result.results())
     # Rebuild through Python's original writer and compare serialized options and results.
-    classic = table.copy({'write.native.enabled': 'false'})
+    classic = python_table(table)
     classic.drop_global_index('name', index_type='full-text')
     messages = GlobalIndexBuilder(classic, 'name', index_type='full-text',
                                   options=options if option_source == 'build' else {}).build()

@@ -24,26 +24,22 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
 
 
-pytestmark = pytest.mark.native_plan
-
-
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('row_input', [False, True])
 @pytest.mark.parametrize('key_type', [pa.int32(), pa.float32(), pa.float64()])
-def test_partial_upsert_keys_and_values(tmp_path, native, streaming, row_input, key_type):
+def test_partial_upsert_keys_and_values(tmp_path, streaming, row_input, key_type):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('key', key_type), ('keep', pa.string()),
                         ('pt', pa.string()), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
@@ -66,7 +62,7 @@ def test_partial_upsert_keys_and_values(tmp_path, native, streaming, row_input, 
     builder = table.new_stream_write_builder() if streaming else batch_builder
     update = builder.new_update().with_update_type(['value'])
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for method in ('_upsert_partition', '_upsert_row_partition'):
                 stack.enter_context(patch.object(PythonTableUpsert, method,
                                                  side_effect=AssertionError('Python upsert fallback')))
@@ -95,28 +91,24 @@ def test_partial_upsert_keys_and_values(tmp_path, native, streaming, row_input, 
         {'key': None, 'keep': 'd', 'pt': 'a', 'value': 31},
         {'key': new_key, 'keep': None, 'pt': 'a', 'value': 40},
     ]
-    for native_read in (False, True):
-        copy = table.copy({'read.native.enabled': str(native_read).lower(),
-                           'scan.native-plan.enabled': str(native_read).lower()})
-        reader = copy.new_read_builder()
-        actual = reader.new_read().to_arrow(reader.new_scan().plan().splits())
-        assert sorted(actual.to_pylist(), key=lambda row: row['keep'] or 'z') == expected
+    copy = table
+    reader = copy.new_read_builder()
+    actual = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert sorted(actual.to_pylist(), key=lambda row: row['keep'] or 'z') == expected
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('row_input', [False, True])
 @pytest.mark.parametrize('key_type', [
     pa.time32('ms'), pa.timestamp('ms'), pa.timestamp('us'), pa.timestamp('ns'),
     pa.timestamp('us', 'UTC'), pa.timestamp('ns', 'UTC'),
 ])
-def test_temporal_upsert_keys(tmp_path, native, streaming, row_input, key_type):
+def test_temporal_upsert_keys(tmp_path, streaming, row_input, key_type):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('key', key_type), ('tag', pa.int32()), ('value', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
@@ -138,7 +130,7 @@ def test_temporal_upsert_keys(tmp_path, native, streaming, row_input, key_type):
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for method in ('_upsert_partition', '_upsert_row_partition'):
                 stack.enter_context(patch.object(PythonTableUpsert, method,
                                                  side_effect=AssertionError('Python upsert fallback')))
@@ -156,19 +148,16 @@ def test_temporal_upsert_keys(tmp_path, native, streaming, row_input, key_type):
         commit.commit(messages, 7) if streaming else commit.commit(messages)
     finally:
         commit.close()
-    for native_read in (False, True):
-        copy = table.copy({'read.native.enabled': str(native_read).lower(),
-                           'scan.native-plan.enabled': str(native_read).lower()})
-        reader = copy.new_read_builder()
-        result = reader.new_read().to_arrow(reader.new_scan().plan().splits()).sort_by('tag')
-        assert result['value'].to_pylist() == ['final', 'final', 'null update', 'old', 'new']
-        assert result['tag'].to_pylist() == [0, 1, 2, 3, 4]
-        assert result['key'].cast(pa.int32() if pa.types.is_time32(key_type)
-                                  else pa.int64()).to_pylist() == [10, 10, None, 11, 12]
+    copy = table
+    reader = copy.new_read_builder()
+    result = reader.new_read().to_arrow(reader.new_scan().plan().splits()).sort_by('tag')
+    assert result['value'].to_pylist() == ['final', 'final', 'null update', 'old', 'new']
+    assert result['tag'].to_pylist() == [0, 1, 2, 3, 4]
+    assert result['key'].cast(pa.int32() if pa.types.is_time32(key_type)
+                              else pa.int64()).to_pylist() == [10, 10, None, 11, 12]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_upsert_reads_only_exact_input_partitions(tmp_path, native):
+def test_upsert_reads_only_exact_input_partitions(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('sub', pa.int32()),
@@ -176,7 +165,6 @@ def test_upsert_reads_only_exact_input_partitions(tmp_path, native):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, partition_keys=['pt', 'sub'], options={
             'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-            'write.native.enabled': str(native).lower(),
         }), False)
     table = catalog.get_table('default.t')
     data = pa.table({'id': [1] * 5, 'pt': ['a', 'a', 'b', None, None],
@@ -203,7 +191,7 @@ def test_upsert_reads_only_exact_input_partitions(tmp_path, native):
     source = pa.table({'id': [1] * 4, 'pt': ['a', 'b', None, 'a'],
                        'sub': [1, 2, 1, 1], 'value': [15, 30, 40, 20]}, schema=schema)
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch.object(PythonTableUpsert, '_upsert_partition',
                                              side_effect=AssertionError('Python upsert fallback')))
         messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(

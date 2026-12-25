@@ -46,9 +46,7 @@ def _table(tmp_path, native=False):
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(_SCHEMA, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-        'read.native.enabled': 'false'}), False)
+        'deletion-vectors.enabled': 'true'}), False)
     return catalog.get_table('default.t')
 
 
@@ -64,7 +62,7 @@ def _append(table, ids):
 def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, native):
     table = _table(tmp_path, native)
     _append(table, [1, 2])
-    worker_table = table.copy({'write.native.enabled': str(native).lower()})
+    worker_table = table
     captured = capture_row_id_plan(worker_table)
     _append(table, [3])
     with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
@@ -84,7 +82,6 @@ def test_native_planned_deleted_row_rejected_before_output(tmp_path):
     table = _table(tmp_path, True)
     _append(table, [1, 2])
     table.new_batch_write_builder().new_commit().commit(TableDeleteByRowId(table).delete([0]))
-    table = table.copy({'write.native.enabled': 'true'})
     captured = capture_row_id_plan(table)
     worker = TableUpdateByRowId(table, 'deleted', BATCH_COMMIT_IDENTIFIER, captured)
     assert native_row_id_update_selected(worker)
@@ -102,7 +99,7 @@ def test_planned_update_keeps_resolved_write_schema_with_older_files(tmp_path, n
     _append(table, [1, 2])
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.alter_table(table.identifier, [SchemaChange.add_column('extra', AtomicType('INT'))])
-    table = catalog.get_table(table.identifier).copy({'write.native.enabled': str(native).lower()})
+    table = catalog.get_table(table.identifier)
     captured = capture_row_id_plan(table.copy_without_time_travel({'scan.snapshot-id': '1'}))
     assert captured.table.table_schema.id == table.table_schema.id == 1
     assert captured.table._read_snapshot.schema_id == 0
@@ -173,7 +170,6 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
     table = _table(tmp_path, native)
     _append(table, [1, 2])
     _append(table, [3, 4])
-    table = table.copy({'write.native.enabled': str(native).lower(), 'read.native.enabled': str(native).lower()})
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
     scheduler = SimpleNamespace(
         put=lambda value: pickle.loads(pickle.dumps(value)), get=lambda value: value,
@@ -228,7 +224,6 @@ def test_ray_delete_transports_arrow_ids_and_collects_only_requested_actions(
     table = _table(tmp_path, native)
     _append(table, [1, 2])
     _append(table, [3, 4])
-    table = table.copy({'write.native.enabled': str(native).lower()})
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
     scheduler = SimpleNamespace(
         put=lambda value: pickle.loads(pickle.dumps(value)), get=lambda value: value)

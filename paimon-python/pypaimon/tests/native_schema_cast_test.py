@@ -23,11 +23,11 @@ import json
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, DataTypeParser,
                                         MapType, PyarrowFieldParser, RowType)
 from pypaimon.tests import native_schema_evolution_cast_test
 
-rest_catalog = native_schema_evolution_cast_test.rest_catalog
 pytestmark = native_schema_evolution_cast_test.pytestmark
 
 _CASES = [
@@ -220,24 +220,22 @@ def test_large_list_rows_align_by_field_id_in_the_shared_core(chunked):
     assert result.to_pylist() == [[{'dropped': 7, 'renamed': 1, 'added': None}, None], None, []]
 
 
-@pytest.mark.parametrize('native_write', [False, True])
 @pytest.mark.parametrize('kind,values,invalid', [
     ('array', [[Decimal('1.000')], None, []], [[None]]),
     ('row', [{'d': Decimal('1.000')}, None], [{'d': None}]),
     ('map', [[('a', Decimal('1.000'))], None, []], [[('a', None)]]),
 ])
-def test_read_results_write_back_with_not_null_constraints(rest_catalog, native_write, kind, values, invalid):
+def test_read_results_write_back_with_not_null_constraints(rest_catalog, kind, values, invalid):
     catalog, _ = rest_catalog
     logical, _ = _decimal_container(kind, '6,3')
     native_schema_evolution_cast_test._table(
         catalog, 'append', PyarrowFieldParser.from_paimon_type(logical), values, logical)
     table = catalog.get_table('default.t')
     data = native_schema_evolution_cast_test._read(table, True)
-    table = table.copy({'write.native.enabled': str(native_write).lower()})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     from pypaimon.execution.native.write.native_write import NativeTableWrite
-    assert isinstance(writer, NativeTableWrite) == native_write
+    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
     try:
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())

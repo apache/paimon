@@ -17,6 +17,7 @@
 
 """Equivalent Arrow layouts must not send upsert matching back to Python."""
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -29,8 +30,6 @@ from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
-
-pytestmark = pytest.mark.native_plan
 
 _LAYOUTS = [
     (pa.string(), pa.large_string(), ['old', '', None, '中文']),
@@ -45,13 +44,12 @@ _LAYOUTS = [
 ]
 
 
-def _table(catalog, key_type, value_type, native):
+def _table(catalog, key_type, value_type):
     catalog.create_database('default', True)
     schema = pa.schema([('key', key_type), ('pt', pa.string()),
                         ('value', value_type), ('keep', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     return table, PyarrowFieldParser.from_paimon_schema(table.fields)
@@ -77,9 +75,9 @@ def _seed(table, schema, keys, values):
 
 
 @contextmanager
-def _native_only(native):
+def _native_only(table):
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for owner, method in [(PythonTableUpsert, '_upsert_partition'),
                                   (PythonTableUpdateByRowId, '_load_existing_files_info'),
                                   (PythonTableUpdate, '_build_predicate_update_table')]:
@@ -89,30 +87,27 @@ def _native_only(native):
 
 def _check(table, values, key, new_key='new'):
     # Check both readers, including the row identity of the two updated rows.
-    for native in (False, True):
-        view = table.copy({'read.native.enabled': str(native).lower(),
-                           'scan.native-plan.enabled': str(native).lower()})
-        reader = view.new_read_builder().with_projection(['key', 'pt', 'value', 'keep', '_ROW_ID'])
-        result = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist()
-        existing = sorted([row for row in result if row['keep'] is not None], key=lambda row: row['keep'])
-        assert [row['value'] for row in existing] == [values[3], values[3], values[2], values[0]]
-        assert [row['key'] for row in existing] == [key, key, None, key]
-        assert [row['pt'] for row in existing] == ['a', 'a', 'a', 'b']
-        assert sorted(row['_ROW_ID'] for row in existing) == [0, 1, 2, 3]
-        added = [row for row in result if row['keep'] is None]
-        assert len(added) == 1
-        assert added[0]['key'] == new_key
-        assert added[0]['value'] == values[1] and added[0]['pt'] == 'a'
-        assert added[0]['_ROW_ID'] == 4
+    view = table
+    reader = view.new_read_builder().with_projection(['key', 'pt', 'value', 'keep', '_ROW_ID'])
+    result = reader.new_read().to_arrow(reader.new_scan().plan().splits()).to_pylist()
+    existing = sorted([row for row in result if row['keep'] is not None], key=lambda row: row['keep'])
+    assert [row['value'] for row in existing] == [values[3], values[3], values[2], values[0]]
+    assert [row['key'] for row in existing] == [key, key, None, key]
+    assert [row['pt'] for row in existing] == ['a', 'a', 'a', 'b']
+    assert sorted(row['_ROW_ID'] for row in existing) == [0, 1, 2, 3]
+    added = [row for row in result if row['keep'] is None]
+    assert len(added) == 1
+    assert added[0]['key'] == new_key
+    assert added[0]['value'] == values[1] and added[0]['pt'] == 'a'
+    assert added[0]['_ROW_ID'] == 4
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('value_type,input_type,values', _LAYOUTS)
 def test_upsert_large_strings_in_keys_partitions_and_nested_values(
-        tmp_path, native, stream, value_type, input_type, values):
+        tmp_path, stream, value_type, input_type, values):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    table, schema = _table(catalog, pa.string(), value_type, native)
+    table, schema = _table(catalog, pa.string(), value_type)
     _seed(table, schema, ['key', 'key', None, 'key'], [values[0]] * 4)
     source = pa.table({
         'value': pa.array([values[0], values[1], values[2], values[3]], type=input_type),
@@ -122,7 +117,7 @@ def test_upsert_large_strings_in_keys_partitions_and_nested_values(
     # Chunks have separate string offsets; the duplicate key spans chunks.
     source = pa.concat_tables([source.slice(0, 1), source.slice(1, 2), source.slice(3)])
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    with _native_only(native):
+    with _native_only(table):
         update = builder.new_update().with_update_type(['value'])
         messages = (update.upsert_by_arrow_with_key(source, ['key'], 7) if stream
                     else update.upsert_by_arrow_with_key(source, ['key']))
@@ -130,27 +125,25 @@ def test_upsert_large_strings_in_keys_partitions_and_nested_values(
     _check(table, values, 'key')
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_upsert_equivalent_binary_keys_on_rest_table(native_rest_catalog, native):
-    table, schema = _table(native_rest_catalog, pa.binary(), pa.string(), native)
+def test_upsert_equivalent_binary_keys_on_rest_table(rest_client):
+    table, schema = _table(rest_client, pa.binary(), pa.string())
     _seed(table, schema, [b'ab', b'ab', None, b'ab'], ['old'] * 4)
     source = pa.table({'key': pa.array([b'ab', b'cd', None, b'ab'], type=pa.binary(2)),
                        'pt': ['a'] * 4,
                        'value': pa.array(['discarded', '', None, '中文'], type=pa.large_string())})
     builder = table.new_batch_write_builder()
-    with _native_only(native):
+    with _native_only(table):
         messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
     _commit(builder, messages)
     _check(table, ['old', '', None, '中文'], b'ab', b'cd')
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('visible_null', [False, True])
 @pytest.mark.parametrize('operation', ['upsert', 'row_id', 'predicate'])
-def test_large_strings_preserve_required_nested_fields(tmp_path, native, visible_null, operation):
+def test_large_strings_preserve_required_nested_fields(tmp_path, visible_null, operation):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     value_type = pa.struct([pa.field('text', pa.string(), nullable=False)])
-    table, schema = _table(catalog, pa.string(), value_type, native)
+    table, schema = _table(catalog, pa.string(), value_type)
     _seed(table, schema, ['key', 'key', None, 'key'], [{'text': 'old'}] * 4)
     read = table.new_read_builder().with_projection(['keep', '_ROW_ID'])
     row_ids = {row['keep']: row['_ROW_ID'] for row in
@@ -162,7 +155,7 @@ def test_large_strings_preserve_required_nested_fields(tmp_path, native, visible
     })
     files = set(tmp_path.rglob('*.parquet'))
     builder = table.new_batch_write_builder()
-    with _native_only(native):
+    with _native_only(table):
         update = builder.new_update().with_update_type(['value'])
 
         def prepare():

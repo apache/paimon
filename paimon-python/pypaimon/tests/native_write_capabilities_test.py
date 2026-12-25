@@ -21,19 +21,20 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(tmp_path, schema, primary_key=False, options=None, partition_keys=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    opts = {'file.format': 'parquet', 'write.native.enabled': 'true',
-            'bucket': '1' if primary_key else '-1'}
+    opts = {'file.format': 'parquet', 'bucket': '1' if primary_key else '-1'}
     opts.update(options or {})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if primary_key else [],
@@ -41,16 +42,14 @@ def _table(tmp_path, schema, primary_key=False, options=None, partition_keys=Non
     return catalog.get_table('default.t')
 
 
-def _rows(table, native_read, all_files=False, chunk_shuffle=False):
-    table = table.copy({'read.native.enabled': str(native_read).lower(),
-                        'scan.native-plan.enabled': str(native_read).lower()})
+def _rows(table, all_files=False, chunk_shuffle=False):
     builder = table.new_read_builder()
     scan = builder.new_scan()
     if chunk_shuffle:
         scan.with_chunk_shuffle(seed=7, chunk_size=1)
     splits = (scan.plan_all() if all_files else scan.plan()).splits()
     read = builder.new_read()
-    if native_read:
+    if isinstance(table, RustTable):
         with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
             side_effect=AssertionError('Python fallback')
@@ -97,8 +96,8 @@ def test_native_merge_engines_within_and_across_commits(tmp_path, stream, engine
         writer.close()
         commit.close()
     # Java first-row batch scans hide un-compacted L0 files; write scans expose them.
-    for native_read in (False, True):
-        assert _rows(table, native_read, engine == 'first-row') == [expected]
+    for view in (python_table(table), table):
+        assert _rows(view, engine == 'first-row') == [expected]
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -133,8 +132,8 @@ def test_native_append_row_rolling_and_checkpoints(tmp_path, stream, data_evolut
     finally:
         writer.close()
         commit.close()
-    for native_read in (False, True):
-        assert _rows(table, native_read) == expected
+    for view in (python_table(table), table):
+        assert _rows(view) == expected
     if data_evolution:
         assert table.snapshot_manager().get_latest_snapshot().next_row_id == len(expected)
 
@@ -168,8 +167,8 @@ def test_native_nested_and_fixed_binary_input(tmp_path, primary_key):
     finally:
         writer.close()
         commit.close()
-    for native_read in (False, True):
-        assert _rows(table, native_read) == rows
+    for view in (python_table(table), table):
+        assert _rows(view) == rows
 
 
 @pytest.mark.parametrize('mode', ['full', 'truncate(3)', 'counts'])
@@ -198,8 +197,8 @@ def test_native_primary_key_value_stats(tmp_path, mode):
     finally:
         writer.close()
         commit.close()
-    for native_read in (False, True):
-        assert _rows(table, native_read) == rows
+    for view in (python_table(table), table):
+        assert _rows(view) == rows
 
 
 @pytest.mark.parametrize('separate_commits', [False, True])
@@ -228,7 +227,7 @@ def test_native_partial_update_sequence_group_aggregation(tmp_path, separate_com
             commit.close()
     # Java aggregates every input, while non-aggregate fields follow sequence
     # groups and ungrouped fields keep the last non-null value in arrival order.
-    assert _rows(table, True) == [{'id': 1, 'seq': 3, 'total': 20, 'latest': 30, 'free': 2}]
+    assert _rows(table) == [{'id': 1, 'seq': 3, 'total': 20, 'latest': 30, 'free': 2}]
 
 
 @pytest.mark.parametrize('engine', ['first-row', 'partial-update', 'aggregation'])
@@ -250,7 +249,7 @@ def test_native_ignore_delete_filters_retractions(tmp_path, engine):
     finally:
         writer.close()
         commit.close()
-    assert _rows(table, True, engine == 'first-row') == [{'id': 1, 'value': 10, 'op': '+I'}]
+    assert _rows(table, engine == 'first-row') == [{'id': 1, 'value': 10, 'op': '+I'}]
 
 
 @pytest.mark.parametrize('chunk_shuffle', [False, True])
@@ -259,7 +258,6 @@ def test_native_data_evolution_partitioned_append_delete_and_time_travel(tmp_pat
     table = _table(tmp_path, schema, partition_keys=['p'], options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': 'true', 'index-file-in-data-file-dir': 'true',
-        'read.native.enabled': 'true',
     })
     rows = [{'id': 1, 'p': 'a/b'}, {'id': 2, 'p': 'b'}, {'id': 3, 'p': 'a/b'}]
     builder = table.new_batch_write_builder()
@@ -282,7 +280,7 @@ def test_native_data_evolution_partitioned_append_delete_and_time_travel(tmp_pat
         commit.commit(messages)
     finally:
         commit.close()
-    for native_read in (False, True):
-        assert _rows(table, native_read, chunk_shuffle=chunk_shuffle) == rows[1:]
-        assert _rows(table.copy({'scan.snapshot-id': '1'}), native_read,
+    for view in (python_table(table), table):
+        assert _rows(view, chunk_shuffle=chunk_shuffle) == rows[1:]
+        assert _rows(view.copy({'scan.snapshot-id': '1'}),
                      chunk_shuffle=chunk_shuffle) == rows

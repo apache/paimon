@@ -23,7 +23,7 @@ import pytest
 from pypaimon.write.merge_transform import create_merge_batch_transform
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def test_native_matched_actions_preserve_clause_order_and_callable_view():

@@ -24,24 +24,19 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.table.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-rest_catalog = native_plan_rest_test.rest_catalog
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.int32()), ('value', pa.int32())])
 _LATEST_SCHEMA = _SCHEMA.append(pa.field('extra', pa.int32()))
 
 
-def _commit_guard(commit, native):
+def _commit_guard(commit):
     stack = ExitStack()
-    if native:
+    if isinstance(commit.table, RustTable):
         for method in ('commit', 'overwrite', 'truncate_table', 'drop_partitions'):
             stack.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                       'FileStoreCommit.' + method,
@@ -49,13 +44,13 @@ def _commit_guard(commit, native):
     return stack
 
 
-def _write(table, rows, native=False, overwrite=False):
+def _write(table, rows, overwrite=False):
     builder = table.new_batch_write_builder()
     if overwrite:
         builder = builder.overwrite({'pt': '1'})
     writer = builder.new_write()
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         schema = _LATEST_SCHEMA if 'extra' in table.field_names else _SCHEMA
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         return writer.prepare_commit()
@@ -63,13 +58,13 @@ def _write(table, rows, native=False, overwrite=False):
         writer.close()
 
 
-def _commit(table, messages, native=False, overwrite=False):
+def _commit(table, messages, overwrite=False):
     builder = table.new_batch_write_builder()
     if overwrite:
         builder = builder.overwrite({'pt': '1'})
     commit = builder.new_commit()
     try:
-        with _commit_guard(commit, native):
+        with _commit_guard(commit):
             commit.commit(messages)
     finally:
         commit.close()
@@ -80,9 +75,8 @@ def _rows(table):
     return builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id').to_pylist()
 
 
-def _evolved(catalog, mode, native, view='snapshot'):
-    options = {key: 'false' for key in (
-        'write.native.enabled', 'commit.native.enabled', 'read.native.enabled', 'scan.native-plan.enabled')}
+def _evolved(catalog, mode, view='snapshot'):
+    options = {}
     if mode == 'de':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
     if mode == 'pk':
@@ -101,22 +95,21 @@ def _evolved(catalog, mode, native, view='snapshot'):
     historical = latest.copy({'scan.snapshot-id': '1'})
     if view == 'empty':
         historical = historical._copy_with_snapshot(None)
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': str(native).lower()}
+    options = {}
     return latest.copy(options), historical.copy(options)
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
 @pytest.mark.parametrize('operation', ['append', 'commit', 'overwrite', 'truncate', 'partitions'])
-def test_historical_write_and_commit_use_latest_state(rest_catalog, native, mode, operation):
+def test_historical_write_and_commit_use_latest_state(rest_catalog, mode, operation):
     catalog, _ = rest_catalog
-    latest, historical = _evolved(catalog, mode, native)
+    latest, historical = _evolved(catalog, mode)
     expected = _rows(latest)
     assert _rows(historical) == [dict(id=1, pt=1, value=10)]
     if operation in ('truncate', 'partitions'):
         commit = historical.new_batch_write_builder().new_commit()
         try:
-            with _commit_guard(commit, native):
+            with _commit_guard(commit):
                 if operation == 'truncate':
                     commit.truncate_table()
                     expected = []
@@ -130,9 +123,9 @@ def test_historical_write_and_commit_use_latest_state(rest_catalog, native, mode
         row = dict(id=3, pt=1, value=30)
         if current_input:
             row['extra'] = 300
-        messages = _write(latest if current_input else historical, [row], native, operation == 'overwrite')
+        messages = _write(latest if current_input else historical, [row], operation == 'overwrite')
         assert all(file.schema_id == int(current_input) for message in messages for file in message.new_files)
-        _commit(historical, messages, native, operation == 'overwrite')
+        _commit(historical, messages, operation == 'overwrite')
         if operation == 'overwrite':
             expected = [row for row in expected if row['pt'] != 1]
         expected.append(dict(row, extra=300 if current_input else None))
@@ -144,46 +137,42 @@ def test_historical_write_and_commit_use_latest_state(rest_catalog, native, mode
     assert _rows(historical) == [dict(id=1, pt=1, value=10)]
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
-def test_captured_empty_write_does_not_change_its_read_view(rest_catalog, native, mode):
+def test_captured_empty_write_does_not_change_its_read_view(rest_catalog, mode):
     catalog, _ = rest_catalog
-    latest, empty = _evolved(catalog, mode, native, 'empty')
+    latest, empty = _evolved(catalog, mode, 'empty')
     assert _rows(empty) == []
     before = _rows(latest)
-    messages = _write(empty, [dict(id=3, pt=1, value=30)], native)
-    _commit(empty, messages, native)
+    messages = _write(empty, [dict(id=3, pt=1, value=30)])
+    _commit(empty, messages)
     assert _rows(empty) == []
     assert _rows(latest) == sorted(before + [dict(id=3, pt=1, value=30, extra=None)], key=lambda row: row['id'])
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
-def test_historical_primary_key_write_restores_current_sequences(rest_catalog, native):
+def test_historical_primary_key_write_restores_current_sequences(rest_catalog):
     catalog, _ = rest_catalog
-    latest, historical = _evolved(catalog, 'pk', native)
-    messages = _write(historical, [dict(id=1, pt=1, value=99)], native)
-    _commit(historical, messages, native)
+    latest, historical = _evolved(catalog, 'pk')
+    messages = _write(historical, [dict(id=1, pt=1, value=99)])
+    _commit(historical, messages)
     assert _rows(latest)[0] == dict(id=1, pt=1, value=99, extra=None)
     assert _rows(historical) == [dict(id=1, pt=1, value=10)]
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
-def test_historical_branch_publication_does_not_change_main(rest_catalog, native):
+def test_historical_branch_publication_does_not_change_main(rest_catalog):
     catalog, _ = rest_catalog
-    main, _ = _evolved(catalog, 'de', False)
+    main, _ = _evolved(catalog, 'de')
     catalog.create_tag(main.identifier, 'base', 2)
     catalog.create_branch(main.identifier, 'dev', tag_name='base')
-    branch = catalog.get_table('default.t$branch_dev').copy({
-        'write.native.enabled': str(native).lower(), 'commit.native.enabled': str(native).lower()})
+    branch = catalog.get_table('default.t$branch_dev')
     historical = branch.copy({'scan.snapshot-id': '2'})
     before = _rows(main)
-    _commit(branch, _write(branch, [dict(id=5, pt=1, value=50, extra=500)], native), native)
-    _commit(historical, _write(historical, [dict(id=6, pt=1, value=60, extra=600)], native), native)
+    _commit(branch, _write(branch, [dict(id=5, pt=1, value=50, extra=500)]))
+    _commit(historical, _write(historical, [dict(id=6, pt=1, value=60, extra=600)]))
     assert _rows(main) == before
     assert len(_rows(branch)) == 5
     commit = historical.new_batch_write_builder().new_commit()
     try:
-        with _commit_guard(commit, native):
+        with _commit_guard(commit):
             commit.truncate_table()
     finally:
         commit.close()

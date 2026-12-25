@@ -24,11 +24,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
 
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(),
     reason='pypaimon-rust not installed')]
 
@@ -47,11 +49,8 @@ def test_native_pk_bucket_growth_and_partition_migration(tmp_path, cross_partiti
             'source.split.target-size': '1 b', 'source.split.open-file-cost': '1 b',
         }), False)
 
-    def read(table, native, predicate=None, shard=None, limit=None):
-        builder = table.copy({
-            'scan.native-plan.enabled': str(native).lower(),
-            'read.native.enabled': str(native).lower(),
-        }).new_read_builder()
+    def read(table, predicate=None, shard=None, limit=None):
+        builder = table.new_read_builder()
         if predicate is not None:
             builder.with_filter(predicate)
         if limit is not None:
@@ -59,14 +58,14 @@ def test_native_pk_bucket_growth_and_partition_migration(tmp_path, cross_partiti
         scan = builder.new_scan()
         if shard is not None:
             scan.with_shard(*shard)
-        if native:
+        if isinstance(table, RustTable):
             with patch(
                     'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                     side_effect=AssertionError('native fallback')):
                 plan = scan.plan()
         else:
             plan = scan.plan()
-        if native:
+        if isinstance(table, RustTable):
             assert all(getattr(split, '_native_split', None) is not None
                        for split in plan.splits())
             read_guard = patch(
@@ -99,25 +98,25 @@ def test_native_pk_bucket_growth_and_partition_migration(tmp_path, cross_partiti
         pb = table.new_read_builder().new_predicate_builder()
         for predicate in (None, pb.equal('id', 1), pb.equal('p', 'a'), pb.equal('v', 'updated')):
             for shard in (None, (0, 2), (1, 2)):
-                python_plan, python_rows = read(table, False, predicate, shard)
-                native_plan, native_rows = read(table, True, predicate, shard)
+                python_plan, python_rows = read(python_table(table), predicate, shard)
+                native_plan, native_rows = read(table, predicate, shard)
                 assert native_rows == python_rows
                 assert native_plan.snapshot_id == python_plan.snapshot_id == snapshot_id
-                for native in (False, True):
-                    _, limited = read(table, native, predicate, shard, limit=1)
+                for view in (python_table(table), table):
+                    _, limited = read(view, predicate, shard, limit=1)
                     assert len(limited) <= 1
                     assert all(row in python_rows for row in limited)
 
     expected = [updates[0], updates[1], initial[2], updates[2]]
     if not cross_partition:
         expected.insert(0, initial[0])
-    for native in (False, True):
-        plan, actual = read(table, native)
+    for view in (python_table(table), table):
+        plan, actual = read(view)
         assert actual == expected
         if not cross_partition:
             assert 1 in {split.bucket for split in plan.splits()}
         # A time-travel scan must not use the latest migration/deletion state.
-        old_plan, old_rows = read(table.copy({'scan.snapshot-id': '1'}), native)
+        old_plan, old_rows = read(view.copy({'scan.snapshot-id': '1'}))
         assert old_plan.snapshot_id == 1
         assert old_rows == initial
 
@@ -127,17 +126,15 @@ def test_native_pk_bucket_growth_and_partition_migration(tmp_path, cross_partiti
     events = [(row['id'], row['p'], row['v'], 0) for row in initial + updates]
     if cross_partition:
         events.append((1, 'a', 'moved', 3))
-    for native in (False, True):
+    for view in (python_table(table), table):
         for partition in (None, 'a', 'b'):
-            builder = table.copy({
-                'scan.native-plan.enabled': str(native).lower(),
-                'read.native.enabled': str(native).lower(),
+            builder = view.copy({
                 'incremental-between-timestamp': '0,200',
             }).new_read_builder()
             if partition is not None:
                 builder.with_filter(pb.equal('p', partition))
             scan = builder.new_scan()
-            if native:
+            if view is table:
                 with patch(
                         'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                         side_effect=AssertionError('native fallback')):
@@ -145,7 +142,7 @@ def test_native_pk_bucket_growth_and_partition_migration(tmp_path, cross_partiti
             else:
                 plan = scan.plan()
             assert all(split.is_streaming for split in plan.splits())
-            if native:
+            if view is table:
                 from pypaimon.table.row.row_kind import RowKind
                 assert all(getattr(split, '_native_split', None) is not None
                            for split in plan.splits())

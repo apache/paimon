@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.read.file_scan import from_native_file_plan
@@ -32,13 +33,10 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.read.plan import Plan
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_message_serializer import serialize_commit_message
 
 
-pytestmark = pytest.mark.mixed_execution
-rest_catalog = native_plan_rest_test.rest_catalog
 SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string())])
 
 
@@ -64,13 +62,10 @@ def _append(table, rows):
         commit.close()
 
 
-@pytest.mark.parametrize('native_plan,native_read', [(True, False), (None, True), (True, True)])
 @pytest.mark.parametrize('method', ['scan', 'scan_with_stats', 'plan_files'])
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
-def test_public_file_scanner_does_not_initialize_python(table, method, native_plan, native_read):
-    table = table.copy({'scan.native-plan.enabled': None if native_plan is None else str(native_plan).lower(),
-                        'read.native.enabled': str(native_read).lower()})
+def test_public_file_scanner_does_not_initialize_python(table, method):
     with ExitStack() as stack:
         for target in ('FileScanner', 'ManifestListManager'):
             stack.enter_context(patch('pypaimon.execution.python.read.table_scan.' + target,
@@ -94,8 +89,8 @@ def test_public_file_scanner_does_not_initialize_python(table, method, native_pl
 
 
 @pytest.mark.parametrize('method', ['scan', 'scan_with_stats', 'plan_files'])
-def test_file_scanner_respects_explicit_python_planning_with_native_reads(table, method):
-    table = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'true'})
+@pytest.mark.python_only
+def test_python_file_scanner_does_not_probe_rust(table, method):
     with patch('pypaimon.execution.native.runtime.native_runtime_available',
                side_effect=AssertionError('Disabled planner probed Native runtime')), \
             patch.object(NativeTableScan, 'plan_files',
@@ -111,7 +106,7 @@ def test_file_scanner_respects_explicit_python_planning_with_native_reads(table,
 
 
 @pytest.mark.parametrize('skip_level0,only_real', [(False, False), (False, True), (True, False), (True, True)])
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
 def test_native_raw_file_planning_ignores_query_result_transforms(table, skip_level0, only_real):
     scan = table.new_read_builder().with_projection(['id']).with_limit(1).new_scan()
@@ -133,7 +128,7 @@ def test_native_raw_file_planning_ignores_query_result_transforms(table, skip_le
     native.with_row_ranges.assert_not_called()
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
 def test_raw_file_planning_ignores_query_only_shuffle_validation(table):
     table = table.copy({'native.enabled': 'true'})
@@ -171,7 +166,7 @@ def test_changed_file_predicate_is_used_by_native_planning(table, assign_directl
     assert native.call_args[0][1].read_predicate is predicate
 
 
-@pytest.mark.python_plan
+@pytest.mark.python_only
 def test_changed_file_predicate_is_included_in_query_authorization(table):
     scan = table.new_read_builder().with_projection(['id']).new_scan()
     requested = []
@@ -186,7 +181,7 @@ def test_changed_file_predicate_is_included_in_query_authorization(table):
     assert requested == [{'id', 'pt'}]
 
 
-@pytest.mark.python_plan
+@pytest.mark.python_only
 def test_changed_file_partition_selection_is_included_in_query_authorization(table):
     scan = table.new_read_builder().with_projection(['id']).new_scan()
     requested = []
@@ -202,16 +197,14 @@ def test_changed_file_partition_selection_is_included_in_query_authorization(tab
     assert requested == [{'id', 'pt'}]
 
 
-@pytest.mark.parametrize('native_auth', [False, True])
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('original_partition_filter', [False, True])
 def test_clearing_partition_selector_restores_derived_pruning_without_native_fallback(
-        table, native_auth, original_partition_filter):
+        table, original_partition_filter):
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     predicates = table.new_read_builder().new_predicate_builder()
     predicate = predicates.equal('pt', 'a')
     expected = table.new_read_builder().with_filter(predicate).new_scan().plan()
-    table = table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'false',
-                        'query-auth.enabled': str(native_auth).lower()})
     builder = table.new_read_builder()
     builder.with_filter(predicate).with_projection(['id'])
     if original_partition_filter:
@@ -245,11 +238,10 @@ def test_clearing_partition_selector_restores_derived_pruning_without_native_fal
 
 @pytest.mark.parametrize('original_partition_filter', [False, True])
 @pytest.mark.parametrize('selected_partition', [None, 'b'])
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
 def test_raw_file_partition_selection_overrides_the_derived_filter(
         table, original_partition_filter, selected_partition):
-    table = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     builder = table.new_read_builder()
     predicates = builder.new_predicate_builder()
@@ -301,7 +293,6 @@ def test_raw_file_partition_selection_overrides_the_derived_filter(
 @pytest.mark.parametrize('selected_partition', [None, 'b'])
 def test_file_partition_selection_is_independent_of_later_row_filters(
         table, original_partition_filter, selected_partition):
-    table = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     builder = table.new_read_builder()
     predicates = builder.new_predicate_builder()
@@ -319,6 +310,7 @@ def test_file_partition_selection_is_independent_of_later_row_filters(
     assert sorted(entry.partition.values[0] for entry in scanner.plan_files()) == expected
 
 
+@pytest.mark.execution_defaults
 def test_incremental_facade_retains_level_zero_after_native_preparation_fails(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -326,8 +318,7 @@ def test_incremental_facade_retains_level_zero_after_native_preparation_fails(tm
         SCHEMA, primary_keys=['id'], options={'bucket': '1', 'merge-engine': 'first-row'}), False)
     table = catalog.get_table('default.files')
     _append(table, [{'id': 1, 'pt': 'a'}])
-    selected = table.copy({'scan.native-plan.enabled': 'true',
-                           'incremental-between-timestamp': '0,9223372036854775807'})
+    selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
     assert scan.file_scanner.skip_level0 is False
     with patch.object(NativeTableScan, '_native_plan_supported', return_value=True), \
@@ -379,16 +370,14 @@ def test_native_file_metadata_bridge_keeps_partition_sequence_and_path(table):
     assert decoded.file.schema_id == entry_message.new_files[0].schema_id
 
 
-@pytest.mark.parametrize('native_failure', [False, True])
-def test_raw_metadata_never_falls_back_past_restricted_authorization(table, native_failure):
-    table = table.copy({'scan.native-plan.enabled': str(native_failure).lower()})
+def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
     scan = table.new_read_builder().new_scan()
     scan._query_auth_fn = object()
     with patch.object(NativeTableScan, '_native_plan_supported', return_value=True), \
             patch.object(NativeTableScan, 'plan_files', return_value=None), \
             patch('pypaimon.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):
-        if native_failure:
+        if isinstance(table, RustTable):
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 scan.file_scanner.plan_files()
             authorize.assert_not_called()
@@ -398,7 +387,7 @@ def test_raw_metadata_never_falls_back_past_restricted_authorization(table, nati
             assert authorize.call_args[0][2] is None
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
 @pytest.mark.parametrize('policy', ['filter', 'mask', 'denied', 'unrestricted'])
 def test_rest_raw_file_authorization_matches_both_backends(rest_catalog, policy):
@@ -425,11 +414,10 @@ def test_rest_raw_file_authorization_matches_both_backends(rest_catalog, policy)
         if policy == 'denied':
             denied = server._mock_response(ErrorResponse('TABLE', 'files', 'permission denied', 403), 403)
             stack.enter_context(patch.object(server, '_table_query_auth_handle', return_value=denied))
-        for native in (False, True):
-            selected = table.copy({'scan.native-plan.enabled': str(native).lower()})
-            scanner = selected.new_read_builder().with_projection(['id']).new_scan().file_scanner
-            if policy == 'unrestricted':
-                assert len(scanner.plan_files()) == 1
-            else:
-                with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|403'):
-                    scanner.plan_files()
+        selected = table
+        scanner = selected.new_read_builder().with_projection(['id']).new_scan().file_scanner
+        if policy == 'unrestricted':
+            assert len(scanner.plan_files()) == 1
+        else:
+            with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|403'):
+                scanner.plan_files()

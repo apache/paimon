@@ -24,18 +24,16 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
 from pypaimon.read.datasource.split_provider import CatalogSplitProvider, PreResolvedSplitProvider
 from pypaimon.read.read_type import output_schema
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.schema.data_types import PyarrowFieldParser, RowType
 
-pytestmark = pytest.mark.native_plan
-rest_catalog = native_plan_rest_test.rest_catalog
 
-
+@pytest.mark.execution_defaults
 def test_selected_map_value_retains_required_child_on_native_read(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
@@ -43,8 +41,6 @@ def test_selected_map_value_retains_required_child_on_native_read(tmp_path):
     schema = pa.schema([('metrics', pa.map_(pa.string(), value_type))])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'fields.metrics.map.storage-layout': 'shared-shredding',
-        'read.native.enabled': 'true',
-        'scan.native-plan.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -76,8 +72,7 @@ def _table(tmp_path, mode, shredded, variant_shredded=False, catalog=None):
         ('attrs', pa.map_(pa.string(), pa.int64())),
         *([('payload', variant_type)] if not shredded else []),
     ])
-    options = {'read.native.enabled': 'true', 'write.native.enabled': 'true',
-               'scan.native-plan.enabled': 'true', 'file.format': 'parquet'}
+    options = {'file.format': 'parquet'}
     if mode == 'pk':
         options['bucket'] = '1'
     elif mode == 'de':
@@ -124,6 +119,7 @@ def _table(tmp_path, mode, shredded, variant_shredded=False, catalog=None):
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
 @pytest.mark.parametrize('shredded', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.execution_defaults
 def test_nested_map_variant_share_read_type(tmp_path, mode, shredded, stream):
     table, values = _table(tmp_path, mode, shredded)
     projection = {'score': 'profile.detail.score', 'overflow': "attrs['overflow']",
@@ -167,18 +163,16 @@ def test_nested_map_variant_share_read_type(tmp_path, mode, shredded, stream):
     assert read.read_type == requested
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
-def test_list_output_order_and_nullable_parents(tmp_path, native, mode):
+def test_list_output_order_and_nullable_parents(tmp_path, mode):
     table, _ = _table(tmp_path, mode, True)
-    table = table.copy({'read.native.enabled': str(native).lower()})
     builder = table.new_read_builder().with_projection(['profile.detail.score', "attrs['overflow']", 'id'])
     read = builder.new_read()
     splits = builder.new_scan().plan().splits()
     expected = [{'profile_detail_score': 7, 'attrs_overflow': 20, 'id': 1},
                 {'profile_detail_score': None, 'attrs_overflow': None, 'id': 2},
                 {'profile_detail_score': None, 'attrs_overflow': None, 'id': 3}]
-    if native:
+    if isinstance(table, RustTable):
         with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
             side_effect=AssertionError('Python fallback')
@@ -219,6 +213,7 @@ def test_builder_replacement_and_ray_provider_use_one_read_type(tmp_path):
 
 
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
+@pytest.mark.execution_defaults
 def test_nested_variant_and_map_types_are_structured_native_requests(tmp_path, mode):
     from pypaimon.read.variant_read_type import with_variant_extractions
     from pypaimon.read.read_type import project_read_type
@@ -228,7 +223,7 @@ def test_nested_variant_and_map_types_are_structured_native_requests(tmp_path, m
     schema = pa.schema([('id', pa.int32()), ('outer', pa.struct([
         ('unused', pa.string()), ('payload', GenericVariant.to_arrow_array([]).type),
         ('attrs', pa.map_(pa.string(), pa.int64()))]))])
-    options = {'file.format': 'parquet', 'read.native.enabled': 'true', 'write.native.enabled': 'true'}
+    options = {'file.format': 'parquet'}
     if mode == 'de':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
                         'data-evolution.nested-field.enabled': 'true'})
@@ -279,6 +274,7 @@ def test_nested_variant_and_map_types_are_structured_native_requests(tmp_path, m
 
 
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
+@pytest.mark.execution_defaults
 def test_shredded_variant_projection_retains_fallbacks_and_nulls(tmp_path, mode):
     table, values = _table(tmp_path, mode, False, variant_shredded=True)
     builder = table.new_read_builder().with_projection({
@@ -296,11 +292,9 @@ def test_shredded_variant_projection_retains_fallbacks_and_nulls(tmp_path, mode)
             {'ratio': None, 'wrong_case': None, 'id': 3}]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_explicit_nested_read_type_preserves_structured_output(tmp_path, native):
+def test_explicit_nested_read_type_preserves_structured_output(tmp_path):
     table, _ = _table(tmp_path, 'append', False)
     from pypaimon.read.read_type import project_read_type
-    table = table.copy({'read.native.enabled': str(native).lower()})
     fields = project_read_type(table.fields, [['profile', 'detail', 'score'], ['id']])
     builder = table.new_read_builder().with_read_type(fields)
     result = builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id')
@@ -309,12 +303,10 @@ def test_explicit_nested_read_type_preserves_structured_output(tmp_path, native)
         {'profile': {'detail': None}, 'id': 3}]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
 @pytest.mark.parametrize('entrypoint', ['read_type', 'projection'])
-def test_empty_reader_request_keeps_filtered_rows_and_limit(tmp_path, native, mode, entrypoint):
+def test_empty_reader_request_keeps_filtered_rows_and_limit(tmp_path, mode, entrypoint):
     table, _ = _table(tmp_path, mode, True)
-    table = table.copy({'read.native.enabled': str(native).lower()})
     builder = table.new_read_builder()
     if entrypoint == 'read_type':
         builder.with_read_type([])
@@ -331,11 +323,9 @@ def test_empty_reader_request_keeps_filtered_rows_and_limit(tmp_path, native, mo
     assert len(rows[0]) == 0
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
-def test_named_map_alias_does_not_change_physical_predicate(tmp_path, native, mode):
+def test_named_map_alias_does_not_change_physical_predicate(tmp_path, mode):
     table, _ = _table(tmp_path, mode, True)
-    table = table.copy({'read.native.enabled': str(native).lower()})
     builder = table.new_read_builder().with_projection({'id': "attrs['overflow']"})
     builder.with_filter(table.new_read_builder().new_predicate_builder().equal('id', 1))
     read = builder.new_read()
@@ -344,16 +334,14 @@ def test_named_map_alias_does_not_change_physical_predicate(tmp_path, native, mo
         assert result.to_pydict() == {'id': [20]}
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'pk'])
 @pytest.mark.parametrize('projection', [
     ['profile.detail.score', 'profile.detail.unused', 'profile.unused'],
     ['profile', 'profile.detail.score'],
     ['profile.detail.score', 'profile.detail.score'],
 ])
-def test_leaf_predicate_survives_whole_row_and_all_children(tmp_path, native, mode, projection):
+def test_leaf_predicate_survives_whole_row_and_all_children(tmp_path, mode, projection):
     table, _ = _table(tmp_path, mode, True)
-    table = table.copy({'read.native.enabled': str(native).lower()})
     splits = table.new_read_builder().new_scan().plan().splits()
     builder = table.new_read_builder().with_projection(['profile.detail.score'])
     predicate = builder.new_predicate_builder().equal('profile_detail_score', 7)
@@ -373,12 +361,10 @@ def test_leaf_predicate_survives_whole_row_and_all_children(tmp_path, native, mo
         assert builder.new_read().to_arrow(splits).num_rows == 1
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('projection', [['profile'], ['id']])
 @pytest.mark.parametrize('combine', ['leaf', 'and', 'or'])
-def test_removed_leaf_predicate_is_rejected_instead_of_ignored(tmp_path, native, projection, combine):
+def test_removed_leaf_predicate_is_rejected_instead_of_ignored(tmp_path, projection, combine):
     table, _ = _table(tmp_path, 'append', True)
-    table = table.copy({'read.native.enabled': str(native).lower()})
     builder = table.new_read_builder().with_projection(['profile.detail.score'])
     predicate = builder.new_predicate_builder().equal('profile_detail_score', 7)
     if combine != 'leaf':
@@ -390,11 +376,9 @@ def test_removed_leaf_predicate_is_rejected_instead_of_ignored(tmp_path, native,
         builder.new_read()
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
-def test_whole_map_and_selected_key_share_the_reader(tmp_path, native, mode):
+def test_whole_map_and_selected_key_share_the_reader(tmp_path, mode):
     table, _ = _table(tmp_path, mode, True)
-    table = table.copy({'read.native.enabled': str(native).lower()})
     builder = table.new_read_builder().with_projection(['attrs', "attrs['overflow']", 'id'])
     splits = builder.new_scan().plan().splits()
     read = builder.new_read()
@@ -406,7 +390,7 @@ def test_whole_map_and_selected_key_share_the_reader(tmp_path, native, mode):
     assert rows == [(1, 20), (2, None), (3, None)]
 
 
-def _masked_table(rest_catalog, native, mode, target):
+def _masked_table(rest_catalog, mode, target):
     from pypaimon.api.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
 
@@ -415,12 +399,9 @@ def _masked_table(rest_catalog, native, mode, target):
     catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={target: json.dumps({'name': 'NULL'})})
-    reader = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': native})
-    return reader.get_table('default.t')
+    return catalog.get_table('default.t')
 
 
-@pytest.mark.execution_defaults
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
 @pytest.mark.parametrize('parent, child, mask_target', [
     ('profile', 'profile.detail.score', 'profile'),
@@ -428,8 +409,8 @@ def _masked_table(rest_catalog, native, mode, target):
     ('attrs', "attrs['overflow']", 'id'),
 ])
 def test_whole_parent_and_child_apply_authorization_before_extraction(
-        rest_catalog, native, mode, parent, child, mask_target):
-    table = _masked_table(rest_catalog, native, mode, mask_target)
+        rest_catalog, mode, parent, child, mask_target):
+    table = _masked_table(rest_catalog, mode, mask_target)
     builder = table.new_read_builder().with_projection([parent, child, 'id'])
     splits = builder.new_scan().plan().splits()
     read = builder.new_read()
@@ -450,10 +431,8 @@ def test_whole_parent_and_child_apply_authorization_before_extraction(
         assert sorted(row[1] for row in rows if row[1] is not None) == [20]
 
 
-@pytest.mark.execution_defaults
-@pytest.mark.parametrize('native', [False, True])
-def test_map_projection_preserves_masked_key_nullability(rest_catalog, native):
-    table = _masked_table(rest_catalog, native, 'pk', 'id')
+def test_map_projection_preserves_masked_key_nullability(rest_catalog):
+    table = _masked_table(rest_catalog, 'pk', 'id')
     builder = table.new_read_builder().with_projection(['attrs', "attrs['overflow']", 'id'])
     # A logical NOT NULL key becomes nullable after masking. Test the captured
     # batch schema independently of the core's conservative read nullability.
@@ -467,6 +446,7 @@ def test_map_projection_preserves_masked_key_nullability(rest_catalog, native):
     assert sorted(value for value in result.column('attrs_overflow').to_pylist() if value is not None) == [20]
 
 
+@pytest.mark.execution_defaults
 def test_clipped_variant_reads_only_selected_paths_for_all_json_kinds(tmp_path):
     table, _ = _table(tmp_path, 'append', False, variant_shredded=True)
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
@@ -500,12 +480,12 @@ def test_clipped_variant_reads_only_selected_paths_for_all_json_kinds(tmp_path):
 
 
 @pytest.mark.parametrize('default', [False, True])
+@pytest.mark.execution_defaults
 def test_map_aggregation_projects_keys_after_merging_original_values(tmp_path, default):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('seq', pa.int32()), ('attrs', pa.map_(pa.string(), pa.int64()))])
-    options = {'bucket': '1', 'merge-engine': 'partial-update', 'read.native.enabled': 'true',
-               'write.native.enabled': 'true', 'fields.seq.sequence-group': 'attrs'}
+    options = {'bucket': '1', 'merge-engine': 'partial-update', 'fields.seq.sequence-group': 'attrs'}
     options['fields.default-aggregate-function' if default else 'fields.attrs.aggregate-function'] = 'merge_map'
     catalog.create_table('default.agg', Schema.from_pyarrow_schema(schema, primary_keys=['id'], options=options), False)
     table = catalog.get_table('default.agg')
@@ -528,6 +508,7 @@ def test_map_aggregation_projects_keys_after_merging_original_values(tmp_path, d
         assert read.to_arrow(builder.new_scan().plan().splits()).to_pylist() == [{'a': 7, 'b': 9}]
 
 
+@pytest.mark.execution_defaults
 def test_reversed_nested_variant_fields_keep_their_own_paths(tmp_path):
     from pypaimon.read.read_type import project_read_type
     from pypaimon.read.variant_read_type import with_variant_extractions
@@ -538,7 +519,7 @@ def test_reversed_nested_variant_fields_keep_their_own_paths(tmp_path):
     schema = pa.schema([('outer', pa.struct([('inner', pa.struct([
         ('v1', variant), ('v2', variant), ('unused', pa.int32())])), ('ordinary', pa.int32())]))])
     catalog.create_table('default.reverse', Schema.from_pyarrow_schema(schema, options={
-        'read.native.enabled': 'true', 'write.native.enabled': 'true', 'file.format': 'parquet'}), False)
+        'file.format': 'parquet'}), False)
     table = catalog.get_table('default.reverse')
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     v1 = GenericVariant.to_arrow_array([GenericVariant.from_python({'a': 7})])

@@ -26,18 +26,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.tests.native_commit_semantics_test import _publication
 
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed'))]
 _SCHEMA = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('region', pa.string())])
 _ROWS = [dict(id=1, pt='a', region='us'), dict(id=2, pt='a', region='us'),
          dict(id=3, pt='b', region='eu'), dict(id=4, pt='b', region='eu')]
@@ -58,8 +53,6 @@ def _indexed_table(catalog, index_type):
     options = {
         'bucket': '-1', 'dynamic-bucket.target-row-num': '100',
         'dynamic-partition-overwrite': 'false',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
         'commit.min-retry-wait': '0 ms', 'commit.max-retry-wait': '0 ms',
     }
     if index_type != 'HASH':
@@ -69,10 +62,14 @@ def _indexed_table(catalog, index_type):
         _SCHEMA, partition_keys=['pt', 'region'],
         primary_keys=['id', 'pt', 'region'] if index_type == 'HASH' else [], options=options), False)
     table = catalog.get_table('default.t')
-    _write(table, _ROWS)
     if index_type == 'DELETION_VECTORS':
+        # The concurrent writer deletes row ID 1 in partition a. Partition flush order is unspecified.
+        _write(table, _ROWS[:2])
+        _write(table, _ROWS[2:])
         _delete(table, [0, 2])
-    elif index_type == 'btree':
+    else:
+        _write(table, _ROWS)
+    if index_type == 'btree':
         assert table.create_global_index('id') == 2
     entries = IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
     assert {entry.index_file.index_type for entry in entries} == {index_type}
@@ -105,8 +102,8 @@ def _index_paths(table, entries):
 
 
 @contextmanager
-def _native_only(commit, use_native):
-    if not use_native:
+def _native_only(commit):
+    if not isinstance(commit.table, RustTable):
         yield
         return
     from pypaimon.execution.python.write.table_commit import create_python_commit
@@ -123,24 +120,22 @@ def _native_only(commit, use_native):
         yield
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('index_type', ['HASH', 'DELETION_VECTORS', 'btree'])
 @pytest.mark.parametrize('operation', ['truncate-table', 'truncate-partitions', 'overwrite'])
-def test_overwrite_retires_only_matching_index_metadata(rest_catalog, use_native, index_type, operation):
+def test_overwrite_retires_only_matching_index_metadata(rest_catalog, index_type, operation):
     catalog, _ = rest_catalog
     table = _indexed_table(catalog, index_type)
     before = table.snapshot_manager().get_latest_snapshot()
     original_rows = _rows(table)
     original_indexes = IndexFileHandler(table).scan(before)
     paths = _index_paths(table, original_indexes)
-    table = table.copy({'commit.native.enabled': str(use_native).lower()})
     builder = table.new_batch_write_builder()
     if operation == 'overwrite':
         builder.overwrite({'pt': 'a'})
     commit = builder.new_commit()
     writer = None
     try:
-        with _native_only(commit, use_native):
+        with _native_only(commit):
             if operation == 'truncate-table':
                 commit.truncate_table()
             elif operation == 'truncate-partitions':
@@ -173,14 +168,13 @@ def test_overwrite_retires_only_matching_index_metadata(rest_catalog, use_native
         commit.close()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('index_type', ['HASH', 'DELETION_VECTORS'])
-def test_truncate_retry_replans_indexes_added_by_concurrent_writer(rest_catalog, use_native, index_type):
+def test_truncate_retry_replans_indexes_added_by_concurrent_writer(rest_catalog, index_type):
     catalog, server = rest_catalog
     table = _indexed_table(catalog, index_type)
     original = table.snapshot_manager().get_latest_snapshot()
     original_rows = _rows(table)
-    builder = table.copy({'commit.native.enabled': str(use_native).lower()}).new_batch_write_builder()
+    builder = table.new_batch_write_builder()
     commit = builder.new_commit()
     publish = server._table_commit_handle
     concurrent = []
@@ -204,7 +198,7 @@ def test_truncate_retry_replans_indexes_added_by_concurrent_writer(rest_catalog,
 
     try:
         with patch.object(server, '_table_commit_handle', side_effect=change_before_first_compare_and_swap), \
-                _native_only(commit, use_native):
+                _native_only(commit):
             commit.truncate_partitions([{'pt': 'a'}])
         assert attempts == [original.id + 1, original.id + 2]
         latest = table.snapshot_manager().get_latest_snapshot()
@@ -219,11 +213,10 @@ def test_truncate_retry_replans_indexes_added_by_concurrent_writer(rest_catalog,
         commit.close()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('index_change', ['add', 'delete'])
 @pytest.mark.parametrize('with_data', [False, True])
 def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
-        rest_catalog, use_native, index_change, with_data):
+        rest_catalog, index_change, with_data):
     catalog, _ = rest_catalog
     table = _indexed_table(catalog, 'btree')
     before = table.snapshot_manager().get_latest_snapshot()
@@ -238,8 +231,7 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
     assert index_messages and all(not message.new_files for message in index_messages)
     index_paths = _index_paths(
         table, [entry for message in index_messages for entry in message.index_adds + message.index_deletes])
-    table = table.copy({'dynamic-partition-overwrite': 'true',
-                        'commit.native.enabled': str(use_native).lower()})
+    table = table.copy({'dynamic-partition-overwrite': 'true'})
     builder = table.new_batch_write_builder().overwrite()
     writer, commit = builder.new_write(), builder.new_commit()
     callback = Mock()
@@ -250,7 +242,7 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
             writer.write_arrow(pa.Table.from_pylist([dict(id=10, pt='a', region='us')], schema=_SCHEMA))
             messages.extend(writer.prepare_commit())
         messages.extend(index_messages)
-        with _native_only(commit, use_native):
+        with _native_only(commit):
             commit.commit(messages)
         latest = table.snapshot_manager().get_latest_snapshot()
         if with_data:
@@ -278,11 +270,10 @@ def test_dynamic_overwrite_targets_only_partitions_with_data_changes(
         commit.close()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('mismatch', ['missing', 'duplicate', 'type', 'partition', 'bucket', 'size', 'row-count',
                                       'external-path', 'row-range', 'field-id', 'extra-fields', 'empty-extra-fields',
                                       'index-meta', 'source-meta'])
-def test_stale_global_index_delete_fails_before_publication(rest_catalog, use_native, mismatch):
+def test_stale_global_index_delete_fails_before_publication(rest_catalog, mismatch):
     catalog, _ = rest_catalog
     table = _indexed_table(catalog, 'btree')
     changes = GlobalIndexDropper(table, 'id', partitions={'pt': 'a'}).build()
@@ -327,12 +318,11 @@ def test_stale_global_index_delete_fails_before_publication(rest_catalog, use_na
             meta.global_index_meta.source_meta = b'different'
     before = table.snapshot_manager().get_latest_snapshot()
     before_indexes = IndexFileHandler(table).scan(before)
-    table = table.copy({'commit.native.enabled': str(use_native).lower()})
     commit = table.new_batch_write_builder().new_commit()
     callback = Mock()
     commit.add_commit_callback(callback)
     try:
-        with _native_only(commit, use_native), pytest.raises(
+        with _native_only(commit), pytest.raises(
                 (RuntimeError, ValueError), match='does not exist|metadata does not match'):
             commit.commit(changes)
         assert table.snapshot_manager().get_latest_snapshot() == before
@@ -344,18 +334,17 @@ def test_stale_global_index_delete_fails_before_publication(rest_catalog, use_na
         commit.close()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
-def test_global_index_delete_recovers_lost_response_before_rechecking_current_files(rest_catalog, use_native):
+def test_global_index_delete_recovers_lost_response_before_rechecking_current_files(rest_catalog):
     catalog, server = rest_catalog
     table = _indexed_table(catalog, 'btree')
     before = table.snapshot_manager().get_latest_snapshot()
     changes = GlobalIndexDropper(table, 'id', partitions={'pt': 'a'}).build()
     paths = _index_paths(table, [entry for message in changes for entry in message.index_deletes])
-    commit = table.copy({'commit.native.enabled': str(use_native).lower()}).new_batch_write_builder().new_commit()
+    commit = table.new_batch_write_builder().new_commit()
     callback = Mock()
     commit.add_commit_callback(callback)
     try:
-        with _publication(server, commit, use_native, lose_response=True) as attempts:
+        with _publication(server, commit, lose_response=True) as attempts:
             commit.commit(changes)
         assert attempts == [200]
         latest = table.snapshot_manager().get_latest_snapshot()

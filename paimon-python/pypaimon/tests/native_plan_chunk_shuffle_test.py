@@ -29,7 +29,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.write.commit_message import CommitMessage
 
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available()
     or not native_runtime_available(),
     reason='pypaimon-rust not installed')]
@@ -78,7 +78,7 @@ def _create_chunk_table(kind, tmp_path):
         table.file_io.write_file(path, json.dumps(snapshot), overwrite=True)
     before_deletes = list(expected)
     if dv:
-        builder = table.copy({'scan.native-plan.enabled': 'false'}).new_read_builder()
+        builder = table.new_read_builder()
         plan = builder.new_scan().plan()
         index_adds = []
         for split in plan.splits():
@@ -120,13 +120,7 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
             runtimes=((False, False), (True, True))):
     results = []
     for native_plan_enabled, native_read_enabled in runtimes:
-        plan_builder = table.copy({
-            'scan.native-plan.enabled': str(native_plan_enabled).lower(),
-            # Retain the opaque Rust split for every Rust-planned case. The
-            # separately configured read builder still decides which reader
-            # consumes it.
-            'read.native.enabled': str(native_plan_enabled).lower(),
-        }).new_read_builder()
+        plan_builder = table.new_read_builder()
         if predicate is not None:
             plan_builder.with_filter(predicate)
         if projection is not None:
@@ -145,10 +139,7 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
         else:
             plan = scan.plan()
 
-        read_builder = table.copy({
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': str(native_read_enabled).lower(),
-        }).new_read_builder()
+        read_builder = table.new_read_builder()
         if predicate is not None:
             read_builder.with_filter(predicate)
         if projection is not None:

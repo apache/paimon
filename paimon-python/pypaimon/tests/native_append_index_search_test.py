@@ -30,8 +30,7 @@ from pypaimon.execution.python.read.search.vector_search_read import DataEvoluti
 from pypaimon.tests import native_sorted_index_build_test as indexes
 from pypaimon.tests.vector_search_filter_test import match_query
 
-rest_catalog = indexes.rest_catalog
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 
 SCHEMA = pa.schema([
@@ -49,8 +48,7 @@ ROWS = [
 def _table(catalog, global_index):
     table = indexes._create(catalog, schema=SCHEMA, partitioned=True, options={
         'data-evolution.enabled': 'false', 'global-index.enabled': str(global_index).lower(),
-        'write.native.enabled': 'false', 'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'vector-index.search-mode': 'fast',
+        'vector-index.search-mode': 'fast',
         'full-text-index.search-mode': 'fast', 'scalar-index.search-mode': 'fast',
     })
     indexes._append(table, ROWS, SCHEMA)
@@ -107,14 +105,14 @@ def test_indexed_append_searches_use_native_without_data_evolution(rest_catalog,
     table = _table(rest_catalog[0], global_index)
     expected = _scores(_builder(table, family, partition).execute_local())
     with _native_only():
-        actual = _scores(_builder(table.copy({'read.native.enabled': 'true'}), family, partition).execute_local())
+        actual = _scores(_builder(table, family, partition).execute_local())
     assert actual == pytest.approx(expected, abs=1e-6)
     wanted = {3} if partition else {0, 1, 3}
     if family in ('vector', 'hybrid-vector', 'hybrid-mixed'):
         wanted = {2, 3} if partition else {0, 1, 2, 3}
     assert set(actual) == wanted
     # Exercise the ordinary native planner too in the native-plan CI lane.
-    reader = table.copy({'scan.native-plan.enabled': 'true'}).new_read_builder()
+    reader = table.new_read_builder()
     rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
     assert sorted(rows.column('id').to_pylist()) == [0, 1, 2, 3]
 
@@ -124,12 +122,13 @@ def test_exact_scalar_index_filters_work_on_append_vector_routes(rest_catalog, f
     table = _table(rest_catalog[0], True)
     expected = _scores(_builder(table, family, row_filter=True).execute_local())
     with _native_only():
-        actual = _scores(_builder(table.copy({'read.native.enabled': 'true'}), family, row_filter=True).execute_local())
+        actual = _scores(_builder(table, family, row_filter=True).execute_local())
     assert actual == pytest.approx(expected, abs=1e-6)
     assert set(actual) == {0, 2, 3}
 
 
 @pytest.mark.parametrize('family', ['full-text', 'hybrid-text', 'hybrid-mixed'])
+@pytest.mark.python_only
 def test_python_append_full_text_row_filters_remain_unsupported(rest_catalog, family):
     table = _table(rest_catalog[0], True)
     with pytest.raises(Exception, match='[Ff]ull-text row filters require a data-evolution table'):
@@ -139,7 +138,7 @@ def test_python_append_full_text_row_filters_remain_unsupported(rest_catalog, fa
 @pytest.mark.parametrize('family', ['full-text', 'hybrid-text', 'hybrid-mixed'])
 @pytest.mark.parametrize('partition', [False, True])
 def test_native_append_full_text_routes_apply_scalar_filters(rest_catalog, family, partition):
-    table = _table(rest_catalog[0], True).copy({'read.native.enabled': 'true'})
+    table = _table(rest_catalog[0], True)
     with _native_only():
         actual = _scores(_builder(table, family, partition, row_filter=True).execute_local())
     wanted = {3} if partition else {0, 3}

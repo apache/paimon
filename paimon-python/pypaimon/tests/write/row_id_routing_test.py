@@ -41,8 +41,7 @@ from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 from pypaimon.write.row_id_plan import CapturedRowIdPlan
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _file(name, first, count):

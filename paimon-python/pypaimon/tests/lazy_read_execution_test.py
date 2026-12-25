@@ -31,16 +31,12 @@ from pypaimon.read.plan import Plan
 from pypaimon.utils.range import Range
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'native.enabled': True, 'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.lazy_execution', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32())]), options={
-            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         }), False)
     return catalog.get_table('default.lazy_execution')
@@ -185,8 +181,7 @@ def test_native_setup_failure_does_not_allocate_python_resources(table):
     from pypaimon.execution.python.read.split_read import RawFileSplitRead
 
     table = table.copy({
-        'data-evolution.enabled': 'false', 'row-tracking.enabled': 'false',
-        'write.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        'data-evolution.enabled': 'false', 'row-tracking.enabled': 'false'})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:

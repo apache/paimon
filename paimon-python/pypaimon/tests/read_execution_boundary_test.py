@@ -154,9 +154,7 @@ def test_python_read_entrypoints_do_not_import_native_execution():
             catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': False})
             catalog.create_database('default', True)
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
-                pa.schema([('id', pa.int32())]), options={
-                    'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                }), False)
+                pa.schema([('id', pa.int32())])), False)
             read = catalog.get_table('default.lazy').new_read_builder().new_read()
             assert read.to_arrow([]).num_rows == 0
             reader = read.to_arrow_batch_reader([])

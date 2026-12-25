@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.api.api_response import ConfigResponse
 from pypaimon.api.auth import BearTokenAuthProvider
 from pypaimon.catalog.catalog_context import CatalogContext
@@ -31,7 +32,6 @@ from pypaimon.catalog.rest.rest_catalog import RESTCatalog
 from pypaimon.catalog.rest.table_metadata import TableMetadata
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import create_native_write_table
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
@@ -39,10 +39,6 @@ from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 from pypaimon.execution.native.write.native_write import NativeTableWrite
-
-
-_BACKENDS = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
 @pytest.fixture(params=['append', 'primary-key', 'data-evolution'])
@@ -76,11 +72,11 @@ def external_table(tmp_path, request):
         server.shutdown()
 
 
-def _write(table, values, native=False):
+def _write(table, values):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         writer.write_arrow(pa.table({'id': pa.array(values, pa.int64())}))
         commit.commit(writer.prepare_commit())
     finally:
@@ -88,10 +84,10 @@ def _write(table, values, native=False):
         commit.close()
 
 
-def _rows(table, native=False):
+def _rows(table):
     builder = table.new_read_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_scan.PythonTableScan.plan',
                 side_effect=AssertionError('Unexpected Python plan fallback')))
@@ -102,10 +98,9 @@ def _rows(table, native=False):
         return sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist())
 
 
-@pytest.mark.parametrize('native', _BACKENDS, ids=['python', 'native'])
 @pytest.mark.parametrize('existing_snapshot', [False, True], ids=['empty', 'populated'])
 @pytest.mark.parametrize('by_id', [False, True], ids=['by-name', 'by-id'])
-def test_external_snapshots_use_filesystem(external_table, native, existing_snapshot, by_id):
+def test_external_snapshots_use_filesystem(external_table, existing_snapshot, by_id):
     catalog, filesystem, server = external_table
     expected = [0] if existing_snapshot else []
     if expected:
@@ -128,22 +123,22 @@ def test_external_snapshots_use_filesystem(external_table, native, existing_snap
         assert _rows(table) == expected
         latest = table.snapshot_manager().get_latest_snapshot()
         assert (latest.id if latest else None) == (1 if existing_snapshot else None)
-        if native:
+        if isinstance(table, RustTable):
             native_catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': True})
             table = (native_catalog.get_table_by_id('external-uuid') if by_id
                      else native_catalog.get_table('default.external'))
 
         _write(filesystem, [1])
         expected.append(1)
-        assert _rows(table, native) == expected
+        assert _rows(table) == expected
 
-        _write(table, [2], native)
+        _write(table, [2])
         expected.append(2)
         assert _rows(filesystem) == expected
 
         _write(filesystem, [3])
         expected.append(3)
-        assert _rows(table, native) == expected
+        assert _rows(table) == expected
         latest = table.snapshot_manager().get_latest_snapshot()
         assert latest.id == 3 + int(existing_snapshot)
         assert latest.uuid == filesystem.snapshot_manager().get_latest_snapshot().uuid
@@ -175,7 +170,7 @@ def test_internal_tables_keep_rest_snapshots(external_table):
     assert filesystem.snapshot_manager().get_latest_snapshot().id == 1
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 def test_external_native_writer_uses_resolved_filesystem_schema(external_table):
     catalog, filesystem, _ = external_table
     catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': True})

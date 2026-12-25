@@ -26,6 +26,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.snapshot.snapshot_manager import SnapshotManager
@@ -36,8 +37,7 @@ from pypaimon.tests.native_ray_index_build_test import _Ray
 from pypaimon.tests.native_vector_search_test import _rows, _scores, _single
 from pypaimon.write.commit_message import CommitMessage
 
-rest_catalog = indexes.rest_catalog
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 SCHEMA = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32())),
                     ('status', pa.string()), ('tenant', pa.int32()), ('pt', pa.int32())])
@@ -70,7 +70,7 @@ def catalog(request):
 
 def _table(catalog, schema=SCHEMA, partitioned=False, **options):
     return indexes._create(catalog, schema=schema, partitioned=partitioned, options={
-        'read.native.enabled': 'true', 'vector-index.search-mode': 'fast',
+        'vector-index.search-mode': 'fast',
         'scalar-index.prefilter.search-mode': 'full', 'global-index.column-update-action': 'THROW_ERROR',
         **options,
     })
@@ -357,6 +357,7 @@ def test_centroid_bitmap_commit_checks_source_and_retained_index(catalog):
     indexes._append(table, ROWS, SCHEMA)
     build = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options=CENTROID, extra_fields={'status': 'bitmap'})
     staged = build.build()
+    python = python_table(table)
 
     def update(target, column, value):
         updater = target.new_batch_write_builder().new_update()
@@ -364,11 +365,11 @@ def test_centroid_bitmap_commit_checks_source_and_retained_index(catalog):
 
     update(table, 'status', ['keep'])
     with pytest.raises(RuntimeError, match='Global index source conflict'):
-        indexes._commit(table, staged)
+        indexes._commit(python, staged)
     assert indexes._files(table) == []
     indexes._commit(table, build.build())
 
-    ignore = table.copy({'global-index.column-update-action': 'IGNORE'})
+    ignore = python.copy({'global-index.column-update-action': 'IGNORE'})
     update(ignore, 'tenant', [3])
     with pytest.raises(RuntimeError, match='active centroid index with scalar fields'):
         update(ignore, 'status', ['drop'])
@@ -383,14 +384,15 @@ def test_python_commit_rejects_conflicting_and_incomplete_centroid_groups(catalo
     indexes._append(table, ROWS, SCHEMA)
     build = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options=CENTROID, extra_fields=extra_fields)
     first, second = build.build(), build.build()
+    python = python_table(table)
     with pytest.raises(RuntimeError, match='centroid|Centroid'):
-        indexes._commit(table, first + second)
+        indexes._commit(python, first + second)
     assert indexes._files(table) == []
-    indexes._commit(table, first)
+    indexes._commit(python, first)
 
     entry = next(entry for entry in first[0].index_adds if entry.index_file.global_index_meta.index_meta[9:10] == b'S')
     with pytest.raises(RuntimeError, match='Cannot partially delete centroid generation'):
-        indexes._commit(table, [CommitMessage((), 0, [], index_deletes=[replace(entry, kind=1)])])
+        indexes._commit(python, [CommitMessage((), 0, [], index_deletes=[replace(entry, kind=1)])])
     assert _ids(table, _single(table, [0, 0], 1).execute_local()) == [0]
 
 
@@ -402,7 +404,7 @@ def test_centroid_generation_requires_a_source_snapshot(filesystem_catalog):
         for entry in message.index_adds:
             entry.index_file.global_index_meta.source_meta = None
     with pytest.raises(RuntimeError, match='centroid generation'):
-        indexes._commit(table, messages)
+        indexes._commit(python_table(table), messages)
     assert indexes._files(table) == []
 
 
@@ -423,7 +425,7 @@ def test_bitmap_column_update_drops_only_its_partition_index(catalog):
 
 @pytest.mark.parametrize('extra_fields', [None, {'status': 'bitmap'}], ids=['vector', 'bitmap'])
 def test_staged_partition_delete_rechecks_retained_centroid_index(catalog, extra_fields):
-    table = _table(catalog, partitioned=True, **{'commit.native.enabled': 'true'})
+    table = _table(catalog, partitioned=True)
     indexes._append(table, ROWS + [dict(row, id=10 + row['id'], pt=1) for row in ROWS], SCHEMA)
     partition = table.new_read_builder().new_predicate_builder().equal('pt', 0)
     staged = table.new_batch_write_builder().new_update().delete_by_predicate(partition)
@@ -463,7 +465,7 @@ def test_python_commit_reads_a_historical_centroid_source_once(filesystem_catalo
 
 @pytest.mark.parametrize('column, value, conflicts', [('status', ['keep'], True), ('tenant', [2], False)])
 def test_centroid_build_checks_compacted_source_columns(catalog, column, value, conflicts):
-    table = _table(catalog, **{'commit.native.enabled': 'true'})
+    table = _table(catalog)
     indexes._append(table, ROWS, SCHEMA)
     build = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options=CENTROID, extra_fields={'status': 'bitmap'})
     staged = build.build()

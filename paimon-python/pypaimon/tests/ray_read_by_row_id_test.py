@@ -289,7 +289,7 @@ class RayReadByRowIdTest(unittest.TestCase):
                 ds = read_by_row_id(
                     target, pa.table({"_ROW_ID": [rid[2], rid[1], rid[1]]}),
                     self.catalog_options, projection=["id", "age"],
-                    dynamic_options={selector: "training", "scan.native-plan.enabled": "true"})
+                    dynamic_options={selector: "training"})
                 self.assertEqual(self._rows_by_id(ds), {
                     1: {"id": 1, "age": 10, "_ROW_ID": rid[1]},
                     2: {"id": 2, "age": 20, "_ROW_ID": rid[2]},

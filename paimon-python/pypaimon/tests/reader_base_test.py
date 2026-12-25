@@ -233,7 +233,7 @@ class ReaderBasicTest(unittest.TestCase):
         ('full',),
         ('none',),
     ])
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_full_data_types(self, stats_mode):
         simple_pa_schema = pa.schema([
             ('f0', pa.int8()),

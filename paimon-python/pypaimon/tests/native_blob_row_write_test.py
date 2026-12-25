@@ -30,7 +30,7 @@ from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 class StreamBlob(Blob):
@@ -89,8 +89,7 @@ def _table(tmp_path, kind, external=False, extra=None, payload_type=None):
     fields = [DataField(0, 'id', AtomicType('INT')),
               DataField(1, 'pt', AtomicType('STRING')), DataField(2, 'payload', payload_type or _type(kind))]
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-               'write.native.enabled': 'true', 'read.native.enabled': 'true',
-               'scan.native-plan.enabled': 'true', 'target-file-row-num': '2',
+               'target-file-row-num': '2',
                'blob.target-file-size': '32 B', 'blob.copy-buffer-size': '3 B'}
     if external:
         options['data-file.external-paths'] = (tmp_path / 'external').as_uri()
@@ -405,9 +404,9 @@ def test_blob_map_row_decimal_keys_round_in_core(tmp_path, operation, type_name,
 
 @pytest.mark.parametrize('option', ['blob-descriptor-field', 'blob.stored-descriptor-fields', 'blob-view-field'])
 @pytest.mark.parametrize('stream', [False, True])
-def test_inline_blob_row_objects_keep_real_references(tmp_path, native_rest_catalog, option, stream):
+def test_inline_blob_row_objects_keep_real_references(tmp_path, rest_client, option, stream):
     from pypaimon.tests.native_blob_update_test import _inline_table, _read as read_inline
-    table, _, references = _inline_table(tmp_path, option, catalog=native_rest_catalog)
+    table, _, references = _inline_table(tmp_path, option, catalog=rest_client)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
     reference = references[0]

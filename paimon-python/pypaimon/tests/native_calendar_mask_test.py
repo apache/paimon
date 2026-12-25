@@ -31,11 +31,10 @@ from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests import native_query_auth_test
 
-rest_catalog = native_query_auth_test.rest_catalog
 _read = native_query_auth_test._read
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='Rust reader required')]
+pytestmark = pytest.mark.skipif(
+    not native_runtime_available(), reason='Rust reader required')
 _PARTS = ['YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND', 'QUARTER', 'DAY_OF_YEAR',
           'WEEKDAY', 'ISO_DAY_OF_WEEK', 'DAY_OF_WEEK', 'WEEK', 'YEAR_OF_WEEK']
 
@@ -91,18 +90,17 @@ def test_all_calendar_masks_read_hidden_operands_natively(calendar_table, field,
     for part, values in zip(_PARTS, expected):
         server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
             column_masking={'n': _rule(part, field, type_)})
-        for native in [False, True]:
-            result = _read(table, native, ['id', 'n']).sort_by([('id', 'ascending')])
-            assert result.column('n').type == pa.int32()
-            assert result.column('n').to_pylist() == values, (part, field, native)
+        result = _read(table, ['id', 'n']).sort_by([('id', 'ascending')])
+        assert result.column('n').type == pa.int32()
+        assert result.column('n').to_pylist() == values, (part, field)
 
 
 @pytest.mark.parametrize('mode', ['wire', 'setup-failure', 'disable-native'])
+@pytest.mark.execution_defaults
 def test_calendar_read_keeps_hidden_dependency_and_captured_rule(calendar_table, mode):
     table, server = calendar_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'n': _rule('YEAR_OF_WEEK', 'd', 'DATE')})
-    table = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
     builder = (table.new_read_builder().with_projection(['id']).with_limit(1)
                .with_filter(PredicateBuilder(table.fields).equal('n', 2025)))
     scan = builder.new_scan()
@@ -115,7 +113,7 @@ def test_calendar_read_keeps_hidden_dependency_and_captured_rule(calendar_table,
         splits = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
                   for split in splits]
     if mode == 'disable-native':
-        builder = (table.copy({'read.native.enabled': 'false'}).new_read_builder().with_projection(['id'])
+        builder = (table.new_read_builder().with_projection(['id'])
                    .with_filter(PredicateBuilder(table.fields).equal('n', 2025)).with_limit(1))
     if mode == 'setup-failure':
         with patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('setup failed')):
@@ -125,22 +123,18 @@ def test_calendar_read_keeps_hidden_dependency_and_captured_rule(calendar_table,
     assert builder.new_read().to_arrow(splits).to_pylist() == [{'id': 2}]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_calendar_mask_cannot_expose_another_masked_operand(calendar_table, native):
+def test_calendar_mask_cannot_expose_another_masked_operand(calendar_table):
     table, server = calendar_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'n': _rule('YEAR', 'd', 'DATE'), 'd': json.dumps({'name': 'NULL'})})
-    table = table.copy({'scan.native-plan.enabled': str(native).lower()})
     with pytest.raises((ValueError, NotImplementedError), match="masked too"):
         table.new_read_builder().with_projection(['n']).new_scan().plan()
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_stale_calendar_operand_fails_closed(calendar_table, native):
+def test_stale_calendar_operand_fails_closed(calendar_table):
     table, server = calendar_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'n': _rule('YEAR', 'missing', 'DATE')})
-    table = table.copy({'scan.native-plan.enabled': str(native).lower()})
     with pytest.raises((ValueError, NotImplementedError), match="missing"):
         table.new_read_builder().with_projection(['n']).new_scan().plan()
 
@@ -152,6 +146,5 @@ def test_calendar_mask_rebinds_stored_temporal_family(calendar_table, field, typ
     # the current schema. The actual column decides the executed calendar value.
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'n': _rule('YEAR_OF_WEEK', field, type_)})
-    for native in [False, True]:
-        result = _read(table, native, ['n', 'id']).sort_by([('id', 'ascending')])
-        assert result.column('n').to_pylist() == [2024, 2025, 1970, None]
+    result = _read(table, ['n', 'id']).sort_by([('id', 'ascending')])
+    assert result.column('n').to_pylist() == [2024, 2025, 1970, None]

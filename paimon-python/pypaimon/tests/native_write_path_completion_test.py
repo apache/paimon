@@ -25,22 +25,23 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.execution_defaults
+
+
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
 _SCHEMA = pa.schema([('id', pa.int64()), ('pt', pa.string())])
 
 
-def _table(tmp_path, catalog=None, options=None):
-    catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+def _table(tmp_path, catalog=None):
+    catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': True})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
-        _SCHEMA, partition_keys=['pt'], options=dict({
-            'commit.native.enabled': 'true', 'write.native.enabled': 'false'
-        }, **(options or {}))), False)
+        _SCHEMA, partition_keys=['pt']), False)
     return catalog.get_table('default.t')
 
 
@@ -136,10 +137,10 @@ def _bind_fuse(table, root, cached=False):
 
 
 @pytest.mark.parametrize('cached', [False, True])
-def test_builtin_fuse_is_accepted_without_relaxing_custom_file_io(tmp_path, native_rest_catalog, cached):
+def test_builtin_fuse_is_accepted_without_relaxing_custom_file_io(tmp_path, rest_client, cached):
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
 
-    table = _table(tmp_path, native_rest_catalog)
+    table = _table(tmp_path, rest_client)
     mount = _bind_fuse(table, tmp_path / 'fuse', cached)
     assert _rest_catalog_supported(table)
 
@@ -153,10 +154,10 @@ def test_builtin_fuse_is_accepted_without_relaxing_custom_file_io(tmp_path, nati
 @pytest.mark.parametrize('cached', [False, True])
 @pytest.mark.parametrize('invalid', [None, 'source-uuid', 'source-path', 'target-path', 'target-branch'])
 def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
-        tmp_path, native_rest_catalog, cached, invalid):
+        tmp_path, rest_client, cached, invalid):
     from pypaimon.execution.native.write.native_commit import create_native_write_table
 
-    original = _table(tmp_path, native_rest_catalog)
+    original = _table(tmp_path, rest_client)
     _bind_fuse(original, tmp_path / 'fuse', cached)
     table = original.copy_without_time_travel({'branch': 'dev'})
     assert table.catalog_environment.uuid is None
@@ -192,8 +193,8 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
 
 
 @pytest.mark.parametrize('identity', [None, '', 123])
-def test_copied_fuse_write_requires_original_rest_uuid(tmp_path, native_rest_catalog, identity):
-    table = _table(tmp_path, native_rest_catalog)
+def test_copied_fuse_write_requires_original_rest_uuid(tmp_path, rest_client, identity):
+    table = _table(tmp_path, rest_client)
     _bind_fuse(table, tmp_path / 'fuse')
     table = table.copy_without_time_travel({'branch': 'dev'})
     response = json.loads(table.catalog_environment.rest_table_response)
@@ -205,8 +206,8 @@ def test_copied_fuse_write_requires_original_rest_uuid(tmp_path, native_rest_cat
 @native
 @pytest.mark.parametrize('copied_branch', [False, True])
 def test_fuse_native_write_commit_and_truncate_preserve_bound_mount(
-        tmp_path, native_rest_catalog, copied_branch):
-    table = _table(tmp_path, native_rest_catalog, {'write.native.enabled': 'true'})
+        tmp_path, rest_client, copied_branch):
+    table = _table(tmp_path, rest_client)
     _bind_fuse(table, tmp_path / 'fuse')
     if copied_branch:
         table.branch_manager().create_branch('dev')
@@ -241,13 +242,12 @@ def test_fuse_native_write_commit_and_truncate_preserve_bound_mount(
         commit.close()
 
 
-def _merge_table(tmp_path, use_native):
+def _merge_table(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('payload', pa.string())])
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'merge')})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(use_native).lower()}), False)
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
@@ -262,14 +262,13 @@ def _merge_table(tmp_path, use_native):
     return table
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
 @pytest.mark.parametrize('source_key', ['id', 'source_id'])
 @pytest.mark.parametrize('dictionary_key', [False, True])
-def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, use_native, source_key, dictionary_key):
+def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, source_key, dictionary_key):
     import pyarrow.compute as pc
     import pypaimon.execution.python.write.merge_into as merge_impl
     from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
-    table = _merge_table(tmp_path, use_native)
+    table = _merge_table(tmp_path)
     keys = pa.array([1, 3], pa.int32())
     source = pa.table({source_key: keys.dictionary_encode() if dictionary_key else keys,
                        'delta': pa.array([4, 5], pa.int32()), 'label': ['unused', 'new']})
@@ -290,7 +289,7 @@ def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, use_nat
             when_not_matched=[WhenNotMatched({
                 'value': lambda batch: pc.multiply(batch['s.delta'], 2),
                 'payload': lambda batch: batch['s.label']})])
-        if use_native:
+        if isinstance(table, RustTable):
             python_merge.assert_not_called()
     table.new_batch_write_builder().new_commit().commit(messages)
     assert _rows(table) == [{'id': 1, 'value': 15, 'payload': 'OLD'},
@@ -301,10 +300,9 @@ def test_merge_callable_reads_target_source_and_coalesced_keys(tmp_path, use_nat
                                's.' + source_key, 's.delta', 's.label'])
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
-def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path, use_native):
+def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
-    table = _merge_table(tmp_path, use_native)
+    table = _merge_table(tmp_path)
     cause = RuntimeError('callable failure')
     calls = []
 
@@ -326,11 +324,10 @@ def test_merge_callable_is_lazy_and_failure_preserves_committed_rows(tmp_path, u
                             {'id': 2, 'value': 20, 'payload': 'keep'}]
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
 @pytest.mark.parametrize('result_kind', ['chunked', 'wrong_length', 'not_arrow'])
-def test_merge_callable_validates_complete_clause_result(tmp_path, use_native, result_kind):
+def test_merge_callable_validates_complete_clause_result(tmp_path, result_kind):
     from pypaimon.table.data_evolution_merge_into import WhenMatched
-    table = _merge_table(tmp_path, use_native)
+    table = _merge_table(tmp_path)
     source = pa.table({'id': pa.array([1, 2], pa.int32())})
     calls = []
 
@@ -397,21 +394,19 @@ def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():
     assert not rows._consumed
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=[native, pytest.mark.execution_defaults])])
-def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path, use_native):
+def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path):
     from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
     schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'postpone')})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id', 'pt'], partition_keys=['pt'], options={
-            'bucket': '-2', 'write.native.enabled': str(use_native).lower(),
-            'postpone.target-row-num-per-bucket': '2',
+            'bucket': '-2', 'postpone.target-row-num-per-bucket': '2',
             'postpone.batch-write-fixed-bucket.max-parallelism': '3'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_postpone_fixed_bucket_write_builder()
     writer = builder.new_write()
-    if use_native:
+    if isinstance(table, RustTable):
         assert isinstance(writer, NativePostponeFixedBucketTableWrite)
     try:
         writer.write_arrow(pa.Table.from_pylist([{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}], schema=schema))
@@ -428,7 +423,7 @@ def test_automatic_postpone_plan_counts_all_batches_per_partition(tmp_path, use_
 @native
 @pytest.mark.parametrize('kind', ['boolean', 'date', 'time', 'timestamp', 'decimal', 'float',
                                   'unicode_int', 'decimal_overflow'])
-def test_native_truncate_partition_specs_use_java_typed_strings(tmp_path, native_rest_catalog, kind):
+def test_native_truncate_partition_specs_use_java_typed_strings(tmp_path, rest_client, kind):
     from datetime import date, datetime, time
     from decimal import Decimal
     cases = {
@@ -444,10 +439,9 @@ def test_native_truncate_partition_specs_use_java_typed_strings(tmp_path, native
     }
     data_type, values, text = cases[kind]
     schema = pa.schema([('id', pa.int64()), ('pt', data_type)])
-    native_rest_catalog.create_table('default.typed', Schema.from_pyarrow_schema(
-        schema, partition_keys=['pt'], options={
-            'write.native.enabled': 'false', 'commit.native.enabled': 'true'}), False)
-    table = native_rest_catalog.get_table('default.typed')
+    rest_client.create_table('default.typed', Schema.from_pyarrow_schema(
+        schema, partition_keys=['pt']), False)
+    table = rest_client.get_table('default.typed')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -467,8 +461,7 @@ def test_native_truncate_partition_specs_use_java_typed_strings(tmp_path, native
         commit.close()
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize('fail', [False, True])
 def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
     from pypaimon_rust import TableType

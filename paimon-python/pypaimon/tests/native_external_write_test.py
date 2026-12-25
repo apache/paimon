@@ -25,21 +25,19 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.read.plan import (native_plan)
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
 
 
-def _table(tmp_path, mode, strategy, native, partitioned=True, extra=None):
+def _table(tmp_path, mode, strategy, partitioned=True, extra=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     paths = [(tmp_path / name).as_uri() for name in ['external-a', 'external-b']]
     if strategy == 'specific-fs':
         paths.insert(0, 's3://unused-bucket/data')
-    options = {'write.native.enabled': str(native).lower(),
-               'data-file.external-paths': ','.join(paths),
+    options = {'data-file.external-paths': ','.join(paths),
                'data-file.external-paths.strategy': strategy,
                'data-file.external-paths.weights': '1,2',
                'data-file.external-paths.specific-fs': 'FILE',
@@ -59,11 +57,11 @@ def _table(tmp_path, mode, strategy, native, partitioned=True, extra=None):
     return catalog.get_table('db.t')
 
 
-def _write(table, data, native, streaming=False, identifier=1):
+def _write(table, data, streaming=False, identifier=1):
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         writer.write_arrow(data)
         messages = writer.prepare_commit(identifier) if streaming else writer.prepare_commit()
         for message in messages:
@@ -77,7 +75,7 @@ def _write(table, data, native, streaming=False, identifier=1):
             commit.commit(messages, identifier)
         else:
             commit.commit(messages)
-        if native:
+        if isinstance(table, RustTable):
             assert writer._native_writer is not None
         return messages
     finally:
@@ -85,17 +83,16 @@ def _write(table, data, native, streaming=False, identifier=1):
         commit.close()
 
 
-def _read(table, planner, reader, snapshot=None):
-    options = {'scan.native-plan.enabled': str(planner).lower(),
-               'read.native.enabled': str(reader).lower()}
+def _read(table, snapshot=None):
+    options = {}
     if snapshot is not None:
         options['scan.snapshot-id'] = str(snapshot)
     table = table.copy(options)
     builder = table.new_read_builder()
-    plan = native_plan(table) if planner else builder.new_scan().plan()
+    plan = builder.new_scan().plan()
     read = builder.new_read()
     with ExitStack() as stack:
-        if reader:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')
@@ -106,29 +103,24 @@ def _read(table, planner, reader, snapshot=None):
 
 @pytest.mark.parametrize('mode', ['append', 'pk', 'evolution'])
 @pytest.mark.parametrize('strategy', ['none', 'round-robin', 'weight-robin', 'entropy-inject', 'specific-fs'])
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('partitioned', [False, True])
-def test_external_batch_and_stream_interoperability(tmp_path, mode, strategy, native, partitioned):
-    table = _table(tmp_path, mode, strategy, native, partitioned)
+def test_external_batch_and_stream_interoperability(tmp_path, mode, strategy, partitioned):
+    table = _table(tmp_path, mode, strategy, partitioned)
     first = pa.table({'id': [1, 2], 'pt': ['a', 'b'], 'value': [10, 20]}, schema=_SCHEMA)
     second = pa.table({'id': [3], 'pt': ['a'], 'value': [30]}, schema=_SCHEMA)
-    _write(table, first, native)
-    _write(table, second, native, streaming=True, identifier=2)
+    _write(table, first)
+    _write(table, second, streaming=True, identifier=2)
     # Existing files must use their recorded paths after changing write destinations.
     table = table.copy({'data-file.external-paths': (tmp_path / 'new-location').as_uri()})
-    for planner in (False, True):
-        for reader in (False, True):
-            assert _read(table, planner, reader) == first.to_pylist() + second.to_pylist()
+    assert _read(table) == first.to_pylist() + second.to_pylist()
 
 
 @pytest.mark.parametrize('strategy', ['round-robin', 'entropy-inject'])
 def test_native_external_escaped_partition_and_abort(tmp_path, strategy):
-    table = _table(tmp_path, 'append', strategy, True)
+    table = _table(tmp_path, 'append', strategy)
     data = pa.table({'id': [1], 'pt': ['a/b%?#'], 'value': [10]}, schema=_SCHEMA)
-    _write(table, data, True)
-    for planner in (False, True):
-        for reader in (False, True):
-            assert _read(table, planner, reader) == data.to_pylist()
+    _write(table, data)
+    assert _read(table) == data.to_pylist()
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -141,15 +133,14 @@ def test_native_external_escaped_partition_and_abort(tmp_path, strategy):
     finally:
         writer.close()
         commit.close()
-    assert _read(table, True, True) == data.to_pylist()
+    assert _read(table) == data.to_pylist()
 
 
 @pytest.mark.parametrize('strategy', ['round-robin', 'entropy-inject'])
-@pytest.mark.parametrize('native', [False, True])
-def test_external_updates_upserts_deletes_history_and_abort(tmp_path, strategy, native):
-    table = _table(tmp_path, 'evolution', strategy, native)
+def test_external_updates_upserts_deletes_history_and_abort(tmp_path, strategy):
+    table = _table(tmp_path, 'evolution', strategy)
     original = pa.table({'id': [1, 2, 3], 'pt': ['a'] * 3, 'value': [10, 20, 30]}, schema=_SCHEMA)
-    _write(table, original, native)
+    _write(table, original)
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     messages = update.upsert_by_arrow_with_key(pa.table(
@@ -166,9 +157,7 @@ def test_external_updates_upserts_deletes_history_and_abort(tmp_path, strategy, 
             commit.commit(messages)
         finally:
             commit.close()
-        for planner in (False, True):
-            for reader in (False, True):
-                assert [row['value'] for row in _read(table, planner, reader)] == expected
+        assert [row['value'] for row in _read(table)] == expected
     messages = builder.new_update().delete_by_row_id([2])
     staged = [table.path_factory().bucket_index_path(
         tuple(entry.partition.values), entry.bucket, entry.index_file)
@@ -180,15 +169,14 @@ def test_external_updates_upserts_deletes_history_and_abort(tmp_path, strategy, 
     finally:
         commit.close()
     assert not any(table.file_io.exists(path) for path in staged)
-    assert _read(table, True, True, snapshot=1) == original.to_pylist()
-    assert [row['value'] for row in _read(table, True, True)] == [30, 40]
+    assert _read(table, snapshot=1) == original.to_pylist()
+    assert [row['value'] for row in _read(table)] == [30, 40]
 
 
 @pytest.mark.parametrize('strategy', ['none', 'round-robin', 'entropy-inject'])
-@pytest.mark.parametrize('native', [False, True])
-def test_external_blob_writer_and_readers(tmp_path, strategy, native):
+def test_external_blob_writer_and_readers(tmp_path, strategy):
     from pypaimon.schema.data_types import AtomicType, DataField
-    table = _table(tmp_path, 'evolution', strategy, native, partitioned=False)
+    table = _table(tmp_path, 'evolution', strategy, partitioned=False)
     catalog = table.catalog_environment.catalog_loader.load()
     catalog.drop_table('db.t')
     fields = [DataField(0, 'id', AtomicType('INT')),
@@ -198,16 +186,15 @@ def test_external_blob_writer_and_readers(tmp_path, strategy, native):
     data = pa.table({'id': pa.array([1, 2, 3], pa.int32()),
                      'first': pa.array([b'hello', None, b''], pa.large_binary()),
                      'second': pa.array([None, b'world', b'!'], pa.large_binary())})
-    _write(table, data, native)
-    for planner in (False, True):
-        for reader in (False, True):
-            assert _read(table, planner, reader) == data.to_pylist()
+    _write(table, data)
+    assert _read(table) == data.to_pylist()
 
 
 @pytest.mark.parametrize('mode', ['append', 'pk', 'evolution'])
+@pytest.mark.execution_defaults
 def test_python_abort_removes_native_external_sidecars(tmp_path, mode):
-    table = _table(tmp_path, mode, 'entropy-inject', True, extra={
-        'commit.native.enabled': 'false', 'file-index.bloom-filter.columns': 'value',
+    table = _table(tmp_path, mode, 'entropy-inject', extra={
+        'file-index.bloom-filter.columns': 'value',
         'file-index.bloom-filter.value.items': '10', 'file-index.in-manifest-threshold': '0 B'})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()

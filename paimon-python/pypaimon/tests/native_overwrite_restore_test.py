@@ -24,37 +24,30 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-rest_catalog = native_plan_rest_test.rest_catalog
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('op', pa.string()), ('value', pa.int32())])
 
 
-def _table(catalog, native, dynamic):
+def _table(catalog, dynamic):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         _SCHEMA, partition_keys=['pt'], primary_keys=['id', 'pt'], options={
             'bucket': '-1' if dynamic else '1', 'dynamic-bucket.target-row-num': '1',
-            'rowkind.field': 'op', 'ignore-delete': 'true', 'changelog-producer': 'input',
-            'write.native.enabled': str(native).lower(), 'commit.native.enabled': str(native).lower(),
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+            'rowkind.field': 'op', 'ignore-delete': 'true', 'changelog-producer': 'input'}), False)
     return catalog.get_table('default.t')
 
 
-def _write(builder, data, native, overwrite=False):
+def _write(builder, data, overwrite=False):
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(commit.table, RustTable)
         writer.write_arrow(pa.Table.from_pylist(data, schema=_SCHEMA))
         messages = writer.prepare_commit()
         with ExitStack() as guards:
-            if native:
+            if isinstance(commit.table, RustTable):
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.' + ('overwrite' if overwrite else 'commit'),
                                            side_effect=AssertionError('Python commit fallback')))
@@ -79,15 +72,14 @@ def _hash_counts(table):
     return {partition: sorted(values) for partition, values in counts.items()}
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('dynamic,restore', [(False, None), (True, None), (True, 0), (True, 1)])
 def test_overwrite_replaces_sequence_and_index_state_without_restoring_old_data(
-        rest_catalog, native, dynamic, restore):
+        rest_catalog, dynamic, restore):
     catalog, _ = rest_catalog
-    table = _table(catalog, native, dynamic)
+    table = _table(catalog, dynamic)
     seed = _write(table.new_batch_write_builder(), [
         dict(id=1, pt='a', op='+I', value=value) for value in (10, 11, 12)
-    ] + [dict(id=2, pt='b', op='+I', value=20)], native)
+    ] + [dict(id=2, pt='b', op='+I', value=20)])
     assert max(file.max_sequence_number for message in seed if message.partition == ('a',)
                for file in message.new_files) == 2
     builder = table.new_batch_write_builder().overwrite({'pt': 'a'})
@@ -97,7 +89,7 @@ def test_overwrite_replaces_sequence_and_index_state_without_restoring_old_data(
         dict(id=3, pt='a', op='+I', value=99),
         dict(id=4, pt='a', op='-D', value=999),
         dict(id=5, pt='a', op='-U', value=999),
-    ], native, overwrite=True)
+    ], overwrite=True)
     assert all(not message.changelog_files for message in overwritten)
     files = [file for message in overwritten for file in message.new_files]
     assert len(files) == 1
@@ -110,7 +102,7 @@ def test_overwrite_replaces_sequence_and_index_state_without_restoring_old_data(
     # state, while untouched partitions retain their existing HASH files.
     appended = _write(table.new_batch_write_builder(), [
         dict(id=3, pt='a', op='+I', value=100), dict(id=6, pt='a', op='+I', value=60),
-    ], native)
+    ])
     same_bucket = [file for message in appended if message.bucket == 0 for file in message.new_files]
     assert min(file.min_sequence_number for file in same_bucket) == 1
     assert _rows(table) == [dict(id=2, pt='b', op='+I', value=20),

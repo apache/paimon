@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)
@@ -30,7 +31,6 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests import native_sorted_index_build_test as indexes
 from pypaimon.write.table_commit import BatchTableCommit
 
-rest_catalog = indexes.rest_catalog
 native_drop = pytest.mark.skipif(
     not native_runtime_available(),
     reason='pypaimon-rust not installed')
@@ -58,7 +58,7 @@ def test_preparation_failure_does_not_retry_python_planning():
     native.execute.assert_not_called()
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @native_drop
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
 @pytest.mark.parametrize('selection', ['all', 'dict', 'list', 'null', 'predicate'])
@@ -104,10 +104,9 @@ def test_prepare_and_dry_run_preserve_files_until_explicit_commit(rest_catalog, 
 
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
-@pytest.mark.parametrize('native', [pytest.param(True, marks=native_drop, id='default'), False])
-def test_constant_partition_filters_on_build_and_drop(rest_catalog, kind, native):
+def test_constant_partition_filters_on_build_and_drop(rest_catalog, kind):
     catalog, _ = rest_catalog
-    if not native:
+    if not isinstance(catalog, RustCatalog):
         from pypaimon import CatalogFactory
         catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
     table = indexes._create(catalog, partitioned=True)
@@ -129,7 +128,7 @@ def test_constant_partition_filters_on_build_and_drop(rest_catalog, kind, native
     assert indexes._files(table) == []
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @native_drop
 def test_native_drop_binding_conjunction_and_execute_dry_run(rest_catalog):
     catalog, _ = rest_catalog
@@ -156,7 +155,7 @@ def test_native_drop_binding_conjunction_and_execute_dry_run(rest_catalog):
     assert all(table.file_io.exists(indexes._path(table, file)) for file in files)
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @native_drop
 def test_lost_drop_commit_response_preserves_index_files(rest_catalog):
     catalog, _ = rest_catalog
@@ -179,7 +178,7 @@ def test_lost_drop_commit_response_preserves_index_files(rest_catalog):
     assert all(table.file_io.exists(indexes._path(table, file)) for file in files)
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @native_drop
 def test_empty_drop_validates_columns_and_publishes_nothing(rest_catalog):
     catalog, _ = rest_catalog

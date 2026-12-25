@@ -56,8 +56,9 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-import pytest
 
+import pytest
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.variant_shredding import (
@@ -1371,7 +1372,6 @@ class TestShreddingWrite(unittest.TestCase):
 #    the same code path used by real applications.
 # ===========================================================================
 
-@pytest.mark.mixed_execution
 class TestVariantPaimonTable(unittest.TestCase):
     """End-to-end tests that use the real Paimon Python API.
 
@@ -1384,7 +1384,7 @@ class TestVariantPaimonTable(unittest.TestCase):
         cls.tmpdir = tempfile.mkdtemp()
         warehouse = os.path.join(cls.tmpdir, 'warehouse')
         cls.catalog = CatalogFactory.create({
-            'warehouse': warehouse, 'native.enabled': _native_variant_projection_available()})
+            'warehouse': warehouse})
         cls.catalog.create_database('default', True)
 
     @classmethod
@@ -1470,7 +1470,7 @@ class TestVariantPaimonTable(unittest.TestCase):
             pa.field('payload[raw]', _variant_arrow_type()),
         ])
         schema = Schema.from_pyarrow_schema(
-            pa_schema, options={'read.native.enabled': 'true'})
+            pa_schema)
         identifier = 'default.variant_projection_literal_names_' + suffix
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
@@ -1536,7 +1536,7 @@ class TestVariantPaimonTable(unittest.TestCase):
                          'compatible native Variant projection API not installed')
     def test_named_variant_projection_sql_escaped_path(self):
         schema = Schema.from_pyarrow_schema(
-            self._pa_schema(), options={'read.native.enabled': 'true'})
+            self._pa_schema())
         identifier = 'default.named_variant_escaped_path'
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
@@ -1571,7 +1571,7 @@ class TestVariantPaimonTable(unittest.TestCase):
                          'compatible native Variant projection API not installed')
     def test_named_variant_projection_batch_and_stream(self):
         schema = Schema.from_pyarrow_schema(
-            self._pa_schema(), options={'read.native.enabled': 'true'})
+            self._pa_schema())
         identifier = 'default.named_variant_projection'
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
@@ -1636,7 +1636,7 @@ class TestVariantPaimonTable(unittest.TestCase):
         with self.assertRaisesRegex(Exception, 'Cannot cast Variant'):
             strict.new_read().to_arrow(strict.new_scan().plan().splits())
 
-    def _check_shredding_type_preservation(self, native):
+    def test_writer_preserves_shredded_variant_types(self):
         def typed(value):
             if isinstance(value, dict):
                 return ('object', sorted((k, typed(v)) for k, v in value.items()))
@@ -1660,10 +1660,8 @@ class TestVariantPaimonTable(unittest.TestCase):
             ('nested', {'type': 'ROW', 'fields': [{'name': 'x', 'type': 'DOUBLE'}]}),
         ])
         for shredded in (False, True):
-            name = 'default.type_preservation_{}_{}'.format(native, shredded)
-            options = {'bucket': '-1', 'file.format': 'parquet',
-                       'write.native.enabled': str(native).lower(),
-                       'read.native.enabled': 'false'}
+            name = 'default.type_preservation_{}'.format(shredded)
+            options = {'bucket': '-1', 'file.format': 'parquet'}
             if shredded:
                 options['parquet.variant.shreddingSchema'] = shredding
             schema = Schema.from_pyarrow_schema(self._pa_schema())
@@ -1673,7 +1671,7 @@ class TestVariantPaimonTable(unittest.TestCase):
             builder = table.new_batch_write_builder()
             writer = builder.new_write()
             self.assertEqual(type(writer).__name__,
-                             'NativeBatchTableWrite' if native else 'BatchTableWrite')
+                             'NativeBatchTableWrite' if isinstance(table, RustTable) else 'BatchTableWrite')
             commit = builder.new_commit()
             try:
                 for start in range(0, len(gvs), 3):
@@ -1715,16 +1713,6 @@ class TestVariantPaimonTable(unittest.TestCase):
             self.assertIsNone(physical[12])
             self.assertEqual(physical[0]['typed_value']['score']['typed_value'], 1.5)
             self.assertIsNone(physical[0]['typed_value']['score']['value'])
-
-    def test_python_writer_preserves_shredded_variant_types(self):
-        self._check_shredding_type_preservation(native=False)
-
-    def test_native_writer_preserves_shredded_variant_types(self):
-        try:
-            import pypaimon_rust  # noqa: F401
-        except ImportError:
-            self.skipTest('native writer is not available')
-        self._check_shredding_type_preservation(native=True)
 
     def test_plain_variant_write_and_read(self):
         """Plain VARIANT: GenericVariant → write_arrow → to_arrow → GenericVariant."""
@@ -1952,6 +1940,7 @@ class TestVariantPaimonTable(unittest.TestCase):
         self.assertEqual(py['city'], 'Beijing')
         self.assertEqual(py['active'], True)
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_shredded_write_rejects_unknown_object_ids(self):
         for nested in (False, True):
             with self.subTest(nested=nested):
@@ -1966,8 +1955,6 @@ class TestVariantPaimonTable(unittest.TestCase):
                     'nested' if nested else 'top')
                 schema = Schema.from_pyarrow_schema(self._pa_schema(), options={
                     'variant.shreddingSchema': _schema_json('payload', fields),
-                    'write.native.enabled': 'false',
-                    'read.native.enabled': 'false',
                 })
                 self.catalog.create_table(identifier, schema, False)
                 table = self.catalog.get_table(identifier)

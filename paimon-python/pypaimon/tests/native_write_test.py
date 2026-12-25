@@ -29,14 +29,13 @@ from pypaimon.common.options.options import Options
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-requires_native = pytest.mark.native_plan
+requires_native = pytest.mark.execution_defaults
 
 
-def _table(tmp_path, primary_key=False, commit_native=True, table_options=None, id_type=None):
+def _table(tmp_path, primary_key=False, table_options=None, id_type=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
-    options = {'file.format': 'parquet', 'write.native.enabled': 'true',
-               'commit.native.enabled': str(commit_native).lower()}
+    options = {'file.format': 'parquet'}
     if primary_key:
         options['bucket'] = '1'
     options.update(table_options or {})
@@ -105,10 +104,9 @@ def test_native_sequence_write_capabilities(tmp_path, type_, order, supported):
 
 @requires_native
 @pytest.mark.parametrize('primary_key', [False, True])
-@pytest.mark.parametrize('commit_native', [False, True])
 def test_batch_native_write_commits_through_both_committers(
-        tmp_path, primary_key, commit_native):
-    table = _table(tmp_path, primary_key, commit_native)
+        tmp_path, primary_key):
+    table = _table(tmp_path, primary_key)
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     assert isinstance(writer, NativeTableWrite)
@@ -137,20 +135,19 @@ def test_batch_native_write_commits_through_both_committers(
 @pytest.mark.parametrize('element_type', [pa.float32(), pa.float64()])
 @pytest.mark.parametrize('child_name', ['item', 'element', ''])
 def test_native_vector_write_preserves_slices_and_nulls(
-        native_rest_catalog, evolution, streaming, element_type, child_name):
+        rest_client, evolution, streaming, element_type, child_name):
     schema = pa.schema([
         ('id', pa.int32()), ('embedding', pa.list_(pa.field(child_name, element_type), 2)),
     ])
     options = {
         'file.format': 'parquet',
-        'write.native.enabled': 'true', 'commit.native.enabled': 'true',
         'row-tracking.enabled': str(evolution).lower(),
         'data-evolution.enabled': str(evolution).lower(),
     }
     if evolution:
         options['vector.file.format'] = 'parquet'
-    native_rest_catalog.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options=options), False)
-    table = native_rest_catalog.get_table('default.vectors')
+    rest_client.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options=options), False)
+    table = rest_client.get_table('default.vectors')
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
     commit = builder.new_commit()
@@ -174,13 +171,13 @@ def test_native_vector_write_preserves_slices_and_nulls(
 
 @requires_native
 @pytest.mark.parametrize('streaming', [False, True])
-def test_native_vortex_vector_write(native_rest_catalog, streaming):
+def test_native_vortex_vector_write(rest_client, streaming):
     schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32(), 2))])
-    native_rest_catalog.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options={
-        'write.native.enabled': 'true', 'row-tracking.enabled': 'true',
+    rest_client.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options={
+        'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true', 'vector.file.format': 'vortex',
     }), False)
-    table = native_rest_catalog.get_table('default.vectors')
+    table = rest_client.get_table('default.vectors')
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
@@ -203,10 +200,9 @@ def test_native_vortex_vector_write(native_rest_catalog, streaming):
 
 @requires_native
 @pytest.mark.parametrize('directory', [None, 'relative', 'absolute', 'uri'])
-def test_escaped_partition_file_path_and_abort(tmp_path, native_rest_catalog, directory):
-    catalog = native_rest_catalog
-    options = {'file.format': 'parquet', 'write.native.enabled': 'true',
-               'commit.native.enabled': 'true'}
+def test_escaped_partition_file_path_and_abort(tmp_path, rest_client, directory):
+    catalog = rest_client
+    options = {'file.format': 'parquet'}
     if directory is not None:
         options['data-file.path-directory'] = {
             'relative': 'data/nested', 'absolute': str(tmp_path / 'relocated'),
@@ -256,12 +252,11 @@ def test_escaped_partition_native_write_is_readable_by_python(tmp_path):
 
 
 @requires_native
-def test_rest_native_write_and_commit(tmp_path, native_rest_catalog):
-    catalog = native_rest_catalog
+def test_rest_native_write_and_commit(tmp_path, rest_client):
+    catalog = rest_client
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('pt', pa.string())]),
-        options={'file.format': 'parquet', 'write.native.enabled': 'true',
-                 'commit.native.enabled': 'true'}, partition_keys=['pt']), False)
+        options={'file.format': 'parquet'}, partition_keys=['pt']), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
@@ -333,12 +328,10 @@ def test_native_overwrite_and_empty_overwrite(tmp_path):
 
 @requires_native
 @pytest.mark.parametrize('failure', [None, 'before-publication', 'after-publication'])
-def test_writer_abort_preserves_native_commit_files(native_rest_catalog, failure):
-    native_rest_catalog.create_table('default.abort_handoff', Schema.from_pyarrow_schema(
-        pa.schema([('id', pa.int64()), ('pt', pa.string())]), options={
-            'write.native.enabled': 'true', 'commit.native.enabled': 'true',
-        }), False)
-    table = native_rest_catalog.get_table('default.abort_handoff')
+def test_writer_abort_preserves_native_commit_files(rest_client, failure):
+    rest_client.create_table('default.abort_handoff', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64()), ('pt', pa.string())])), False)
+    table = rest_client.get_table('default.abort_handoff')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -392,7 +385,7 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('omitted', omitted_type), ('pt', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
-        'write.native.enabled': 'true', 'row-tracking.enabled': str(evolution).lower(),
+        'row-tracking.enabled': str(evolution).lower(),
         'data-evolution.enabled': str(evolution).lower(),
     }), False)
     table = catalog.get_table('default.t')
@@ -430,25 +423,22 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
             commit.close()
     finally:
         writer.close()
-    for native_read in (False, True):
-        copy = table.copy({'read.native.enabled': str(native_read).lower(),
-                           'scan.native-plan.enabled': str(native_read).lower()})
-        assert _rows(copy) == [
-            {'id': 1, 'omitted': None, 'pt': 'b'},
-            {'id': 2, 'omitted': None, 'pt': 'a'},
-            {'id': 3, 'omitted': None, 'pt': None},
-        ]
+    copy = table
+    assert _rows(copy) == [
+        {'id': 1, 'omitted': None, 'pt': 'b'},
+        {'id': 2, 'omitted': None, 'pt': 'a'},
+        {'id': 3, 'omitted': None, 'pt': None},
+    ]
 
 
 @requires_native
 @pytest.mark.parametrize('arrow_groups', [False, True])
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('fixed_bucket', [False, True])
-def test_partial_write_routes_input_partition_and_bucket_columns(tmp_path, arrow_groups, native, fixed_bucket):
+def test_partial_write_routes_input_partition_and_bucket_columns(tmp_path, arrow_groups, fixed_bucket):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('keep', pa.string()), ('pt', pa.string())])
-    options = {'write.native.enabled': str(native).lower()}
+    options = {}
     if fixed_bucket:
         options.update({'bucket': '4', 'bucket-key': 'id'})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options=options), False)
@@ -476,7 +466,7 @@ def test_blob_only_partial_write_uses_native_and_updates_existing_range(tmp_path
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
-        'write.native.enabled': 'true', 'row-tracking.enabled': 'true',
+        'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')

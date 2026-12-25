@@ -26,16 +26,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_update import (
     _native_upsert_key_compatible, _native_upsert_key_type_compatible, create_native_upsert,
 )
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust is not installed'))]
 _KINDS = [
     'dense_union', 'sparse_union', 'dictionary_dense_union', 'dictionary_sparse_union',
     pytest.param('dictionary_string_view', marks=pytest.mark.skipif(
@@ -92,12 +89,11 @@ def _keys(kind):
     return pa.binary() if binary else pa.string(), values, [first, second]
 
 
-def _table(catalog, key_type, keys, native, guarded):
+def _table(catalog, key_type, keys, guarded):
     schema = pa.schema([('key', key_type), ('p', pa.string()), ('value', pa.int32()), ('keep', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['p'], options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'query-auth.enabled': str(guarded).lower(), 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+        'query-auth.enabled': str(guarded).lower(),
     }), False)
     table = catalog.get_table('default.t')
     rows = [dict(key=keys[0], p='a', value=10, keep='first'),
@@ -113,11 +109,11 @@ def _table(catalog, key_type, keys, native, guarded):
     finally:
         writer.close()
         commit.close()
-    return table.copy({'write.native.enabled': str(native).lower()})
+    return table
 
 
-def _native_only(stack, native):
-    if native:
+def _native_only(stack, table):
+    if isinstance(table, RustTable):
         stack.enter_context(patch.object(PythonTableUpsert, '_upsert_partition',
                                          side_effect=AssertionError('Python Arrow upsert fallback')))
         stack.enter_context(patch.object(PythonTableUpsert, '_upsert_row_partition',
@@ -129,14 +125,13 @@ def _read(table):
     return read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('keep').to_pylist()
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('guarded', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('kind', _KINDS)
 def test_encoded_upsert_keys_preserve_last_wins_nulls_and_partitions(
-        native_rest_catalog, native, guarded, stream, kind):
+        rest_client, guarded, stream, kind):
     key_type, keys, seed = _keys(kind)
-    table = _table(native_rest_catalog, key_type, seed, native, guarded)
+    table = _table(rest_client, key_type, seed, guarded)
     values = pa.array([90, 91, 92, 93], type=pa.int32())
     # Duplicate source keys cross Arrow batch boundaries, while target keys
     # fan out to duplicate existing rows within one partition only.
@@ -144,7 +139,7 @@ def test_encoded_upsert_keys_preserve_last_wins_nulls_and_partitions(
     source = pa.concat_tables([source.slice(0, 2), source.slice(2)])
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     with ExitStack() as stack:
-        _native_only(stack, native)
+        _native_only(stack, table)
         update = builder.new_update().with_update_type(['value'])
         messages = (update.upsert_by_arrow_with_key(source, ['key'], 17) if stream
                     else update.upsert_by_arrow_with_key(source, ['key']))
@@ -171,11 +166,10 @@ def test_native_key_gate_qualifies_existing_encoded_upsert_layouts(kind):
             'Bare views/run-end arrays have no PyArrow take kernel and remain outside this bridge')
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('invalid', [2 ** 63 - 1, 1.5, '1'])
 def test_active_union_key_cast_failure_never_matches_or_stages(
-        native_rest_catalog, native, invalid):
-    table = _table(native_rest_catalog, pa.int32(), [1, 2], native, False)
+        rest_client, invalid):
+    table = _table(rest_client, pa.int32(), [1, 2], False)
     child = pa.array([invalid])
     keys = pa.UnionArray.from_dense(pa.array([7], type=pa.int8()), pa.array([0], type=pa.int32()),
                                     [child, pa.array([1], type=pa.int32())], type_codes=[7, 42])
@@ -184,7 +178,7 @@ def test_active_union_key_cast_failure_never_matches_or_stages(
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     expected = _read(table)
     with ExitStack() as stack:
-        _native_only(stack, native)
+        _native_only(stack, table)
         with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
             table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_arrow_with_key(
                 source, ['key'])
@@ -193,13 +187,12 @@ def test_active_union_key_cast_failure_never_matches_or_stages(
     assert _read(table) == expected
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('dense', [False, True])
 @pytest.mark.parametrize('dictionary', [False, True])
 @pytest.mark.parametrize('child_type', [pa.string(), pa.struct([('unused', pa.string())])])
 def test_typed_null_union_children_match_existing_null_keys(
-        native_rest_catalog, native, dense, dictionary, child_type):
-    table = _table(native_rest_catalog, pa.int32(), [1, 2], native, True)
+        rest_client, dense, dictionary, child_type):
+    table = _table(rest_client, pa.int32(), [1, 2], True)
     tags = pa.array([7, 42], type=pa.int8())
     if dense:
         keys = pa.UnionArray.from_dense(
@@ -216,7 +209,7 @@ def test_typed_null_union_children_match_existing_null_keys(
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
-        _native_only(stack, native)
+        _native_only(stack, table)
         messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
     commit = builder.new_commit()
     try:
@@ -288,9 +281,10 @@ def test_unrelated_non_null_key_types_still_use_the_existing_python_path():
 
 @pytest.mark.parametrize('kind', ['plain', 'dictionary', 'nested_dictionary'])
 @pytest.mark.parametrize('value_type', [pa.string(), pa.struct([('unused', pa.string())])])
+@pytest.mark.execution_defaults
 def test_all_null_key_columns_select_native_even_with_an_unrelated_physical_type(
-        native_rest_catalog, kind, value_type):
-    table = _table(native_rest_catalog, pa.int32(), [1, 2], False, True)
+        rest_client, kind, value_type):
+    table = _table(rest_client, pa.int32(), [1, 2], True)
     keys = _typed_null_keys(kind, value_type)
     source = pa.table({'key': keys, 'p': ['a'] * 3, 'value': pa.array([90, 91, 92], type=pa.int32())})
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
@@ -301,18 +295,17 @@ def test_all_null_key_columns_select_native_even_with_an_unrelated_physical_type
     native_table.new_batch_write_builder.assert_called_once()
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('kind', ['plain', 'dictionary', 'nested_dictionary'])
 @pytest.mark.parametrize('value_type', [pa.string(), pa.struct([('unused', pa.string())])])
 def test_all_null_key_columns_update_existing_null_rows(
-        native_rest_catalog, native, kind, value_type):
-    table = _table(native_rest_catalog, pa.int32(), [1, 2], native, True)
+        rest_client, kind, value_type):
+    table = _table(rest_client, pa.int32(), [1, 2], True)
     keys = _typed_null_keys(kind, value_type)
     source = pa.table({'key': keys, 'p': ['a'] * 3, 'value': pa.array([90, 91, 92], type=pa.int32())})
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
-        _native_only(stack, native)
+        _native_only(stack, table)
         messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
     commit = builder.new_commit()
     try:
@@ -326,18 +319,17 @@ def test_all_null_key_columns_update_existing_null_rows(
     ]
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('dense', [False, True])
 @pytest.mark.parametrize('dictionary', [False, True])
 def test_all_null_union_keys_update_existing_null_rows(
-        native_rest_catalog, native, dense, dictionary):
-    table = _table(native_rest_catalog, pa.int32(), [1, 2], native, True)
+        rest_client, dense, dictionary):
+    table = _table(rest_client, pa.int32(), [1, 2], True)
     keys = _typed_null_union_keys(dense, dictionary)
     source = pa.table({'key': keys, 'p': ['a'] * 3, 'value': pa.array([90, 91, 92], type=pa.int32())})
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
-        _native_only(stack, native)
+        _native_only(stack, table)
         messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
     commit = builder.new_commit()
     try:

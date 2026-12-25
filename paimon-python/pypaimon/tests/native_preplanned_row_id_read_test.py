@@ -24,18 +24,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.common.identifier import Identifier
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.utils.range import Range
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-rest_catalog = native_plan_rest_test.rest_catalog
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32())])
 
 
@@ -51,11 +46,10 @@ def _append(table, start, schema=_SCHEMA):
         commit.close()
 
 
-def _view(catalog, evolution, view, native):
+def _view(catalog, evolution, view):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(_SCHEMA, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': str(evolution).lower(),
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false', 'read.batch-size': '2',
+        'read.batch-size': '2',
     }), False)
     table = catalog.get_table('default.t')
     _append(table, 10)
@@ -74,16 +68,16 @@ def _view(catalog, evolution, view, native):
     else:
         count = 9
     assert table.table_schema.id == (1 if view == 'current' else 0)
-    return table.copy({'read.native.enabled': str(native).lower()}), count
+    return table, count
 
 
-def _read(table, splits, predicate, native, limit=None):
+def _read(table, splits, predicate, limit=None):
     builder = table.new_read_builder().with_projection(['id']).with_filter(predicate)
     if limit is not None:
         builder.with_limit(limit)
     read = builder.new_read()
     with ExitStack() as guards:
-        if native:
+        if isinstance(table, RustTable):
             guards.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')
@@ -93,12 +87,11 @@ def _read(table, splits, predicate, native, limit=None):
     return sorted(data['id'].to_pylist())
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('evolution', [False, True])
 @pytest.mark.parametrize('view', ['current', 'historical', 'branch'])
-def test_reader_metadata_filters_apply_to_an_unfiltered_existing_plan(rest_catalog, native, evolution, view):
+def test_reader_metadata_filters_apply_to_an_unfiltered_existing_plan(rest_catalog, evolution, view):
     catalog, _ = rest_catalog
-    table, count = _view(catalog, evolution, view, native)
+    table, count = _view(catalog, evolution, view)
     plan = table.new_read_builder().new_scan().plan()
     pb = table.new_read_builder().with_projection(['id', 'value', '_ROW_ID', '_SEQUENCE_NUMBER']) \
         .new_predicate_builder()
@@ -113,8 +106,8 @@ def test_reader_metadata_filters_apply_to_an_unfiltered_existing_plan(rest_catal
     ]
     for predicate, expected in cases:
         expected = [value for value in expected if value < 10 + count]
-        assert _read(table, plan.splits(), predicate, native) == expected
-        limited = _read(table, plan.splits(), predicate, native, 1)
+        assert _read(table, plan.splits(), predicate) == expected
+        limited = _read(table, plan.splits(), predicate, 1)
         assert len(limited) == min(1, len(expected))
         assert set(limited).issubset(expected)
 
@@ -122,4 +115,4 @@ def test_reader_metadata_filters_apply_to_an_unfiltered_existing_plan(rest_catal
         selected = table.new_read_builder().new_scan().with_row_ranges([Range(1, 4)]).plan()
         predicate = pb.or_predicates([pb.equal('_ROW_ID', row_id) for row_id in (0, 2, 4, 5)])
         expected = [value for value in [12, 14] if value < 10 + count]
-        assert _read(table, selected.splits(), predicate, native) == expected
+        assert _read(table, selected.splits(), predicate) == expected

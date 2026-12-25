@@ -32,7 +32,7 @@ from pypaimon.write.row_kind import skip_write_row
 
 
 _NATIVE = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, _NATIVE])]
+_ENGINES = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, _NATIVE])]
 
 
 def _table(tmp_path, native=False, **options):
@@ -130,7 +130,7 @@ def test_large_string_row_kinds_filter_before_casting_payloads(tmp_path, input_,
     assert builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist() == [expected]
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @_NATIVE
 @pytest.mark.parametrize('input_', ['row', 'batch', 'table', 'pandas'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])

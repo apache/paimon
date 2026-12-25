@@ -17,6 +17,7 @@
 
 """An unused vector format must not disable Parquet/Blob Native mutations."""
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from contextlib import ExitStack, contextmanager
@@ -30,15 +31,11 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 _NATIVE = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-_ENGINES = [False, pytest.param(True, marks=_NATIVE)]
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32()),
                      ('payload', pa.large_binary())])
 _ROWS = [dict(id=i, pt='a', value=i * 10, payload=('blob-%d' % i).encode()) for i in range(1, 4)]
@@ -76,15 +73,14 @@ def _write(table, rows):
 
 
 def _read(table):
-    table = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
     builder = table.new_read_builder().with_projection(table.field_names + ['_ROW_ID'])
     return builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id').to_pylist()
 
 
 @contextmanager
-def _native_only(native):
+def _native_only(table):
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for owner, method in [(PythonTableUpdateByRowId, '_load_existing_files_info'),
                                   (PythonTableUpsert, '_upsert_partition'),
                                   (PythonTableUpsert, '_upsert_row_partition'),
@@ -96,17 +92,14 @@ def _native_only(native):
         yield
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row-id', 'predicate', 'callable', 'upsert', 'row-upsert',
                                        'merge', 'merge-table', 'row-delete', 'predicate-delete'])
-def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, native, stream, operation):
+def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, stream, operation):
     catalog, _ = rest_catalog
     options = {
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         'deletion-vectors.enabled': 'true', 'file.format': 'parquet', 'vector.file.format': 'orc',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
     }
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         _SCHEMA, partition_keys=['pt'], options=options), False)
@@ -114,7 +107,6 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, n
     _write(table, _ROWS)
     before = _read(table)
     row_id = before[0]['_ROW_ID']
-    table = table.copy({'write.native.enabled': str(native).lower(), 'commit.native.enabled': str(native).lower()})
     source_rows = [dict(_ROWS[0], value=99), dict(id=4, pt='a', value=40, payload=b'blob-4')]
     source = pa.Table.from_pylist(source_rows, schema=_SCHEMA)
     if operation == 'merge-table':
@@ -130,7 +122,7 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, n
             kwargs['commit_identifier'] = 7
         return method(*args, **kwargs)
 
-    with _native_only(native):
+    with _native_only(table):
         if operation == 'row-id':
             messages = invoke(update.update_by_arrow_with_row_id,
                               pa.table({'_ROW_ID': [row_id], 'value': pa.array([99], type=pa.int32())}))
@@ -156,15 +148,15 @@ def test_inactive_vector_option_preserves_parquet_blob_mutations(rest_catalog, n
     assert all(file.file_name.endswith(('.parquet', '.blob')) and '.vector.' not in file.file_name for file in files)
     retained_row_ids = any(file.first_row_id is not None for file in files)
     assert retained_row_ids == (not operation.endswith('delete'))
-    native_publication = native
     commit = builder.new_commit()
     try:
         forbidden = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
-                     if native_publication else 'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
+                     if isinstance(table, RustTable) else
+                     'pypaimon.execution.native.write.commit.NativeTableCommit.commit')
         with patch(forbidden, side_effect=AssertionError('Unexpected publication backend')):
             commit.commit(messages, 7) if stream else commit.commit(messages)
         from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == native_publication
+        assert isinstance(commit._execution, NativeTableCommit) == isinstance(table, RustTable)
     finally:
         commit.close()
     actual = [{key: value for key, value in row.items() if key != '_ROW_ID'} for row in _read(table)]

@@ -26,24 +26,22 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-pytestmark = pytest.mark.native_plan
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
 
 
-def _table(tmp_path, mode='append', directory='relative', native=True, partitioned=True, extra=None):
+def _table(tmp_path, mode='append', directory='relative', partitioned=True, extra=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     directories = {'relative': 'data/nested', 'normalized': 'data//discard/../nested/.',
                    'absolute': str(tmp_path / 'relocated'), 'uri': (tmp_path / 'relocated').as_uri(),
                    'literal_uri': 'file:' + str(tmp_path / 'data%2Fwith space?#fragment')}
-    options = {'data-file.path-directory': directories[directory],
-               'write.native.enabled': str(native).lower()}
+    options = {'data-file.path-directory': directories[directory]}
     if mode == 'pk':
         options.update({'bucket': '1', 'changelog-producer': 'input'})
     if mode == 'evolution':
@@ -58,11 +56,11 @@ def _table(tmp_path, mode='append', directory='relative', native=True, partition
     return catalog.get_table('db.t')
 
 
-def _write(table, data, native, streaming=False, identifier=1):
+def _write(table, data, streaming=False, identifier=1):
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        if native:
+        if isinstance(table, RustTable):
             assert isinstance(writer, NativeTableWrite)
         writer.write_arrow(data)
         messages = writer.prepare_commit(identifier) if streaming else writer.prepare_commit()
@@ -76,24 +74,23 @@ def _write(table, data, native, streaming=False, identifier=1):
             commit.commit(messages, identifier)
         else:
             commit.commit(messages)
-        if native:
+        if isinstance(table, RustTable):
             assert writer._native_writer is not None
     finally:
         writer.close()
         commit.close()
 
 
-def _read(table, native_scan, native_read, streaming=False, snapshot=None):
-    options = {'read.native.enabled': str(native_read).lower(),
-               'scan.native-plan.enabled': str(native_scan).lower()}
+def _read(table, streaming=False, snapshot=None):
+    options = {}
     if snapshot is not None:
         options['scan.snapshot-id'] = str(snapshot)
     table = table.copy(options)
     builder = table.new_read_builder()
-    plan = native_plan(table) if native_scan else builder.new_scan().plan()
+    plan = builder.new_scan().plan()
     read = builder.new_read()
     with ExitStack() as stack:
-        if native_read:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')
@@ -113,21 +110,18 @@ def _read(table, native_scan, native_read, streaming=False, snapshot=None):
     'relative', 'normalized', 'absolute', 'uri',
     pytest.param('literal_uri', marks=pytest.mark.skipif(os.name == 'nt', reason='POSIX file names'))])
 @pytest.mark.parametrize('mode', ['append', 'pk', 'evolution'])
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('partitioned', [False, True])
-def test_data_directory_interoperability(tmp_path, directory, mode, native, partitioned):
-    table = _table(tmp_path, mode, directory, native, partitioned)
+def test_data_directory_interoperability(tmp_path, directory, mode, partitioned):
+    table = _table(tmp_path, mode, directory, partitioned)
     data = pa.table({'id': [1, 2, 3], 'pt': ['a', 'a', 'b'], 'value': [10, 20, 30]}, schema=_SCHEMA)
-    _write(table, data, native)
-    _write(table, pa.table({'id': [4], 'pt': ['b'], 'value': [40]}, schema=_SCHEMA), native,
-           streaming=True, identifier=2)
+    _write(table, data)
+    _write(table, pa.table({'id': [4], 'pt': ['b'], 'value': [40]}, schema=_SCHEMA), streaming=True, identifier=2)
     if directory == 'literal_uri':
         assert (tmp_path / 'data%2Fwith space?#fragment').is_dir()
         assert not (tmp_path / 'data').exists()
     expected = data.to_pylist() + [{'id': 4, 'pt': 'b', 'value': 40}]
-    for planner in (False, True):
-        for reader in (False, True):
-            assert _read(table, planner, reader, streaming=reader) == expected
+    for reader in (False, True):
+        assert _read(table, streaming=reader) == expected
     assert (Path(table.table_path) / 'snapshot' / 'snapshot-2').is_file()
     assert (Path(table.table_path) / 'schema' / 'schema-0').is_file()
     assert not (Path(table.table_path) / 'bucket-0').exists()
@@ -136,7 +130,7 @@ def test_data_directory_interoperability(tmp_path, directory, mode, native, part
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX file names')
 @pytest.mark.parametrize('strategy', ['round-robin', 'entropy-inject', 'weight-robin'])
 def test_literal_data_directory_with_external_paths(tmp_path, strategy):
-    table = _table(tmp_path, directory='literal_uri', native=False, extra={
+    table = _table(tmp_path, directory='literal_uri', extra={
         'data-file.external-paths': ','.join((tmp_path / name).as_uri() for name in ['first', 'second']),
         'data-file.external-paths.strategy': strategy,
         'data-file.external-paths.weights': '1,2',
@@ -153,24 +147,21 @@ def test_literal_data_directory_with_external_paths(tmp_path, strategy):
         writer.close()
         commit.close()
     assert (tmp_path / 'data%2Fwith space?#fragment').is_dir()
-    for planner in (False, True):
-        for reader in (False, True):
-            assert _read(table, planner, reader) == data.to_pylist()
+    assert _read(table) == data.to_pylist()
 
 
 @pytest.mark.parametrize('directory', [
     'relative', 'normalized', 'absolute', 'uri',
     pytest.param('literal_uri', marks=pytest.mark.skipif(os.name == 'nt', reason='POSIX file names'))])
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('bucket_indexes', [False, True])
-def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, native, bucket_indexes):
-    table = _table(tmp_path, 'evolution', directory, native, extra={
+def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, bucket_indexes):
+    table = _table(tmp_path, 'evolution', directory, extra={
         'index-file-in-data-file-dir': str(bucket_indexes).lower()})
-    _write(table, pa.table({'id': [1, 2, 3], 'pt': ['a'] * 3, 'value': [10, 20, 30]}, schema=_SCHEMA), native)
+    _write(table, pa.table({'id': [1, 2, 3], 'pt': ['a'] * 3, 'value': [10, 20, 30]}, schema=_SCHEMA))
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch.object(PythonTableUpsert, '_upsert_partition',
                                              side_effect=AssertionError('Python upsert fallback')))
         messages = update.upsert_by_arrow_with_key(
@@ -187,9 +178,7 @@ def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, n
             commit.commit(messages)
         finally:
             commit.close()
-        for planner in (False, True):
-            for reader in (False, True):
-                assert sorted(row['value'] for row in _read(table, planner, reader)) == expected
+        assert sorted(row['value'] for row in _read(table)) == expected
     messages = builder.new_update().delete_by_row_id([2])
     staged = {entry.index_file.file_name for msg in messages for entry in msg.index_adds}
     assert staged
@@ -201,13 +190,13 @@ def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, n
     finally:
         commit.close()
     assert not any(path.exists() for path in before)
-    assert [row['value'] for row in _read(table, True, True, snapshot=1)] == [10, 20, 30]
-    assert [row['value'] for row in _read(table, True, True)] == [30, 40]
+    assert [row['value'] for row in _read(table, snapshot=1)] == [10, 20, 30]
+    assert [row['value'] for row in _read(table)] == [30, 40]
 
 
 @pytest.mark.parametrize('directory', ['relative', 'absolute', 'uri'])
 def test_data_directory_blob_native_read(tmp_path, directory):
-    table = _table(tmp_path, 'evolution', directory, False)
+    table = _table(tmp_path, 'evolution', directory)
     catalog = table.catalog_environment.catalog_loader.load()
     catalog.drop_table('db.t')
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))]
@@ -222,7 +211,5 @@ def test_data_directory_blob_native_read(tmp_path, directory):
     finally:
         writer.close()
         commit.close()
-    for planner in (False, True):
-        for reader in (False, True):
-            assert _read(table, planner, reader) == [
-                {'id': 1, 'payload': b'hello'}, {'id': 2, 'payload': None}, {'id': 3, 'payload': b''}]
+    assert _read(table) == [
+        {'id': 1, 'payload': b'hello'}, {'id': 2, 'payload': None}, {'id': 3, 'payload': b''}]

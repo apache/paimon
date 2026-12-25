@@ -38,8 +38,7 @@ from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -68,9 +67,7 @@ def existing_table(tmp_path):
                 DataField(2, 'obsolete', AtomicType('INT')),
                 DataField(3, 'value', AtomicType('BIGINT'), 'counter', '0')],
         partition_keys=['pt'], primary_keys=['id', 'pt'],
-        options={'bucket': '1', 'file.format': 'parquet', 'owner': 'original', 'write-only': 'true',
-                 'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-                 'write.native.enabled': 'false', 'commit.native.enabled': 'false'},
+        options={'bucket': '1', 'file.format': 'parquet', 'owner': 'original', 'write-only': 'true'},
         comment='existing table',
     ))
     latest = manager.commit_changes([SchemaChange.drop_column('obsolete')])

@@ -25,13 +25,15 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.read.plan import (native_plan)
+from pypaimon.table.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
+
+
 _SCHEMA = pa.schema([('id', pa.int32()), ('large', pa.large_binary()), ('small', pa.large_binary())])
 
 
@@ -39,7 +41,7 @@ def _table(tmp_path, options=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     settings = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                'write.native.enabled': 'true', 'target-file-row-num': '2',
+                'target-file-row-num': '2',
                 'blob.target-file-size': '32 B', 'file-index.bloom-filter.columns': 'id',
                 'file-index.bloom-filter.id.items': '10', 'file-index.in-manifest-threshold': '0 B'}
     settings.update(options or {})
@@ -55,14 +57,12 @@ def _data(start=0):
                      'small': [b'', b'abc']}, schema=_SCHEMA)
 
 
-def _read(table, planner, reader):
-    table = table.copy({'scan.native-plan.enabled': str(planner).lower(),
-                        'read.native.enabled': str(reader).lower()})
+def _read(table):
     builder = table.new_read_builder()
-    plan = native_plan(table) if planner else builder.new_scan().plan()
+    plan = builder.new_scan().plan()
     read = builder.new_read()
     with ExitStack() as stack:
-        if reader:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')
@@ -88,7 +88,6 @@ def test_native_blob_default_and_overrides_reach_core(
     finally:
         writer.close()
         commit.close()
-    table = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
     read_builder = table.new_read_builder()
     splits = read_builder.new_scan().plan().splits()
     assert len(splits) == 1
@@ -127,10 +126,8 @@ def _physical_files(tmp_path):
 
 @pytest.mark.parametrize('external', [False, True])
 @pytest.mark.parametrize('optimize', [False, True])
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_native_blob_stream_rolls_and_reuses_writer(tmp_path, external, optimize, native_commit):
-    options = {'data-evolution.write-cols-optimization.enabled': str(optimize).lower(),
-               'commit.native.enabled': str(native_commit).lower()}
+def test_native_blob_stream_rolls_and_reuses_writer(tmp_path, external, optimize):
+    options = {'data-evolution.write-cols-optimization.enabled': str(optimize).lower()}
     if external:
         options.update({'data-file.external-paths': (tmp_path / 'external').as_uri(),
                         'data-file.external-paths.strategy': 'entropy-inject'})
@@ -164,9 +161,7 @@ def test_native_blob_stream_rolls_and_reuses_writer(tmp_path, external, optimize
             assert groups == [{'large': [1, 1], 'small': [2]}] * 3
             commit.commit(messages, identifier)
             assert writer._native_writer is not None
-            for planner in (False, True):
-                for reader in (False, True):
-                    assert _read(table, planner, reader) == expected
+            assert _read(table) == expected
     finally:
         writer.close()
         commit.close()
@@ -242,9 +237,7 @@ def test_native_blob_close_releases_prepared_files_to_committer(tmp_path, extern
         writer.abort()
         assert _physical_files(tmp_path) == prepared
         commit.commit(messages)
-        for planner in (False, True):
-            for reader in (False, True):
-                assert _read(table, planner, reader) == _data().to_pylist()
+        assert _read(table) == _data().to_pylist()
     finally:
         writer.close()
         commit.close()
@@ -253,7 +246,7 @@ def test_native_blob_close_releases_prepared_files_to_committer(tmp_path, extern
 @pytest.mark.parametrize('external', [False, True])
 @pytest.mark.parametrize('commit_native_option', [False, True])
 def test_native_blob_stream_abort_preserves_all_prepared_files(tmp_path, external, commit_native_option):
-    options = {'commit.native.enabled': str(commit_native_option).lower()}
+    options = {}
     if external:
         options['data-file.external-paths'] = (tmp_path / 'external').as_uri()
     table = _table(tmp_path, options)
@@ -271,9 +264,7 @@ def test_native_blob_stream_abort_preserves_all_prepared_files(tmp_path, externa
         assert _physical_files(tmp_path) > submitted
         writer.abort()
         assert _physical_files(tmp_path) == prepared
-        for planner in (False, True):
-            for reader in (False, True):
-                assert _read(table, planner, reader) == _data().to_pylist()
+        assert _read(table) == _data().to_pylist()
     finally:
         writer.close()
         commit.close()
@@ -303,7 +294,7 @@ def test_native_blob_abort_preserves_files_after_commit_exception(tmp_path, publ
         assert _physical_files(tmp_path) == prepared
         assert (table.snapshot_manager().get_latest_snapshot() is not None) == published
         if published:
-            assert _read(table, True, True) == _data().to_pylist()
+            assert _read(table) == _data().to_pylist()
     finally:
         writer.close()
         commit.close()
@@ -340,7 +331,7 @@ def test_blob_object_rows_keep_native_writer(tmp_path):
         assert blob.opened
         expected = [{'id': 0, 'large': b'bytes', 'small': None},
                     {'id': 1, 'large': b'stream', 'small': None}] + _data(2).to_pylist()
-        assert _read(table, True, True) == expected
+        assert _read(table) == expected
     finally:
         writer.close()
         commit.close()
@@ -357,28 +348,26 @@ def test_blob_object_rows_mix_with_native_arrow_writes(tmp_path):
         assert blob.opened
         assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
-        assert _read(table, True, True) == _data().to_pylist() + [
+        assert _read(table) == _data().to_pylist() + [
             {'id': 2, 'large': b'stream', 'small': None}]
     finally:
         writer.close()
         commit.close()
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('trailing', [b'', b'padding'])
-def test_inline_descriptors_keep_v1_v2_and_null_semantics(tmp_path, native, trailing):
+def test_inline_descriptors_keep_v1_v2_and_null_semantics(tmp_path, trailing):
     source = tmp_path / 'source'
     source.write_bytes(b'prefix-payload-suffix')
     v2 = BlobDescriptor(str(source), 7, 7).serialize()
     v1 = bytes([1]) + v2[9:] + trailing
     v2 += trailing
-    table = _table(tmp_path, {'blob-descriptor-field': 'large',
-                              'write.native.enabled': str(native).lower()})
+    table = _table(tmp_path, {'blob-descriptor-field': 'large'})
     data = pa.table({'id': [0, 1, 2], 'large': [v1, v2, None], 'small': [b'a', None, b'']}, schema=_SCHEMA)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
     finally:
@@ -386,10 +375,8 @@ def test_inline_descriptors_keep_v1_v2_and_null_semantics(tmp_path, native, trai
         commit.close()
     expected = data.to_pylist()
     expected[0]['large'] = expected[1]['large'] = b'payload'
-    for planner in (False, True):
-        for reader in (False, True):
-            assert _read(table, planner, reader) == expected
-            assert _read(table.copy({'blob-as-descriptor': 'true'}), planner, reader)[0]['large'] == v1
+    assert _read(table) == expected
+    assert _read(table.copy({'blob-as-descriptor': 'true'}))[0]['large'] == v1
 
 
 @pytest.fixture
@@ -448,8 +435,7 @@ def http_blob_uri():
 def test_native_blob_default_limit_reads_only_selected_http_payload(
         tmp_path, http_blob_uri, method_name):
     uri, requests = http_blob_uri
-    table = _table(tmp_path, {'blob-descriptor-field': 'large',
-                              'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    table = _table(tmp_path, {'blob-descriptor-field': 'large'})
     selected = BlobDescriptor(uri + '/payload', 7, 7).serialize()
     missing = BlobDescriptor(uri + '/missing', 0, 7).serialize()
     data = pa.table({'id': [0, 1, 2], 'large': [missing, selected, missing],
@@ -543,8 +529,7 @@ def test_native_blob_default_handles_throttled_http_origin(
     uri, state = throttled_http_blob_uri
     state['hold'] = method_name != 'scan_serial'
     table = _table(tmp_path, {'blob-descriptor-field': 'large',
-                              'target-file-row-num': '100',
-                              'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+                              'target-file-row-num': '100'})
     data = pa.table({'id': list(range(8)),
                      'large': [BlobDescriptor(uri + '/%d' % i, 7, 5).serialize() for i in range(8)],
                      'small': [None] * 8}, schema=_SCHEMA)
@@ -584,10 +569,9 @@ def test_native_blob_default_handles_throttled_http_origin(
 @pytest.mark.parametrize('encoding', ['payload', 'gzip', 'deflate'])
 @pytest.mark.parametrize('inline', [False, True])
 @pytest.mark.parametrize('length', [3, -1])
-@pytest.mark.parametrize('native', [False, True])
-def test_http_descriptors_follow_uri_scheme(tmp_path, http_blob_uri, inline, length, native, encoding):
+def test_http_descriptors_follow_uri_scheme(tmp_path, http_blob_uri, inline, length, encoding):
     uri, _ = http_blob_uri
-    options = {'write.native.enabled': str(native).lower()}
+    options = {}
     if inline:
         options['blob-descriptor-field'] = 'large'
     table = _table(tmp_path, options)
@@ -596,20 +580,18 @@ def test_http_descriptors_follow_uri_scheme(tmp_path, http_blob_uri, inline, len
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         # Write a preceding local payload to ensure HTTP input works after
         # native ownership is established, without any late fallback.
         prior = data if inline else _data(1)
         writer.write_arrow(prior)
         writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
-        if native:
+        if isinstance(table, RustTable):
             assert writer._native_writer is not None
         expected = [{'id': 0, 'large': b'pay' if length == 3 else b'payload', 'small': None}]
         expected += expected if inline else prior.to_pylist()
-        for planner in (False, True):
-            for reader in (False, True):
-                assert _read(table, planner, reader) == expected
+        assert _read(table) == expected
     finally:
         writer.close()
         commit.close()
@@ -640,7 +622,7 @@ def test_large_http_descriptor_uses_one_stream_for_all_copy_chunks(tmp_path, htt
         writer.write_arrow(pa.table({'id': [0], 'large': [descriptor], 'small': [None]}, schema=_SCHEMA))
         commit.commit(writer.prepare_commit())
         assert requests == ['/large']
-        assert _read(table, True, True) == [{'id': 0, 'large': b'x' * length, 'small': None}]
+        assert _read(table) == [{'id': 0, 'large': b'x' * length, 'small': None}]
     finally:
         writer.close()
         commit.close()
@@ -659,9 +641,7 @@ def test_native_blob_row_target_rolls_normal_files_at_batch_boundaries(tmp_path)
         for name in ('large', 'small'):
             assert [file.row_count for file in files if file.write_cols == [name]] == [3, 3, 1]
         commit.commit(messages)
-        for planner in (False, True):
-            for reader in (False, True):
-                assert _read(table, planner, reader) == data.to_pylist()
+        assert _read(table) == data.to_pylist()
     finally:
         writer.close()
         commit.close()

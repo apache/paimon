@@ -33,8 +33,7 @@ from pypaimon.execution.native.write.native_write import (
     NativeStreamTableWrite, NativeTableWrite, create_native_write,
 )
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _parameters(method):
@@ -65,10 +64,7 @@ def _table(tmp_path, native=False):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.writer', Schema.from_pyarrow_schema(
-        pa.schema([('id', pa.int32())]), options={
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-        }), False)
+        pa.schema([('id', pa.int32())])), False)
     return catalog.get_table('default.writer')
 
 
@@ -182,7 +178,7 @@ def row_table(tmp_path):
     catalog.create_database('default', True)
     catalog.create_table('default.rows', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
         'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'ignore-update-before': 'true', 'write.native.enabled': 'false',
+        'ignore-update-before': 'true',
     }), False)
     return catalog.get_table('default.rows')
 
@@ -328,8 +324,6 @@ def test_python_executor_writes_without_private_writer_hooks(tmp_path, postpone,
         schema, primary_keys=['id', 'pt'] if postpone else [], partition_keys=['pt'], options={
             'bucket': '-2' if postpone else '1',
             'postpone.target-row-num-per-bucket': '1',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
         }), False)
     table = catalog.get_table('default.input')
     builder = table.new_batch_write_builder()

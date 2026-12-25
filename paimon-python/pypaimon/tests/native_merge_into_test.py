@@ -23,9 +23,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col, lit
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
+
+
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('name', pa.string())])
 
 
@@ -34,7 +37,7 @@ def _table(tmp_path, rows=None):
     catalog.create_database('db', True)
     catalog.create_table('db.t', Schema.from_pyarrow_schema(_SCHEMA, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true', 'deletion-vectors.enabled': 'true',
+        'deletion-vectors.enabled': 'true',
     }), False)
     table = catalog.get_table('db.t')
     if rows:
@@ -52,9 +55,7 @@ def _table(tmp_path, rows=None):
 def _append_table(tmp_path, rows=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
-    catalog.create_table('db.t', Schema.from_pyarrow_schema(_SCHEMA, options={
-        'write.native.enabled': 'false',
-    }), False)
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(_SCHEMA), False)
     table = catalog.get_table('db.t')
     if rows:
         builder = table.new_batch_write_builder()
@@ -89,9 +90,8 @@ def test_native_merge_updates_and_inserts_without_python_join(tmp_path):
                             dict(id=3, value=30, name='insert')]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_duplicate_source_is_rejected_before_action_conditions(tmp_path, native):
-    table = _table(tmp_path, [dict(id=1, value=10, name='old')]).copy({'write.native.enabled': str(native).lower()})
+def test_duplicate_source_is_rejected_before_action_conditions(tmp_path):
+    table = _table(tmp_path, [dict(id=1, value=10, name='old')])
     source = pa.Table.from_pylist([dict(id=1, value=11, name='a'), dict(id=1, value=12, name='b')], schema=_SCHEMA)
     files = set(tmp_path.rglob('*.parquet'))
     with pytest.raises(ValueError, match='multiple source rows'):
@@ -102,10 +102,8 @@ def test_duplicate_source_is_rejected_before_action_conditions(tmp_path, native)
     assert _rows(table) == [dict(id=1, value=10, name='old')]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_unconditional_delete_allows_multiple_source_matches(tmp_path, native):
+def test_unconditional_delete_allows_multiple_source_matches(tmp_path):
     table = _table(tmp_path, [dict(id=1, value=10, name='remove'), dict(id=2, value=20, name='keep')])
-    table = table.copy({'write.native.enabled': str(native).lower()})
     source = pa.Table.from_pylist([dict(id=1, value=11, name='a'), dict(id=1, value=12, name='b')], schema=_SCHEMA)
     builder = table.new_batch_write_builder()
     messages = builder.new_update().merge_into(source, on=['id'], when_matched=[WhenMatched.delete()])
@@ -219,7 +217,7 @@ def test_native_merge_keeps_video_inserts_on_python_path(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('video', pa.large_binary())])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'video-frame-field': 'video', 'write.native.enabled': 'true',
+        'video-frame-field': 'video',
     }), False)
     table = catalog.get_table('db.t')
     source = pa.Table.from_pylist([dict(id=1, video=None)], schema=schema)
@@ -236,7 +234,7 @@ def test_native_self_merge_does_not_read_unreferenced_blob(tmp_path, condition):
     catalog.create_database('db', True)
     catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'blob-descriptor-field': 'payload', 'blob-as-descriptor': 'false', 'write.native.enabled': 'true',
+        'blob-descriptor-field': 'payload', 'blob-as-descriptor': 'false',
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
     }), False)
     table = catalog.get_table('db.t')
@@ -276,8 +274,7 @@ def test_native_merge_reads_paimon_source_in_core(tmp_path, stream):
     assert _rows(source) == [dict(id=1, value=11, name='new'), dict(id=2, value=22, name='insert')]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_table_source_respects_point_in_time_read_options(tmp_path, native):
+def test_table_source_respects_point_in_time_read_options(tmp_path):
     target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     source = _table(tmp_path / 'source', [dict(id=1, value=11, name='new')])
     snapshot = source.snapshot_manager().get_latest_snapshot().id
@@ -288,7 +285,6 @@ def test_table_source_respects_point_in_time_read_options(tmp_path, native):
         builder.new_commit().commit(writer.prepare_commit())
     finally:
         writer.close()
-    target = target.copy({'write.native.enabled': str(native).lower()})
     historical = source.copy({'scan.snapshot-id': str(snapshot)})
     builder = target.new_batch_write_builder()
     messages = builder.new_update().merge_into(historical, on=['id'], when_matched=[
@@ -306,7 +302,7 @@ def test_native_table_source_projects_away_unreadable_blob(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'source')})
     catalog.create_database('db', True)
     catalog.create_table('db.source', Schema.from_pyarrow_schema(schema, options={
-        'blob-descriptor-field': 'payload', 'blob-as-descriptor': 'false', 'write.native.enabled': 'true',
+        'blob-descriptor-field': 'payload', 'blob-as-descriptor': 'false',
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
     }), False)
     source = catalog.get_table('db.source')
@@ -333,7 +329,7 @@ def test_native_table_source_pk_reads_logical_rows_and_needs_no_de(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'source')})
     catalog.create_database('db', True)
     source_schema = Schema.from_pyarrow_schema(
-        _SCHEMA, primary_keys=['id'], options={'bucket': '1', 'write.native.enabled': 'true'})
+        _SCHEMA, primary_keys=['id'], options={'bucket': '1'})
     catalog.create_table('db.source', source_schema, False)
     source = catalog.get_table('db.source')
     for values in [dict(id=1, value=11, name='first'), dict(id=1, value=12, name='latest'),
@@ -370,8 +366,7 @@ def test_native_table_source_preserves_nested_values_and_null_keys_across_files(
     ])
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
-    common = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-              'write.native.enabled': 'true'}
+    common = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     for name in ['source', 'target']:
         catalog.create_table('db.' + name, Schema.from_pyarrow_schema(schema, options=common), False)
     source, target = catalog.get_table('db.source'), catalog.get_table('db.target')
@@ -397,8 +392,7 @@ def test_native_table_source_preserves_nested_values_and_null_keys_across_files(
         dict(id=None, items=[9], lookup=[]), dict(id=None, items=None, lookup=None)]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_table_source_resolves_filesystem_blob_views_before_merge(tmp_path, native):
+def test_table_source_resolves_filesystem_blob_views_before_merge(tmp_path):
     from pypaimon.table.row.blob import BlobViewStruct
 
     schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
@@ -406,7 +400,7 @@ def test_table_source_resolves_filesystem_blob_views_before_merge(tmp_path, nati
     catalog.create_database('db', True)
     common = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     for name, extra in [('upstream', {}), ('source', {'blob-view-field': 'payload'}),
-                        ('target', {'write.native.enabled': str(native).lower()})]:
+                        ('target', {})]:
         catalog.create_table('db.' + name, Schema.from_pyarrow_schema(schema, options=dict(common, **extra)), False)
     upstream, source = catalog.get_table('db.upstream'), catalog.get_table('db.source')
     _write_rows(upstream, schema, [dict(id=1, payload=b'actual-payload')])
@@ -557,18 +551,14 @@ def test_python_written_partition_source_uses_java_paths_for_native_merge(tmp_pa
     assert _rows(target) == [dict(id=1, value=11, name='old'), dict(id=2, value=22, name='insert')]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('partition_type', [pa.float32(), pa.float64()])
-def test_float_partition_source_uses_native_merge(tmp_path, native, stream, partition_type):
-    target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')]).copy({
-        'write.native.enabled': str(native).lower()})
+def test_float_partition_source_uses_native_merge(tmp_path, stream, partition_type):
+    target = _table(tmp_path / 'target', [dict(id=1, value=10, name='old')])
     schema = pa.schema(list(_SCHEMA) + [pa.field('part', partition_type)])
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'source')})
     catalog.create_database('db', True)
-    catalog.create_table('db.source', Schema.from_pyarrow_schema(schema, partition_keys=['part'], options={
-        'write.native.enabled': 'false', 'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-    }), False)
+    catalog.create_table('db.source', Schema.from_pyarrow_schema(schema, partition_keys=['part']), False)
     source = catalog.get_table('db.source')
     _write_rows(source, schema, [dict(id=1, value=11, name='new', part=1.5),
                                  dict(id=2, value=22, name='insert', part=2.25)])
@@ -576,7 +566,7 @@ def test_float_partition_source_uses_native_merge(tmp_path, native, stream, part
     kwargs = dict(commit_identifier=57) if stream else {}
     from contextlib import ExitStack
     with ExitStack() as stack:
-        if native:
+        if isinstance(catalog, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._build_tables',
                                       side_effect=AssertionError('Python source materialization')))
         messages = builder.new_update().merge_into(

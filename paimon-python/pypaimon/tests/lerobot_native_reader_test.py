@@ -61,14 +61,11 @@ def reader(table, **options):
 
 @pytest.mark.execution_defaults
 @pytest.mark.skipif(not native_runtime_available(), reason="native reader required")
-@pytest.mark.execution_defaults
-@pytest.mark.parametrize("option", [None, "read.native.enabled", "scan.native-plan.enabled"])
-def test_native_frame_lookup_keeps_residual_and_snapshot(frames, option):
+def test_native_frame_lookup_keeps_residual_and_snapshot(frames):
     # The index covers the original rows, not this append.
     frames.add(pa.table({"index": [40, 50], "value": [4, 5]}))
-    current = reader(frames, **({option: "true"} if option else {}))
-    if option is None:
-        assert current._table.options.native_read_enabled()
+    current = reader(frames)
+    assert current._table.options.native_read_enabled()
     frames.add(pa.table({"index": [60], "value": [6]}))
     native_plans = []
 
@@ -158,11 +155,10 @@ def test_native_plan_failure_does_not_restart_python_lookup(frames):
         current.close()
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize("options", [
-    {"read.native.enabled": "false"},
-    {"scan.native-plan.enabled": "false"},
+    {},
+    {},
 ])
 @pytest.mark.parametrize("scalar_options, expected", [
     ({}, [2, 4]),
@@ -180,8 +176,7 @@ def test_explicit_python_lookup_is_preserved(frames, options, scalar_options, ex
         current.close()
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize("available", [False, True])
 def test_indexed_reader_preserves_python_default_and_table_options(frames, available):
     original = dict(frames.raw_table.options.options.to_map())
@@ -224,8 +219,7 @@ def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
 @pytest.mark.parametrize("denied", [False, True])
 def test_native_lookup_preserves_query_authorization(frames, denied):
     from pypaimon.execution.native.read.plan import native_plan
-    current = reader(frames, **{
-        "scan.native-plan.enabled": "true", "read.native.enabled": "true"})
+    current = reader(frames)
     try:
         with patch("pypaimon.execution.native.read.plan.native_plan",
                    side_effect=PermissionError("denied") if denied else native_plan) as plan, \
@@ -293,10 +287,7 @@ def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
         scan._query_auth_fn = authorize
 
     with patch.object(TableScan, "__init__", init_with_auth):
-        current = reader(table, **{
-            "scan.native-plan.enabled": "false",
-            "read.native.enabled": "true",
-        })
+        current = reader(table)
     restored = pickle.loads(pickle.dumps(current))
     try:
         assert restored._locator is None
@@ -311,7 +302,7 @@ def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
         restored.close()
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_pickled_python_locator_keeps_planned_splits(frames):
     current = reader(frames)
     restored = pickle.loads(pickle.dumps(current))

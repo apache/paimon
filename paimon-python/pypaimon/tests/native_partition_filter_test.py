@@ -24,17 +24,17 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.api.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.tests import native_plan_rest_test
 
-rest_catalog = native_plan_rest_test.rest_catalog
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Rust planner required')]
 
 
@@ -73,9 +73,7 @@ def source(rest_catalog, request):
     return table, server, auth
 
 
-def _read(table, native, selector, predicate=None, limit=None, selector_first=False):
-    table = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                        'read.native.enabled': str(native).lower()})
+def _read(table, selector, predicate=None, limit=None, selector_first=False):
     builder = table.new_read_builder().with_projection(['id'])
     if selector_first:
         builder.with_partition_filter(selector)
@@ -87,7 +85,7 @@ def _read(table, native, selector, predicate=None, limit=None, selector_first=Fa
         builder.with_limit(limit)
     scan = builder.new_scan()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Native plan fell back')))
@@ -97,7 +95,7 @@ def _read(table, native, selector, predicate=None, limit=None, selector_first=Fa
             ))
         plan = scan.plan()
         rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
-    if native:
+    if isinstance(table, RustTable):
         assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
     return plan, sorted(row['id'] for row in rows)
 
@@ -106,8 +104,8 @@ def _read(table, native, selector, predicate=None, limit=None, selector_first=Fa
 def test_partition_selector_keeps_the_ordinary_predicate_on_hidden_columns(source, selector_first):
     table, _, _ = source
     predicates = PredicateBuilder(table.fields)
-    for native in (False, True):
-        plan, result = _read(table, native, predicates.equal('region', 'east'),
+    for view in (python_table(table), table):
+        plan, result = _read(view, predicates.equal('region', 'east'),
                              predicates.equal('p', 'a'), selector_first=selector_first)
         assert plan.splits()
         assert result == [1]
@@ -117,8 +115,8 @@ def test_partition_selector_keeps_the_ordinary_predicate_on_hidden_columns(sourc
 def test_conflicting_selectors_never_return_rows(source, limit):
     table, _, _ = source
     predicates = PredicateBuilder(table.fields)
-    for native in (False, True):
-        _, result = _read(table, native, predicates.equal('region', 'east'),
+    for view in (python_table(table), table):
+        _, result = _read(view, predicates.equal('region', 'east'),
                           predicates.equal('region', 'west'), limit=limit)
         assert result == []
 
@@ -127,33 +125,30 @@ def test_limit_counts_only_rows_matching_the_ordinary_predicate(source):
     table, _, _ = source
     predicates = PredicateBuilder(table.fields)
     selector = predicates.is_in('region', ['east', 'west'])
-    for native in (False, True):
-        _, result = _read(table, native, selector, predicates.equal('region', 'west'), limit=1)
+    for view in (python_table(table), table):
+        _, result = _read(view, selector, predicates.equal('region', 'west'), limit=1)
         assert len(result) == 1 and result[0] in (3, 4)
 
 
 def test_replacing_and_clearing_partition_selector(source):
     table, _, _ = source
     predicates = PredicateBuilder(table.fields)
-    for native in (False, True):
-        builder = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                              'read.native.enabled': str(native).lower()}).new_read_builder()
-        builder.with_projection(['id']).with_filter(predicates.equal('p', 'a'))
-        builder.with_partition_filter(predicates.equal('region', 'east'))
-        builder.with_partition_filter(predicates.equal('region', 'west'))
-        plan = builder.new_scan().plan()
-        assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'id': 3}]
-        builder.with_partition_filter(None)
-        plan = builder.new_scan().plan()
-        assert sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist()) == [1, 3]
+    builder = table.new_read_builder()
+    builder.with_projection(['id']).with_filter(predicates.equal('p', 'a'))
+    builder.with_partition_filter(predicates.equal('region', 'east'))
+    builder.with_partition_filter(predicates.equal('region', 'west'))
+    plan = builder.new_scan().plan()
+    assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [{'id': 3}]
+    builder.with_partition_filter(None)
+    plan = builder.new_scan().plan()
+    assert sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist()) == [1, 3]
 
 
 def test_clearing_file_selector_restores_derived_pruning_in_both_backends(source):
     table, _, _ = source
     predicates = PredicateBuilder(table.fields)
-    for native in (False, True):
-        selected = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                               'read.native.enabled': str(native).lower()})
+    for view in (python_table(table), table):
+        selected = view
         builder = selected.new_read_builder().with_projection(['id'])
         builder.with_filter(predicates.equal('p', 'a'))
         builder.with_partition_filter(predicates.equal('region', 'west'))
@@ -162,7 +157,7 @@ def test_clearing_file_selector_restores_derived_pruning_in_both_backends(source
         # None removes the explicit selection; p=a still prunes partitions.
         scanner.partition_key_predicate = None
         with ExitStack() as stack:
-            if native:
+            if view is table:
                 stack.enter_context(patch(
                     'pypaimon.execution.python.read.table_scan.FileScanner',
                     side_effect=AssertionError('Native planning initialized Python')))
@@ -181,12 +176,12 @@ def test_unmasked_partition_selector_with_a_masked_row_predicate(source):
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         column_masking={'p': json.dumps({'name': 'UPPER', 'inputs': [{'index': 1, 'name': 'p', 'type': 'STRING'}]})})
     predicates = PredicateBuilder(table.fields)
-    for native in (False, True):
-        _, result = _read(table, native, predicates.equal('region', 'east'),
+    for view in (python_table(table), table):
+        _, result = _read(view, predicates.equal('region', 'east'),
                           predicates.equal('p', 'A'), limit=1)
         assert result == [1]
         # Masking p must not forbid a selector that references only region.
-        _, result = _read(table, native, predicates.equal('region', 'west'))
+        _, result = _read(view, predicates.equal('region', 'west'))
         assert result == [3, 4]
 
 
@@ -213,7 +208,7 @@ def test_native_authorization_includes_scan_only_partition_operands(source):
         return AuthTableQueryResponse()
 
     server.table_query_auth_store[table.identifier.get_full_name()] = authorize
-    _read(table, True, PredicateBuilder(table.fields).equal('region', 'east'))
+    _read(table, PredicateBuilder(table.fields).equal('region', 'east'))
     assert selections and all(set(selection) == {'id', 'region'} for selection in selections)
 
 

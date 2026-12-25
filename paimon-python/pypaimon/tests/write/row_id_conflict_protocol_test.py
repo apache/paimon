@@ -185,9 +185,7 @@ def test_pure_logical_check_uses_history_without_a_publisher(tmp_path):
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('name', pa.string())]), options={
-            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false'}), False)
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer = builder.new_write()

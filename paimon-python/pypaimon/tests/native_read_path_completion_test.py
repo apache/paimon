@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon.api.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.table.rust_table import RustTable
@@ -41,12 +42,13 @@ from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests import native_query_auth_test
 
+pytestmark = pytest.mark.execution_defaults
+
+
 guarded_table = native_query_auth_test.guarded_table
-rest_catalog = native_query_auth_test.rest_catalog
 _filter = native_query_auth_test._filter
 _read = native_query_auth_test._read
 
-pytestmark = pytest.mark.native_plan
 completion_api = pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')
 
@@ -244,13 +246,13 @@ def test_authorized_python_and_serialized_splits_use_native_reader(guarded_table
         filter=[_filter('id', 'GREATER_THAN', [1])],
         column_masking={'value': json.dumps({
             'name': 'UPPER', 'inputs': [{'name': 'source', 'type': 'STRING', 'index': 2}]})})
-    source = table.copy({'scan.native-plan.enabled': str(transport == 'wire').lower(), 'read.native.enabled': 'false'})
+    source = python_table(table)
     splits = source.new_read_builder().new_scan().plan().splits()
     if transport == 'wire':
         splits = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
                   for split in splits]
     assert all(getattr(split, '_native_split', None) is None for split in splits)
-    builder = table.copy({'read.native.enabled': 'true'}).new_read_builder().with_projection(['id', 'value'])
+    builder = table.new_read_builder().with_projection(['id', 'value'])
     with patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
         side_effect=AssertionError('Native read fell back')
@@ -287,7 +289,7 @@ def test_authorized_historical_schema_reads_natively(guarded_table, pinned):
     if pinned:
         view = view.pin_read_view()
     assert view.table_schema.id < table.table_schema.id
-    assert _read(view, True, ['id']).to_pylist() == [{'id': 2}]
+    assert _read(view, ['id']).to_pylist() == [{'id': 2}]
 
 
 @completion_api
@@ -303,14 +305,14 @@ def test_authorized_worker_restores_historical_schema_without_scan_options(guard
     worker = pickle.loads(pickle.dumps(view))
     assert worker.table_schema.id == snapshot.schema_id < table.table_schema.id
     assert 'scan.snapshot-id' not in worker.table_schema.options
-    assert _read(worker, True, ['id']).to_pylist() == [{'id': 2}]
+    assert _read(worker, ['id']).to_pylist() == [{'id': 2}]
 
 
 @completion_api
 @pytest.mark.parametrize('retained', ['tag', 'verified-view'])
 def test_authorized_captured_current_schema_survives_snapshot_expiration(guarded_table, retained):
     table, server = guarded_table
-    batch = _read(table, False)
+    batch = _read(python_table(table))
     snapshot = table.snapshot_manager().get_snapshot_by_id(1)
     fixed = table.copy_with_snapshot(snapshot)
     assert fixed.table_schema.id != snapshot.schema_id
@@ -319,7 +321,7 @@ def test_authorized_captured_current_schema_survives_snapshot_expiration(guarded
     if retained == 'tag':
         table.tag_manager().create_tag(snapshot, 'before')
     else:
-        assert _read(fixed, True, ['id']).to_pylist() == [{'id': 2}]
+        assert _read(fixed, ['id']).to_pylist() == [{'id': 2}]
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     writer = table.new_batch_write_builder().new_write()
     commit = table.new_batch_write_builder().new_commit()
@@ -332,7 +334,7 @@ def test_authorized_captured_current_schema_survives_snapshot_expiration(guarded
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
     table.file_io.delete(table.snapshot_manager().get_snapshot_path(snapshot.id))
-    assert _read(fixed, True, ['id']).to_pylist() == [{'id': 2}]
+    assert _read(fixed, ['id']).to_pylist() == [{'id': 2}]
 
 
 @completion_api
@@ -343,12 +345,11 @@ def test_dropped_unrelated_stats_do_not_disable_native_read(guarded_table):
     current = catalog.get_table(table.identifier)
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[_filter('id', 'EQUAL', [2])])
-    assert _read(current, True, ['id']).to_pylist() == [{'id': 2}]
+    assert _read(current, ['id']).to_pylist() == [{'id': 2}]
 
 
 def test_native_write_plan_preserves_custom_authorization(guarded_table):
     table, _ = guarded_table
-    table = table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
     environment = table.catalog_environment
 
     class RestrictedEnvironment(CatalogEnvironment):
@@ -364,7 +365,7 @@ def test_native_write_plan_preserves_custom_authorization(guarded_table):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             scan.plan_all()
         authorize.assert_not_called()
-        python = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+        python = python_table(table)
         python.catalog_environment = custom
         with pytest.raises(TableNoPermissionException):
             python.new_read_builder().new_scan().plan_all()
@@ -372,8 +373,7 @@ def test_native_write_plan_preserves_custom_authorization(guarded_table):
 
 @pytest.mark.parametrize('mode', ['pvfs', 'raw'])
 @pytest.mark.parametrize('enabled', ['true', 'on'])
-@pytest.mark.parametrize('native', [False, pytest.param(True, marks=completion_api)])
-def test_fuse_reader_uses_mount_without_cloud_credentials(guarded_table, tmp_path, mode, enabled, native):
+def test_fuse_reader_uses_mount_without_cloud_credentials(guarded_table, tmp_path, mode, enabled):
     table, server = guarded_table
     source = Path(urlparse(table.table_path).path)
     mounted = tmp_path / 'mount'
@@ -399,11 +399,10 @@ def test_fuse_reader_uses_mount_without_cloud_credentials(guarded_table, tmp_pat
     with patch.object(server, 'mock_table', side_effect=mounted_response), \
             patch.object(server, '_table_token_handle', side_effect=AssertionError('FUSE must not request tokens')):
         table = CatalogFactory.create(options).get_table(table.identifier)
-        assert _read(table, native, ['id']).to_pylist() == [{'id': 2}]
+        assert _read(table, ['id']).to_pylist() == [{'id': 2}]
 
 
-@pytest.mark.parametrize('native', [False, pytest.param(True, marks=completion_api)])
-def test_native_write_plan_restores_all_de_column_files_for_callable_updates(rest_catalog, native):
+def test_native_write_plan_restores_all_de_column_files_for_callable_updates(rest_catalog):
     import pyarrow as pa
     import pyarrow.compute as pc
     from pypaimon import Schema
@@ -412,8 +411,6 @@ def test_native_write_plan_restores_all_de_column_files_for_callable_updates(res
     schema = pa.schema([('id', pa.int32()), ('a', pa.int32()), ('b', pa.int32())])
     catalog.create_table('default.callable_restore', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'scan.native-plan.enabled': str(native).lower(), 'read.native.enabled': str(native).lower(),
-        'write.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.callable_restore')
     builder = table.new_batch_write_builder()
@@ -435,7 +432,7 @@ def test_native_write_plan_restores_all_de_column_files_for_callable_updates(res
     update, commit = builder.new_update(), builder.new_commit()
     try:
         with ExitStack() as guards:
-            if native:
+            if isinstance(table, RustTable):
                 guards.enter_context(patch(
                     'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                     side_effect=AssertionError('Native write plan fell back')))
@@ -444,5 +441,5 @@ def test_native_write_plan_restores_all_de_column_files_for_callable_updates(res
         commit.commit(messages)
     finally:
         commit.close()
-    result = _read(table, native).sort_by([('id', 'ascending')]).to_pylist()
+    result = _read(table).sort_by([('id', 'ascending')]).to_pylist()
     assert result == [{'id': 1, 'a': 1, 'b': 10}, {'id': 2, 'a': 2, 'b': 100}]

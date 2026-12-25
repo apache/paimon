@@ -27,17 +27,17 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests import ray_update_by_row_id_compaction_test as helpers
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
-def test_partition_scoped_recovery_with_native_plan(native_rest_catalog):
+def test_partition_scoped_recovery_with_native_plan(rest_client):
     ray = pytest.importorskip('ray')
     initialized_here = not ray.is_initialized()
     if initialized_here:
         ray.init(num_cpus=4, include_dashboard=False)
     try:
         tables = helpers.RayUpdateByRowIdCompactionTest()
-        tables.catalog = native_rest_catalog
+        tables.catalog = rest_client
         tables.test_recovery_reuses_scoped_complete_routing_groups()
     finally:
         if initialized_here:
@@ -46,20 +46,20 @@ def test_partition_scoped_recovery_with_native_plan(native_rest_catalog):
 
 @pytest.mark.parametrize('logical_conflict', [False, True])
 @pytest.mark.parametrize('rename', [False, True])
-def test_schema_recovery_publishes_retained_row_ids_with_rust(native_rest_catalog, logical_conflict, rename):
+def test_schema_recovery_publishes_retained_row_ids_with_rust(rest_client, logical_conflict, rename):
     ray = pytest.importorskip('ray')
     initialized_here = not ray.is_initialized()
     if initialized_here:
         ray.init(num_cpus=4, include_dashboard=False)
     try:
         tables = helpers.RayUpdateByRowIdCompactionTest()
-        tables.catalog = native_rest_catalog
+        tables.catalog = rest_client
         target = tables._create_table({
             'commit.timeout': '1 min',
             'data-evolution.row-id-conflict-rewrite.max-size': '1 B'})
         tables._write(target, tables._source(ids=(1, 2)))
         tables._write(target, tables._source(ids=(3, 4)))
-        table = native_rest_catalog.get_table(target)
+        table = rest_client.get_table(target)
         messages = table.new_batch_write_builder().new_update().update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [0], 'age': [99]}))
         assert any(file.first_row_id is not None for message in messages for file in message.new_files)
@@ -73,8 +73,8 @@ def test_schema_recovery_publishes_retained_row_ids_with_rust(native_rest_catalo
                 SchemaChange.update_column_type('renamed', AtomicType('BIGINT')),
                 SchemaChange.add_column('age', AtomicType('INT'))])
             column = 'renamed'
-        native_rest_catalog.alter_table(target, changes)
-        current = native_rest_catalog.get_table(target)
+        rest_client.alter_table(target, changes)
+        current = rest_client.get_table(target)
         if logical_conflict:
             concurrent = current.new_batch_write_builder().new_update().update_by_arrow_with_row_id(
                 pa.table({'_ROW_ID': [1], column: [100]}))
@@ -111,14 +111,14 @@ def test_schema_recovery_publishes_retained_row_ids_with_rust(native_rest_catalo
 
 
 @pytest.mark.parametrize('change', ['rename', 'recreate', 'add_child'])
-def test_nested_schema_recovery_publishes_retained_row_ids_with_rust(native_rest_catalog, change):
+def test_nested_schema_recovery_publishes_retained_row_ids_with_rust(rest_client, change):
     ray = pytest.importorskip('ray')
     initialized_here = not ray.is_initialized()
     if initialized_here:
         ray.init(num_cpus=4, include_dashboard=False)
     try:
         tables = helpers.RayUpdateByRowIdCompactionTest()
-        tables.catalog = native_rest_catalog
+        tables.catalog = rest_client
         target, table, messages, child_path, _ = tables._nested_update_fixture('row')
         assert any(file.first_row_id is not None for message in messages for file in message.new_files)
         path = ['profile'] + child_path
@@ -127,8 +127,8 @@ def test_nested_schema_recovery_publishes_retained_row_ids_with_rust(native_rest
             SchemaChange.update_column_type(['profile', 'renamed'], AtomicType('BIGINT'))]
         if change != 'rename':
             changes.append(SchemaChange.add_column(path, AtomicType('INT')))
-        native_rest_catalog.alter_table(target, changes)
-        current = native_rest_catalog.get_table(target)
+        rest_client.alter_table(target, changes)
+        current = rest_client.get_table(target)
         tables._compact_all_data_files(current)
         before_snapshot = current.snapshot_manager().get_latest_snapshot().id
         from pypaimon.execution.native.write.commit import NativeTableCommit

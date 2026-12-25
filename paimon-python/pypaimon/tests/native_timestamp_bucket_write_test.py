@@ -28,20 +28,15 @@ import pytest
 from unittest.mock import patch
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.common.predicate import Predicate
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.row_key_extractor import FixedBucketRowKeyExtractor
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-rest_catalog = native_plan_rest_test.rest_catalog
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 # Java BinaryRowWriter stores millis in the variable area and nanoOfMillisecond
 # in the low half of the fixed slot. These are default-function buckets mod 5.
 _BUCKETS = {-1000001: 3, -1000000: 3, -1: 0, 0: 4, 1: 2, 2: 3,
@@ -201,9 +196,7 @@ def test_nanosecond_sets_and_ranges_accept_wide_companion_literals(unit, zone, w
 def test_nanosecond_literals_filter_wide_millisecond_parquet_rows(rest_catalog):
     catalog, _ = rest_catalog
     schema = pa.schema([('key', pa.timestamp('ms')), ('value', pa.int32())])
-    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
@@ -236,26 +229,24 @@ def test_nanosecond_literals_are_not_truncated_to_a_lower_precision_field(unit, 
         assert result['key'].cast(pa.timestamp('ns', tz=data_type.tz)).cast(pa.int64()).to_pylist() == expected
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('row_input', [False, True], ids=['arrow', 'row'])
 @pytest.mark.parametrize('zone', [None, 'UTC', 'America/New_York', 'Asia/Shanghai'])
 def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_buckets(
-        rest_catalog, native, row_input, zone):
+        rest_catalog, row_input, zone):
     catalog, _ = rest_catalog
     schema = pa.schema([('key', pa.timestamp('ns', tz='UTC' if zone is not None else None)),
                         ('value', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, primary_keys=['key'], options={
-        'bucket': '5', 'write.native.enabled': str(native).lower(), 'commit.native.enabled': str(native).lower(),
-        'read.native.enabled': str(native).lower(), 'scan.native-plan.enabled': str(native).lower()}), False)
+        'bucket': '5'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     buckets = _bucket_cases(zone)
     values = [_value(ticks, zone) for ticks in buckets]
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         with ExitStack() as guards:
-            if native:
+            if isinstance(table, RustTable):
                 guards.enter_context(patch(
                     'pypaimon.write.table_write.create_python_write',
                     side_effect=AssertionError('fallback')))
@@ -275,7 +266,7 @@ def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_bucke
         writer.close()
         commit.close()
     with ExitStack() as guards:
-        if native:
+        if isinstance(table, RustTable):
             guards.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')))

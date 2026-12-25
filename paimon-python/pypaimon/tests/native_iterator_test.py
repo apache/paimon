@@ -24,13 +24,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.row_kind import RowKind
-from pypaimon.tests import native_plan_rest_test
 
-rest_catalog = native_plan_rest_test.rest_catalog
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _write(table, rows, schema):
@@ -52,8 +52,7 @@ def _table(tmp_path, mode='append'):
         ('profile', pa.struct([('score', pa.int32()), ('label', pa.string())])),
         ('items', pa.list_(pa.int32())), ('attrs', pa.map_(pa.string(), pa.int32())),
     ])
-    options = {'bucket': '1' if mode == 'pk' else '-1', 'write.native.enabled': 'false',
-               'read.batch-size': '2', 'source.split.target-size': '1b'}
+    options = {'bucket': '1' if mode == 'pk' else '-1', 'read.batch-size': '2', 'source.split.target-size': '1b'}
     if mode == 'de':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
                         'deletion-vectors.enabled': 'true'})
@@ -72,7 +71,7 @@ def _table(tmp_path, mode='append'):
     _write(table, rows[2:], schema)
     if mode == 'pk':
         _write(table, [dict(rows[0], v=11)], schema)
-    return table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}), schema
+    return table, schema
 
 
 def _rows(read, splits):
@@ -94,7 +93,7 @@ def test_iterator_uses_native_read(tmp_path, mode, projection, limit):
     predicate = table.new_read_builder().new_predicate_builder().greater_than('v', 10)
     builder.with_filter(predicate)
     splits = builder.new_scan().plan().splits()
-    python = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}).new_read_builder()
+    python = table.new_read_builder()
     if projection is not None:
         python.with_projection(projection)
     if limit is not None:
@@ -120,7 +119,7 @@ def test_native_arrow_modes_share_limit_and_materialized_keeps_split_prefix(tmp_
     builder = table.new_read_builder().with_projection(['id']).with_filter(predicate)
     splits = list(reversed(builder.new_scan().plan().splits()))
     assert len(splits) >= 2
-    python = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    python = table
     python_read = python.new_read_builder().with_projection(['id']).with_filter(predicate).new_read()
     expected = []
     for split in splits:
@@ -156,7 +155,6 @@ def test_native_arrow_modes_share_limit_and_materialized_keeps_split_prefix(tmp_
 
 def test_append_iterator_row_kind_is_insert(tmp_path):
     table, _ = _table(tmp_path)
-    table = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
     builder = table.new_read_builder().with_projection(['id'])
     rows = _rows(builder.new_read(), builder.new_scan().plan().splits())
     assert rows and all(kind == RowKind.INSERT for _, kind in rows)
@@ -308,7 +306,7 @@ def test_iterator_nested_projection_and_filter_only_inputs(tmp_path, mode, proje
     predicate = table.new_read_builder().new_predicate_builder().greater_than('v', 10)
     builder = table.new_read_builder().with_projection(projection).with_filter(predicate)
     splits = builder.new_scan().plan().splits()
-    expected = _rows(table.copy({'read.native.enabled': 'false'}).new_read_builder()
+    expected = _rows(table.new_read_builder()
                      .with_projection(projection).with_filter(predicate).new_read(), splits)
     read = builder.new_read()
     with patch(
@@ -364,11 +362,11 @@ def test_iterator_schema_evolution_keeps_current_nested_types(tmp_path, mode):
         SchemaChange.update_column_type(['profile', 'points'], AtomicType('BIGINT')),
         SchemaChange.update_column_type(['v'], AtomicType('STRING')),
     ], False)
-    table = catalog.get_table('db.t').copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    table = catalog.get_table('db.t')
     builder = table.new_read_builder().with_projection(['profile', 'v', 'id'])
     splits = builder.new_scan().plan().splits()
     read = builder.new_read()
-    expected = _rows(table.copy({'read.native.enabled': 'false'}).new_read_builder()
+    expected = _rows(table.new_read_builder()
                      .with_projection(['profile', 'v', 'id']).new_read(), splits)
     with patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -383,8 +381,7 @@ def test_iterator_schema_evolution_keeps_current_nested_types(tmp_path, mode):
 def test_iterator_blob_accessors_survive_projection_and_close(tmp_path, descriptors, inline, duplicate):
     from pypaimon.tests.native_blob_write_test import _table as blob_table, _data
 
-    options = {'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true',
-               'blob-as-descriptor': str(descriptors).lower()}
+    options = {'blob-as-descriptor': str(descriptors).lower()}
     if inline:
         options['blob-inline-field'] = 'large'
     table = blob_table(tmp_path, options)
@@ -433,18 +430,16 @@ def test_iterator_pk_blob_respects_payload_mode_and_limit(tmp_path, descriptors)
             next(iterator)
 
 
-@pytest.mark.parametrize('native_write', [False, True])
 @pytest.mark.parametrize('projection', [['value', 'key'], [], {'amount': 'value', 'identifier': 'key'}])
-def test_iterator_reads_actual_incremental_changelog_kinds(tmp_path, native_write, projection):
+def test_iterator_reads_actual_incremental_changelog_kinds(tmp_path, projection):
     from pypaimon.tests.native_changelog_batch_test import _table as changelog_table, _write as write
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    table = changelog_table(catalog, {'bucket': '1', 'write.native.enabled': str(native_write).lower()})
+    table = changelog_table(catalog, {'bucket': '1'})
     for index, kind in enumerate([RowKind.INSERT, RowKind.UPDATE_AFTER, RowKind.UPDATE_BEFORE, RowKind.DELETE]):
         write(table, (index + 1) * 100, [{'key': 1, 'value': index}], kind=kind)
-    table = table.copy({'scan.mode': 'incremental', 'incremental-between-timestamp': '0,400',
-                        'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    table = table.copy({'scan.mode': 'incremental', 'incremental-between-timestamp': '0,400'})
     builder = table.new_read_builder().with_projection(projection)
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
     with patch(
@@ -466,11 +461,11 @@ def test_iterator_user_row_kind_column_does_not_collide_with_transport(tmp_path,
     from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
     catalog.alter_table('db.t', [SchemaChange.add_column('_row_kind', AtomicType('STRING'))], False)
-    table = catalog.get_table('db.t').copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    table = catalog.get_table('db.t')
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     _write(table, [{'id': 4, 'p': 'c', 'v': 40, '_row_kind': 'user value'}], schema)
     builder = table.new_read_builder()
-    python = table.copy({'read.native.enabled': 'false'}).new_read_builder()
+    python = table.new_read_builder()
     if projection is not None:
         builder.with_projection(projection)
         python.with_projection(projection)
@@ -487,8 +482,7 @@ def test_iterator_user_row_kind_column_does_not_collide_with_transport(tmp_path,
 def test_iterator_reads_parquet_vector_sidecars_and_keeps_typed_accessors(tmp_path, duplicate):
     from pypaimon.tests.native_parquet_vector_update_test import _table as vector_table
 
-    table, _ = vector_table(tmp_path, native=True)
-    table = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    table, _ = vector_table(tmp_path)
     projection = ['embedding', 'id', 'payload'] + (['embedding'] if duplicate else [])
     builder = table.new_read_builder().with_projection(projection)
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
@@ -517,11 +511,11 @@ def test_iterator_keeps_plan_authorization_across_splits(rest_catalog, mode):
     catalog, server = rest_catalog
     schema = pa.schema([('id', pa.int32()), ('p', pa.string()), ('secret', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['p'], options={
-        'write.native.enabled': 'false', 'source.split.target-size': '1b'}), False)
+        'source.split.target-size': '1b'}), False)
     table = catalog.get_table('default.t')
     _write(table, [{'id': i, 'p': str(i), 'secret': 'hidden'} for i in [1, 2, 3]], schema)
     catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
-    table = catalog.get_table('default.t').copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    table = catalog.get_table('default.t')
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[json.dumps({'kind': 'LEAF', 'transform': {'name': 'FIELD_REF', 'fieldRef': {
             'name': 'id', 'type': 'INT', 'index': 0}}, 'function': 'GREATER_THAN', 'literals': [1]})],
@@ -563,7 +557,7 @@ def test_iterator_data_evolution_applies_partial_updates_and_deletion_vectors(tm
     projection = ['id', 'v', '_ROW_ID']
     builder = table.new_read_builder().with_projection(projection)
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
-    expected = _rows(table.copy({'read.native.enabled': 'false'}).new_read_builder()
+    expected = _rows(table.new_read_builder()
                      .with_projection(projection).new_read(), splits)
     with patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
@@ -580,19 +574,18 @@ def test_iterator_data_evolution_applies_partial_updates_and_deletion_vectors(tm
 def test_iterator_map_blob_leaf_keeps_blob_accessor(tmp_path, descriptors, duplicate):
     from pypaimon.tests.native_blob_collection_write_test import _table as collection_table, _data
 
-    table = collection_table(tmp_path, native=False)
+    table = collection_table(tmp_path)
     data, _ = _data(table, tmp_path, False, 1)
     _write(table, data.to_pylist(), data.schema)
     projection = ["attrs['first']", 'id'] + (["attrs['first']"] if duplicate else [])
     results = []
-    for native in [False, True]:
-        view = table.copy({'read.native.enabled': str(native).lower(), 'scan.native-plan.enabled': 'true',
-                           'blob-as-descriptor': str(descriptors).lower()})
+    for source in (python_table(table), table):
+        view = source.copy({'blob-as-descriptor': str(descriptors).lower()})
         builder = view.new_read_builder().with_projection(projection)
         read, splits = builder.new_read(), builder.new_scan().plan().splits()
         values = []
         with ExitStack() as stack:
-            if native:
+            if isinstance(view, RustTable):
                 stack.enter_context(patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Python fallback')

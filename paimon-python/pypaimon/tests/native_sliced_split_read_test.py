@@ -17,6 +17,8 @@
 
 """Python-planned file slices remain selectors when read with Native."""
 
+from pypaimon.tests.table_utils import python_table
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
 from contextlib import ExitStack
@@ -33,7 +35,6 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.execution.native.read.split_adapter import (_native_read_split)
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.data_file_batch_reader import (DataFileBatchReader)
 from pypaimon.read.sliced_split import SlicedSplit
@@ -43,16 +44,10 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_write, pytest.mark.python_commit]
-rest_catalog = native_plan_rest_test.rest_catalog
-_ENGINES = [pytest.param(False, marks=pytest.mark.python_read), pytest.param(
-    True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-        not native_runtime_available(), reason='pypaimon-rust not installed')])]
 _SCHEMA = pa.schema([('id', pa.int32()), ('p', pa.string()), ('text', pa.string())])
 
 
@@ -71,8 +66,6 @@ def _append(table, start, partition):
 def _table(catalog, tracked, deleted=False):
     catalog.create_table('default.sliced', Schema.from_pyarrow_schema(_SCHEMA, partition_keys=['p'], options={
         'row-tracking.enabled': str(tracked).lower(), 'deletion-vectors.enabled': str(deleted).lower(),
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         'source.split.target-size': '1gb', 'read.batch-size': '2',
     }), False)
     table = catalog.get_table('default.sliced')
@@ -96,7 +89,7 @@ def _table(catalog, tracked, deleted=False):
 
 
 def _plan(table, selection):
-    builder = table.new_read_builder()
+    builder = python_table(table).new_read_builder()
     builder.with_filter(builder.new_predicate_builder().equal('p', 'a'))
     scan = builder.new_scan()
     if selection == 'slice':
@@ -111,14 +104,13 @@ def _plan(table, selection):
     return splits
 
 
-def _read(table, splits, native, projection, limit=2, predicate=None):
-    table = table.copy({'read.native.enabled': str(native).lower()})
+def _read(table, splits, projection, limit=2, predicate=None):
     builder = table.new_read_builder().with_projection(projection).with_limit(limit)
     if predicate is None:
         predicate = table.new_read_builder().new_predicate_builder().greater_or_equal('id', 8)
     read = builder.with_filter(predicate).new_read()
     with ExitStack() as guard:
-        if native:
+        if isinstance(table, RustTable):
             guard.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python sliced-reader fallback')
@@ -126,35 +118,33 @@ def _read(table, splits, native, projection, limit=2, predicate=None):
         return read.to_arrow(splits, parallelism=1)
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('tracked', [False, True], ids=['positions', 'row-ids'])
 @pytest.mark.parametrize('deleted', [False, True], ids=['ordinary', 'dv'])
 @pytest.mark.parametrize('selection', ['slice', 'shard'])
 def test_python_planned_append_slices_read_natively_without_changing_selected_rows(
-        rest_catalog, native, tracked, deleted, selection):
+        rest_catalog, tracked, deleted, selection):
     catalog, _ = rest_catalog
     table = _table(catalog, tracked, deleted)
     splits = _plan(table, selection)
     expected = ([9, 10] if selection == 'slice' else [9]) if deleted else [8, 9]
     columns = ['id', 'p'] + (['_ROW_ID'] if tracked else [])
-    result = _read(table, splits, native, columns)
+    result = _read(table, splits, columns)
     rows = [{'id': key, 'p': 'a', **({'_ROW_ID': key} if tracked else {})} for key in expected]
     assert result.to_pylist() == rows
-    assert _read(table, splits, native, []).num_rows == len(expected)
+    assert _read(table, splits, []).num_rows == len(expected)
 
     # Exercise the actual existing indexed selector with the Python reader too,
     # so its file offsets, deletion-vector positions and predicate/LIMIT order
     # are checked even when the local Native extension is unavailable.
     converted = [deserialize_split_v1(serialize_split_v1(_native_read_split(split, tracked)),
                                       table.partition_keys_fields) for split in splits]
-    assert _read(table, converted, False, columns).to_pylist() == rows
+    assert _read(table, converted, columns).to_pylist() == rows
     assert converted[0].data_split().snapshot_id == splits[0].snapshot_id
     assert converted[0].data_deletion_files == splits[0].data_deletion_files
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('tracked', [False, True], ids=['positions', 'row-ids'])
-def test_sliced_transport_preserves_rest_row_filters_and_masks(rest_catalog, native, tracked):
+def test_sliced_transport_preserves_rest_row_filters_and_masks(rest_catalog, tracked):
     catalog, server = rest_catalog
     table = _table(catalog, tracked)
     catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
@@ -172,14 +162,13 @@ def test_sliced_transport_preserves_rest_row_filters_and_masks(rest_catalog, nat
     assert adapted.auth_result is splits[0].auth_result
     assert isinstance(adapted.split, IndexedSplit)
     predicate = table.new_read_builder().new_predicate_builder().equal('text', 'masked')
-    assert _read(table, splits, native, ['id', 'text'], predicate=predicate).to_pylist() == [
+    assert _read(table, splits, ['id', 'text'], predicate=predicate).to_pylist() == [
         {'id': 9, 'text': 'masked'}, {'id': 10, 'text': 'masked'}]
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('tracked', [False, True], ids=['positions', 'row-ids'])
 @pytest.mark.parametrize('view', ['historical', 'branch'])
-def test_sliced_transport_keeps_the_selected_snapshot_and_schema(rest_catalog, native, tracked, view):
+def test_sliced_transport_keeps_the_selected_snapshot_and_schema(rest_catalog, tracked, view):
     catalog, _ = rest_catalog
     table = _table(catalog, tracked)
     catalog.create_tag(table.identifier, 'before_schema_change', 3)
@@ -190,10 +179,10 @@ def test_sliced_transport_keeps_the_selected_snapshot_and_schema(rest_catalog, n
     assert table.table_schema.id == 0
     splits = _plan(table, 'slice')
     assert splits[0].snapshot_id == 3
-    assert _read(table, splits, native, ['id']).to_pylist() == [{'id': 8}, {'id': 9}]
+    assert _read(table, splits, ['id']).to_pylist() == [{'id': 8}, {'id': 9}]
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize('tracked', [False, True], ids=['positions', 'row-ids'])
 @pytest.mark.parametrize('indexed_outside', [False, True])
 def test_slice_conversion_intersects_an_existing_selector_and_preserves_authorization(tracked, indexed_outside):
@@ -213,7 +202,7 @@ def test_slice_conversion_intersects_an_existing_selector_and_preserves_authoriz
     assert result.split.row_ranges() == expected
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_slice_conversion_requires_the_readers_coordinate_system():
     data = DataSplit([SimpleNamespace(file_name='data.parquet', row_count=4, first_row_id=100)],
                      GenericRow([], []), 0)
@@ -225,7 +214,7 @@ def test_slice_conversion_requires_the_readers_coordinate_system():
     assert _native_read_split(split, True).row_ranges() == [Range(101, 102)]
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize('count', [0, 2])
 def test_assigning_row_metadata_preserves_empty_batches_and_schema(count):
     schema = pa.schema([

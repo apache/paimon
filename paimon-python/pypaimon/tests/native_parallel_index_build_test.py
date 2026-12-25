@@ -33,7 +33,6 @@ from pypaimon.tests import native_generic_index_build_test as generic
 from pypaimon.tests import native_sorted_index_build_test as indexes
 from pypaimon.tests import native_vector_index_build_test as vectors
 
-rest_catalog = indexes.rest_catalog
 pytestmark = generic.pytestmark
 SCHEMA = pa.schema([('id', pa.int32()), ('name', pa.string()),
                     ('embedding', pa.list_(pa.float32())), ('pt', pa.int32())])
@@ -71,7 +70,7 @@ def _metadata(file):
 
 def _assert_ids(table, kind, expected):
     if kind == 'full-text':
-        classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        classic = table
         result = (classic.new_full_text_search_builder().with_query('name', '{"match":{"query":"paimon"}}')
                   .with_limit(64).execute_local())
         assert sorted(result.results()) == expected
@@ -81,11 +80,9 @@ def _assert_ids(table, kind, expected):
 
 @pytest.mark.parametrize('kind', generic.KINDS)
 @pytest.mark.parametrize('option_source', ['table', 'build'])
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_parallel_preparation_matches_serial_and_incremental_results(rest_catalog, kind, option_source, native_commit):
+def test_parallel_preparation_matches_serial_and_incremental_results(rest_catalog, kind, option_source):
     catalog, _ = rest_catalog
-    table = _table(catalog, {PARALLELISM: '3' if option_source == 'table' else '1',
-                             'commit.native.enabled': str(native_commit).lower()})
+    table = _table(catalog, {PARALLELISM: '3' if option_source == 'table' else '1'})
     options = {} if option_source == 'table' else {PARALLELISM: '3'}
     before = table.snapshot_manager().get_latest_snapshot().id
     control = indexes._message_files(_build(table, kind, {PARALLELISM: '1'}))
@@ -183,10 +180,9 @@ def test_failed_parallel_preparation_retains_previous_caller_outputs(rest_catalo
 
 
 @pytest.mark.parametrize('kind', ['full-text', 'ivf-flat'])
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_parallel_messages_survive_commit_source_conflict(rest_catalog, kind, native_commit):
+def test_parallel_messages_survive_commit_source_conflict(rest_catalog, kind):
     catalog, _ = rest_catalog
-    table = _table(catalog, {'commit.native.enabled': str(native_commit).lower()})
+    table = _table(catalog, {})
     messages = _build(table, kind)
     column = 'name' if kind == 'full-text' else 'embedding'
     data = pa.table({'_ROW_ID': pa.array([5], pa.int64()),

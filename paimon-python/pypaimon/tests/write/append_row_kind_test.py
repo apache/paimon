@@ -25,7 +25,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 
-_NATIVE = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
+_NATIVE = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
@@ -334,8 +334,7 @@ def test_pandas_partial_write_keeps_selected_named_index(tmp_path, native):
     assert source.index.tolist() == [42]
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize('buckets', [1, 2])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('input_', ['row', 'batch', 'table', 'pandas'])

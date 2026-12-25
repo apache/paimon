@@ -82,7 +82,7 @@ def _write(table, schema, rows, stream=False):
         writer.close()
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('partition_type,values,names', _PARTITIONS)
 @pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'pk', 'evolution'])
@@ -108,7 +108,7 @@ def test_native_partition_write_read_and_file_paths(tmp_path, partition_type, va
         assert any('/p=' + name + '/' in path for path in paths)
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('partition_type,values,names', _PARTITIONS)
 @pytest.mark.parametrize('stream', [False, True])
 def test_native_evolution_updates_use_typed_partition_values(tmp_path, partition_type, values, names, stream):
@@ -129,7 +129,7 @@ def test_native_evolution_updates_use_typed_partition_values(tmp_path, partition
     assert _read(table) == [dict(row, value=99) for row in expected]
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('partition_type', [pa.float32(), pa.float64()])
 @pytest.mark.parametrize('legacy', [False, True])
 def test_native_non_finite_partitions_use_java_names_for_python_reads(tmp_path, partition_type, legacy):
@@ -145,7 +145,7 @@ def test_native_non_finite_partitions_use_java_names_for_python_reads(tmp_path, 
     assert _read(reader.get_table('db.t')) == rows
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('partition_type,values,names', _PARTITIONS[2:])
 @pytest.mark.parametrize('legacy', [False, True])
 def test_python_binary_partitions_use_java_paths_and_native_reads(tmp_path, partition_type, values, names, legacy):
@@ -160,7 +160,7 @@ def test_python_binary_partitions_use_java_paths_and_native_reads(tmp_path, part
     assert _read(reader.get_table('db.t')) == rows
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 def test_native_deletion_vector_restore_uses_java_partition_path(tmp_path):
     table, schema = _table(tmp_path, pa.float64(), 'evolution', extra_options={
         'deletion-vectors.enabled': 'true', 'index-file-in-data-file-dir': 'true'})
@@ -181,7 +181,7 @@ def test_native_deletion_vector_restore_uses_java_partition_path(tmp_path):
     assert [row['id'] for row in _read(table)] == [2]
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('action', ['DELETE', 'UPDATE SET value = 99'])
 def test_native_cow_merge_uses_java_partition_path(tmp_path, action):
     from pypaimon_rust.datafusion import SQLContext
@@ -268,16 +268,12 @@ def test_native_commit_binary_partition_capability_precedes_execution(tmp_path, 
         native.assert_called_once_with(table)
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'pk', 'evolution'])
 def test_python_binary_partition_write_commit_and_reopen(tmp_path, legacy, mode):
     table, schema = _table(tmp_path, pa.binary(), mode, native=False, extra_options={
-        'partition.legacy-name': str(legacy).lower(),
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-        'commit.native.enabled': 'false'})
+        'partition.legacy-name': str(legacy).lower()})
     values = [b'a/b=c', '汉字'.encode('utf-8'), b'\xed\xa0\x80', b' \t\x1c', b'']
     rows = [dict(id=i, p=value, value=i) for i, value in enumerate(values)]
     messages = _write(table, schema, rows)

@@ -22,21 +22,23 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
 from pypaimon.write.postpone_bucket import PostponeBucketPlan, PostponeBucketPlanner
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
+
+
 _SCHEMA = pa.schema([('id', pa.int32()), ('p', pa.string()), ('v', pa.int32())])
 
 
 def _table(tmp_path, options=None, catalog=None, schema=_SCHEMA, partition_keys=None):
     catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    opts = {'bucket': '-2', 'file.format': 'parquet', 'write.native.enabled': 'true',
-            'postpone.default-bucket-num': '3'}
+    opts = {'bucket': '-2', 'file.format': 'parquet', 'postpone.default-bucket-num': '3'}
     opts.update(options or {})
     keys = ['p'] if partition_keys is None else partition_keys
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
@@ -71,11 +73,10 @@ def _write(table, rows, plan=None, overwrite=False):
         commit.close()
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('explicit_plan', [False, True])
 def test_fixed_buckets_are_visible_to_both_readers(
-        tmp_path, native_rest_catalog, native_commit, explicit_plan):
-    table = _table(tmp_path, {'commit.native.enabled': str(native_commit).lower()}, native_rest_catalog)
+        tmp_path, rest_client, explicit_plan):
+    table = _table(tmp_path, {}, rest_client)
     plan = PostponeBucketPlan({('a/b',): 3, ('b',): 5}) if explicit_plan else None
     builder = table.new_postpone_fixed_bucket_write_builder()
     if plan is not None:
@@ -95,7 +96,7 @@ def test_fixed_buckets_are_visible_to_both_readers(
             assert 0 <= message.bucket < count
             assert message.check_from_snapshot == 0
         writer.close()
-        if native_commit:
+        if isinstance(table, RustTable):
             with patch('pypaimon.execution.python.write.file_store_commit.'
                        'FileStoreCommit.commit',
                        side_effect=AssertionError('Python commit fallback')):
@@ -106,16 +107,12 @@ def test_fixed_buckets_are_visible_to_both_readers(
         writer.close()
         commit.close()
     expected[-1]['v'] = 999
-    for native in (False, True):
-        copied = table.copy({'read.native.enabled': str(native).lower(),
-                             'scan.native-plan.enabled': str(native).lower()})
-        assert _rows(copied) == expected
+    copied = table
+    assert _rows(copied) == expected
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_default_is_exact_and_overwrite_replaces_old_layout(tmp_path, native):
-    table = _table(tmp_path, {'write.native.enabled': str(native).lower(),
-                              'postpone.batch-write-fixed-bucket.max-parallelism': '1',
+def test_default_is_exact_and_overwrite_replaces_old_layout(tmp_path):
+    table = _table(tmp_path, {'postpone.batch-write-fixed-bucket.max-parallelism': '1',
                               'postpone.target-row-num-per-bucket': '0',
                               'postpone.target-size-per-bucket': 'invalid'})
     first = _write(table, [(1, 'a', 10), (2, 'b', 20)])
@@ -159,11 +156,9 @@ def test_fixed_writer_uses_core_merge_engine(tmp_path, engine, expected):
         assert _rows(table) == [dict(id=1, p='a', v=expected)]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('count', ['0', '-1', '2147483648', 'x'])
-def test_default_bucket_validation_is_not_silently_ignored(tmp_path, native, count):
-    table = _table(tmp_path, {'write.native.enabled': str(native).lower(),
-                              'postpone.default-bucket-num': count})
+def test_default_bucket_validation_is_not_silently_ignored(tmp_path, count):
+    table = _table(tmp_path, {'postpone.default-bucket-num': count})
     with pytest.raises((ValueError, TypeError), match='(postpone.default-bucket-num|invalid literal)'):
         table.new_postpone_fixed_bucket_write_builder().new_write()
 
@@ -238,10 +233,11 @@ def test_fixed_writer_is_one_shot(tmp_path):
         writer.close()
 
 
+@pytest.mark.python_only
 def test_explicit_python_retains_specialized_writer_and_plan(tmp_path):
     from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 
-    table = _table(tmp_path).copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    table = _table(tmp_path)
     plan = PostponeBucketPlan({('a',): 7})
     with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=None):
         writer = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan).new_write()
@@ -255,11 +251,12 @@ def test_explicit_python_retains_specialized_writer_and_plan(tmp_path):
 
 
 @pytest.mark.parametrize('clear_factory', [False, True])
+@pytest.mark.python_only
 def test_explicit_python_retains_uri_reader_factory_and_bucket_plan(tmp_path, clear_factory):
     from pypaimon.common.uri_reader import UriReaderFactory
     from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
 
-    table = _table(tmp_path).copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    table = _table(tmp_path)
     factory = UriReaderFactory.from_file_io(table.file_io)
     plan = PostponeBucketPlan({('a',): 7})
     builder = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan)
@@ -369,12 +366,10 @@ def test_unpartitioned_default_writer(tmp_path):
     assert len(_rows(table)) == 20
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('combined', [False, True])
 def test_concurrent_bucket_owners_cannot_silently_lose_update(
-        tmp_path, native_rest_catalog, native_commit, combined):
-    table = _table(tmp_path, {'commit.native.enabled': str(native_commit).lower(),
-                              'postpone.default-bucket-num': '1'}, native_rest_catalog)
+        tmp_path, rest_client, combined):
+    table = _table(tmp_path, {'postpone.default-bucket-num': '1'}, rest_client)
     builders = [table.new_postpone_fixed_bucket_write_builder() for _ in range(2)]
     writers = [builder.new_write() for builder in builders]
     commits = [builder.new_commit() for builder in builders]
@@ -401,11 +396,10 @@ def test_concurrent_bucket_owners_cannot_silently_lose_update(
             commit.close()
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_disjoint_bucket_owners_can_commit_concurrently(tmp_path, native_rest_catalog, native_commit):
+def test_disjoint_bucket_owners_can_commit_concurrently(tmp_path, rest_client):
     from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
 
-    table = _table(tmp_path, {'commit.native.enabled': str(native_commit).lower()}, native_rest_catalog)
+    table = _table(tmp_path, {}, rest_client)
     extractor = PostponeFixedBucketRowKeyExtractor(table, PostponeBucketPlan({('a',): 3}))
     representatives = {}
     for i in range(50):
@@ -430,11 +424,10 @@ def test_disjoint_bucket_owners_can_commit_concurrently(tmp_path, native_rest_ca
             commit.close()
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('order', ['pending-first', 'fixed-first', 'concurrent'])
 def test_pending_and_real_buckets_coexist_without_rewriting_history(
-        tmp_path, native_rest_catalog, native_commit, order):
-    table = _table(tmp_path, {'commit.native.enabled': str(native_commit).lower()}, native_rest_catalog)
+        tmp_path, rest_client, order):
+    table = _table(tmp_path, {}, rest_client)
     fixed = table.new_postpone_fixed_bucket_write_builder()
     pending = table.new_batch_write_builder()
     fixed_writer, pending_writer = fixed.new_write(), pending.new_write()
@@ -473,9 +466,8 @@ def test_pending_and_real_buckets_coexist_without_rewriting_history(
         pending_commit.close()
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_fixed_overwrite_rejects_concurrent_pending_rows(tmp_path, native_rest_catalog, native_commit):
-    table = _table(tmp_path, {'commit.native.enabled': str(native_commit).lower()}, native_rest_catalog)
+def test_fixed_overwrite_rejects_concurrent_pending_rows(tmp_path, rest_client):
+    table = _table(tmp_path, {}, rest_client)
     _write(table, [(1, 'a', 10)])
     builder = table.new_postpone_fixed_bucket_write_builder().overwrite()
     writer, commit = builder.new_write(), builder.new_commit()
@@ -515,11 +507,10 @@ def test_ray_coordinator_uses_new_default_for_overwrite(
     assert write.call_args.kwargs['postpone_bucket_plan'].as_dict() == {('a',): expected}
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_fixed_writer_baseline_survives_message_serialization(tmp_path, native):
+def test_fixed_writer_baseline_survives_message_serialization(tmp_path):
     from pypaimon.write.commit_message_serializer import serialize_commit_message, deserialize_commit_message
 
-    table = _table(tmp_path, {'write.native.enabled': str(native).lower()})
+    table = _table(tmp_path, {})
     _write(table, [(1, 'a', 10)])
     writer = table.new_postpone_fixed_bucket_write_builder().new_write()
     try:
@@ -537,8 +528,9 @@ def test_fixed_writer_baseline_survives_message_serialization(tmp_path, native):
 
 
 @pytest.mark.parametrize('bucket,count', [(-1, 3), (3, 3), (0, 0)])
+@pytest.mark.python_only
 def test_python_commit_rejects_invalid_fixed_bucket_metadata(tmp_path, bucket, count):
-    table = _table(tmp_path, {'commit.native.enabled': 'false'})
+    table = _table(tmp_path, {})
     builder = table.new_postpone_fixed_bucket_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -578,18 +570,15 @@ def test_shared_plan_partition_encoding_matches_python(tmp_path, kind):
         messages = writer.prepare_commit()
         assert {m.partition: m.total_buckets for m in messages} == plan.as_dict()
         commit.commit(messages)
-        for native in (False, True):
-            copied = table.copy({'read.native.enabled': str(native).lower(),
-                                 'scan.native-plan.enabled': str(native).lower()})
-            assert _rows(copied) == expected
+        copied = table
+        assert _rows(copied) == expected
     finally:
         writer.close()
         commit.close()
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_reused_python_committer_drops_prior_fixed_bucket_baseline(tmp_path, native):
-    table = _table(tmp_path, {'write.native.enabled': str(native).lower()})
+def test_reused_python_committer_drops_prior_fixed_bucket_baseline(tmp_path):
+    table = _table(tmp_path, {})
     first = table.new_postpone_fixed_bucket_write_builder()
     writer = first.new_write()
     try:

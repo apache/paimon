@@ -17,6 +17,7 @@
 
 """Native preferences retain Java-compatible shredded VARIANT files."""
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import json
 from contextlib import ExitStack, contextmanager
@@ -35,7 +36,7 @@ from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _variants(values):
@@ -43,7 +44,7 @@ def _variants(values):
         GenericVariant.from_python(value) if value is not None else None for value in values])
 
 
-def _table(tmp_path, key, enabled, native_write=True):
+def _table(tmp_path, key, enabled):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('payload', _variants([]).type),
@@ -55,7 +56,7 @@ def _table(tmp_path, key, enabled, native_write=True):
     ]})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native_write).lower(), 'target-file-row-num': '2',
+        'target-file-row-num': '2',
         # This Python-only option does not exist in Java. It must not disable
         # a configured physical schema or reassembly on either reader.
         'variant.shredding.enabled': str(enabled).lower(), key: shredding,
@@ -68,8 +69,7 @@ def _table(tmp_path, key, enabled, native_write=True):
                      'unchanged': _variants(unchanged), 'value': [10, 11, 12, 13]}, schema=schema)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert table.options.native_write_enabled() == native_write
-    assert isinstance(writer, NativeTableWrite) == native_write
+    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
     try:
         # Rolling occurs at batch boundaries. Keep the two incremental calls
         # in distinct file groups, as required by the public updater contract.
@@ -82,16 +82,14 @@ def _table(tmp_path, key, enabled, native_write=True):
     return table, schema, original, unchanged
 
 
-def _read(table, native, projection=None):
-    table = table.copy({'read.native.enabled': str(native).lower(),
-                        'scan.native-plan.enabled': str(native).lower()})
+def _read(table, projection=None):
     builder = table.new_read_builder()
     if projection is not None:
         builder.with_projection(projection)
     splits = builder.new_scan().plan().splits()
     read = builder.new_read()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')
@@ -115,12 +113,12 @@ def _require_native_update():
         yield
 
 
+@pytest.mark.python_only
 def test_python_configured_variant_schema_uses_java_semantics(tmp_path):
-    table, _, original, unchanged = _table(tmp_path, 'variant.shreddingSchema', False, native_write=False)
-    for native in (False, True):
-        rows = _read(table, native)
-        assert [row['payload'] for row in rows] == original
-        assert [row['unchanged'] for row in rows] == unchanged
+    table, _, original, unchanged = _table(tmp_path, 'variant.shreddingSchema', False)
+    rows = _read(table)
+    assert [row['payload'] for row in rows] == original
+    assert [row['unchanged'] for row in rows] == unchanged
     files = table.new_read_builder().new_scan().plan().splits()[0].files
     for file in files:
         physical = pq.read_schema(file.file_path)
@@ -135,7 +133,7 @@ def test_python_configured_variant_schema_uses_java_semantics(tmp_path):
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'predicate', 'upsert', 'ordinary_column'])
 def test_native_variant_partial_updates(tmp_path, stream, key, enabled, operation):
     table, schema, original, untouched = _table(tmp_path, key, enabled)
-    ids = {row['id']: row['_ROW_ID'] for row in _read(table, True, ['id', '_ROW_ID'])}
+    ids = {row['id']: row['_ROW_ID'] for row in _read(table, ['id', '_ROW_ID'])}
     replacement = {'count': 100, 'name': 'new', 'overflow': {'nested': [1, None]}}
     changed = _variants([replacement, None])
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -194,11 +192,10 @@ def test_native_variant_partial_updates(tmp_path, stream, key, enabled, operatio
         expected_payload = expected_payload + [[1, 2]]
         expected_values += [14]
         untouched = untouched + [{'count': 14, 'name': 'untouched'}]
-    for native in (False, True):
-        rows = _read(table, native)
-        assert [row['payload'] for row in rows] == expected_payload
-        assert [row['unchanged'] for row in rows] == untouched
-        assert [row['value'] for row in rows] == expected_values
+    rows = _read(table)
+    assert [row['payload'] for row in rows] == expected_payload
+    assert [row['unchanged'] for row in rows] == untouched
+    assert [row['value'] for row in rows] == expected_values
 
 
 @pytest.mark.parametrize('operation', ['upsert', 'merge'])
@@ -228,7 +225,7 @@ def test_scalar_updates_with_unmatched_inserts_keep_variant_field_ids(tmp_path, 
         commit.commit(messages)
     finally:
         commit.close()
-    rows = _read(table, True)
+    rows = _read(table)
     assert [row['payload'] for row in rows] == original + [{'count': 4, 'name': 'inserted'}]
     assert [row['unchanged'] for row in rows] == untouched + [{'count': 14, 'name': 'untouched'}]
     assert [row['value'] for row in rows] == [999, 11, 12, 13, 14]

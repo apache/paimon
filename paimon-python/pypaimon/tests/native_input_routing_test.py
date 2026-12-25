@@ -32,13 +32,12 @@ from pypaimon.write.input_adapter import create_input_router, create_postpone_bu
 from pypaimon.write.bucket_planning import PostponeBucketPlanning
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter, PostponeFixedBucketInputRouter
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(catalog, schema, options, partition='p'):
     table_options = {
-        'file.format': 'parquet', 'write.native.enabled': 'true',
-        'postpone.target-row-num-per-bucket': '2',
+        'file.format': 'parquet', 'postpone.target-row-num-per-bucket': '2',
         'postpone.batch-write-fixed-bucket.max-parallelism': '8',
     }
     table_options.update(options)
@@ -49,9 +48,9 @@ def _table(catalog, schema, options, partition='p'):
 
 
 @pytest.mark.parametrize('bucket_function', ['default', 'mod'])
-def test_native_ray_bucket_hashes_match_writer_for_reordered_subset(native_rest_catalog, bucket_function):
+def test_native_ray_bucket_hashes_match_writer_for_reordered_subset(rest_client, bucket_function):
     schema = pa.schema([('id', pa.int64()), ('p', pa.string()), ('value', pa.string())])
-    table = _table(native_rest_catalog, schema, {
+    table = _table(rest_client, schema, {
         'bucket': '7', 'bucket-function.type': bucket_function})
     batch = pa.record_batch([['west', 'east', 'west', 'east'], [-9, 0, 11, -(1 << 63)]], names=['p', 'id'])
     expected = FixedBucketInputRouter(table.table_schema).extract_partition_bucket_batch(batch)[1]
@@ -71,14 +70,14 @@ def test_native_ray_bucket_hashes_match_writer_for_reordered_subset(native_rest_
             restored.route(pa.record_batch([['west']], names=['p']))
 
 
-def test_native_postpone_statistics_inference_and_routing_skip_python(native_rest_catalog):
+def test_native_postpone_statistics_inference_and_routing_skip_python(rest_client):
     schema = pa.schema([
         ('id', pa.int64()), ('row_count', pa.string()), ('value', pa.string()),
         ('items', pa.list_(pa.int64())), ('attrs', pa.map_(pa.string(), pa.int64())),
         ('nested', pa.struct([('label', pa.string()), ('count', pa.int64())])),
         ('amount', pa.decimal128(24, 3)),
     ])
-    table = _table(native_rest_catalog, schema, {
+    table = _table(rest_client, schema, {
         'bucket': '-2', 'postpone.target-size-per-bucket': '64',
         'postpone.target-row-num-per-bucket': None}, partition='row_count')
     rows = [dict(id=i, row_count='known' if i == 0 else 'west' if i < 4 else 'east',
@@ -112,8 +111,8 @@ def test_native_postpone_statistics_inference_and_routing_skip_python(native_res
         assert pickle.loads(pickle.dumps(router)).route(batch).to_pylist() == expected_buckets
 
 
-def test_native_postpone_known_empty_skips_metadata_and_stats_failure_is_terminal(native_rest_catalog):
-    table = _table(native_rest_catalog, pa.schema([('id', pa.int64()), ('p', pa.string())]), {'bucket': '-2'})
+def test_native_postpone_known_empty_skips_metadata_and_stats_failure_is_terminal(rest_client):
+    table = _table(rest_client, pa.schema([('id', pa.int64()), ('p', pa.string())]), {'bucket': '-2'})
     with patch.object(NativePostponeBucketPlanner, '_load_bucket_metadata', side_effect=AssertionError('metadata')):
         planner = create_postpone_bucket_planner(table, {})
         assert isinstance(planner, NativePostponeBucketPlanner)
@@ -129,13 +128,13 @@ def test_native_postpone_known_empty_skips_metadata_and_stats_failure_is_termina
     (pa.timestamp('us'), datetime(2024, 1, 2, 3, 4, 5, 123456), 28),
     (pa.timestamp('us', tz='UTC'), datetime(2024, 1, 2, 3, 4, 5, 123456, tzinfo=timezone.utc), 28),
 ])
-def test_native_nullable_noncompact_bucket_keys_match_java(native_rest_catalog, key_type, value, null_bucket):
+def test_native_nullable_noncompact_bucket_keys_match_java(rest_client, key_type, value, null_bucket):
     schema = pa.schema([('id', key_type), ('label', pa.string()), ('p', pa.string())])
-    native_rest_catalog.create_table('default.null_bucket', Schema.from_pyarrow_schema(
+    rest_client.create_table('default.null_bucket', Schema.from_pyarrow_schema(
         schema, primary_keys=['id', 'label', 'p'], partition_keys=['p'], options={
-            'bucket': '100', 'primary-key.nullable': 'true', 'write.native.enabled': 'true',
+            'bucket': '100', 'primary-key.nullable': 'true',
         }), False)
-    table = native_rest_catalog.get_table('default.null_bucket')
+    table = rest_client.get_table('default.null_bucket')
     batch = pa.RecordBatch.from_arrays([
         pa.array([None, value, None], type=key_type),
         pa.array(['abcdefghijk'] * 3), pa.array(['west'] * 3),
@@ -150,9 +149,9 @@ def test_native_nullable_noncompact_bucket_keys_match_java(native_rest_catalog, 
         assert router.route(batch).to_pylist() == expected
 
 
-def test_native_postpone_fixed_binary_partition_slices_match_python(native_rest_catalog):
+def test_native_postpone_fixed_binary_partition_slices_match_python(rest_client):
     schema = pa.schema([('id', pa.int64()), ('p', pa.binary(4)), ('value', pa.string())])
-    table = _table(native_rest_catalog, schema, {
+    table = _table(rest_client, schema, {
         'bucket': '-2', 'partition.legacy-name': 'false', 'primary-key.nullable': 'true',
         'postpone.target-row-num-per-bucket': None, 'postpone.target-size-per-bucket': '128',
     })

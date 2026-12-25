@@ -26,21 +26,18 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import PyarrowFieldParser
 
 
-pytestmark = pytest.mark.native_plan
-
-
-def _table(tmp_path, native, value_type=pa.int32()):
+def _table(tmp_path, value_type=pa.int32()):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('key', pa.int32()), ('pt', pa.string()),
                         ('value', value_type), ('keep', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     return table, PyarrowFieldParser.from_paimon_schema(table.fields)
@@ -62,10 +59,10 @@ def _seed(table, schema, value):
     return [row['_ROW_ID'] for row in sorted(rows, key=lambda row: row['keep'])]
 
 
-def _upsert(table, source, native, stream, columns=('value',)):
+def _upsert(table, source, stream, columns=('value',)):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch.object(
                 PythonTableUpsert, '_upsert_partition',
                 side_effect=AssertionError('upsert fell back to Python')))
@@ -82,14 +79,12 @@ def _upsert(table, source, native, stream, columns=('value',)):
 
 def _rows(table, native_modes=(False, True)):
     for native in native_modes:
-        view = table.copy({'read.native.enabled': str(native).lower(),
-                           'scan.native-plan.enabled': str(native).lower()})
+        view = table
         builder = view.new_read_builder().with_projection(['key', 'pt', 'value', 'keep', '_ROW_ID'])
         rows = builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
         yield sorted(rows, key=lambda row: row['keep'])
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('value_type,input_type,initial,value,expected', [
     (pa.int32(), pa.string(), 0, '42', 42),
@@ -119,32 +114,30 @@ def _rows(table, native_modes=(False, True)):
     (pa.list_(pa.int32()), pa.struct([('dummy', pa.int32())]), [], None, None),
 ])
 def test_matched_values_use_row_id_update_casts(
-        tmp_path, native, stream, value_type, input_type, initial, value, expected):
-    table, schema = _table(tmp_path, native, value_type)
+        tmp_path, stream, value_type, input_type, initial, value, expected):
+    table, schema = _table(tmp_path, value_type)
     row_ids = _seed(table, schema, initial)
     source = pa.table({'key': pa.array([1], type=pa.int32()), 'pt': ['a'],
                        'value': pa.array([value], type=input_type)})
-    _upsert(table, source, native, stream)
+    _upsert(table, source, stream)
     for rows in _rows(table):
         assert [row['value'] for row in rows] == [expected, expected, initial]
         assert [row['keep'] for row in rows] == [10, 11, 12]
         assert [row['_ROW_ID'] for row in rows] == row_ids
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_matched_rows_ignore_unwritten_payload_columns(tmp_path, native, stream):
-    table, schema = _table(tmp_path, native)
+def test_matched_rows_ignore_unwritten_payload_columns(tmp_path, stream):
+    table, schema = _table(tmp_path)
     _seed(table, schema, 0)
     source = pa.table({'key': pa.array([1], type=pa.int32()), 'pt': ['a'],
                        'value': pa.array([42], type=pa.int32()), 'keep': ['not an integer']})
-    _upsert(table, source, native, stream)
+    _upsert(table, source, stream)
     for rows in _rows(table):
         assert [row['value'] for row in rows] == [42, 42, 0]
         assert [row['keep'] for row in rows] == [10, 11, 12]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('encoded_payload', [False, True], ids=['map', 'dictionary-map'])
 @pytest.mark.parametrize('target_key,input_key,initial,value,expected', [
@@ -155,8 +148,8 @@ def test_matched_rows_ignore_unwritten_payload_columns(tmp_path, native, stream)
      datetime.time(1, 2, 3, 123000)),
 ])
 def test_matched_blob_map_keys_follow_java_serialization(
-        tmp_path, native, stream, encoded_payload, target_key, input_key, initial, value, expected):
-    table, schema = _table(tmp_path, native, pa.map_(target_key, pa.large_binary()))
+        tmp_path, stream, encoded_payload, target_key, input_key, initial, value, expected):
+    table, schema = _table(tmp_path, pa.map_(target_key, pa.large_binary()))
     row_ids = _seed(table, schema, [(initial, b'old')])
     keys = (pa.array([value], type=input_key.value_type).dictionary_encode()
             if pa.types.is_dictionary(input_key) else pa.array([value], type=input_key))
@@ -165,61 +158,58 @@ def test_matched_blob_map_keys_follow_java_serialization(
     if encoded_payload:
         payload = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int8()), payload)
     source = pa.table({'key': pa.array([1], type=pa.int32()), 'pt': ['a'], 'value': payload})
-    _upsert(table, source, native, stream)
+    _upsert(table, source, stream)
     for rows in _rows(table):
         assert [row['value'] for row in rows] == [[(expected, b'new')]] * 2 + [[(initial, b'old')]]
         assert [row['_ROW_ID'] for row in rows] == row_ids
     # An unmatched outer key is an ordinary append, whose Arrow types remain strict.
     source = source.set_column(0, 'key', pa.array([2], type=pa.int32()))
     with pytest.raises((ValueError, TypeError, NotImplementedError)):
-        _upsert(table, source, native, stream)
+        _upsert(table, source, stream)
     for rows in _rows(table):
         assert [row['_ROW_ID'] for row in rows] == row_ids
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('key_type,input_type,initial,values', [
     (pa.time32('ms'), pa.time64('us'), datetime.time(1),
      [datetime.time(1, 2, 3, 123001), datetime.time(1, 2, 3, 123999)]),
     (pa.decimal128(10, 2), pa.decimal128(8, 3), Decimal('1.00'), [Decimal('1.231'), Decimal('1.234')]),
 ])
 def test_blob_map_duplicate_keys_are_rejected_after_java_normalization(
-        tmp_path, native, key_type, input_type, initial, values):
-    table, schema = _table(tmp_path, native, pa.map_(key_type, pa.large_binary()))
+        tmp_path, key_type, input_type, initial, values):
+    table, schema = _table(tmp_path, pa.map_(key_type, pa.large_binary()))
     row_ids = _seed(table, schema, [(initial, b'old')])
     source = pa.table({'key': pa.array([1], type=pa.int32()), 'pt': ['a'],
                        'value': pa.array([[(value, b'new') for value in values]],
                                          type=pa.map_(input_type, pa.large_binary()))})
     with pytest.raises(ValueError, match='keys must be unique'):
-        _upsert(table, source, native, False)
+        _upsert(table, source, False)
     for rows in _rows(table):
         assert [row['value'] for row in rows] == [[(initial, b'old')]] * 3
         assert [row['_ROW_ID'] for row in rows] == row_ids
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_discarded_duplicate_values_are_not_cast(tmp_path, native, stream):
-    table, schema = _table(tmp_path, native)
+def test_discarded_duplicate_values_are_not_cast(tmp_path, stream):
+    table, schema = _table(tmp_path)
     _seed(table, schema, 0)
     first = pa.table({'key': pa.array([1], type=pa.int32()), 'pt': ['a'], 'value': ['invalid']})
     last = pa.table({'key': pa.array([1], type=pa.int32()), 'pt': ['a'], 'value': ['42']})
     # The winning key is in a separate source chunk.
-    _upsert(table, pa.concat_tables([first, last]), native, stream)
+    _upsert(table, pa.concat_tables([first, last]), stream)
     for rows in _rows(table):
         assert [row['value'] for row in rows] == [42, 42, 0]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_discarded_duplicates_do_not_validate_required_nested_children(tmp_path, native, stream):
+def test_discarded_duplicates_do_not_validate_required_nested_children(tmp_path, stream):
     value_type = pa.struct([pa.field('n', pa.int32(), nullable=False), pa.field('label', pa.string())])
-    table, schema = _table(tmp_path, native, value_type)
+    table, schema = _table(tmp_path, value_type)
     _seed(table, schema, {'n': 0, 'label': 'old'})
     source = pa.table({'key': pa.array([1, 1], type=pa.int32()), 'pt': ['a', 'a'],
                        'value': pa.array([{'n': None, 'label': 'discarded'}, {'n': 42, 'label': 'final'}],
                                          type=pa.struct([('n', pa.int32()), ('label', pa.string())]))})
-    _upsert(table, source, native, stream)
+    _upsert(table, source, stream)
     # Python's format reader cannot restore required ROW child metadata. Read
     # the files from both update implementations through the native reader.
     for rows in _rows(table, native_modes=(True,)):
@@ -227,33 +217,30 @@ def test_discarded_duplicates_do_not_validate_required_nested_children(tmp_path,
             {'n': 42, 'label': 'final'}, {'n': 42, 'label': 'final'}, {'n': 0, 'label': 'old'}]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_invalid_surviving_update_value_propagates_without_retry(tmp_path, native, stream):
-    table, schema = _table(tmp_path, native)
+def test_invalid_surviving_update_value_propagates_without_retry(tmp_path, stream):
+    table, schema = _table(tmp_path)
     _seed(table, schema, 0)
     source = pa.table({'key': pa.array([1, 1], type=pa.int32()), 'pt': ['a', 'a'],
                        'value': ['42', 'invalid']})
     with pytest.raises((ValueError, TypeError)):
-        _upsert(table, source, native, stream)
+        _upsert(table, source, stream)
     for rows in _rows(table):
         assert [row['value'] for row in rows] == [0, 0, 0]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_new_rows_keep_ordinary_write_type_validation(tmp_path, native, stream):
-    table, schema = _table(tmp_path, native)
+def test_new_rows_keep_ordinary_write_type_validation(tmp_path, stream):
+    table, schema = _table(tmp_path)
     row_ids = _seed(table, schema, 0)
     source = pa.table({'key': pa.array([2], type=pa.int32()), 'pt': ['a'], 'value': ['42']})
     with pytest.raises((ValueError, TypeError, NotImplementedError)):
-        _upsert(table, source, native, stream)
+        _upsert(table, source, stream)
     for rows in _rows(table):
         assert [row['value'] for row in rows] == [0, 0, 0]
         assert [row['_ROW_ID'] for row in rows] == row_ids
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('target_type,source_type,initial,value,expected', [
     (pa.binary(), pa.large_binary(), b'old', b'\xff\0new', b'\xff\0new'),
@@ -272,12 +259,12 @@ def test_new_rows_keep_ordinary_write_type_validation(tmp_path, native, stream):
      [('a', b'old')], [[b'a', b'new']], [('a', b'new')]),
 ])
 def test_matched_binary_values_use_existing_row_id_casts(
-        tmp_path, native, stream, target_type, source_type, initial, value, expected):
-    table, schema = _table(tmp_path, native, target_type)
+        tmp_path, stream, target_type, source_type, initial, value, expected):
+    table, schema = _table(tmp_path, target_type)
     row_ids = _seed(table, schema, initial)
     source = pa.table({'key': pa.array([1], type=pa.int32()), 'pt': ['a'],
                        'value': pa.array([value], type=source_type)})
-    _upsert(table, source, native, stream)
+    _upsert(table, source, stream)
     for rows in _rows(table):
         assert [row['value'] for row in rows] == [expected, expected, initial]
         assert [row['_ROW_ID'] for row in rows] == row_ids

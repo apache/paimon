@@ -24,18 +24,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.table.rust_table import RustTable
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.python.write.row_key_extractor import FixedBucketRowKeyExtractor
-
-
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-rest_catalog = native_plan_rest_test.rest_catalog
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
 def _schema(data_type, options=None):
@@ -94,13 +87,10 @@ def test_none_bucket_function_retains_the_default_routing():
         assert unset.extract_partition_bucket_row({'id': value}) == default.extract_partition_bucket_row({'id': value})
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
-def test_unset_bucket_function_allows_filtered_reads(rest_catalog, native):
+def test_unset_bucket_function_allows_filtered_reads(rest_catalog):
     catalog, _ = rest_catalog
     catalog.create_table('default.t', _schema(pa.int32(), {
-        'bucket-function.type': None, 'write.native.enabled': str(native).lower(),
-        'commit.native.enabled': str(native).lower(), 'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false'}), False)
+        'bucket-function.type': None}), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
@@ -123,20 +113,17 @@ def test_hive_single_bucket_retains_existing_row_and_arrow_routing():
         assert extractor.extract_partition_bucket_row({'id': value})[1] == 0
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
-def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog, native):
+def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog):
     catalog, _ = rest_catalog
     catalog.create_table('default.t', _schema(pa.int32(), {
-        'bucket-function.type': 'hive', 'write.native.enabled': str(native).lower(),
-        'commit.native.enabled': str(native).lower(), 'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false'}), False)
+        'bucket-function.type': 'hive'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         with ExitStack() as guard:
-            if native:
+            if isinstance(table, RustTable):
                 guard.enter_context(patch(
                     'pypaimon.write.table_write.create_python_write',
                     side_effect=AssertionError('fallback')))
@@ -158,7 +145,6 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog, native)
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == [{'id': 17, 'value': 'explicit'}]
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('streaming', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('row_input', [False, True], ids=['arrow', 'row'])
 @pytest.mark.parametrize('data_type,minimum,maximum', [
@@ -166,20 +152,18 @@ def test_hive_precomputed_bucket_does_not_calculate_hashes(rest_catalog, native)
     (pa.int64(), -(2 ** 63), 2 ** 63 - 1),
 ])
 def test_mod_regular_and_precomputed_writes_share_buckets(
-        rest_catalog, native, streaming, row_input, data_type, minimum, maximum):
+        rest_catalog, streaming, row_input, data_type, minimum, maximum):
     catalog, _ = rest_catalog
-    catalog.create_table('default.t', _schema(data_type, {
-        'write.native.enabled': str(native).lower(), 'commit.native.enabled': str(native).lower(),
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+    catalog.create_table('default.t', _schema(data_type, {}), False)
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     values = [minimum, -17, -3, -1, 0, 5, 17, maximum]
     arrow_schema = pa.schema([('id', data_type), ('value', pa.string())])
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         with ExitStack() as guards:
-            if native:
+            if isinstance(table, RustTable):
                 guards.enter_context(patch(
                     'pypaimon.write.table_write.create_python_write',
                     side_effect=AssertionError('fallback')))

@@ -24,27 +24,21 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
 from pypaimon.write.row_id_plan import capture_row_id_plan
 from pypaimon.write.row_input import normalize_row_ids
 from pypaimon.write.table_delete import TableDeleteByRowId
 
-pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32())])
-_ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed'))]
 
 
 @pytest.fixture
-def table(tmp_path, native):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
+def table(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(_SCHEMA, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false'}), False)
+        'deletion-vectors.enabled': 'true'}), False)
     result = catalog.get_table('default.t')
     _append(result, [0, 1, 2, 3])
     return result
@@ -74,11 +68,10 @@ def _ids(table):
     return sorted(read.new_read().to_arrow(read.new_scan().plan().splits())['id'].to_pylist())
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('entry', ['direct', 'batch', 'stream'])
 @pytest.mark.parametrize('layout', ['sequence', 'slice', 'chunked'])
-def test_row_id_delete_inputs_are_idempotent(table, native, entry, layout):
-    worker_table = table.copy({'write.native.enabled': str(native).lower()})
+def test_row_id_delete_inputs_are_idempotent(table, entry, layout):
+    worker_table = table
     row_ids = {
         'sequence': [1, 3, 1],
         'slice': pa.array([99, 1, 3, 1, 99], type=pa.uint32()).slice(1, 3),
@@ -97,7 +90,6 @@ def test_row_id_delete_inputs_are_idempotent(table, native, entry, layout):
     assert TableDeleteByRowId(worker_table).delete(row_ids) == []
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('row_ids,error', [
     (pa.array([0.9]), TypeError),
     (pa.array([True]), TypeError),
@@ -108,8 +100,7 @@ def test_row_id_delete_inputs_are_idempotent(table, native, entry, layout):
     (pa.array([0, 1 << 63], type=pa.uint64()), pa.ArrowInvalid),
     (pa.chunked_array([[0], [1 << 63]], type=pa.uint64()), pa.ArrowInvalid),
 ])
-def test_invalid_arrow_ids_cannot_stage_a_partial_delete(table, native, row_ids, error):
-    table = table.copy({'write.native.enabled': str(native).lower()})
+def test_invalid_arrow_ids_cannot_stage_a_partial_delete(table, row_ids, error):
     before = set(Path(table.table_path).rglob('*'))
     update = table.new_batch_write_builder().new_update()
     with pytest.raises(error):
@@ -118,11 +109,10 @@ def test_invalid_arrow_ids_cannot_stage_a_partial_delete(table, native, row_ids,
     assert _ids(table) == [0, 1, 2, 3]
 
 
-@pytest.mark.parametrize('native', _ENGINES)
-def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table, native):
+def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table):
     _append(table, [4, 5])
     _commit(table, TableDeleteByRowId(table).delete([0]))
-    worker_table = table.copy({'write.native.enabled': str(native).lower()})
+    worker_table = table
     captured = capture_row_id_plan(worker_table)
     captured = captured.for_split(next(split for start, _, split in captured.groups if start == 4))
     _append(table, [6])
@@ -136,8 +126,8 @@ def test_captured_arrow_delete_preserves_other_anchors_and_new_appends(table, na
 
 
 @pytest.mark.parametrize('row_ids', [pa.array([], type=pa.int32()), pa.chunked_array([], type=pa.int64()), []])
-@pytest.mark.parametrize('native', [_ENGINES[1]])
-def test_empty_delete_keeps_native_execution_selected(table, row_ids, native):
+@pytest.mark.execution_defaults
+def test_empty_delete_keeps_native_execution_selected(table, row_ids):
 
     class EmptyNativeDelete:
         def delete_by_row_id(self, ids):
@@ -150,8 +140,8 @@ def test_empty_delete_keeps_native_execution_selected(table, row_ids, native):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(row_ids) == []
 
 
-@pytest.mark.parametrize('native', [_ENGINES[1]])
-def test_native_adapter_preserves_arrow_chunks_and_buffer_ownership(table, native):
+@pytest.mark.execution_defaults
+def test_native_adapter_preserves_arrow_chunks_and_buffer_ownership(table):
     original = pa.chunked_array([pa.array([99, 1, 3], type=pa.int64()).slice(1),
                                  pa.array([0], type=pa.int64())])
     visited = []

@@ -17,6 +17,8 @@
 
 """Native MAP shared-shredding writes must preserve Java's physical contract."""
 
+from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import nullcontext
 from unittest.mock import patch
@@ -30,7 +32,7 @@ from pypaimon.data.map_shared_shredding import is_shared_shredding, parse_shared
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.table.row.generic_row import GenericRow
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(tmp_path, mode='append', policy='lru', extra=None, value_type=None):
@@ -42,8 +44,7 @@ def _table(tmp_path, mode='append', policy='lru', extra=None, value_type=None):
     ])
     options = {
         'file.format': 'parquet', 'file.compression': 'zstd',
-        'bucket': '1' if mode == 'pk' else '-1', 'write.native.enabled': 'true',
-        'fields.metrics.map.storage-layout': 'shared-shredding',
+        'bucket': '1' if mode == 'pk' else '-1', 'fields.metrics.map.storage-layout': 'shared-shredding',
         'fields.metrics.map.shared-shredding.max-columns': '3',
         'fields.metrics.map.shared-shredding.column-placement-policy': policy,
     }
@@ -76,9 +77,7 @@ def _write(table, schema, rows, stream=False):
         commit.close()
 
 
-def _read(table, native, projection=None):
-    table = table.copy({'read.native.enabled': str(native).lower(),
-                        'scan.native-plan.enabled': str(native).lower()})
+def _read(table, projection=None):
     builder = table.new_read_builder()
     if projection:
         builder.with_projection(projection)
@@ -88,7 +87,7 @@ def _read(table, native, projection=None):
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
         side_effect=AssertionError('Python reader fallback')
     )
-    with guard if native else nullcontext():
+    with guard if isinstance(table, RustTable) else nullcontext():
         return sorted(reader.to_arrow(splits).to_pylist(), key=lambda row: row['id'])
 
 
@@ -118,13 +117,13 @@ def test_native_map_layout_and_cross_read(tmp_path, mode, policy, stream):
     for row in rows:
         if row['metrics'] is not None:
             row['metrics'] = dict(row['metrics'])
-    for native in (False, True):
-        actual = _read(table, native)
+    for view in (python_table(table), table):
+        actual = _read(view)
         for row in actual:
             if row['metrics'] is not None:
                 row['metrics'] = dict(row['metrics'])
         assert actual == rows
-        assert _read(table, native, ['id', "metrics['a']", "metrics['f']"]) == [
+        assert _read(view, ['id', "metrics['a']", "metrics['f']"]) == [
             {'id': row['id'], 'metrics_a': (row['metrics'] or {}).get('a'),
              'metrics_f': (row['metrics'] or {}).get('f')} for row in rows]
 
@@ -149,7 +148,7 @@ def test_native_map_adapts_width_after_completed_files(tmp_path, mode):
     # The first file uses max-columns; later files use completed-file widths.
     # Each partition owns an independent context; zero widths clamp to one.
     assert widths == {1: 3, 2: 1, 3: 2, 4: 3, 5: 1}
-    assert _read(table, True) == rows
+    assert _read(table) == rows
 
 
 @pytest.mark.parametrize('policy', ['plain', 'sequential', 'lru'])
@@ -163,12 +162,12 @@ def test_native_map_duplicate_keys_take_last_value(tmp_path, policy, codec):
         {'id': 2, 'pt': 'p', 'metrics': [('b', 4), ('a', 5)]},
     ]
     _write(table, schema, rows)
-    for native in (False, True):
-        actual = _read(table, native)
+    for view in (python_table(table), table):
+        actual = _read(view)
         assert [dict(row['metrics']) for row in actual] == [{'a': 2, 'b': None}, {'a': 5, 'b': 4}]
         # Java retains the shared/overflow duplicate, both using the last value.
         assert actual[0]['metrics'] == [('a', 2), ('a', 2), ('b', None)]
-        assert _read(table, native, ['id', "metrics['a']", "metrics['b']"]) == [
+        assert _read(view, ['id', "metrics['a']", "metrics['b']"]) == [
             {'id': 1, 'metrics_a': 2, 'metrics_b': None},
             {'id': 2, 'metrics_a': 5, 'metrics_b': 4},
         ]
@@ -200,8 +199,8 @@ def test_native_map_nested_values_and_sliced_input(tmp_path, mode, value_type, v
     finally:
         writer.close()
         commit.close()
-    for native in (False, True):
-        actual = _read(table, native)
+    for view in (python_table(table), table):
+        actual = _read(view)
         for row in actual + rows:
             if row['metrics'] is not None:
                 row['metrics'] = dict(row['metrics'])
@@ -226,8 +225,8 @@ def test_native_pk_map_merge_and_input_changelog(tmp_path, engine):
             # The two physical KV system columns must not shift value statistics.
             assert len(file.value_stats.null_counts) == len(file.value_stats_cols or schema.names)
             assert not any(name.startswith('_') for name in (file.value_stats_cols or []))
-    for native in (False, True):
-        assert _read(table, native) == [{'id': 1, 'pt': 'p', 'metrics': [('a', 3), ('c', None)]}]
+    for view in (python_table(table), table):
+        assert _read(view) == [{'id': 1, 'pt': 'p', 'metrics': [('a', 3), ('c', None)]}]
 
 
 def test_native_map_abort_removes_rolled_files(tmp_path):
@@ -247,12 +246,11 @@ def test_map_row_id_update_keeps_physical_layout(tmp_path, native_update):
         {'id': 1, 'pt': 'p', 'metrics': [('a', 1)]},
         {'id': 2, 'pt': 'p', 'metrics': [('b', 2)]},
     ])
-    row_ids = {row['id']: row['_ROW_ID'] for row in _read(table, True, ['id', '_ROW_ID'])}
+    row_ids = {row['id']: row['_ROW_ID'] for row in _read(table, ['id', '_ROW_ID'])}
     update_schema = pa.schema([('_ROW_ID', pa.int64()), schema.field('metrics')])
     update = pa.Table.from_pylist([
         {'_ROW_ID': row_ids[2], 'metrics': [('new', 7), ('a', None)]},
     ], schema=update_schema)
-    table = table.copy({'write.native.enabled': str(native_update).lower()})
     builder = table.new_batch_write_builder()
     guard = patch.object(PythonTableUpdateByRowId, '_load_existing_files_info',
                          side_effect=AssertionError('Python update fallback'))
@@ -270,8 +268,8 @@ def test_map_row_id_update_keeps_physical_layout(tmp_path, native_update):
         {'id': 1, 'pt': 'p', 'metrics': [('a', 1)]},
         {'id': 2, 'pt': 'p', 'metrics': [('a', None), ('new', 7)]},
     ]
-    for native_read in (False, True):
-        assert _read(table, native_read) == expected
+    for view in (python_table(table), table):
+        assert _read(view) == expected
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -323,8 +321,8 @@ def test_native_map_predicate_update_and_upsert(tmp_path, stream, operation):
         commit.commit(messages, 2) if stream else commit.commit(messages)
     finally:
         commit.close()
-    for native in (False, True):
-        actual = _read(table, native)
+    for view in (python_table(table), table):
+        actual = _read(view)
         assert [(row['id'], dict(row['metrics'])) for row in actual] == (
             [(1, {'a': 1}), (2, {'new': 7, 'a': None})]
             + ([(3, {})] if operation == 'upsert' else []))

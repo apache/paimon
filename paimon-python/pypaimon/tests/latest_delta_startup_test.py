@@ -20,28 +20,18 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
 
 SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 
 
-@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)])
-def native(request):
-    if request.param:
-        pytest.importorskip('pypaimon_rust.datafusion')
-    return request.param
-
-
 @pytest.fixture(params=['append', 'pk'])
-def catalog(tmp_path, request, native):
+def catalog(tmp_path, request):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    options = {
-        'write.native.enabled': 'false',
-        'read.native.enabled': str(native).lower(),
-        'scan.native-plan.enabled': str(native).lower(),
-    }
+    options = {}
     primary_keys = []
     if request.param == 'pk':
         options['bucket'] = '1'
@@ -116,7 +106,7 @@ def test_latest_delta_on_empty_table_is_empty(catalog):
     assert rows == []
 
 
-def test_latest_delta_blob_only_positions(tmp_path, native):
+def test_latest_delta_blob_only_positions(tmp_path):
     from contextlib import closing
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -125,8 +115,6 @@ def test_latest_delta_blob_only_positions(tmp_path, native):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
-        'scan.native-plan.enabled': str(native).lower(),
-        'read.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -154,7 +142,7 @@ def test_latest_delta_blob_only_positions(tmp_path, native):
     assert scan.file_scanner.is_streaming and not scan.file_scanner.skip_level0
 
 
-def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path, native):
+def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     data = pa.table({
@@ -166,8 +154,6 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path, native
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
         'vector.file.format': 'parquet',
-        'scan.native-plan.enabled': str(native).lower(),
-        'read.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -189,7 +175,7 @@ def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path, native
         ['id', 'embedding', 'image', '_ROW_ID', '_SEQUENCE_NUMBER'])
     scan = reader.new_scan()
     plan = scan.plan()
-    if native:
+    if isinstance(table, RustTable):
         assert scan._execution._is_native
     assert plan.snapshot_id == 2
     assert all(s.is_streaming for s in plan.splits())

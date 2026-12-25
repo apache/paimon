@@ -342,7 +342,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             self._read_all(table)['age'].to_pylist(),
         )
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_update_by_predicate(self):
         table = self._create_seeded_table()
         wb = self._make_write_builder(table)
@@ -376,8 +376,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             result['name'].to_pylist(),
         )
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_update_by_predicate_processes_one_file_group_at_a_time(self):
         from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
@@ -410,7 +409,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             self._read_all(table)['city'].to_pylist(),
         )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_predicate_update_preserves_groups_after_later_failure(self):
         from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
@@ -444,7 +443,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self.assertEqual(2, calls)
         self.assertLess(before_files, self._list_table_files(table))
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_callable_update_preserves_groups_after_later_failure(self):
         table = self._create_seeded_table()
         before_files = self._list_table_files(table)
@@ -519,7 +518,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             self._read_all(table)['age'].to_pylist(),
         )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_literal_predicate_update_projects_only_row_id(self):
         table = self._create_seeded_table()
         pb = table.new_read_builder().new_predicate_builder()
@@ -1221,7 +1220,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
                 '_ROW_ID': [0, 1],
             }), cid)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_partitioned_table_update(self):
         """Updates work on a partitioned table the same as a flat one."""
         table = self._create_table(partition_keys=['city'])
@@ -1714,7 +1713,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             [[('a', None)], [('k2', 'dict_val')], [('b', '2')]],
             result4['meta'].to_pylist())
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_update_by_row_id_preserves_files_after_prepare_commit_failure(self):
         table_schema = pa.schema([
             ('id', pa.int32()),
@@ -1819,7 +1818,7 @@ class _StreamModeMixin(StreamModeMixin):
 class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestCase):
     """All shared update tests under batch (``BatchWriteBuilder``) semantics."""
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_update_batches_reject_same_file_and_preserve_staged_files(self):
         table = self._create_seeded_table()
         before_files = self._list_table_files(table)

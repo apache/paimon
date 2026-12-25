@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
@@ -32,13 +33,14 @@ from pypaimon.tests import native_pk_full_text_search_test as text
 from pypaimon.tests import native_query_auth_test as auth
 from pypaimon.tests import native_vector_search_test as vectors
 
-rest_catalog = text.rest_catalog
+pytestmark = pytest.mark.execution_defaults
+
+
 golden_catalog = text.golden_catalog
 source = text.source
 guarded_table = auth.guarded_table
 pk_vector_table = vectors.pk_vector_table
 vector_table = vectors.vector_table
-pytestmark = pytest.mark.native_plan
 
 
 class _SplitResult(GlobalIndexSplitResult):
@@ -54,14 +56,13 @@ class _SplitResult(GlobalIndexSplitResult):
         return self._plan.splits()
 
 
-@pytest.mark.parametrize('native_read', ['true', 'false'])
 @pytest.mark.parametrize('snapshot', [1, 5, 8])
 @pytest.mark.parametrize('query', ['Paimon', 'no match'])
-def test_pk_supplied_results_use_native_scan_and_preserve_metadata(source, native_read, snapshot, query):
+def test_pk_supplied_results_use_native_scan_and_preserve_metadata(source, snapshot, query):
     table, _ = source
-    captured = table.copy({'scan.snapshot-id': str(snapshot), 'read.native.enabled': 'false'})
+    captured = table.copy({'scan.snapshot-id': str(snapshot)})
     result = text._builder(captured, query).execute_local()
-    latest = table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': native_read})
+    latest = table
     builder = latest.new_read_builder().with_projection(['id'])
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
@@ -75,8 +76,8 @@ def test_pk_supplied_results_use_native_scan_and_preserve_metadata(source, nativ
 @pytest.mark.parametrize('hint', ['filter', 'limit', 'shard'])
 def test_supplied_pk_splits_precede_ordinary_planning_hints(source, hint):
     table, _ = source
-    result = text._builder(table.copy({'read.native.enabled': 'false'})).execute_local()
-    builder = table.copy({'scan.native-plan.enabled': 'true'}).new_read_builder()
+    result = text._builder(table).execute_local()
+    builder = table.new_read_builder()
     if hint == 'filter':
         builder.with_filter(builder.new_predicate_builder().greater_than('id', 100))
     elif hint == 'limit':
@@ -113,7 +114,6 @@ def test_core_search_result_passes_directly_to_scan_and_scored_splits_round_trip
 @pytest.mark.parametrize('family', ['full-text', 'vector'])
 def test_native_search_result_hands_core_selection_directly_to_scan(source, pk_vector_table, family):
     table = source[0] if family == 'full-text' else pk_vector_table
-    table = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
     search = text._builder(table) if family == 'full-text' else vectors._single(table, [1, 0, 0, 0], 2)
     result = search.execute_local()
     from pypaimon_rust.datafusion import GlobalIndexResult
@@ -130,7 +130,6 @@ def test_native_search_result_hands_core_selection_directly_to_scan(source, pk_v
 
 def test_exposed_python_splits_and_pickled_results_use_current_metadata(source):
     table, _ = source
-    table = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
     result = text._builder(table).execute_local()
     transported = pickle.loads(pickle.dumps(result))
     builder = table.new_read_builder().with_projection(['id'])
@@ -155,8 +154,7 @@ def test_empty_native_pk_search_preserves_java_snapshot_zero(source, rest_catalo
                if key not in ('path', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt')}
     catalog.create_table('default.empty_text', Schema(
         schema.fields, schema.partition_keys, schema.primary_keys, options), False)
-    table = catalog.get_table('default.empty_text').copy({
-        'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    table = catalog.get_table('default.empty_text')
     assert table.table_path != source[0].table_path
     assert table.snapshot_manager().get_latest_snapshot() is None
     result = text._builder(table).execute_local()
@@ -168,7 +166,7 @@ def test_empty_native_pk_search_preserves_java_snapshot_zero(source, rest_catalo
 
 
 def test_shallow_copy_split_edits_are_observed_when_scanning_the_original(source):
-    table = source[0].copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    table = source[0]
     result = text._builder(table).execute_local()
     alias = copy.copy(result)
     for split in alias.splits:
@@ -180,13 +178,11 @@ def test_shallow_copy_split_edits_are_observed_when_scanning_the_original(source
     assert all(split.row_count == 0 for split in plan.splits())
 
 
-@pytest.mark.parametrize('native_read', ['true', 'false'])
-def test_pk_vector_results_use_the_same_native_scan(pk_vector_table, native_read):
-    source = pk_vector_table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                                   'vector-index.search-mode': 'fast'})
+def test_pk_vector_results_use_the_same_native_scan(pk_vector_table):
+    source = pk_vector_table.copy({'vector-index.search-mode': 'fast'})
     result = vectors._single(source, [1, 0, 0, 0]).execute_local()
     expected = vectors._rows(source, result).column('id').to_pylist()
-    table = pk_vector_table.copy({'read.native.enabled': native_read, 'scan.native-plan.enabled': 'true'})
+    table = pk_vector_table
     builder = table.new_read_builder().with_projection(['id'])
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
@@ -194,14 +190,13 @@ def test_pk_vector_results_use_the_same_native_scan(pk_vector_table, native_read
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('id').to_pylist()) == sorted(expected)
 
 
-@pytest.mark.parametrize('native_read', ['true', 'false'])
-def test_nonindexed_pk_splits_are_preserved_too(source, native_read):
+def test_nonindexed_pk_splits_are_preserved_too(source):
     table, _ = source
-    original = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+    original = table
     original_builder = original.new_read_builder()
     result = _SplitResult(original_builder.new_scan().plan())
     expected = original_builder.new_read().to_arrow(result.splits).to_pylist()
-    builder = table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': native_read}).new_read_builder()
+    builder = table.new_read_builder()
     with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
         plan = builder.new_scan().with_global_index_result(result).plan()
     assert [serialize_split_v1(s) for s in plan.splits()] == [serialize_split_v1(s) for s in result.splits]
@@ -211,7 +206,7 @@ def test_nonindexed_pk_splits_are_preserved_too(source, native_read):
 @pytest.mark.parametrize('selection', ['all', 'slice', 'shard', 'empty'])
 def test_de_scored_results_align_scores_in_core(vector_table, selection):
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-    table = vector_table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    table = vector_table
     result = DictBasedScoredIndexResult({4: 0.2, 0: 0.9, 3: 0.7} if selection != 'empty' else {})
     scan = table.new_read_builder().new_scan().with_global_index_result(result)
     if selection == 'slice':
@@ -235,7 +230,7 @@ def test_de_scored_results_align_scores_in_core(vector_table, selection):
 
 def test_de_supplied_result_preserves_explicit_incremental_window(vector_table):
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-    table = vector_table.copy({'read.native.enabled': 'true'})
+    table = vector_table
     start = table.snapshot_manager().get_latest_snapshot().id
     vectors._write(table, [{'id': 7, 'embedding': [1, 0], 'pt': 1}])
     end = table.snapshot_manager().get_latest_snapshot().id
@@ -254,8 +249,7 @@ def test_de_supplied_result_preserves_explicit_incremental_window(vector_table):
     ('primary-key', {'bucket': '1'}),
     ('data-evolution', {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}),
 ], indirect=True)
-@pytest.mark.parametrize('native', [False, True])
-def test_authorized_scans_ignore_external_raw_index_selections(guarded_table, native):
+def test_authorized_scans_ignore_external_raw_index_selections(guarded_table):
     from pypaimon.api.api_response import AuthTableQueryResponse
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
     from pypaimon.read.plan import Plan
@@ -263,10 +257,9 @@ def test_authorized_scans_ignore_external_raw_index_selections(guarded_table, na
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[auth._filter('id', 'GREATER_THAN', [1])])
     result = _SplitResult(Plan([], 1)) if table.is_primary_key_table else DictBasedScoredIndexResult({0: 0.9})
-    table = table.copy({'scan.native-plan.enabled': str(native).lower(), 'read.native.enabled': str(native).lower()})
     builder = table.new_read_builder().with_projection(['id'])
     scan = builder.new_scan().with_global_index_result(result)
-    if native:
+    if isinstance(table, RustTable):
         with patch.object(FileScanner, 'scan', side_effect=AssertionError('Python scan ran')):
             plan = scan.plan()
     else:

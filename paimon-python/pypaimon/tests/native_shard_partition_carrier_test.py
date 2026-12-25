@@ -25,16 +25,10 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.native.write.native_update import NativeShardTableUpdator
-
-
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
 def _append(table, data):
@@ -47,13 +41,11 @@ def _append(table, data):
         writer.close()
 
 
-def _tables(catalog, native, historical):
+def _tables(catalog, historical):
     schema = pa.schema([('p', pa.string()), ('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.carriers', Schema.from_pyarrow_schema(
         schema, partition_keys=['p'], options={
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
         }), False)
     table = catalog.get_table('default.carriers')
     _append(table, pa.table({'p': ['a', 'b'], 'id': [1, 2], 'value': [10, 20]}, schema=schema))
@@ -64,7 +56,7 @@ def _tables(catalog, native, historical):
         _append(table, pa.table({'p': ['a'], 'id': [3], 'value': [30], 'extra': [300]},
                                 schema=schema.append(pa.field('extra', pa.int32()))))
         target = table.copy({'scan.snapshot-id': '1'})
-    return table, target.copy({'write.native.enabled': str(native).lower()})
+    return table, target
 
 
 def _rows(table):
@@ -72,24 +64,23 @@ def _rows(table):
     return read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pylist()
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('historical', [False, True], ids=['current', 'historical'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('partition_only', [False, True], ids=['full-row', 'partition-only'])
 def test_shards_keep_unchanged_partition_carriers(
-        native_rest_catalog, native, historical, stream, partition_only):
-    latest, target = _tables(native_rest_catalog, native, historical)
+        rest_client, historical, stream, partition_only):
+    latest, target = _tables(rest_client, historical)
     before = _rows(latest)
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(rest_client, RustCatalog):
             stack.enter_context(patch('pypaimon.write.table_update.ShardTableUpdator',
                                       side_effect=AssertionError('Python shard fallback')))
         update = builder.new_update()
         if partition_only:
             update.with_update_type(['p'])
         shard = update.new_shard_updator(0, 1)
-        if native:
+        if isinstance(rest_client, RustCatalog):
             assert isinstance(shard, NativeShardTableUpdator)
         try:
             with shard.arrow_reader() as reader:
@@ -104,7 +95,7 @@ def test_shards_keep_unchanged_partition_carriers(
                 shard.update_by_arrow_batch(output)
             messages = shard.prepare_commit()
         finally:
-            if native:
+            if isinstance(rest_client, RustCatalog):
                 shard.close()
     assert len(messages) == 2
     assert all(message.check_from_snapshot == 1 for message in messages)

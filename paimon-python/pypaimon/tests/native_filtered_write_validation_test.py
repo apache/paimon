@@ -20,14 +20,9 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_write import NativeTableWrite
-
-
-pytestmark = pytest.mark.execution_defaults
-_NATIVE = [False, pytest.param(True, marks=pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed'))]
 
 
 def _payload(mode, value):
@@ -38,24 +33,21 @@ def _payload(mode, value):
     return pa.map_(pa.string(), pa.field('value', pa.int32(), nullable=False)), [('key', value)]
 
 
-def _table(tmp_path, native, mode):
+def _table(tmp_path, mode):
     payload_type, _ = _payload(mode, None)
     schema = pa.schema([('id', pa.int32()), ('op', pa.string()), ('payload', payload_type)])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, primary_keys=['id'], options={
-        'bucket': '1', 'rowkind.field': 'op', 'ignore-delete': 'true',
-        'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+        'bucket': '1', 'rowkind.field': 'op', 'ignore-delete': 'true'}), False)
     return catalog.get_table('default.t'), schema
 
 
-@pytest.mark.parametrize('native', _NATIVE)
 @pytest.mark.parametrize('mode', ['array', 'row', 'map'])
 @pytest.mark.parametrize('ignored_kind', ['-D', '-U'])
 @pytest.mark.parametrize('bucket', [None, 0])
-def test_ignored_nested_nulls_leave_only_valid_rows(tmp_path, native, mode, ignored_kind, bucket):
-    table, schema = _table(tmp_path, native, mode)
+def test_ignored_nested_nulls_leave_only_valid_rows(tmp_path, mode, ignored_kind, bucket):
+    table, schema = _table(tmp_path, mode)
     _, invalid = _payload(mode, None)
     _, valid = _payload(mode, 42)
     data = pa.Table.from_pylist([
@@ -64,7 +56,7 @@ def test_ignored_nested_nulls_leave_only_valid_rows(tmp_path, native, mode, igno
     ], schema=schema)
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == native
+    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
     try:
         writer.write_arrow(data, bucket)
         messages = writer.prepare_commit()
@@ -78,14 +70,13 @@ def test_ignored_nested_nulls_leave_only_valid_rows(tmp_path, native, mode, igno
         {'id': 2, 'op': '+I', 'payload': valid}]
 
 
-@pytest.mark.parametrize('native', _NATIVE)
 @pytest.mark.parametrize('mode', ['array', 'row', 'map'])
-def test_surviving_nested_nulls_are_rejected(tmp_path, native, mode):
-    table, schema = _table(tmp_path, native, mode)
+def test_surviving_nested_nulls_are_rejected(tmp_path, mode):
+    table, schema = _table(tmp_path, mode)
     _, invalid = _payload(mode, None)
     data = pa.Table.from_pylist([{'id': 1, 'op': '+I', 'payload': invalid}], schema=schema)
     writer = table.new_batch_write_builder().new_write()
-    assert isinstance(writer, NativeTableWrite) == native
+    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
     try:
         with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
             writer.write_arrow(data)

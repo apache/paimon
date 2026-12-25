@@ -39,8 +39,6 @@ def frames(tmp_path):
         "row-tracking.enabled": "true",
         "data-evolution.enabled": "true",
         "file.format": "parquet",
-        "scan.native-plan.enabled": "false",
-        "read.native.enabled": "false",
     })
     table.add([
         {"episode": episode, "step": step, "value": float(step)}

@@ -23,6 +23,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
+from pypaimon.table.rust_table import RustTable
 from pypaimon.api.api_response import ErrorResponse, GetTableSnapshotResponse
 from pypaimon.multimodal.table import MultimodalTable, text_route, vector_route
 from pypaimon.execution.native.table import (_native_table)
@@ -36,8 +38,7 @@ from pypaimon.tests import native_sorted_index_build_test as indexes
 from pypaimon.tests.native_full_text_search_test import _scores
 from pypaimon.tests.vector_search_filter_test import match_query, boost_query
 
-rest_catalog = indexes.rest_catalog
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 SCHEMA = pa.schema([('id', pa.int32()), ('content', pa.string()),
                     ('embedding', pa.list_(pa.float32())), ('label', pa.string()), ('pt', pa.int32())])
@@ -50,7 +51,7 @@ def _rows(start=0, count=8):
 
 
 def _table(catalog, options=None, indexed=True, partial=False):
-    settings = {'read.native.enabled': 'true', 'vector-index.search-mode': 'full',
+    settings = {'vector-index.search-mode': 'full',
                 'full-text-index.search-mode': 'full', 'scalar-index.search-mode': 'full'}
     settings.update(options or {})
     table = indexes._create(catalog, schema=SCHEMA, partitioned=True, options=settings)
@@ -91,7 +92,7 @@ def _core_only():
 
 
 def _compare(table, **kwargs):
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = python_table(table)
     expected = _scores(_builder(classic, **kwargs).execute_local())
     with _core_only():
         actual = _scores(_builder(table, **kwargs).execute_local())
@@ -219,7 +220,7 @@ def test_accumulated_data_and_partition_filters_precede_route_top_k(rest_catalog
                 .with_filter(pb.and_predicates([pb.equal('pt', 1), pb.greater_than('id', 4)]))
                 .with_partition_filter(pb.less_than('pt', 2)).with_filter(pb.less_than('id', 6)))
 
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = python_table(table)
     expected = _scores(configure(classic).execute_local())
     with _core_only():
         actual = _scores(configure(table).execute_local())
@@ -257,8 +258,7 @@ def test_raw_routes_and_boost_dsl_with_typed_analyzers(rest_catalog, mode):
         return (table.new_hybrid_search_builder().add_full_text_route('content', boost_query(
             match_query('PAIMON'), match_query('LAKE'), 0.1), 8).with_limit(8).with_weighted_score_ranker())
 
-    expected = _scores(builder(table.copy({'read.native.enabled': 'false',
-                                          'scan.native-plan.enabled': 'false'})).execute_local())
+    expected = _scores(builder(table).execute_local())
     assert expected and set(expected).intersection({8, 9, 10, 11})
     with _core_only():
         assert _scores(builder(table).execute_local()) == pytest.approx(expected, abs=1e-6)
@@ -304,7 +304,7 @@ def test_missing_index_errors_propagate_without_python_retry(rest_catalog):
 
 def test_core_binding_rejects_invalid_configuration_before_empty_search(rest_catalog):
     catalog, _ = rest_catalog
-    table = indexes._create(catalog, schema=SCHEMA, partitioned=True, options={'read.native.enabled': 'true'})
+    table = indexes._create(catalog, schema=SCHEMA, partitioned=True)
     native = _native_table(table)
     with pytest.raises(Exception, match='Routes cannot be empty'):
         native.new_hybrid_search_builder().with_limit(2).execute()
@@ -332,13 +332,12 @@ def test_core_binding_rejects_invalid_configuration_before_empty_search(rest_cat
     assert indexes._ids(table) == list(range(8))
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_manual_route_and_rank_api_remains_available(rest_catalog, native):
+def test_manual_route_and_rank_api_remains_available(rest_catalog):
     catalog, _ = rest_catalog
-    table = _table(catalog, {'read.native.enabled': str(native).lower()})
+    table = _table(catalog, {})
     builder = _builder(table)
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for phase in ('route_builders', 'rank'):
                 stack.enter_context(patch('pypaimon.execution.python.read.search.hybrid_search.' + phase,
                                           side_effect=AssertionError('Python hybrid ' + phase)))
@@ -359,7 +358,7 @@ def test_rank_external_results_does_not_access_table_or_validate_unused_queries(
               HybridSearchRouteBuilder(HybridSearchRoute.full_text_route('absent', '', 10), None)]
     results = [builder.to_route_result(routes[0], DictBasedScoredIndexResult({1: 10., 2: None, 3: 5.})),
                builder.to_route_result(routes[1], DictBasedScoredIndexResult({2: 50., 3: 50.}))]
-    classic = _builder(table.copy({'read.native.enabled': 'false'}), ranker=ranker, limit=1)
+    classic = _builder(table, ranker=ranker, limit=1)
     with patch('pypaimon.execution.native.read.native_hybrid_search._native_table',
                side_effect=AssertionError('Rank accessed table metadata')), \
             patch('pypaimon.execution.python.read.search.hybrid_search.rank',
@@ -403,7 +402,7 @@ def test_manual_routes_pin_one_snapshot_and_keep_public_scan_read_api(rest_catal
 
 def test_manual_empty_routes_remain_empty_after_first_commit(rest_catalog):
     catalog, server = rest_catalog
-    table = indexes._create(catalog, schema=SCHEMA, options={'read.native.enabled': 'true'})
+    table = indexes._create(catalog, schema=SCHEMA)
     builder = _builder(table)
     routes = builder.route_builders()
     assert all(route.search_builder._table is table and route.search_builder._native_snapshot is None
@@ -468,10 +467,9 @@ def test_sdk_route_mutations_affect_route_execute_and_keep_the_captured_view(res
     assert sorted(pa.Table.from_batches(batches)['id'].to_pylist()) == [5, 6]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_public_route_uses_mutated_search_builder(rest_catalog, native):
+def test_public_route_uses_mutated_search_builder(rest_catalog):
     catalog, _ = rest_catalog
-    table = _table(catalog, {'read.native.enabled': str(native).lower()}, indexed=False)
+    table = _table(catalog, {}, indexed=False)
     table.create_global_index('content', index_type='full-text')
     builder = _builder(table)
     vector_route, text_route = builder.route_builders()
@@ -514,7 +512,7 @@ def test_multimodal_search_and_row_lookup_share_resolved_metadata(rest_catalog, 
     kwargs = {'snapshot_id': first.id} if view == 'snapshot' else {'tag_name': 'hybrid-before'}
     if view == 'retained_tag':
         table.file_io.delete(table.snapshot_manager().get_snapshot_path(first.id))
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = python_table(table)
     expected = _multimodal_query(classic, catalog, **kwargs).to_arrow()
     with _core_only(), patch.object(server, '_table_snapshot_handle',
                                     side_effect=AssertionError('Re-resolved fixed view')):
@@ -530,7 +528,7 @@ def test_unsupported_literal_qualifies_before_core_execution(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 1.0)
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = python_table(table)
     expected = _scores(_builder(classic, predicate=predicate).execute_local())
     with patch.object(hybrid_search, 'route_builders', wraps=hybrid_search.route_builders) as fallback:
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
@@ -540,14 +538,13 @@ def test_unsupported_literal_qualifies_before_core_execution(rest_catalog):
     assert indexes._ids(table) == list(range(8))
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_query_auth_hybrid_uses_selected_backend(rest_catalog, native):
+def test_query_auth_hybrid_uses_selected_backend(rest_catalog):
     catalog, _ = rest_catalog
     raw_table = _table(catalog)
-    table = raw_table.copy({'query-auth.enabled': 'true', 'read.native.enabled': str(native).lower()})
+    table = raw_table.copy({'query-auth.enabled': 'true'})
     with patch('pypaimon.execution.native.read.native_hybrid_search._native_table',
                wraps=_native_table) as native_table:
         with pytest.raises(Exception, match='query-auth'):
             _builder(table).execute_local()
-        assert native_table.called is native
+        assert native_table.called is isinstance(table, RustTable)
     assert indexes._ids(raw_table) == list(range(8))

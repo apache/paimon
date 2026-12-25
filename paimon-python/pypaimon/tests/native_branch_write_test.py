@@ -21,6 +21,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
@@ -29,15 +31,14 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('p', pa.string())])
 
 
 def _table(tmp_path, rest_catalog, rest, options=None, primary_keys=None):
     catalog = rest_catalog if rest else CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    settings = {'file.format': 'parquet', 'write.native.enabled': 'true',
-                'commit.native.enabled': 'true', 'manifest.sidecar.enabled': 'true',
+    settings = {'file.format': 'parquet', 'manifest.sidecar.enabled': 'true',
                 'bucket': '1' if primary_keys else '-1'}
     settings.update(options or {})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
@@ -85,14 +86,13 @@ def _branch(catalog, table, from_tag=True, name='dev'):
     return catalog.get_table(Identifier('default', 't', branch=name))
 
 
-def _rows(table, native):
-    builder = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                          'read.native.enabled': str(native).lower()}).new_read_builder()
+def _rows(table):
+    builder = table.new_read_builder()
     scan = builder.new_scan()
     splits = (scan.plan_all() if table.is_primary_key_table
               and table.options.merge_engine() == MergeEngine.FIRST_ROW else scan.plan()).splits()
     reader = builder.new_read()
-    if native:
+    if isinstance(table, RustTable):
         with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
             side_effect=AssertionError('Python read fallback')
@@ -104,14 +104,14 @@ def _rows(table, native):
 
 
 def _assert_rows(table, expected):
-    for native in (False, True):
-        assert _rows(table, native) == expected
+    for view in (python_table(table), table):
+        assert _rows(view) == expected
 
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
 @pytest.mark.parametrize('from_tag', [False, True], ids=['empty', 'tagged'])
-def test_native_branch_append_isolates_main(tmp_path, native_rest_catalog, rest, from_tag):
-    catalog, main = _table(tmp_path, native_rest_catalog, rest)
+def test_native_branch_append_isolates_main(tmp_path, rest_client, rest, from_tag):
+    catalog, main = _table(tmp_path, rest_client, rest)
     seed = {'id': 1, 'value': 10, 'p': 'a'}
     _write(main, [seed])
     branch = _branch(catalog, main, from_tag)
@@ -129,11 +129,11 @@ def test_native_branch_append_isolates_main(tmp_path, native_rest_catalog, rest,
     ('partial-update', 20, 100), ('aggregation', 30, 110),
 ])
 def test_native_branch_primary_key_merge_engines(
-        tmp_path, native_rest_catalog, rest, engine, branch_value, main_value):
+        tmp_path, rest_client, rest, engine, branch_value, main_value):
     options = {'merge-engine': engine}
     if engine == 'aggregation':
         options['fields.value.aggregate-function'] = 'sum'
-    catalog, main = _table(tmp_path, native_rest_catalog, rest, options, ['p', 'id'])
+    catalog, main = _table(tmp_path, rest_client, rest, options, ['p', 'id'])
     _write(main, [{'id': 1, 'value': 10, 'p': 'a'}])
     branch = _branch(catalog, main)
     _write(main, [{'id': 1, 'value': 100, 'p': 'a'}])
@@ -144,11 +144,11 @@ def test_native_branch_primary_key_merge_engines(
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
 @pytest.mark.parametrize('routing', ['dynamic', 'cross-partition', 'postpone'])
-def test_native_branch_bucket_routing(tmp_path, native_rest_catalog, rest, routing):
+def test_native_branch_bucket_routing(tmp_path, rest_client, rest, routing):
     options = {'bucket': '-2' if routing == 'postpone' else '-1',
                'dynamic-bucket.target-row-num': '1', 'postpone.default-bucket-num': '2'}
     keys = ['id'] if routing == 'cross-partition' else ['p', 'id']
-    catalog, main = _table(tmp_path, native_rest_catalog, rest, options, keys)
+    catalog, main = _table(tmp_path, rest_client, rest, options, keys)
     original = {'id': 1, 'value': 10, 'p': 'a'}
     _write(main, [original])
     branch = _branch(catalog, main)
@@ -162,10 +162,10 @@ def test_native_branch_bucket_routing(tmp_path, native_rest_catalog, rest, routi
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
 @pytest.mark.parametrize('data_evolution', [False, True], ids=['append', 'data-evolution'])
-def test_native_branch_overwrite(tmp_path, native_rest_catalog, rest, data_evolution):
+def test_native_branch_overwrite(tmp_path, rest_client, rest, data_evolution):
     options = ({'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
                if data_evolution else {})
-    catalog, main = _table(tmp_path, native_rest_catalog, rest, options)
+    catalog, main = _table(tmp_path, rest_client, rest, options)
     original = {'id': 1, 'value': 10, 'p': 'a'}
     _write(main, [original])
     branch = _branch(catalog, main)
@@ -182,8 +182,8 @@ def test_native_branch_overwrite(tmp_path, native_rest_catalog, rest, data_evolu
 
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
-def test_native_branch_stream_checkpoint_histories(tmp_path, native_rest_catalog, rest):
-    catalog, main = _table(tmp_path, native_rest_catalog, rest, primary_keys=['p', 'id'])
+def test_native_branch_stream_checkpoint_histories(tmp_path, rest_client, rest):
+    catalog, main = _table(tmp_path, rest_client, rest, primary_keys=['p', 'id'])
     _write(main, [{'id': 1, 'value': 10, 'p': 'a'}])
     branch = _branch(catalog, main)
     for target, value in ((main, 100), (branch, 20)):
@@ -211,8 +211,8 @@ def _update_value(table, value):
 
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
-def test_native_branch_row_id_conflicts_are_scoped(tmp_path, native_rest_catalog, rest):
-    catalog, main = _table(tmp_path, native_rest_catalog, rest, {
+def test_native_branch_row_id_conflicts_are_scoped(tmp_path, rest_client, rest):
+    catalog, main = _table(tmp_path, rest_client, rest, {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
     _write(main, [{'id': 1, 'value': 10, 'p': 'a'}])
     branch = _branch(catalog, main)
@@ -235,10 +235,10 @@ def test_native_branch_row_id_conflicts_are_scoped(tmp_path, native_rest_catalog
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
 @pytest.mark.parametrize('from_tag', [False, True], ids=['empty', 'tagged'])
 def test_native_branch_deletion_vectors_and_row_id_allocation(
-        tmp_path, native_rest_catalog, rest, from_tag):
+        tmp_path, rest_client, rest, from_tag):
     from pypaimon.write.table_delete import TableDeleteByRowId
 
-    catalog, main = _table(tmp_path, native_rest_catalog, rest, {
+    catalog, main = _table(tmp_path, rest_client, rest, {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': 'true'})
     original = [{'id': 1, 'value': 10, 'p': 'a'}, {'id': 2, 'value': 20, 'p': 'a'}]
@@ -262,11 +262,11 @@ def test_native_branch_deletion_vectors_and_row_id_allocation(
 
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
-def test_native_branch_schema_evolution_is_independent(tmp_path, native_rest_catalog, rest):
+def test_native_branch_schema_evolution_is_independent(tmp_path, rest_client, rest):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
-    catalog, main = _table(tmp_path, native_rest_catalog, rest)
+    catalog, main = _table(tmp_path, rest_client, rest)
     seed = {'id': 1, 'value': 10, 'p': 'a'}
     _write(main, [seed])
     branch = _branch(catalog, main)
@@ -297,11 +297,11 @@ def test_native_branch_schema_evolution_is_independent(tmp_path, native_rest_cat
 
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
-def test_native_branch_predicate_upsert_and_batch_updates(tmp_path, native_rest_catalog, rest):
+def test_native_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
     from pypaimon.read.table_read import TableRead
     from pypaimon.write.table_delete import TableDeleteByRowId
 
-    catalog, main = _table(tmp_path, native_rest_catalog, rest, {
+    catalog, main = _table(tmp_path, rest_client, rest, {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': 'true', 'target-file-row-num': '1'})
     original = [{'id': 1, 'value': 10, 'p': 'a'}, {'id': 2, 'value': 20, 'p': 'b'}]
@@ -321,7 +321,7 @@ def test_native_branch_predicate_upsert_and_batch_updates(tmp_path, native_rest_
     _commit(builder, messages)
     # Partition groups may be published in either order. Match logical rows
     # to their actual IDs rather than assuming a HashMap iteration order.
-    reader = branch.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    reader = branch
     read = reader.new_read_builder().with_projection(['id', '_ROW_ID'])
     ids = {row['id']: row['_ROW_ID'] for row in read.new_read().to_arrow(
         read.new_scan().plan().splits()).to_pylist()}
@@ -344,13 +344,12 @@ def test_native_branch_predicate_upsert_and_batch_updates(tmp_path, native_rest_
 
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
-def test_native_branch_blob_append_and_overwrite_leave_shared_payloads_readable(tmp_path, native_rest_catalog, rest):
+def test_native_branch_blob_append_and_overwrite_leave_shared_payloads_readable(tmp_path, rest_client, rest):
     from pypaimon.schema.data_types import AtomicType, DataField
 
-    catalog = native_rest_catalog if rest else CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = rest_client if rest else CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    options = {'file.format': 'parquet', 'write.native.enabled': 'true',
-               'commit.native.enabled': 'true', 'manifest.sidecar.enabled': 'true',
+    options = {'file.format': 'parquet', 'manifest.sidecar.enabled': 'true',
                'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                'blob.target-file-size': '1 B'}
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'value', AtomicType('BLOB')),
@@ -366,18 +365,18 @@ def test_native_branch_blob_append_and_overwrite_leave_shared_payloads_readable(
     messages = _prepare(builder, pa.Table.from_pylist([added], schema=schema))
     assert any(file.file_name.endswith('.blob') for message in messages for file in message.new_files)
     _commit(builder, messages)
-    assert _rows(main, True) == [seed]
-    assert _rows(branch, True) == [seed, added]
+    assert _rows(main) == [seed]
+    assert _rows(branch) == [seed, added]
     builder = branch.new_batch_write_builder().overwrite({'p': 'a'})
     replacement = {'id': 2, 'value': b'replacement', 'p': 'a'}
     _commit(builder, _prepare(builder, pa.Table.from_pylist([replacement], schema=schema)), overwrite=True)
-    assert _rows(branch, True) == [replacement]
-    assert _rows(main, True) == [seed]
+    assert _rows(branch) == [replacement]
+    assert _rows(main) == [seed]
 
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
-def test_native_branch_abort_removes_only_unpublished_output(tmp_path, native_rest_catalog, rest):
-    catalog, main = _table(tmp_path, native_rest_catalog, rest)
+def test_native_branch_abort_removes_only_unpublished_output(tmp_path, rest_client, rest):
+    catalog, main = _table(tmp_path, rest_client, rest)
     seed = {'id': 1, 'value': 10, 'p': 'a'}
     _write(main, [seed])
     branch = _branch(catalog, main)
@@ -403,10 +402,10 @@ def test_native_branch_abort_removes_only_unpublished_output(tmp_path, native_re
 
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
-def test_native_branch_lifecycle_preserves_histories(tmp_path, native_rest_catalog, rest):
+def test_native_branch_lifecycle_preserves_histories(tmp_path, rest_client, rest):
     from pypaimon.catalog.catalog_exception import TableNotExistException
 
-    catalog, main = _table(tmp_path, native_rest_catalog, rest)
+    catalog, main = _table(tmp_path, rest_client, rest)
     seed = {'id': 1, 'value': 10, 'p': 'a'}
     added = {'id': 2, 'value': 20, 'p': 'a'}
     _write(main, [seed])
@@ -440,11 +439,11 @@ def test_native_branch_lifecycle_preserves_histories(tmp_path, native_rest_catal
 
 
 @pytest.mark.parametrize('name', ['main', '', ' ', '123'])
-def test_native_rest_branch_invalid_names_preserve_main(tmp_path, native_rest_catalog, name):
+def test_native_rest_branch_invalid_names_preserve_main(tmp_path, rest_client, name):
     from pypaimon.api.rest_exception import BadRequestException
     from pypaimon.catalog.catalog_exception import IllegalArgumentError
 
-    catalog, main = _table(tmp_path, native_rest_catalog, True)
+    catalog, main = _table(tmp_path, rest_client, True)
     seed = {'id': 1, 'value': 10, 'p': 'a'}
     _write(main, [seed])
     for operation in (lambda: catalog.create_branch(main.identifier, name),
@@ -463,8 +462,8 @@ def test_native_rest_branch_invalid_names_preserve_main(tmp_path, native_rest_ca
 
 @pytest.mark.parametrize('rest', [False, True], ids=['filesystem', 'rest'])
 @pytest.mark.parametrize('name', [' dev ', ' main ', ' 123 ', 'dev+plus'])
-def test_native_branch_names_preserve_whitespace(tmp_path, native_rest_catalog, rest, name):
-    catalog, main = _table(tmp_path, native_rest_catalog, rest)
+def test_native_branch_names_preserve_whitespace(tmp_path, rest_client, rest, name):
+    catalog, main = _table(tmp_path, rest_client, rest)
     seed = {'id': 1, 'value': 10, 'p': 'a'}
     _write(main, [seed])
     dev = _branch(catalog, main)

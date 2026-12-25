@@ -38,7 +38,7 @@ def test_unused_context_attributes_preserve_native_vector_execution(option, batc
     unused = Mock(side_effect=AssertionError('An unused IO loader was invoked'))
     setattr(context, option, {'unused': 'value'} if option == 'hadoop_conf' else unused)
     loader = RESTCatalogLoader(context)
-    values = {'read.native.enabled': 'true', 'global-index.enabled': 'false'}
+    values = {'global-index.enabled': 'false'}
     if declaration == 'legacy':
         values.update({'pk-vector.index.columns': 'embedding',
                        'fields.embedding.pk-vector.index.type': 'ivf-flat',

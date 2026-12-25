@@ -23,8 +23,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -34,8 +33,7 @@ def python_shard_table(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.shards', Schema.from_pyarrow_schema(schema, options={
         'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+        'deletion-vectors.enabled': 'true',
     }), False)
     return catalog.get_table('default.shards')
 
@@ -281,8 +279,6 @@ def test_map_projection_keeps_internal_row_ids_separate(tmp_path):
     ])
     catalog.create_table('default.nested', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
     }), False)
     table = catalog.get_table('default.nested')
     original = [
@@ -308,9 +304,7 @@ def test_dedicated_blob_updates_keep_deleted_physical_positions(tmp_path):
     catalog.create_table('default.blobs', Schema([
         DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB')),
     ], options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false',
-                'commit.native.enabled': 'false', 'read.native.enabled': 'false',
-                'scan.native-plan.enabled': 'false', 'blob.target-file-size': '8 B'}), False)
+                'deletion-vectors.enabled': 'true', 'blob.target-file-size': '8 B'}), False)
     table = catalog.get_table('default.blobs')
     _append(table, [dict(id=i, payload=b'old-' + bytes([i])) for i in range(3)])
     _commit(table, table.new_batch_write_builder().new_update().delete_by_row_id([1]))

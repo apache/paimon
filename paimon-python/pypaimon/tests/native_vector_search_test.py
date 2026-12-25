@@ -24,17 +24,17 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
-from pypaimon.tests import native_plan_rest_test, primary_key_global_index_golden_test
+from pypaimon.tests import primary_key_global_index_golden_test
 
-rest_catalog = native_plan_rest_test.rest_catalog
 golden_catalog = primary_key_global_index_golden_test.catalog
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 
 
@@ -95,8 +95,8 @@ def _rows(table, result):
 @pytest.mark.parametrize('metric', ['l2', 'cosine', 'inner_product'])
 @pytest.mark.parametrize('filtered', [False, True])
 def test_single_and_batch_search_match_python(vector_table, metric, filtered):
-    classic = vector_table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
-    native = vector_table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    classic = python_table(vector_table)
+    native = vector_table
     predicate = classic.new_read_builder().new_predicate_builder()
     queries = [[1, 0], [0, 1], [1, 0]]
 
@@ -132,7 +132,7 @@ def test_single_and_batch_search_match_python(vector_table, metric, filtered):
 
 @pytest.mark.parametrize('empty', ['table', 'filter', 'partition'])
 def test_empty_search_keeps_batch_arity(vector_table, rest_catalog, empty):
-    native = vector_table.copy({'read.native.enabled': 'true'})
+    native = vector_table
     if empty == 'table':
         catalog, _ = rest_catalog
         schema = vector_table.table_schema
@@ -140,7 +140,7 @@ def test_empty_search_keeps_batch_arity(vector_table, rest_catalog, empty):
                    if key not in ('path', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt')}
         catalog.create_table('default.empty_vectors', Schema(
             schema.fields, schema.partition_keys, schema.primary_keys, options), False)
-        native = catalog.get_table('default.empty_vectors').copy({'read.native.enabled': 'true'})
+        native = catalog.get_table('default.empty_vectors')
         assert native.table_path != vector_table.table_path
         assert native.snapshot_manager().get_latest_snapshot() is None
     predicate = native.new_read_builder().new_predicate_builder()
@@ -157,7 +157,7 @@ def test_empty_search_keeps_batch_arity(vector_table, rest_catalog, empty):
 
 
 def test_scan_plan_is_reusable_and_snapshot_pinned(vector_table):
-    table = _native_table(vector_table.copy({'read.native.enabled': 'true'}))
+    table = _native_table(vector_table)
     builder = table.new_vector_search_builder().with_vector_column('embedding')
     scan = builder.new_vector_search_scan()
     plan = scan.scan()
@@ -203,8 +203,8 @@ def pk_vector_table(rest_catalog, golden_catalog):
 @pytest.mark.parametrize('filtered', [False, True])
 @pytest.mark.parametrize('refine', [False, True])
 def test_java_pk_index_results_are_physical_selections(pk_vector_table, filtered, refine):
-    classic = pk_vector_table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
-    native = pk_vector_table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    classic = python_table(pk_vector_table)
+    native = pk_vector_table
     predicate = classic.new_read_builder().new_predicate_builder().equal('id', 3)
 
     def configure(table):
@@ -240,7 +240,7 @@ def test_native_search_failure_is_propagated_without_retry(vector_table, batch):
         DataEvolutionVectorRead,
         BatchVectorSearchReadImpl,
     )
-    table = vector_table.copy({'read.native.enabled': 'true'})
+    table = vector_table
     builder = (table.new_batch_vector_search_builder().with_vector_column('embedding')
                .with_query_vectors([[1, 0], [0, 1]]).with_limit(3)) if batch else _single(table)
     method = 'execute_batch_local' if batch else 'execute_local'
@@ -252,8 +252,9 @@ def test_native_search_failure_is_propagated_without_retry(vector_table, batch):
             getattr(builder, method)()
 
 
+@pytest.mark.python_only
 def test_explicit_disable_uses_python(vector_table):
-    table = vector_table.copy({'read.native.enabled': 'false'})
+    table = vector_table
     from pypaimon.execution.native.read import native_vector_search
     with patch.object(native_vector_search, '_native_table', side_effect=AssertionError('Native search ran')):
         assert len(_single(table).execute_local().results()) == 3
@@ -270,10 +271,8 @@ def test_indexed_search_and_raw_tail_match_python(vector_table, mode, filtered):
     create_global_index(vector_table, 'embedding', 'ivf-flat', options={
         'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'cosine'})
     _write(vector_table, [{'id': 7, 'embedding': [1, 0], 'pt': 1}])
-    classic = vector_table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                                 'vector-index.search-mode': mode})
-    native = vector_table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true',
-                                'vector-index.search-mode': mode})
+    classic = python_table(vector_table.copy({'vector-index.search-mode': mode}))
+    native = vector_table.copy({'vector-index.search-mode': mode})
     predicate = classic.new_read_builder().new_predicate_builder()
 
     def configure(builder):
@@ -298,7 +297,7 @@ def test_indexed_search_and_raw_tail_match_python(vector_table, mode, filtered):
 def test_fork_safety_error_does_not_fall_back(vector_table):
     from pypaimon_rust import ForkSafetyError
     from pypaimon.execution.native.read import native_vector_search
-    table = vector_table.copy({'read.native.enabled': 'true'})
+    table = vector_table
     with patch.object(native_vector_search, '_native_table', side_effect=ForkSafetyError('unsafe fork')):
         with pytest.raises(ForkSafetyError, match='unsafe fork'):
             _single(table).execute_local()
@@ -314,7 +313,7 @@ def test_mixed_index_metrics_are_rejected(vector_table, filtered, mode):
             'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': metric})
     predicate = vector_table.new_read_builder().new_predicate_builder().greater_than('id', 0)
     for native in (False, True):
-        table = vector_table.copy({'read.native.enabled': str(native).lower(), 'vector-index.search-mode': mode})
+        table = vector_table.copy({'vector-index.search-mode': mode})
         if native:
             direct = (_native_table(table).new_vector_search_builder().with_vector_column('embedding')
                       .with_query_vector([1, 0]).with_limit(3))
@@ -339,12 +338,12 @@ def test_unused_context_attributes_preserve_native_search(vector_table, option, 
         DataEvolutionVectorRead,
         BatchVectorSearchReadImpl,
     )
-    table = vector_table.copy({'read.native.enabled': 'true'})
+    table = vector_table
     loader = table.catalog_environment.catalog_loader
     context = copy(loader.context())
     unused = Mock(side_effect=AssertionError('An unused IO loader was invoked'))
     setattr(context, option, {'unused': 'value'} if option == 'hadoop_conf' else unused)
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = python_table(table)
     predicate = classic.new_read_builder().new_predicate_builder()
     queries = [[1, 0], [0, 1]] if batch else [[1, 0]]
 
@@ -386,10 +385,8 @@ def test_range_filter_without_a_scalar_index(vector_table, mode, probes):
     ])
     create_global_index(vector_table, 'embedding', 'ivf-flat', options={
         'ivf-flat.dimension': '2', 'ivf-flat.nlist': '4', 'ivf-flat.distance.metric': 'l2'})
-    classic = vector_table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                                 'vector-index.search-mode': mode})
-    native = vector_table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true',
-                                'vector-index.search-mode': mode})
+    classic = python_table(vector_table.copy({'vector-index.search-mode': mode}))
+    native = vector_table.copy({'vector-index.search-mode': mode})
     predicates = classic.new_read_builder().new_predicate_builder()
     predicate = predicates.greater_or_equal('id', 100)
     partition = predicates.equal('pt', 2)
@@ -457,8 +454,8 @@ def test_scalar_candidates_obey_refinement_switch(rest_catalog, mode, refine, un
         # unindexed tail in FULL/DETAIL must still execute the row predicate.
         write([{'id': 3, 'name': 'tail zeta', 'embedding': [3, 0]}])
     options = {'vector-index.search-mode': mode, 'global-index.filter.refine-from-data': str(refine).lower()}
-    classic = table.copy(dict(options, **{'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}))
-    native = table.copy(dict(options, **{'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}))
+    classic = python_table(table.copy(options))
+    native = table.copy(options)
     predicate = classic.new_read_builder().new_predicate_builder().like('name', '%zeta%')
 
     def configure(builder, direct=False):
@@ -494,8 +491,8 @@ def test_partition_filter_does_not_make_exact_scalar_index_inexact(vector_table,
         'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'l2'})
     create_global_index(vector_table, 'id', 'btree')
     options = {'vector-index.search-mode': mode, 'global-index.filter.refine-from-data': 'false'}
-    classic = vector_table.copy(dict(options, **{'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}))
-    native = vector_table.copy(dict(options, **{'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}))
+    classic = python_table(vector_table.copy(options))
+    native = vector_table.copy(options)
     predicates = classic.new_read_builder().new_predicate_builder()
     predicate, partition = predicates.equal('id', 4), predicates.equal('pt', 1)
 
@@ -554,8 +551,7 @@ def test_unsupported_conjunct_on_same_indexed_field_is_not_exact(rest_catalog, m
         'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
     context.sql("CALL sys.create_global_index(table => 'default.fm_vectors', "
                 "index_column => 'name', index_type => 'fm')")
-    native = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true',
-                         'vector-index.search-mode': mode,
+    native = table.copy({'vector-index.search-mode': mode,
                          'global-index.filter.refine-from-data': str(refine).lower()})
     predicates = native.new_read_builder().new_predicate_builder()
     is_null = predicates.is_null('name')
@@ -593,7 +589,7 @@ def test_prefilter_mode_includes_uncovered_scalar_rows(vector_table, table_mode,
                                'scalar-index.prefilter.search-mode': table_mode})
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 7)
     for native in ['false', 'true']:
-        read_table = table.copy({'read.native.enabled': native, 'scan.native-plan.enabled': native})
+        read_table = table
         builder = _single(read_table, [3, 3], 10).with_filter(predicate).with_options(query_options)
         assert _rows(read_table, builder.execute_local()).column('id').to_pylist() == [7]
 
@@ -621,8 +617,8 @@ def test_scalar_unindexed_ranges_follow_both_search_modes(
     # Exact scalar matches do not require refinement; uncovered scalar ranges
     # still execute the residual even when candidate refinement is disabled.
     options = dict(table_modes, **{'global-index.filter.refine-from-data': 'false'})
-    classic = vector_table.copy(dict(options, **{'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}))
-    native = vector_table.copy(dict(options, **{'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}))
+    classic = python_table(vector_table.copy(options))
+    native = vector_table.copy(options)
     predicate = classic.new_read_builder().new_predicate_builder().equal('id', 7)
 
     def configure(builder, direct=False):
@@ -693,8 +689,8 @@ def test_raw_scalar_prefilter_keeps_uncovered_rows_with_overlapping_scalar_file(
         'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'l2'})
     options = {'vector-index.search-mode': 'fast',
                'scalar-index.search-mode': 'fast' if builder_options else scalar_mode}
-    classic = table.copy(dict(options, **{'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}))
-    native = table.copy(dict(options, **{'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}))
+    classic = python_table(table.copy(options))
+    native = table.copy(options)
     predicates = classic.new_read_builder().new_predicate_builder()
     predicate = predicates.and_predicates([
         predicates.greater_or_equal('id', 6), predicates.equal('name', 'target')])

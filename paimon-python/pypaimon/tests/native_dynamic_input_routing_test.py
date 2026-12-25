@@ -30,7 +30,7 @@ from pypaimon.tests.rest.rest_server import RESTCatalogServer
 from pypaimon.write.input_adapter import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
 from pypaimon.execution.python.write.input_routing import DynamicBucketInputRouter
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(catalog, bucket='-1', partitioned=True):
@@ -41,8 +41,6 @@ def _table(catalog, bucket='-1', partitioned=True):
         pa.schema(fields), primary_keys=['id', 'p'] if partitioned else ['id'],
         partition_keys=['p'] if partitioned else [], options={
             'bucket': bucket, 'file.format': 'parquet', 'dynamic-bucket.target-row-num': '1',
-            'write.native.enabled': 'true', 'commit.native.enabled': 'true',
-            'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true',
             'query-auth.enabled': 'true',
         }), False)
     return catalog.get_table('default.dynamic_input')
@@ -71,8 +69,8 @@ def _forbid_python_input_execution():
     return stack
 
 
-def test_native_dynamic_arrow_route_and_assignment_keep_one_restore_snapshot(native_rest_catalog):
-    table = _table(native_rest_catalog)
+def test_native_dynamic_arrow_route_and_assignment_keep_one_restore_snapshot(rest_client):
+    table = _table(rest_client)
     _commit(table, {'id': [1], 'value': ['old'], 'p': ['west']})
     snapshot_id = table.snapshot_manager().get_latest_snapshot().id
     batch = pa.record_batch([['west', 'west', 'east'], [2, 1, 2]], names=['p', 'id'])
@@ -106,8 +104,8 @@ def test_native_dynamic_arrow_route_and_assignment_keep_one_restore_snapshot(nat
 
 
 @pytest.mark.parametrize('partitioned', [False, True])
-def test_native_dynamic_precomputed_hashes_need_only_partition_input(native_rest_catalog, partitioned):
-    table = _table(native_rest_catalog, partitioned=partitioned)
+def test_native_dynamic_precomputed_hashes_need_only_partition_input(rest_client, partitioned):
+    table = _table(rest_client, partitioned=partitioned)
     source = {'id': [1, 2, 1]}
     if partitioned:
         source['p'] = ['west'] * 3
@@ -126,11 +124,11 @@ def test_native_dynamic_precomputed_hashes_need_only_partition_input(native_rest
 @pytest.mark.parametrize('bucket', ['4', '-1'])
 @pytest.mark.parametrize('partitioned', [False, True])
 def test_native_daft_fixed_and_dynamic_grouped_writes_skip_python_input_execution(
-        native_rest_catalog, bucket, partitioned):
+        rest_client, bucket, partitioned):
     daft = pytest.importorskip('daft')
     from pypaimon.daft.daft_paimon import _write_table
 
-    table = _table(native_rest_catalog, bucket, partitioned)
+    table = _table(rest_client, bucket, partitioned)
     first = {'id': [1, 2], 'value': ['old', 'keep']}
     second = {'id': [1, 3], 'value': ['new', 'added']}
     overwritten = {'id': [1, 4], 'value': ['replaced', 'last']}

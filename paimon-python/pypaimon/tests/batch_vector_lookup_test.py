@@ -161,16 +161,15 @@ def test_single_query_keeps_single_lookup(docs):
     assert result[0].equals(expected)
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_python_nested_row_projection_still_raises(docs):
     with pytest.raises(NotImplementedError, match="ROW nested-field projection"):
         docs.search_vectors([[0.0, 0.0], [1.0, 0.0]]).select(["info.label"]).to_arrow()
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 def test_native_nested_row_projection(docs):
-    docs.raw_table = docs.raw_table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    docs.raw_table = docs.raw_table
     results = docs.search_vectors([[0.0, 0.0], [1.0, 0.0]]).select(["info.label"]).limit(1).to_arrow()
     assert [result.to_pylist() for result in results] == [[{'info_label': '0'}], [{'info_label': '1'}]]
 

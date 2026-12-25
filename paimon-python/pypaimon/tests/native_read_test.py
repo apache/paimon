@@ -798,7 +798,7 @@ def test_native_format_read_uses_native_path(file_format):
     native.assert_called_once()
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 def test_native_vortex_read_respects_batch_size(tmp_path):
     import pypaimon.multimodal as pm
 

@@ -28,7 +28,7 @@ from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.schema.data_types import PyarrowFieldParser
 
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
+_ENGINES = [False, pytest.param(True, marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 

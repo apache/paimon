@@ -28,16 +28,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, PyarrowFieldParser, RowType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.tests import native_plan_rest_test
-
-rest_catalog = native_plan_rest_test.rest_catalog
 
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Rust reader required')]
 
 
@@ -69,8 +67,8 @@ def _table(catalog, mode, arrow_type, values, paimon_type=None):
 
 
 def _read(table, native, predicate=None, projection=None):
-    table = table.copy({'read.native.enabled': str(native).lower(),
-                        'scan.native-plan.enabled': str(native).lower()})
+    if not native:
+        table = python_table(table)
     builder = table.new_read_builder()
     if predicate is not None:
         builder.with_filter(predicate)
@@ -98,7 +96,7 @@ def test_large_utf8_old_parquet_reads_as_integer_without_native_fallback(rest_ca
     table = catalog.get_table('default.t')
     # Plan once before rewriting the disposable old file. Preserve its logical
     # STRING schema while storing the supported LargeUtf8 Arrow representation.
-    planning_table = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+    planning_table = python_table(table)
     splits = planning_table.new_read_builder().new_scan().plan().splits()
     assert splits
     for split in splits:
@@ -112,7 +110,7 @@ def test_large_utf8_old_parquet_reads_as_integer_without_native_fallback(rest_ca
             pq.write_table(physical, path)
             meta.file_size = os.stat(path).st_size
             assert pq.read_schema(path).field('v').type == pa.large_string()
-    reader = table.copy({'read.native.enabled': 'true'}).new_read_builder().new_read()
+    reader = table.new_read_builder().new_read()
     with patch(
         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
         side_effect=AssertionError('Native read fell back')

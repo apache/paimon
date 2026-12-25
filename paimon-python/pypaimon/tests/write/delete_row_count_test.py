@@ -26,17 +26,14 @@ from pypaimon.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.read.split import DataSplit
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_plan,
-              pytest.mark.python_read, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def make_table(tmp_path, fmt, options=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     settings = {'bucket': '1', 'file.format': fmt, 'rowkind.field': 'op',
-                'changelog-producer': 'input', 'changelog-file.format': fmt,
-                'write.native.enabled': 'false', 'read.native.enabled': 'false',
-                'scan.native-plan.enabled': 'false', 'commit.native.enabled': 'false'}
+                'changelog-producer': 'input', 'changelog-file.format': fmt}
     settings.update(options or {})
     schema = pa.schema([pa.field('id', pa.int32(), nullable=False),
                         pa.field('v', pa.int32()), pa.field('op', pa.string())])

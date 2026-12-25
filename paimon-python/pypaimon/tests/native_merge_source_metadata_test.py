@@ -27,18 +27,12 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.tests.merge_sdk_test_support import merge_sdk_module
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
 
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
 _HAS_PYTHON_DATAFUSION = importlib.util.find_spec('datafusion') is not None
-_ENGINES = [pytest.param(False, marks=pytest.mark.skipif(
-    not _HAS_PYTHON_DATAFUSION, reason='Python MERGE conditions require the datafusion extra')),
-    pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-        not native_runtime_available(), reason='pypaimon-rust not installed')])]
 _SCHEMA = pa.schema([('key', pa.int64()), ('value', pa.int32())])
 
 
@@ -54,8 +48,7 @@ def _append(table, key, value):
 
 def _new_table(catalog, name, evolution=True):
     options = {
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false', 'row-tracking.enabled': 'true',
+        'row-tracking.enabled': 'true',
     }
     if evolution:
         options['data-evolution.enabled'] = 'true'
@@ -68,25 +61,24 @@ def _rows(table, metadata=()):
     return builder.new_read().to_arrow(builder.new_scan().plan_all().splits()).to_pylist()
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('historical', [False, True], ids=['current-source', 'historical-source'])
 @pytest.mark.parametrize('metadata', ['_ROW_ID', '_SEQUENCE_NUMBER'])
 @pytest.mark.parametrize('action', ['matched', 'insert'])
 def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
-        native_rest_catalog, native, stream, historical, metadata, action):
-    source = _new_table(native_rest_catalog, 'default.metadata_source', evolution=False)
+        rest_client, stream, historical, metadata, action):
+    source = _new_table(rest_client, 'default.metadata_source', evolution=False)
     for key, value in [(9, 91), (8, 82), (7, 73)]:
         _append(source, key, value)
     source_rows = sorted(_rows(source, ['_ROW_ID', '_SEQUENCE_NUMBER']), key=lambda row: row['_ROW_ID'])
     first, second, third = [row[metadata] for row in source_rows]
     assert len({first, second, third}) == 3
-    target = _new_table(native_rest_catalog, 'default.metadata_target')
+    target = _new_table(rest_client, 'default.metadata_target')
     _append(target, first, 10)
     if action == 'matched':
         _append(target, second, 20)
-    source = source.copy({'scan.snapshot-id': '1'}) if historical else source.copy({})
-    target = target.copy({'write.native.enabled': str(native).lower()})
+    if historical:
+        source = source.copy({'scan.snapshot-id': '1'})
     called = []
 
     def assignment(batch):
@@ -104,7 +96,7 @@ def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
                        WhenNotMatched({'value': source_col('value')})]
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(rest_client, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python source materialization')))
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._build_tables',
@@ -130,9 +122,10 @@ def test_table_source_metadata_conditions_keep_selected_view_and_callable_rows(
 
 
 @pytest.mark.parametrize('table_source', [False, True], ids=['arrow-source', 'table-source'])
-def test_native_condition_transport_does_not_load_python_datafusion(native_rest_catalog, monkeypatch, table_source):
-    target = _new_table(native_rest_catalog, 'default.no_python_engine').copy({'write.native.enabled': 'true'})
-    source = (_new_table(native_rest_catalog, 'default.metadata_source') if table_source else
+@pytest.mark.execution_defaults
+def test_native_condition_transport_does_not_load_python_datafusion(rest_client, monkeypatch, table_source):
+    target = _new_table(rest_client, 'default.no_python_engine')
+    source = (_new_table(rest_client, 'default.metadata_source') if table_source else
               pa.table({'key': [0], 'value': [91]}, schema=_SCHEMA))
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', merge_sdk_module())
     source_key = '_ROW_ID' if table_source else 'key'
@@ -156,8 +149,9 @@ def test_native_condition_transport_does_not_load_python_datafusion(native_rest_
     assert kwargs['when_matched'][0].condition == '"s.{}" = 0'.format(source_key)
 
 
-def test_python_merge_conditions_still_require_the_python_execution_engine(native_rest_catalog):
-    target = _new_table(native_rest_catalog, 'default.python_engine_required')
+@pytest.mark.python_only
+def test_python_merge_conditions_still_require_the_python_execution_engine(rest_client):
+    target = _new_table(rest_client, 'default.python_engine_required')
     source = pa.table({'key': [0], 'value': [91]}, schema=_SCHEMA)
     with patch('pypaimon.write.merge_condition._load_datafusion',
                side_effect=ImportError('Install pypaimon[datafusion]')) as python_engine, \

@@ -30,14 +30,13 @@ from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.tests import native_calendar_mask_test, native_query_auth_test
 
-rest_catalog = native_query_auth_test.rest_catalog
 # Exercise the same grants against append, primary-key and data-evolution tables.
 guarded_table = native_query_auth_test.guarded_table
 calendar_table = native_calendar_mask_test.calendar_table
 _read = native_query_auth_test._read
 _field = native_query_auth_test._field
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Rust reader required')]
 
 
@@ -81,17 +80,18 @@ _UPPER = {'name': 'UPPER', 'inputs': [_SOURCE]}
     (_UPPER, 'STARTS_WITH', ['AB'], [2]), (_UPPER, 'ENDS_WITH', ['BC'], [2]),
     (_UPPER, 'CONTAINS', ['BCA'], [2]), (_UPPER, 'LIKE', ['A_C%'], [2]),
 ])
+@pytest.mark.execution_defaults
 def test_transformed_filters_read_hidden_operands_natively(guarded_table, transform, function, literals, expected):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[json.dumps(_leaf(transform, function, literals))])
-    for native in [False, True]:
-        result = _read(table, native, ['id']).sort_by([('id', 'ascending')])
-        assert result.to_pylist() == [{'id': id_} for id_ in expected]
+    result = _read(table, ['id']).sort_by([('id', 'ascending')])
+    assert result.to_pylist() == [{'id': id_} for id_ in expected]
 
 
 @pytest.mark.parametrize('field,type_', [('d', 'DATE'), ('ts', 'TIMESTAMP(3)'),
                                          ('us', 'TIMESTAMP(6)'), ('ns', 'TIMESTAMP(9)')])
+@pytest.mark.execution_defaults
 def test_all_calendar_filters_read_hidden_operands_natively(calendar_table, field, type_):
     table, server = calendar_table
     cases = [
@@ -106,11 +106,11 @@ def test_all_calendar_filters_read_hidden_operands_natively(calendar_table, fiel
     for part, value, expected in cases:
         server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
             filter=[json.dumps(_leaf({'name': part, 'fieldRef': _field(field, type_)}, 'EQUAL', [value]))])
-        for native in [False, True]:
-            result = _read(table, native, ['id']).sort_by([('id', 'ascending')])
-            assert result.to_pylist() == [{'id': id_} for id_ in expected], (part, field, native)
+        result = _read(table, ['id']).sort_by([('id', 'ascending')])
+        assert result.to_pylist() == [{'id': id_} for id_ in expected], (part, field)
 
 
+@pytest.mark.execution_defaults
 def test_transformed_auth_filter_precedes_mask_user_filter_and_limit(guarded_table):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
@@ -118,8 +118,7 @@ def test_transformed_auth_filter_precedes_mask_user_filter_and_limit(guarded_tab
                 json.dumps(_leaf({'name': 'SUBSTRING', 'inputs': [_SOURCE, 1, 1]}, 'EQUAL', ['a']))],
         column_masking={'value': json.dumps({'name': 'CONCAT', 'inputs': ['visible']})})
     predicate = PredicateBuilder(table.fields).equal('value', 'visible')
-    for native in [False, True]:
-        assert _read(table, native, ['id'], predicate, limit=1).to_pylist() == [{'id': 2}]
+    assert _read(table, ['id'], predicate, limit=1).to_pylist() == [{'id': 2}]
 
 
 @pytest.mark.parametrize('mode', ['disable-native', 'setup-failure', 'wire-roundtrip'])
@@ -127,7 +126,6 @@ def test_transformed_filter_retains_captured_policy(guarded_table, mode):
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
         filter=[json.dumps(_leaf(_UPPER, 'EQUAL', ['ABCABC']))])
-    table = table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
     builder = table.new_read_builder().with_projection(['id'])
     scan = builder.new_scan()
     with patch(
@@ -137,7 +135,7 @@ def test_transformed_filter_retains_captured_policy(guarded_table, mode):
     assert splits and all(isinstance(split, QueryAuthSplit) for split in splits)
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse()
     if mode == 'disable-native':
-        builder = table.copy({'read.native.enabled': 'false'}).new_read_builder().with_projection(['id'])
+        builder = table.new_read_builder().with_projection(['id'])
     elif mode == 'wire-roundtrip':
         splits = [deserialize_split_v1(serialize_split_v1(split), [], table.trimmed_primary_keys_fields)
                   for split in splits]

@@ -308,7 +308,7 @@ jobs:
         include: ${{ fromJSON(needs.pytest-matrix.outputs.matrix) }}
     env:
       PYPAIMON_TEST_EXECUTION: ${{ matrix.execution }}
-      PYTEST_ADDOPTS: ${{ matrix.execution == 'python' && '-m "not native_plan" --durations=20' || '--durations=20' }}
+      PYTEST_ADDOPTS: --durations=20
       DAFT_RUNNER: 'native'
     steps:
       - uses: actions/checkout@v6
@@ -401,10 +401,7 @@ jobs:
       - name: Verify native temporal casts in non-UTC system zones
         shell: bash
         env:
-          PYPAIMON_TEST_NATIVE_PLAN: '1'
-          PYPAIMON_TEST_NATIVE_READ: '1'
-          PYPAIMON_TEST_NATIVE_WRITE: '1'
-          PYPAIMON_TEST_NATIVE_COMMIT: '1'
+          PYPAIMON_TEST_EXECUTION: native
         run: |
           for zone in Asia/Shanghai America/New_York; do
             TZ="$zone" python -m pytest -q \

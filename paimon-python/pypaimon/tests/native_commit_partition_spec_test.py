@@ -27,16 +27,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.python.write.partition_spec import _partition_spec_value
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-rest_catalog = native_plan_rest_test.rest_catalog
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-_ENGINES = [False, pytest.param(True, marks=native)]
 _CASES = [
     ('integer', pa.int32(), [1, 2], '1'),
     ('typed-integer', pa.int32(), [1, 2], 1),
@@ -82,12 +79,10 @@ _CASES = [
 ]
 
 
-def _table(catalog, data_type, values, use_native):
+def _table(catalog, data_type, values):
     schema = pa.schema([('id', pa.int64()), ('pt', data_type)])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, partition_keys=['pt'], options={
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
             'dynamic-partition-overwrite': 'false',
         }), False)
     table = catalog.get_table('default.t')
@@ -99,7 +94,7 @@ def _table(catalog, data_type, values, use_native):
     finally:
         writer.close()
         commit.close()
-    return table.copy({'commit.native.enabled': str(use_native).lower()}), schema
+    return table, schema
 
 
 def _ids(table):
@@ -111,15 +106,14 @@ def _files(table):
     return set(Path(unquote(urlparse(table.table_path).path)).rglob('*'))
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('operation', ['truncate', 'overwrite'])
 @pytest.mark.parametrize('name,data_type,values,text', _CASES, ids=[case[0] for case in _CASES])
-def test_partition_specs_parse_declared_types(rest_catalog, use_native, operation, name, data_type, values, text):
+def test_partition_specs_parse_declared_types(rest_catalog, operation, name, data_type, values, text):
     catalog, _ = rest_catalog
     if name == 'timestamp-ltz':
         # Java treats this text as process-local wall time, not as UTC.
         text = values[0].astimezone().replace(tzinfo=None).strftime('%Y-%m-%d %H:%M:%S')
-    table, schema = _table(catalog, data_type, values, use_native)
+    table, schema = _table(catalog, data_type, values)
     builder = table.new_batch_write_builder()
     writer = None
     if operation == 'overwrite':
@@ -128,7 +122,7 @@ def test_partition_specs_parse_declared_types(rest_catalog, use_native, operatio
         writer.write_arrow(pa.table({'id': [3], 'pt': values[:1]}, schema=schema))
     commit = builder.new_commit()
     try:
-        if use_native:
+        if isinstance(table, RustTable):
             method = 'drop_partitions' if operation == 'truncate' else 'overwrite'
             guard = patch('pypaimon.execution.python.write.file_store_commit.'
                           'FileStoreCommit.' + method,
@@ -148,13 +142,12 @@ def test_partition_specs_parse_declared_types(rest_catalog, use_native, operatio
         commit.close()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('operation', ['truncate', 'overwrite'])
 @pytest.mark.parametrize('spec', [{'missing': '1'}, {'pt': 'bad'}, {'pt': '1.5'}, {'pt': '2147483648'},
                                   {'pt': ' 1'}, {'pt': '1_0'}, {'pt': '𝟙'}])
-def test_invalid_specs_do_not_publish_or_delete(rest_catalog, use_native, operation, spec):
+def test_invalid_specs_do_not_publish_or_delete(rest_catalog, operation, spec):
     catalog, server = rest_catalog
-    table, _ = _table(catalog, pa.int32(), [1, 2], use_native)
+    table, _ = _table(catalog, pa.int32(), [1, 2])
     builder = table.new_batch_write_builder()
     if operation == 'overwrite':
         builder.overwrite(spec)
@@ -175,7 +168,6 @@ def test_invalid_specs_do_not_publish_or_delete(rest_catalog, use_native, operat
         commit.close()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('data_type,values,text', [
     (pa.bool_(), [True, False], 'on'),
     (pa.float32(), [1.0, 2.0], '1.23456789'),
@@ -189,9 +181,9 @@ def test_invalid_specs_do_not_publish_or_delete(rest_catalog, use_native, operat
     (pa.timestamp('us'), [datetime(2024, 1, 1), datetime(2024, 1, 2)], '2024-00-01'),
     (pa.timestamp('us'), [datetime(2024, 1, 1), datetime(2024, 1, 2)], '2024-01-00'),
 ])
-def test_invalid_typed_text_does_not_publish(rest_catalog, use_native, data_type, values, text):
+def test_invalid_typed_text_does_not_publish(rest_catalog, data_type, values, text):
     catalog, server = rest_catalog
-    table, _ = _table(catalog, data_type, values, use_native)
+    table, _ = _table(catalog, data_type, values)
     commit = table.new_batch_write_builder().new_commit()
     before = _files(table)
     try:
@@ -206,10 +198,9 @@ def test_invalid_typed_text_does_not_publish(rest_catalog, use_native, data_type
         commit.close()
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
-def test_overwrite_partition_mismatch_preserves_prepared_files(rest_catalog, use_native):
+def test_overwrite_partition_mismatch_preserves_prepared_files(rest_catalog):
     catalog, server = rest_catalog
-    table, schema = _table(catalog, pa.int32(), [1, 2], use_native)
+    table, schema = _table(catalog, pa.int32(), [1, 2])
     builder = table.new_batch_write_builder().overwrite({'pt': '2'})
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -241,12 +232,11 @@ def test_numeric_timestamp_overflow_retains_millisecond_remainder(sign):
     assert value == datetime(1970, 1, 1) + timedelta(milliseconds=sign * 384)
 
 
-@pytest.mark.parametrize('use_native', _ENGINES)
 @pytest.mark.parametrize('sign', [-1, 1])
-def test_overflow_spec_does_not_truncate_another_partition(rest_catalog, use_native, sign):
+def test_overflow_spec_does_not_truncate_another_partition(rest_catalog, sign):
     catalog, _ = rest_catalog
     table, _ = _table(catalog, pa.timestamp('s'),
-                      [datetime(1970, 1, 1), datetime(1969, 12, 31, 23, 59, 59)], use_native)
+                      [datetime(1970, 1, 1), datetime(1969, 12, 31, 23, 59, 59)])
     commit = table.new_batch_write_builder().new_commit()
     try:
         commit.truncate_partitions([{'pt': str(sign * 18446744073709552)}])

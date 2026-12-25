@@ -27,14 +27,14 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 
 
-pytestmark = pytest.mark.python_write
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
 def make_table(tmp_path):
     def create(options=None, sequence_type=None, partitioned=False):
         catalog = CatalogFactory.create({
-            'warehouse': str(tmp_path), 'native.enabled': (options or {}).get('write.native.enabled', 'false')})
+            'warehouse': str(tmp_path)})
         catalog.create_database('default', True)
         arrow_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
@@ -179,7 +179,6 @@ def test_typed_sequence_fields(make_table, type_, high, low):
 def test_floating_sequence_order(make_table, type_, order, grouping, streaming):
     table, schema = make_table({
         'sequence.field.sort-order': order,
-        'write.native.enabled': 'true', 'read.native.enabled': 'true',
     }, sequence_type=type_)
     # Pairs are in Java Float/Double.compare order, with null always first.
     pairs = [

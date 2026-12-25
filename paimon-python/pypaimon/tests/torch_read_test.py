@@ -955,9 +955,7 @@ class TorchReadTest(unittest.TestCase):
         schema = Schema(fields=[
             DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB'))
         ], options={'bucket': '-1', 'data-evolution.enabled': 'true',
-                    'row-tracking.enabled': 'true', 'file.format': 'parquet',
-                    'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+                    'row-tracking.enabled': 'true', 'file.format': 'parquet'})
         identifier = 'default.test_torch_blob_budget_' + name
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
@@ -2551,8 +2549,7 @@ class TorchReadTest(unittest.TestCase):
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(
             schema, primary_keys=['id'] if mode == 'pk' else None,
             partition_keys=['id'] if mode == 'append' else [],
-            options={'bucket': '1' if mode == 'pk' else '-1', 'read.native.enabled': 'false',
-                     'scan.native-plan.enabled': 'false', 'write.native.enabled': 'false'}), False)
+            options={'bucket': '1' if mode == 'pk' else '-1'}), False)
         table = self.catalog.get_table(identifier)
         rows = [
             {'id': 1, 'v': 10, 'profile': {'city': 'Hangzhou'},

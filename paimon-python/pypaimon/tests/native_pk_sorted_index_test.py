@@ -29,12 +29,11 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.tests import native_plan_rest_test, primary_key_global_index_golden_test
+from pypaimon.tests import primary_key_global_index_golden_test
 
-rest_catalog = native_plan_rest_test.rest_catalog
 golden_catalog = primary_key_global_index_golden_test.catalog
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Rust main required')]
 
 
@@ -57,7 +56,7 @@ def indexed_table(rest_catalog, golden_catalog):
     ('name', 'absent', []),
 ])
 def test_java_scalar_indexes_are_planned_in_rust(indexed_table, column, value, ids):
-    table = indexed_table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    table = indexed_table
     predicate = table.new_read_builder().new_predicate_builder().equal(column, value)
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
     assert plan.snapshot_id == 6
@@ -79,7 +78,7 @@ def test_java_scalar_indexes_are_planned_in_rust(indexed_table, column, value, i
 @pytest.mark.parametrize('mode,ids', [('and', [3]), ('or', [1, 3, 4, 5]), ('unsupported-or', [1, 2])])
 def test_native_compound_predicates_keep_residuals(indexed_table, mode, ids):
     from pypaimon.common.predicate_builder import PredicateBuilder
-    table = indexed_table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    table = indexed_table
     pb = table.new_read_builder().new_predicate_builder()
     if mode == 'and':
         predicate = PredicateBuilder.and_predicates([pb.equal('name', 'name-3'), pb.equal('category', 'odd')])
@@ -96,14 +95,14 @@ def test_native_compound_predicates_keep_residuals(indexed_table, mode, ids):
 
 @pytest.mark.parametrize('version', [2, 4, 6])
 def test_native_index_uses_selected_snapshot(indexed_table, version):
-    base = indexed_table.copy({'scan.version': str(version), 'read.native.enabled': 'true'})
+    base = indexed_table.copy({'scan.version': str(version)})
     predicate = base.new_read_builder().new_predicate_builder().equal('category', 'odd')
-    classic = base.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+    classic = base
     classic = classic.new_read_builder().with_filter(predicate)
     expected = classic.new_read().to_arrow(classic.new_scan().plan().splits()).to_pylist()
     with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
                side_effect=AssertionError('Python index planning must not run')):
-        builder = base.copy({'scan.native-plan.enabled': 'true'}).new_read_builder().with_filter(predicate)
+        builder = base.new_read_builder().with_filter(predicate)
         plan = builder.new_scan().plan()
         rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     assert plan.snapshot_id == version
@@ -115,7 +114,7 @@ def test_native_index_uses_selected_snapshot(indexed_table, version):
 ])
 def test_native_index_read_failure_keeps_data(indexed_table, index_type, column, value, ids):
     from pypaimon.index.index_file_handler import IndexFileHandler
-    table = indexed_table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    table = indexed_table
     entries = IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
     entry = next(entry for entry in entries if entry.index_file.index_type == index_type)
     table.file_io.delete(table.table_path + '/index/' + entry.index_file.file_name)
@@ -131,7 +130,7 @@ def test_native_index_read_failure_keeps_data(indexed_table, index_type, column,
 
 def test_native_pk_index_positions_are_file_local_with_row_tracking(indexed_table):
     from copy import deepcopy
-    table = indexed_table.copy({'read.native.enabled': 'true'})
+    table = indexed_table
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'name-4')
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
     splits = deepcopy(plan.splits())
@@ -144,8 +143,7 @@ def test_native_pk_index_positions_are_file_local_with_row_tracking(indexed_tabl
 
 @pytest.mark.parametrize('disabled', [False, True], ids=['indexed', 'index-disabled'])
 def test_native_sorted_index_limit_and_shards(indexed_table, disabled):
-    table = indexed_table.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
-                                'global-index.enabled': str(not disabled).lower()})
+    table = indexed_table.copy({'global-index.enabled': str(not disabled).lower()})
     predicate = table.new_read_builder().new_predicate_builder().equal('category', 'odd')
     ids = []
     with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
@@ -166,8 +164,6 @@ def test_native_sorted_index_does_not_resurrect_an_old_version(indexed_table):
     from pypaimon.tests.native_plan_expanded_test import write
     table = indexed_table.copy({
         'deletion-vectors.enabled': 'false', 'write-only': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
     })
     write(table, [{'id': 4, 'name': 'changed', 'category': 'even'}],
           pa.schema([('id', pa.int32()), ('name', pa.string()), ('category', pa.string())]))

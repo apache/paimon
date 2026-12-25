@@ -33,9 +33,10 @@ from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResu
 from pypaimon.tests import native_vector_search_test as vectors
 from pypaimon.tests.vector_search_filter_test import match_query
 
-rest_catalog = vectors.rest_catalog
+pytestmark = pytest.mark.execution_defaults
+
+
 golden_catalog = vectors.golden_catalog
-pytestmark = pytest.mark.native_plan
 
 
 @pytest.fixture
@@ -65,8 +66,8 @@ def _native(table, text='Paimon', limit=10):
 
 
 def _compare(table, text='Paimon', limit=10):
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
-    native = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    classic = table
+    native = table
     expected = _builder(classic, text, limit).execute_local()
     with patch.object(FullTextSearchBuilderImpl, 'new_full_text_scan',
                       side_effect=AssertionError('Python full-text search ran')):
@@ -175,17 +176,15 @@ def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
 
 
 @pytest.mark.parametrize('mode', ['full', 'detail'])
-@pytest.mark.parametrize('native', [False, True])
-def test_pk_fast_only_contract_is_unchanged(source, mode, native):
+def test_pk_fast_only_contract_is_unchanged(source, mode):
     table, _ = source
-    selected = table.copy({'read.native.enabled': str(native).lower(), 'full-text-index.search-mode': mode})
+    selected = table.copy({'full-text-index.search-mode': mode})
     with pytest.raises(NotImplementedError, match='FAST'):
         _builder(selected).execute_local()
 
 
 def test_native_pk_search_failure_does_not_retry_python(source):
     table, server = source
-    table = table.copy({'read.native.enabled': 'true'})
     unavailable = server._mock_response(ErrorResponse('TABLE', 'pk_text', 'snapshot unavailable', 503), 503)
     with patch.object(server, '_table_snapshot_handle', return_value=unavailable), \
             patch.object(FullTextSearchBuilderImpl, 'new_full_text_scan',

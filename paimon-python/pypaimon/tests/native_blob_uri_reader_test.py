@@ -22,12 +22,14 @@ import io
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.tests.native_blob_write_test import _table, _read
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+
+pytestmark = pytest.mark.execution_defaults
 
 
 class Factory:
@@ -95,7 +97,7 @@ def test_custom_uri_reader_keeps_native_writer(tmp_path):
         ], schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         commit.commit(writer.prepare_commit())
         assert writer._native_writer is not None
-        assert _read(table, True, True) == [
+        assert _read(table) == [
             {'id': 1, 'large': payload, 'small': b'inline'},
             {'id': 2, 'large': payload, 'small': None},
         ]
@@ -152,7 +154,7 @@ def test_scoped_application_factory_preserves_native_and_live_row_sources(tmp_pa
         assert sorted(factory.selected) == sorted([source.as_uri(), 'custom://source'])
         assert factory.created == ['custom://source']
         assert max(factory.requests) == 3
-        assert _read(table, True, True) == [
+        assert _read(table) == [
             dict(id=0, large=b'OBJECT' if row_input else b'BYTES', small=b'FILEIO!'),
             dict(id=1, large=b'PAYLOAD', small=None),
         ]
@@ -200,11 +202,10 @@ def test_application_factory_selection_errors_do_not_fall_back_to_native_io(tmp_
     assert not list(tmp_path.rglob('*.parquet'))
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
-def test_custom_readers_copy_scalar_and_collection_windows(tmp_path, native, stream):
+def test_custom_readers_copy_scalar_and_collection_windows(tmp_path, stream):
     from pypaimon.tests.native_blob_consumer_test import _collection_table, _payload_at
-    table = _collection_table(tmp_path, native, options={
+    table = _collection_table(tmp_path, options={
         'target-file-row-num': '1000', 'blob.target-file-size': '1 MB'})
     factory = Factory()
     factory.short_reads = True
@@ -225,10 +226,10 @@ def test_custom_readers_copy_scalar_and_collection_windows(tmp_path, native, str
         writer.write_arrow(data)
         messages = writer.prepare_commit(1) if stream else writer.prepare_commit()
         commit.commit(messages, 1) if stream else commit.commit(messages)
-        assert _read(table, True, True) == expected
+        assert _read(table) == expected
         assert factory.opened == ['custom://source'] * 3
         assert factory.closed == factory.opened
-        if native:
+        if isinstance(table, RustTable):
             assert writer._native_writer is not None
             assert all(length <= 3 for length in factory.requests)
         assert [_payload_at(descriptor) for name, descriptor in received
@@ -254,7 +255,7 @@ def test_non_seekable_source_recovers_rewind_without_leaking_an_exception(tmp_pa
         ], schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         table.new_batch_write_builder().new_commit().commit(writer.prepare_commit())
         value = factory.sources['custom://source'] if unknown else b'pre'
-        assert [row['large'] for row in _read(table, True, True)] == [value, value]
+        assert [row['large'] for row in _read(table)] == [value, value]
         assert factory.opened == factory.closed == ['custom://source'] * 2
     finally:
         writer.close()
@@ -320,7 +321,7 @@ def test_reader_factory_replacement_clear_and_native_rows(tmp_path):
         assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
         assert factory.opened == factory.closed == ['custom://source']
-        assert _read(table, True, True) == [{'id': 2, 'large': b'PAYLOAD', 'small': None}]
+        assert _read(table) == [{'id': 2, 'large': b'PAYLOAD', 'small': None}]
     finally:
         writer.close()
         commit.close()
@@ -388,7 +389,7 @@ def test_same_uri_with_different_reader_identity_reopens_the_source(tmp_path):
             {'id': 2, 'large': reference, 'small': None},
         ], schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         commit.commit(writer.prepare_commit())
-        assert [row['large'] for row in _read(table, True, True)] == [b'FIRST__', b'SECOND_']
+        assert [row['large'] for row in _read(table)] == [b'FIRST__', b'SECOND_']
         assert factory.opened == factory.closed == ['custom://source'] * 2
     finally:
         writer.close()
@@ -437,7 +438,7 @@ def test_reader_identity_is_preserved_across_interleaved_blob_columns(tmp_path):
                  'small': BlobDescriptor('custom://b', offset, length).serialize()},
             ], schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
         commit.commit(writer.prepare_commit())
-        assert _read(table, True, True) == [
+        assert _read(table) == [
             {'id': 1, 'large': b'first', 'small': b'first'},
             {'id': 2, 'large': b'second', 'small': b'second'},
         ]

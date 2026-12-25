@@ -27,24 +27,22 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.tests.native_system_table_test import _canonical, _read, _system
 
 
-rest_catalog = native_plan_rest_test.rest_catalog
-
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Native system-table reader required')]
 
 
 def _create(catalog, schema, partition_keys, options=None):
-    settings = {'write.native.enabled': 'false', 'commit.native.enabled': 'false'}
+    settings = {}
     settings.update(options or {})
     catalog.create_table('default.part_metadata', Schema.from_pyarrow_schema(
         schema, partition_keys=partition_keys, options=settings), False)
@@ -233,13 +231,12 @@ def test_temporal_ltz_partition_specs_match_java_in_new_york(rest_catalog, legac
     assert [(row['partition'], row['deleted_record_count']) for row in rows] == [('p=' + expected, deleted)]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_partition_split_is_captured_before_later_commits(rest_catalog, native):
+def test_partition_split_is_captured_before_later_commits(rest_catalog):
     catalog, _ = rest_catalog
     schema = pa.schema([('id', pa.int32()), ('p', pa.string())])
     table = _create(catalog, schema, ['p'])
     _append(table, [{'id': 1, 'p': 'old'}], schema)
-    system = _system(table, 'partitions', native)
+    system = _system(table, 'partitions', isinstance(table, RustTable))
     builder = system.new_read_builder()
     splits = builder.new_scan().plan().splits()
     _append(table, [{'id': 2, 'p': 'new'}], schema)

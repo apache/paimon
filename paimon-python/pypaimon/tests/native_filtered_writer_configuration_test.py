@@ -24,24 +24,17 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.table.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.tests.native_blob_uri_reader_test import Factory
-from pypaimon.tests.native_write_routing_test import _table
+from pypaimon.tests.native_write_routing_test import _table, _writer_table
 from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeTableWrite
-
-
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-rest_catalog = native_plan_rest_test.rest_catalog
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
 @pytest.mark.parametrize('setter', ['type', 'consumer', 'consumer-none', 'factory', 'factory-none'])
 def test_native_setters_delegate_written_state_without_permitting_fallback(tmp_path, setter):
-    table = _table(tmp_path, use_native=True).copy({'rowkind.field': 'value', 'ignore-delete': 'true'})
+    table = _writer_table(tmp_path).copy({'rowkind.field': 'value', 'ignore-delete': 'true'})
     core = Mock()
     writer = NativeBatchTableWrite(table, 'job', None, core)
     try:
@@ -67,7 +60,7 @@ def test_native_setters_delegate_written_state_without_permitting_fallback(tmp_p
 @pytest.mark.parametrize('state_error', [False, True])
 def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, setter, clear, state_error):
     core = Mock()
-    writer = NativeBatchTableWrite(_table(tmp_path, use_native=True), 'job', None, core)
+    writer = NativeBatchTableWrite(_writer_table(tmp_path), 'job', None, core)
     previous = (lambda name, value: True) if setter == 'consumer' else Factory()
     replacement = None if clear else ((lambda name, value: False) if setter == 'consumer' else Factory())
     method = 'with_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
@@ -92,22 +85,21 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
         writer.close()
 
 
-def _blob_table(catalog, native):
+def _blob_table(catalog):
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'op', AtomicType('STRING')),
               DataField(2, 'payload', AtomicType('BLOB'))]
     catalog.create_table('default.t', Schema(fields=fields, options={
         'rowkind.field': 'op', 'ignore-delete': 'true', 'row-tracking.enabled': 'true',
-        'data-evolution.enabled': 'true', 'write.native.enabled': str(native).lower(),
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-        'commit.native.enabled': 'false',
+        'data-evolution.enabled': 'true',
     }), False)
     return catalog.get_table('default.t')
 
 
 @pytest.mark.parametrize('setter', ['consumer', 'factory'])
+@pytest.mark.execution_defaults
 def test_core_rejection_does_not_change_live_blob_configuration(rest_catalog, setter):
     catalog, _ = rest_catalog
-    table = _blob_table(catalog, False)
+    table = _blob_table(catalog)
     core = Mock()
     writer = NativeBatchTableWrite(table, 'job', None, core)
     previous = (lambda name, value: True) if setter == 'consumer' else Factory()
@@ -128,19 +120,18 @@ def test_core_rejection_does_not_change_live_blob_configuration(rest_catalog, se
         writer.close()
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('kind', [None, '-D', '-U'])
 @pytest.mark.parametrize('stream', [False, True])
-def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(rest_catalog, native, kind, stream):
+def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(rest_catalog, kind, stream):
     catalog, _ = rest_catalog
-    table = _blob_table(catalog, native)
+    table = _blob_table(catalog)
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     received = []
     factory = Factory()
     try:
-        assert isinstance(writer, NativeTableWrite) == native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         writer.with_blob_consumer(lambda name, value: pytest.fail('replaced consumer called'))
         bad_factory = Factory()
         bad_factory.errors['create'] = AssertionError('replaced factory called')
@@ -153,7 +144,7 @@ def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(re
         writer.with_blob_consumer(lambda name, value: received.append((name, value)) or True)
         writer.with_blob_uri_reader_factory(factory)
         with ExitStack() as guards:
-            if native:
+            if isinstance(table, RustTable):
                 guards.enter_context(patch(
                     'pypaimon.write.table_write.create_python_write',
                     side_effect=AssertionError('Python writer fallback')))
@@ -167,7 +158,7 @@ def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(re
                 writer.with_write_type(['id'])
             with pytest.raises(RuntimeError, match='before.*writ'):
                 writer.with_blob_uri_reader_factory(None)
-            if native:
+            if isinstance(table, RustTable):
                 assert writer._blob_rows.fallback is factory
             messages = writer.prepare_commit(7) if stream else writer.prepare_commit()
             commit.commit(messages, 7) if stream else commit.commit(messages)
@@ -183,10 +174,9 @@ def test_filtered_blob_batches_allow_configuration_and_real_writes_capture_it(re
         dict(id=2, op=None, payload=b'PAYLOAD')]
 
 
-@pytest.mark.parametrize('native', _ENGINES)
-def test_filtered_primary_key_batch_keeps_complete_write_type_a_noop(rest_catalog, native):
+def test_filtered_primary_key_batch_keeps_complete_write_type_a_noop(rest_catalog):
     catalog, _ = rest_catalog
-    table = _table(None, 'fixed', catalog, use_native=native).copy({
+    table = _table(catalog, 'fixed').copy({
         'rowkind.field': 'value', 'ignore-delete': 'true'})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()

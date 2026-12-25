@@ -43,9 +43,8 @@ def test_native_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     catalog.create_database("default", True)
     catalog.create_table("default.t", Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])), False)
     original = catalog.get_table("default.t")
-    overrides = {key: str(not enabled).lower() for key in (
-        "read.native.enabled", "write.native.enabled", "scan.native-plan.enabled", "commit.native.enabled")}
-    tables = [original, original.copy(overrides), Table.from_path(original.location(), {"native.enabled": enabled})]
+    tables = [original, original.copy({"read.batch-size": "32"}),
+              Table.from_path(original.location(), {"native.enabled": enabled})]
     assert original.copy({"native.enabled": not enabled}).options.native_enabled() == enabled
     if enabled:
         tables.append(catalog.catalog_loader().load().get_table("default.t"))

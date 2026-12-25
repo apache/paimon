@@ -28,7 +28,7 @@ from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import Blob, BlobDescriptor
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(tmp_path, mode='fixed', extra=None):
@@ -36,8 +36,7 @@ def _table(tmp_path, mode='fixed', extra=None):
     # only loads the resulting Java-compatible schema for the native bridge.
     from pypaimon_rust.datafusion import SQLContext
     options = {'bucket': '1' if mode == 'fixed' else '-2', 'file.format': 'parquet',
-               'write.native.enabled': 'true', 'read.native.enabled': 'true',
-               'scan.native-plan.enabled': 'true', 'rowkind.field': 'op',
+               'rowkind.field': 'op',
                'blob.target-file-size': '1 B', 'postpone.default-bucket-num': '2'}
     options.update(extra or {})
     context = SQLContext()

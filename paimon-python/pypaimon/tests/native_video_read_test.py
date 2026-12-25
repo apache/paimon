@@ -19,13 +19,15 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(tmp_path, multiple, external=False, catalog=None, variant=False):
@@ -38,7 +40,7 @@ def _table(tmp_path, multiple, external=False, catalog=None, variant=False):
     if variant:
         fields.append(DataField(len(fields), 'payload', AtomicType('VARIANT')))
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-               'video-frame-field': ','.join(names), 'write.native.enabled': 'false'}
+               'video-frame-field': ','.join(names)}
     if external:
         options['data-file.external-paths'] = (tmp_path / 'external').as_uri()
     catalog.create_table('db.t', Schema(fields=fields, options=options), False)
@@ -48,7 +50,7 @@ def _table(tmp_path, multiple, external=False, catalog=None, variant=False):
         source = tmp_path / ('source-%d.mp4' % ordinal)
         source.write_bytes(bytes([ordinal + 1]) * 10)
         sources.append(source.as_uri())
-    builder = table.new_batch_write_builder()
+    builder = python_table(table).new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         for row, (ordinal, frame) in enumerate([(0, 2), (0, 3), (None, None), (1, 7), (1, 8), (0, 10)]):
@@ -72,9 +74,7 @@ def _table(tmp_path, multiple, external=False, catalog=None, variant=False):
     return table
 
 
-def _read(table, native, projection=None, filtered=False, limit=None):
-    table = table.copy({'read.native.enabled': str(native).lower(),
-                        'scan.native-plan.enabled': str(native).lower()})
+def _read(table, projection=None, filtered=False, limit=None):
     builder = table.new_read_builder()
     if projection is not None:
         builder.with_projection(projection)
@@ -84,7 +84,7 @@ def _read(table, native, projection=None, filtered=False, limit=None):
         builder.with_limit(limit)
     read = builder.new_read()
     splits = builder.new_scan().plan().splits()
-    if native:
+    if isinstance(table, RustTable):
         with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead',
             side_effect=AssertionError('unexpected Python fallback')
@@ -99,8 +99,8 @@ def _read(table, native, projection=None, filtered=False, limit=None):
 def test_native_video_reads_frame_descriptors(
         tmp_path, multiple, external, descriptor_mode):
     table = _table(tmp_path, multiple, external).copy({'blob-as-descriptor': str(descriptor_mode).lower()})
-    expected = sorted(_read(table, False)[0].to_pylist(), key=lambda row: row['id'])
-    for result in _read(table, True):
+    expected = sorted(_read(python_table(table))[0].to_pylist(), key=lambda row: row['id'])
+    for result in _read(table):
         rows = sorted(result.to_pylist(), key=lambda row: row['id'])
         assert rows == expected and len(rows) == 6
         for name in ('left', 'right') if multiple else ('left',):
@@ -115,17 +115,17 @@ def test_native_video_reads_frame_descriptors(
 @pytest.mark.parametrize('limit', [None, 3])
 def test_native_video_projection_filter_and_limit_preserve_logical_rows(tmp_path, projection, limit):
     table = _table(tmp_path, True)
-    expected = _read(table, False, projection, True, limit)[0]
-    for result in _read(table, True, projection, True, limit):
+    expected = _read(python_table(table), projection, True, limit)[0]
+    for result in _read(table, projection, True, limit):
         assert result.schema == expected.schema
         assert result.to_pylist() == expected.to_pylist()
         assert result.num_rows == expected.num_rows
 
 
-def test_native_update_of_normal_columns_keeps_packed_video_frames(tmp_path, native_rest_catalog):
-    table = _table(tmp_path, False, catalog=native_rest_catalog).copy(
-        {'write.native.enabled': 'true', 'commit.native.enabled': 'true'})
-    before = _read(table, True)[0].to_pylist()
+def test_native_update_of_normal_columns_keeps_packed_video_frames(tmp_path, rest_client):
+    table = _table(tmp_path, False, catalog=rest_client).copy(
+        {})
+    before = _read(table)[0].to_pylist()
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['id'])
     with patch('pypaimon.execution.python.write.table_update.PythonTableUpdate._update_by_arrow_batches_with_row_id',
@@ -141,7 +141,7 @@ def test_native_update_of_normal_columns_keeps_packed_video_frames(tmp_path, nat
         assert isinstance(commit._execution, NativeTableCommit)
     finally:
         commit.close()
-    after = _read(table, True)[0].to_pylist()
+    after = _read(table)[0].to_pylist()
     assert sorted(row['id'] for row in after) == [1, 2, 3, 4, 5, 20]
     assert [row['left'] for row in after] == [row['left'] for row in before]
 
@@ -151,7 +151,7 @@ def test_native_video_placeholder_preserves_older_frames_but_null_stops_them(tmp
     from pypaimon.execution.python.write.video_format_writer import VideoFormatWriter
     from pypaimon.read.split import DataSplit
 
-    table = _table(tmp_path, False).copy({'read.native.enabled': 'true'})
+    table = _table(tmp_path, False)
     builder = table.new_read_builder()
     split = builder.new_scan().plan().splits()[0]
     read = builder.new_read()
@@ -182,11 +182,11 @@ def test_native_video_placeholder_preserves_older_frames_but_null_stops_them(tmp
             assert result.to_pylist() == expected
 
 
-def test_native_video_deletion_vectors_filter_both_arrow_readers(tmp_path, native_rest_catalog):
+def test_native_video_deletion_vectors_filter_both_arrow_readers(tmp_path, rest_client):
     from pypaimon.write.table_delete import TableDeleteByRowId
 
-    table = _table(tmp_path, True, catalog=native_rest_catalog).copy(
-        {'deletion-vectors.enabled': 'true', 'write.native.enabled': 'true', 'commit.native.enabled': 'true'})
+    table = _table(tmp_path, True, catalog=rest_client).copy(
+        {'deletion-vectors.enabled': 'true'})
     builder = table.new_batch_write_builder()
     with patch.object(TableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete fallback')):
@@ -197,7 +197,7 @@ def test_native_video_deletion_vectors_filter_both_arrow_readers(tmp_path, nativ
         assert commit._execution is not None
     finally:
         commit.close()
-    for result in _read(table, True):
+    for result in _read(table):
         rows = sorted(result.to_pylist(), key=lambda row: row['id'])
         assert [row['id'] for row in rows] == [1, 3, 4, 5]
         assert all(VideoFrameDescriptor.deserialize(row[name]).frame_index in (3, 7, 8, 10)
@@ -205,7 +205,7 @@ def test_native_video_deletion_vectors_filter_both_arrow_readers(tmp_path, nativ
 
 
 def test_variant_projection_with_full_video_split_stays_native(tmp_path):
-    table = _table(tmp_path, False, variant=True).copy({'read.native.enabled': 'true'})
+    table = _table(tmp_path, False, variant=True)
     splits = table.new_read_builder().new_scan().plan().splits()
     assert any(file.file_name.endswith('.video') for split in splits for file in split.files)
     builder = table.new_read_builder().with_projection({

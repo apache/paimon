@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from contextlib import ExitStack
 from dataclasses import replace
@@ -32,7 +33,7 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.write.commit_message import CommitMessage
 
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Rust planner required')]
 
 
@@ -88,15 +89,12 @@ def test_clustered_materialized_dv_files_use_native_raw_splits(tmp_path, engine,
     expected = [row for row in expected if row['id'] != 3]
     pb = table.new_read_builder().new_predicate_builder()
     for predicate in (None, pb.equal('id', 3), pb.equal('value', 'v8')):
-        for native in (False, True):
-            builder = table.copy({
-                'scan.native-plan.enabled': str(native).lower(),
-                'read.native.enabled': str(native).lower(),
-            }).new_read_builder()
+        for view in (python_table(table), table):
+            builder = view.new_read_builder()
             if predicate is not None:
                 builder.with_filter(predicate)
             scan = builder.new_scan()
-            if native:
+            if view is table:
                 with patch(
                         'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                         side_effect=AssertionError('native fallback')):
@@ -104,7 +102,7 @@ def test_clustered_materialized_dv_files_use_native_raw_splits(tmp_path, engine,
             else:
                 plan = scan.plan()
             assert all(split.raw_convertible for split in plan.splits())
-            if native:
+            if view is table:
                 assert all(getattr(split, '_native_split', None) is not None
                            for split in plan.splits())
                 read_guard = patch(
@@ -130,7 +128,7 @@ def test_clustered_materialized_dv_files_use_native_raw_splits(tmp_path, engine,
         finally:
             writer.close()
             commit.close()
-        scan = table.copy({'scan.native-plan.enabled': 'true'}).new_read_builder().new_scan()
+        scan = table.new_read_builder().new_scan()
         with patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Native plan fell back')):
@@ -189,16 +187,13 @@ def test_first_row_level_zero_merges_before_filtering(tmp_path, target_size, com
     all_ids = [1, 3, 4] if compacted_partition else [1, 3]
     for predicate, expected in [(None, all_ids), (pb.equal('value', 'later'), []),
                                 (pb.equal('value', 'first'), [1]), (pb.equal('id', 2), [])]:
-        for native in (False, True):
-            builder = table.copy({
-                'scan.native-plan.enabled': str(native).lower(),
-                'read.native.enabled': str(native).lower(),
-            }).new_read_builder()
+        for view in (python_table(table), table):
+            builder = view.new_read_builder()
             builder.with_projection(['id'])
             if predicate is not None:
                 builder.with_filter(predicate)
             scan = builder.new_scan()
-            if native:
+            if view is table:
                 with patch(
                         'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                         side_effect=AssertionError('native fallback')):
@@ -206,7 +201,7 @@ def test_first_row_level_zero_merges_before_filtering(tmp_path, target_size, com
             else:
                 plan = scan.plan()
             assert plan.snapshot_id == len(batches) + 1
-            if native:
+            if view is table:
                 assert all(getattr(split, '_native_split', None) is not None
                            for split in plan.splits())
                 read_guard = patch(
@@ -271,11 +266,8 @@ def test_pk_merge_engines_read_deletion_vectors_natively(tmp_path, engine, merge
 
     expected = [{'id': 1, 'value': merged_value}, {'id': 3, 'value': 30}]
     for predicate_value, projection in ((None, None), (merged_value, ['id'])):
-        for native in (False, True):
-            candidate = table.copy({
-                'scan.native-plan.enabled': str(native).lower(),
-                'read.native.enabled': str(native).lower(),
-            })
+        for view in (python_table(table), table):
+            candidate = view
             predicates = candidate.new_read_builder().new_predicate_builder()
             builder = candidate.new_read_builder()
             if projection is not None:
@@ -283,7 +275,7 @@ def test_pk_merge_engines_read_deletion_vectors_natively(tmp_path, engine, merge
             if predicate_value is not None:
                 builder.with_filter(predicates.equal('value', predicate_value))
             scan = builder.new_scan()
-            if native:
+            if view is table:
                 with patch(
                         'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                         side_effect=AssertionError('native plan fell back')):
@@ -332,12 +324,11 @@ def test_first_row_sorted_materialized_and_l0_merge_natively(tmp_path, batch_siz
         finally:
             writer.close()
             commit.close()
-    for native in [False, True]:
-        builder = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                              'read.native.enabled': str(native).lower()}).new_read_builder()
+    for view in (python_table(table), table):
+        builder = view.new_read_builder()
         scan = builder.new_scan()
         with ExitStack() as guards:
-            if native:
+            if view is table:
                 guards.enter_context(patch(
                     'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                     side_effect=AssertionError('Native plan fell back')))

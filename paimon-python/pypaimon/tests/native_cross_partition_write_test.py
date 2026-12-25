@@ -21,12 +21,14 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('tenant', pa.string()), ('p', pa.string()),
                      ('id', pa.int32()), ('v', pa.int32())])
 
@@ -35,7 +37,7 @@ def _table(tmp_path, options=None, catalog=None, rowkind=False):
     catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     opts = {'bucket': '-1', 'file.format': 'parquet',
-            'dynamic-bucket.target-row-num': '2', 'write.native.enabled': 'true'}
+            'dynamic-bucket.target-row-num': '2'}
     opts.update(options or {})
     schema = _SCHEMA.append(pa.field('op', pa.string())) if rowkind else _SCHEMA
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
@@ -48,13 +50,12 @@ def _batch(rows, rowkind=False):
     return pa.RecordBatch.from_pylist([dict(zip(schema.names, row)) for row in rows], schema=schema)
 
 
-def _rows(table, native):
-    builder = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                          'read.native.enabled': str(native).lower()}).new_read_builder()
+def _rows(table):
+    builder = table.new_read_builder()
     # Java first-row scans hide un-compacted L0 files; a write scan includes them.
     splits = builder.new_scan().plan_all().splits()
     reader = builder.new_read()
-    if native:
+    if isinstance(table, RustTable):
         with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
             side_effect=AssertionError('fallback')
@@ -65,13 +66,13 @@ def _rows(table, native):
     return sorted(tuple(row[name] for name in _SCHEMA.names) for row in rows)
 
 
-def _commit(commit, messages, native_commit=False, checkpoint=None):
+def _commit(commit, messages, checkpoint=None):
     def publish():
         if checkpoint is None:
             commit.commit(messages)
         else:
             commit.commit(messages, checkpoint)
-    if native_commit:
+    if isinstance(commit.table, RustTable):
         with patch('pypaimon.execution.python.write.file_store_commit.'
                    'FileStoreCommit.commit',
                    side_effect=AssertionError('Python commit fallback')):
@@ -80,7 +81,6 @@ def _commit(commit, messages, native_commit=False, checkpoint=None):
         publish()
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('engine,expected', [
     ('deduplicate', [('x', 'b', 1, 20), ('y', 'b', 1, 200)]),
     ('first-row', [('x', 'a', 1, 10), ('y', 'a', 1, 100)]),
@@ -88,11 +88,11 @@ def _commit(commit, messages, native_commit=False, checkpoint=None):
     ('aggregation', [('x', 'a', 1, 30), ('y', 'a', 1, 300)]),
 ])
 def test_cross_partition_engines_rebuild_full_primary_keys(
-        tmp_path, native_rest_catalog, native_commit, engine, expected):
-    opts = {'merge-engine': engine, 'commit.native.enabled': str(native_commit).lower()}
+        tmp_path, rest_client, engine, expected):
+    opts = {'merge-engine': engine}
     if engine == 'aggregation':
         opts['fields.v.aggregate-function'] = 'sum'
-    table = _table(tmp_path, opts, native_rest_catalog)
+    table = _table(tmp_path, opts, rest_client)
     for data in ([('x', 'a', 1, 10), ('y', 'a', 1, 100)],
                  [('x', 'b', 1, 20), ('y', 'b', 1, 200)]):
         builder = table.new_batch_write_builder()
@@ -104,15 +104,13 @@ def test_cross_partition_engines_rebuild_full_primary_keys(
             messages = writer.prepare_commit()
             # Global index is rebuilt from data, not the HASH index of local dynamic buckets.
             assert all(not m.index_adds and not m.index_deletes for m in messages)
-            _commit(commit, messages, native_commit)
+            _commit(commit, messages)
         finally:
             writer.close()
             commit.close()
-    for native in (False, True):
-        assert _rows(table, native) == expected
+    assert _rows(table) == expected
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('captured_empty', [False, True])
 @pytest.mark.parametrize('engine,partition,value', [
     ('deduplicate', 'c', 30),
@@ -121,11 +119,11 @@ def test_cross_partition_engines_rebuild_full_primary_keys(
     ('aggregation', 'b', 50),
 ])
 def test_cross_partition_historical_writer_restores_latest_locations(
-        tmp_path, native_rest_catalog, native_commit, captured_empty, engine, partition, value):
-    options = {'merge-engine': engine, 'commit.native.enabled': str(native_commit).lower()}
+        tmp_path, rest_client, captured_empty, engine, partition, value):
+    options = {'merge-engine': engine}
     if engine == 'aggregation':
         options['fields.v.aggregate-function'] = 'sum'
-    table = _table(tmp_path, options, native_rest_catalog)
+    table = _table(tmp_path, options, rest_client)
     empty = table._copy_with_snapshot(None)
 
     def append(view, data):
@@ -135,7 +133,7 @@ def test_cross_partition_historical_writer_restores_latest_locations(
         try:
             writer.write_arrow_batch(_batch(data))
             assert writer._native_writer is not None
-            _commit(commit, writer.prepare_commit(), native_commit)
+            _commit(commit, writer.prepare_commit())
         finally:
             writer.close()
             commit.close()
@@ -147,9 +145,8 @@ def test_cross_partition_historical_writer_restores_latest_locations(
     # The second key is absent from the selected read view but already has a
     # global location. Java IndexBootstrap restores it from the latest state.
     append(view, [('x', 'c', 2, 30)])
-    for native in (False, True):
-        assert _rows(table, native) == [('x', 'a', 1, 10), ('x', partition, 2, value)]
-        assert _rows(view, native) == ([] if captured_empty else [('x', 'a', 1, 10)])
+    assert _rows(table) == [('x', 'a', 1, 10), ('x', partition, 2, value)]
+    assert _rows(view) == ([] if captured_empty else [('x', 'a', 1, 10)])
 
 
 @pytest.mark.parametrize('chunk_size', [1, 2, 3, 4])
@@ -175,8 +172,7 @@ def test_cross_partition_migration_event_order(tmp_path, chunk_size, stream):
         writer.close()
         commit.close()
     expected = [('x', 'c=d', 1, 50)] if stream else [data[-1]]
-    for native in (False, True):
-        assert _rows(table, native) == expected
+    assert _rows(table) == expected
 
 
 def test_cross_partition_rowkind_and_row_input(tmp_path):
@@ -194,8 +190,7 @@ def test_cross_partition_rowkind_and_row_input(tmp_path):
     finally:
         writer.close()
         commit.close()
-    for native in (False, True):
-        assert _rows(table, native) == [('x', 'a', 1, 30)]
+    assert _rows(table) == [('x', 'a', 1, 30)]
 
 
 def test_cross_partition_internal_row_kinds_and_migration_deletes(tmp_path):
@@ -216,18 +211,16 @@ def test_cross_partition_internal_row_kinds_and_migration_deletes(tmp_path):
     finally:
         writer.close()
         commit.close()
-    for native in (False, True):
-        assert _rows(table, native) == []
-        builder = table.copy({
-            'scan.native-plan.enabled': str(native).lower(),
-            'read.native.enabled': str(native).lower(),
+    for view in (python_table(table), table):
+        assert _rows(view) == []
+        builder = view.copy({
             'scan.mode': 'incremental',
             'incremental-between-timestamp': '0,9223372036854775807',
         }).new_read_builder()
         plan = builder.new_scan().plan()
         read = builder.new_read()
         read.include_row_kind = True
-        if native:
+        if view is table:
             with patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('fallback')
@@ -258,7 +251,7 @@ def test_cross_partition_abort_preserves_prepared_and_committed_files(tmp_path, 
     finally:
         writer.close()
         commit.close()
-    assert _rows(table, True) == ([('x', 'b', 1, 20)] if committed else [])
+    assert _rows(table) == ([('x', 'b', 1, 20)] if committed else [])
 
 
 def test_cross_partition_dynamic_overwrite_keeps_migration_deletes(tmp_path):
@@ -276,5 +269,4 @@ def test_cross_partition_dynamic_overwrite_keeps_migration_deletes(tmp_path):
         finally:
             writer.close()
             commit.close()
-    for native in (False, True):
-        assert _rows(table, native) == [('x', 'b', 1, 30), ('y', 'c', 2, 20)]
+    assert _rows(table) == [('x', 'b', 1, 30), ('y', 'c', 2, 20)]

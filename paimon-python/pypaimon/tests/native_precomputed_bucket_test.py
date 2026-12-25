@@ -27,11 +27,8 @@ from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-pytestmark = pytest.mark.native_plan
-
-
-def _table(tmp_path, bucket, partitioned=False, options=None, primary_key=True, native=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
+def _table(tmp_path, bucket, partitioned=False, options=None, primary_key=True):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('pt', pa.string())]),
@@ -61,6 +58,7 @@ def _indexes(table):
 
 
 @pytest.mark.parametrize('streaming', [False, True])
+@pytest.mark.execution_defaults
 def test_native_precomputed_fixed_bucket_after_regular_write(tmp_path, streaming):
     table = _table(tmp_path, 4)
     builder = (table.new_stream_write_builder() if streaming
@@ -86,6 +84,7 @@ def test_native_precomputed_fixed_bucket_after_regular_write(tmp_path, streaming
 
 
 @pytest.mark.parametrize('partitioned', [False, True])
+@pytest.mark.execution_defaults
 def test_native_dynamic_index_keeps_upstream_bucket_on_restart(tmp_path, partitioned):
     table = _table(tmp_path, -1, partitioned)
     for ids, values in [([1, 2], ['one', 'two']), ([2, 3], ['updated', 'three'])]:
@@ -112,6 +111,7 @@ def test_native_dynamic_index_keeps_upstream_bucket_on_restart(tmp_path, partiti
 
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('partitioned', [False, True])
+@pytest.mark.execution_defaults
 def test_native_computes_java_hashes_for_multiple_batches(tmp_path, streaming, partitioned):
     table = _table(tmp_path, -1, partitioned)
     builder = (table.new_stream_write_builder() if streaming
@@ -148,6 +148,7 @@ def test_native_computes_java_hashes_for_multiple_batches(tmp_path, streaming, p
 
 @pytest.mark.parametrize('bucket', [4, -1])
 @pytest.mark.parametrize('invalid', ['bucket', 'partition'])
+@pytest.mark.execution_defaults
 def test_invalid_precomputed_group_cannot_stage_half_a_partition(tmp_path, bucket, invalid):
     table = _table(tmp_path, bucket, partitioned=True)
     writer = table.new_batch_write_builder().new_write()
@@ -165,6 +166,7 @@ def test_invalid_precomputed_group_cannot_stage_half_a_partition(tmp_path, bucke
     assert table.snapshot_manager().get_latest_snapshot() is None
 
 
+@pytest.mark.execution_defaults
 def test_precomputed_append_projects_full_or_selected_schema(tmp_path):
     table = _table(tmp_path, 4, partitioned=True, primary_key=False,
                    options={'bucket-key': 'id'})
@@ -240,6 +242,7 @@ def test_builder_snapshot_configuration_is_copied_to_each_writer(tmp_path, strea
         writer.close()
 
 
+@pytest.mark.execution_defaults
 def test_native_hash_mapping_conflict_poisoned_writer_preserves_prepared_files(tmp_path):
     table = _table(tmp_path, -1)
     builder = table.new_stream_write_builder()
@@ -360,9 +363,8 @@ def test_builder_rejects_invalid_index_snapshot_before_native_selection(tmp_path
     assert table.snapshot_manager().get_latest_snapshot() is None
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_empty_restore_ignores_existing_sequences_and_hashes(tmp_path, native):
-    table = _table(tmp_path, -1, native=native)
+def test_empty_restore_ignores_existing_sequences_and_hashes(tmp_path):
+    table = _table(tmp_path, -1)
     initial = table.new_batch_write_builder()
     first = initial.new_write()
     first.write_arrow(_batch([1, 2], ['one', 'two']), bucket=0)
@@ -384,11 +386,12 @@ def test_empty_restore_ignores_existing_sequences_and_hashes(tmp_path, native):
 
 
 @pytest.mark.parametrize('overwrite', [False, True])
+@pytest.mark.python_only
 def test_empty_restore_does_not_apply_select_policy_to_python_writes(tmp_path, overwrite):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 
-    table = _table(tmp_path, -1, native=False)
+    table = _table(tmp_path, -1)
     builder = table.new_batch_write_builder().with_restore_snapshot(0)
     if overwrite:
         builder.overwrite()
@@ -411,10 +414,11 @@ def test_empty_restore_does_not_apply_select_policy_to_python_writes(tmp_path, o
     assert _rows(table) == [{'id': 1, 'value': 'written', 'pt': 'a'}]
 
 
+@pytest.mark.python_only
 def test_python_pk_file_sequence_range_matches_deduplicated_rows(tmp_path):
     import pyarrow.parquet as pq
 
-    table = _table(tmp_path, -1, native=False)
+    table = _table(tmp_path, -1)
     builder = table.new_batch_write_builder().with_restore_snapshot(0)
     writer = builder.new_write()
     try:

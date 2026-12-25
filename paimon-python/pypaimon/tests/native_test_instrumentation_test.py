@@ -28,56 +28,45 @@ import pytest
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_commit import BatchTableCommit, TableCommit
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
 
-
-@pytest.mark.execution_defaults
-@pytest.mark.parametrize('execution', ['python', 'native', ''])
-@pytest.mark.parametrize('python_markers', [False, True])
-def test_execution_lane_preserves_explicit_table_options(monkeypatch, execution, python_markers):
-    from pypaimon.common.options.config import CatalogOptions
-    from pypaimon.common.options.core_options import CoreOptions
-    from pypaimon.common.options.options import Options
-
+@pytest.fixture
+def instrumentation(monkeypatch):
     path = Path(__file__).resolve().parents[2] / 'conftest.py'
-    spec = importlib.util.spec_from_file_location('execution_instrumentation', str(path))
-    instrumentation = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(instrumentation)
+    spec = importlib.util.spec_from_file_location('test_instrumentation', str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # Keep changes to instrumented methods local to each test.
+    original = module._track
+
+    def track(cls, method, *args):
+        monkeypatch.setattr(cls, method, getattr(cls, method))
+        original(cls, method, *args)
+
+    monkeypatch.setattr(module, '_track', track)
+    return module
+
+
+@pytest.mark.parametrize('execution', ['python', 'native'])
+def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monkeypatch, instrumentation, execution):
+    from pypaimon import CatalogFactory
+    from pypaimon.catalog.rust_catalog import RustCatalog
+
     monkeypatch.setenv('PYPAIMON_TEST_EXECUTION', execution)
-    for key in ('PLAN', 'READ', 'WRITE', 'COMMIT', 'UPDATE'):
-        monkeypatch.delenv('PYPAIMON_TEST_NATIVE_' + key, raising=False)
-    request = SimpleNamespace(
-        node=SimpleNamespace(
-            get_closest_marker=lambda name: True if name == 'mixed_execution' or (
-                python_markers and name.startswith('python_')) else None,
-            location=('table_read_test.py', 0, 'test_roundtrip')))
-    fixture = instrumentation.enable_native_backends.__wrapped__(request, monkeypatch, CatalogOptions.NATIVE_ENABLED)
+    fixture = instrumentation.catalog_execution_default.__wrapped__()
     next(fixture)
     try:
-        for key, accessor in (
-                ('scan.native-plan.enabled', 'native_plan_enabled'),
-                ('read.native.enabled', 'native_read_enabled'),
-                ('write.native.enabled', 'native_write_enabled'),
-                ('commit.native.enabled', 'native_commit_enabled')):
-            assert getattr(CoreOptions(Options({})), accessor)() == (execution != 'python' and not python_markers)
-            for value in (True, False):
-                assert getattr(CoreOptions(Options({key: str(value).lower()})), accessor)() == value
+        options = {'warehouse': str(tmp_path)}
+        assert isinstance(CatalogFactory.create(options), RustCatalog) == (execution == 'native')
+        for value in (True, False):
+            options['native.enabled'] = value
+            assert isinstance(CatalogFactory.create(options), RustCatalog) == value
     finally:
-        with pytest.raises(StopIteration):
-            next(fixture)
+        fixture.close()
 
 
-def test_native_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch):
+def test_native_write_tracking_preserves_signature_and_forwards_bucket(monkeypatch, instrumentation):
     from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-    path = Path(__file__).resolve().parents[2] / 'conftest.py'
-    spec = importlib.util.spec_from_file_location('native_write_instrumentation', str(path))
-    instrumentation = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(instrumentation)
-    for key in ('PLAN', 'READ', 'COMMIT', 'UPDATE'):
-        monkeypatch.setenv('PYPAIMON_TEST_NATIVE_' + key, '0')
-    monkeypatch.setenv('PYPAIMON_TEST_NATIVE_WRITE', '1')
     calls = []
     result = object()
 
@@ -86,30 +75,20 @@ def test_native_write_tracking_preserves_signature_and_forwards_bucket(monkeypat
         return result
 
     monkeypatch.setattr(NativeTableWrite, 'write_arrow_batch', write_arrow_batch)
-    instrumentation.pytest_configure(Mock())
-    instrumentation._force_native_write_for_test = True
+    instrumentation._track_operations()
     assert inspect.signature(NativeTableWrite.write_arrow_batch) == inspect.signature(write_arrow_batch)
     data = SimpleNamespace(num_rows=1)
     writer = SimpleNamespace(_native_writer=object())
     assert NativeTableWrite.write_arrow_batch(writer, data, bucket=7) is result
     assert calls == [(data, 7)]
-    assert instrumentation._native_write_count == 1
+    assert instrumentation._counts['write'] == 1
 
 
 @pytest.mark.parametrize('operation,args', [
     ('truncate_table', ()), ('truncate_partitions', ([{'pt': 'a'}],)),
 ])
 @pytest.mark.parametrize('fail', [False, True])
-def test_native_commit_tracking_forwards_batch_truncate(monkeypatch, operation, args, fail):
-    # Load the actual CI hook in isolation. Its patches are scoped to this test
-    # and must not replace the surrounding pytest session's counters.
-    path = Path(__file__).resolve().parents[2] / 'conftest.py'
-    spec = importlib.util.spec_from_file_location('native_instrumentation', str(path))
-    instrumentation = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(instrumentation)
-    for key in ('PLAN', 'READ', 'WRITE', 'UPDATE'):
-        monkeypatch.setenv('PYPAIMON_TEST_NATIVE_' + key, '0')
-    monkeypatch.setenv('PYPAIMON_TEST_NATIVE_COMMIT', '1')
+def test_native_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, operation, args, fail):
     backend = Mock()
     calls = []
 
@@ -118,8 +97,7 @@ def test_native_commit_tracking_forwards_batch_truncate(monkeypatch, operation, 
         return backend, []
 
     monkeypatch.setattr(TableCommit, '_prepare_native_commit', prepare)
-    instrumentation.pytest_configure(Mock())
-    instrumentation._force_native_commit_for_test = True
+    instrumentation._track_operations()
     commit = object.__new__(BatchTableCommit)
     commit._batch_committed = False
     commit.overwrite_partition = None
@@ -134,7 +112,7 @@ def test_native_commit_tracking_forwards_batch_truncate(monkeypatch, operation, 
     else:
         getattr(commit, operation)(*args)
     assert calls == [[]]
-    assert instrumentation._native_commit_count == 1
+    assert instrumentation._counts['commit'] == 1
     getattr(backend, operation).assert_called_once_with(*args, BATCH_COMMIT_IDENTIFIER)
     commit._execution.truncate_table.assert_not_called()
     commit._execution.truncate_partitions.assert_not_called()

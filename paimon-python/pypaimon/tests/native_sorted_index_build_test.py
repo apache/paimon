@@ -41,12 +41,10 @@ from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.table_commit import BatchTableCommit
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(),
     reason='pypaimon-rust not installed')]
 
@@ -62,8 +60,6 @@ def _create(catalog, *, schema=SCHEMA, partitioned=False, options=None):
     settings = {
         'file.format': 'parquet', 'bucket': '-1', 'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true', 'global-index.enabled': 'true',
-        'write.native.enabled': 'true', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'true',
         'sorted-index.records-per-range': '2', 'read.batch-size': '1',
         'global-index.search-mode': 'full',
     }
@@ -82,8 +78,7 @@ def _python_table(table):
 
 def _append(table, rows, schema=SCHEMA):
     # Keep the fixture's physical partition order stable for row-ID assertions.
-    source = _python_table(table).copy({
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    source = _python_table(table)
     builder = source.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -141,14 +136,11 @@ def _delete(table, ids):
     _commit(table, builder.new_update().delete_by_row_id(ids))
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.python_write
-@pytest.mark.python_commit
+@pytest.mark.python_only
 @pytest.mark.parametrize('policy', ['unrestricted', 'filtered', 'masked', 'denied'])
 def test_query_auth_keeps_python_index_build_authorization(rest_catalog, policy):
     catalog, server = rest_catalog
-    table = _create(catalog, options={'scan.native-plan.enabled': 'false'})
+    table = _create(catalog)
     _append(table, ROWS)
     catalog.alter_table(table.identifier, [SchemaChange.set_option('query-auth.enabled', 'true')])
     table = catalog.get_table(table.identifier)
@@ -162,7 +154,7 @@ def test_query_auth_keeps_python_index_build_authorization(rest_catalog, policy)
             column_masking={'name': '{"name":"NULL"}'} if policy == 'masked' else None)
         reply = server._mock_response(response, 200)
     with patch.object(server, '_table_query_auth_handle', return_value=reply) as authorize:
-        request = GlobalIndexBuilder(table.copy({'write.native.enabled': 'false'}), 'name')
+        request = GlobalIndexBuilder(table, 'name')
         if policy == 'unrestricted':
             files = _message_files(request.build())
             assert sum(file.row_count for file in files) == len(ROWS)
@@ -177,11 +169,9 @@ def test_query_auth_keeps_python_index_build_authorization(rest_catalog, policy)
 
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
 @pytest.mark.parametrize('deleted', [[0, 2], [0, 1, 2, 3]])
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_deletion_vectors_do_not_change_physical_index_coverage(rest_catalog, kind, deleted, native_commit):
+def test_deletion_vectors_do_not_change_physical_index_coverage(rest_catalog, kind, deleted):
     catalog, _ = rest_catalog
-    table = _create(catalog, options={'deletion-vectors.enabled': 'true',
-                                      'commit.native.enabled': str(native_commit).lower()})
+    table = _create(catalog, options={'deletion-vectors.enabled': 'true'})
     rows = [{'id': i + 1, 'name': 'b' if i % 2 else 'a', 'pt': 0} for i in range(4)]
     _append(table, rows)
     _delete(table, deleted)
@@ -191,17 +181,15 @@ def test_deletion_vectors_do_not_change_physical_index_coverage(rest_catalog, ki
     assert sum(file.row_count for file in files) == 4
     assert sorted((file.global_index_meta.row_range_start,
                    file.global_index_meta.row_range_end) for file in files) == [(0, 1), (2, 3)]
-    classic = GlobalIndexBuilder(table.copy({'write.native.enabled': 'false'}), 'name', index_type=kind).build()
+    classic = GlobalIndexBuilder(table, 'name', index_type=kind).build()
     assert sum(file.row_count for file in _message_files(classic)) == 4
     assert table.snapshot_manager().get_latest_snapshot().id == before
     _commit(table, messages)
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'b')
 
     def assert_readers(expected, source=table):
-        for native in [False, True]:
-            reader = source.copy({'read.native.enabled': str(native).lower(),
-                                  'scan.native-plan.enabled': str(native).lower()})
-            assert _ids(reader, predicate) == expected
+        reader = source
+        assert _ids(reader, predicate) == expected
 
     expected = [2, 4] if len(deleted) == 2 else []
     assert_readers(expected)
@@ -222,10 +210,9 @@ def test_deletion_vectors_do_not_change_physical_index_coverage(rest_catalog, ki
 
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
 @pytest.mark.parametrize('partitioned', [False, True])
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_build_is_unpublished_and_messages_work_with_either_committer(rest_catalog, kind, partitioned, native_commit):
+def test_build_is_unpublished_and_messages_work_with_either_committer(rest_catalog, kind, partitioned):
     catalog, _ = rest_catalog
-    table = _create(catalog, partitioned=partitioned, options={'commit.native.enabled': str(native_commit).lower()})
+    table = _create(catalog, partitioned=partitioned)
     _append(table, ROWS)
     before = table.snapshot_manager().get_latest_snapshot()
     messages = _build(table, kind)
@@ -488,7 +475,8 @@ def test_java_records_per_file_option_overrides_table_alias(rest_catalog, kind):
     assert _ids(table, table.new_read_builder().new_predicate_builder().equal('name', 'a')) == [1, 5]
 
 
-@pytest.mark.parametrize('options', [{'write.native.enabled': 'false'}])
+@pytest.mark.parametrize('options', [{}])
+@pytest.mark.python_only
 def test_ineligible_tables_choose_python_before_building(rest_catalog, options):
     catalog, _ = rest_catalog
     table = _create(catalog, options=options)
@@ -501,12 +489,11 @@ def test_ineligible_tables_choose_python_before_building(rest_catalog, options):
 
 
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('same_commit', [False, True])
 def test_target_column_changes_reject_staged_indexes_without_deleting_files(
-        rest_catalog, kind, native_commit, same_commit):
+        rest_catalog, kind, same_commit):
     catalog, _ = rest_catalog
-    table = _create(catalog, options={'commit.native.enabled': str(native_commit).lower()})
+    table = _create(catalog)
     _append(table, ROWS)
     messages = _build(table, kind)
     private = _message_files(messages)
@@ -524,10 +511,9 @@ def test_target_column_changes_reject_staged_indexes_without_deleting_files(
 
 
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_append_and_unrelated_column_changes_do_not_invalidate_staged_index(rest_catalog, kind, native_commit):
+def test_append_and_unrelated_column_changes_do_not_invalidate_staged_index(rest_catalog, kind):
     catalog, _ = rest_catalog
-    table = _create(catalog, options={'commit.native.enabled': str(native_commit).lower()})
+    table = _create(catalog)
     _append(table, ROWS)
     messages = _build(table, kind)
     _assert_index_source(_message_files(messages), 1, table.table_schema.id)
@@ -633,14 +619,13 @@ def test_native_build_error_does_not_retry_python_authorization(rest_catalog, re
 
 
 @pytest.mark.parametrize('kind', ['btree', 'bitmap'])
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('remove_all', [False, True])
 def test_deleted_column_deltas_and_removed_source_ranges_reject_staged_index(
-        rest_catalog, kind, native_commit, remove_all):
+        rest_catalog, kind, remove_all):
     from pypaimon.write.commit_message import CommitMessage
 
     catalog, _ = rest_catalog
-    table = _create(catalog, options={'commit.native.enabled': str(native_commit).lower()})
+    table = _create(catalog)
     _append(table, ROWS)
     updates = table.new_batch_write_builder().new_update().update_by_arrow_with_row_id(
         pa.table({'_ROW_ID': [0], 'name': ['changed']}))
@@ -661,11 +646,10 @@ def test_deleted_column_deltas_and_removed_source_ranges_reject_staged_index(
     assert all(table.file_io.exists(_path(table, file)) for file in _message_files(messages))
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('source', [b'DEIX', struct.pack('>iiq', 0x44454958, 1, 99)])
-def test_malformed_or_future_index_source_is_rejected(rest_catalog, native_commit, source):
+def test_malformed_or_future_index_source_is_rejected(rest_catalog, source):
     catalog, _ = rest_catalog
-    table = _create(catalog, options={'commit.native.enabled': str(native_commit).lower()})
+    table = _create(catalog)
     _append(table, ROWS)
     messages = _build(table, 'btree')
     for file in _message_files(messages):

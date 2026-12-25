@@ -32,11 +32,10 @@ from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.rust_table import RustTable
 from pypaimon.tests.native_plan_resolved_schema_test import _write
-from pypaimon.tests.native_plan_rest_test import rest_catalog  # noqa: F401
 from pypaimon.tests.rest.rest_branch_transport_test import transport_catalog, transport_server  # noqa: F401
 
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 @pytest.fixture(params=['filesystem', 'rest'])

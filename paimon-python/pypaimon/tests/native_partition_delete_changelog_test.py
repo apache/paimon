@@ -24,25 +24,18 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_update import create_native_predicate_delete, create_native_update
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_ENGINES = [False, pytest.param(True, marks=pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust is not installed'))]
-
-
-def _table(catalog, native=False, guarded=False):
+def _table(catalog, guarded=False):
     schema = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, partition_keys=['pt'], primary_keys=['id', 'pt'], options={
-            'bucket': '1', 'changelog-producer': 'input', 'write.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-            'commit.native.enabled': 'false', 'query-auth.enabled': str(guarded).lower(),
+            'bucket': '1', 'changelog-producer': 'input', 'query-auth.enabled': str(guarded).lower(),
         }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -57,11 +50,12 @@ def _table(catalog, native=False, guarded=False):
     finally:
         writer.close()
         commit.close()
-    return table.copy({'write.native.enabled': str(native).lower()})
+    return table
 
 
-def test_only_partition_delete_qualifies_a_native_changelog_table(native_rest_catalog):
-    table = _table(native_rest_catalog, True)
+@pytest.mark.execution_defaults
+def test_only_partition_delete_qualifies_a_native_changelog_table(rest_client):
+    table = _table(rest_client)
     predicates = table.new_read_builder().new_predicate_builder()
     native_table = MagicMock()
     with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
@@ -82,14 +76,13 @@ def test_only_partition_delete_qualifies_a_native_changelog_table(native_rest_ca
     assert create_native_predicate_delete(object(), 'unsupported', None) is None
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('guarded', [False, True])
-def test_input_changelog_partition_delete_keeps_other_partitions(native_rest_catalog, native, guarded):
-    table = _table(native_rest_catalog, native, guarded)
+def test_input_changelog_partition_delete_keeps_other_partitions(rest_client, guarded):
+    table = _table(rest_client, guarded)
     predicate = table.new_read_builder().new_predicate_builder().equal('pt', 'a')
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch.object(
                 PythonTableUpdate, '_delete_by_partition_filter', side_effect=AssertionError('Python delete fallback')))
         messages = builder.new_update().delete_by_predicate(predicate)

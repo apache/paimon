@@ -25,11 +25,9 @@ from pypaimon import Schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.tests import native_plan_rest_test
 
 
-pytestmark = pytest.mark.native_plan
-rest_catalog = native_plan_rest_test.rest_catalog
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(catalog, options=None, mode='de'):
@@ -37,8 +35,6 @@ def _table(catalog, options=None, mode='de'):
     settings = {
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         'deletion-vectors.enabled': 'true', 'read.batch-size': '1',
-        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
-        'write.native.enabled': 'true', 'commit.native.enabled': 'true',
     }
     settings.update(options or {})
     if mode != 'de':
@@ -99,9 +95,9 @@ def _delete(table, predicate, stream=False, identifier=7):
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('selection', ['data', 'all', 'partition', 'composite', 'or_null', 'missing'])
-def test_rest_predicate_delete_matches_python_without_python_planning(native_rest_catalog, stream, selection):
+def test_rest_predicate_delete_matches_python_without_python_planning(rest_client, stream, selection):
     partition_only = selection in ('partition', 'composite', 'or_null')
-    table = _table(native_rest_catalog, {
+    table = _table(rest_client, {
         'deletion-vectors.enabled': 'false' if partition_only else 'true'})
     pb = table.new_read_builder().new_predicate_builder()
     predicates = {
@@ -125,8 +121,8 @@ def test_rest_predicate_delete_matches_python_without_python_planning(native_res
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_predicate_delete_matches_latest_column_versions_and_existing_dvs(native_rest_catalog, stream):
-    table = _table(native_rest_catalog)
+def test_predicate_delete_matches_latest_column_versions_and_existing_dvs(rest_client, stream):
+    table = _table(rest_client)
     read = table.new_read_builder().with_projection(['id', '_ROW_ID'])
     data = read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist()
     row_id = next(row['_ROW_ID'] for row in data if row['id'] == 0)
@@ -144,8 +140,8 @@ def test_predicate_delete_matches_latest_column_versions_and_existing_dvs(native
 
 
 @pytest.mark.parametrize('mode', ['PARTIAL', 'DETAIL'])
-def test_predicate_delete_includes_unindexed_appends(native_rest_catalog, mode):
-    table = _table(native_rest_catalog, {'global-index.enabled': 'true'})
+def test_predicate_delete_includes_unindexed_appends(rest_client, mode):
+    table = _table(rest_client, {'global-index.enabled': 'true'})
     table.copy({'deletion-vectors.enabled': 'false'}).create_global_index('v', index_type='bitmap')
     _append(table, [4], ['a'], [20], [1])
     table = table.copy({'scalar-index.search-mode': mode})
@@ -154,8 +150,8 @@ def test_predicate_delete_includes_unindexed_appends(native_rest_catalog, mode):
     assert _ids(table) == [0, 2, 3]
 
 
-def test_partition_delete_removes_selected_dv_and_scalar_indexes(native_rest_catalog):
-    table = _table(native_rest_catalog, {'global-index.enabled': 'true'})
+def test_partition_delete_removes_selected_dv_and_scalar_indexes(rest_client):
+    table = _table(rest_client, {'global-index.enabled': 'true'})
     table.copy({'deletion-vectors.enabled': 'false'}).create_global_index('v', index_type='bitmap')
     pb = table.new_read_builder().new_predicate_builder()
     _delete(table, pb.equal('id', 0))
@@ -171,8 +167,8 @@ def test_partition_delete_removes_selected_dv_and_scalar_indexes(native_rest_cat
 
 
 @pytest.mark.parametrize('mixed', [False, True])
-def test_data_delete_rejects_disabled_dv_without_fallback(native_rest_catalog, mixed):
-    table = _table(native_rest_catalog, {'deletion-vectors.enabled': 'false'})
+def test_data_delete_rejects_disabled_dv_without_fallback(rest_client, mixed):
+    table = _table(rest_client, {'deletion-vectors.enabled': 'false'})
     pb = table.new_read_builder().new_predicate_builder()
     predicate = pb.equal('id', 999)
     if mixed:
@@ -182,8 +178,8 @@ def test_data_delete_rejects_disabled_dv_without_fallback(native_rest_catalog, m
     assert _ids(table) == [0, 1, 2, 3]
 
 
-def test_prepared_delete_rejects_concurrent_dv_changes_and_keeps_files(native_rest_catalog, tmp_path):
-    table = _table(native_rest_catalog)
+def test_prepared_delete_rejects_concurrent_dv_changes_and_keeps_files(rest_client, tmp_path):
+    table = _table(rest_client)
     pb = table.new_read_builder().new_predicate_builder()
     builder = table.new_batch_write_builder()
     with _core_only():
@@ -202,8 +198,8 @@ def test_prepared_delete_rejects_concurrent_dv_changes_and_keeps_files(native_re
     assert _ids(table) == [0, 2, 3]
 
 
-def test_unavailable_native_operation_does_not_replay_in_python(native_rest_catalog):
-    table = _table(native_rest_catalog)
+def test_unavailable_native_operation_does_not_replay_in_python(rest_client):
+    table = _table(rest_client)
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
     with patch('pypaimon.execution.native.write.native_update.create_native_predicate_delete', return_value=None):
         builder = table.new_batch_write_builder()
@@ -214,26 +210,26 @@ def test_unavailable_native_operation_does_not_replay_in_python(native_rest_cata
 
 @pytest.mark.parametrize('mode', ['append', 'pk'])
 @pytest.mark.parametrize('stream', [False, True])
-def test_partition_delete_supports_append_and_pk_tables_without_row_tracking(native_rest_catalog, mode, stream):
-    table = _table(native_rest_catalog, mode=mode)
+def test_partition_delete_supports_append_and_pk_tables_without_row_tracking(rest_client, mode, stream):
+    table = _table(rest_client, mode=mode)
     predicate = table.new_read_builder().new_predicate_builder().equal('p', 'a')
     _delete(table, predicate, stream)
     assert _ids(table) == [2, 3]
 
 
-def test_partition_delete_rejects_empty_and_inside_or(native_rest_catalog):
-    table = _table(native_rest_catalog, mode='append')
+def test_partition_delete_rejects_empty_and_inside_or(rest_client):
+    table = _table(rest_client, mode='append')
     pb = table.new_read_builder().new_predicate_builder()
     predicate = Predicate('or', None, None, [pb.equal('p', 'a'), Predicate('and', None, None, [])])
     with pytest.raises(ValueError, match='Empty AND cannot be used inside OR|compound predicate requires children'):
         table.new_batch_write_builder().new_update().delete_by_predicate(predicate)
 
 
-def test_partition_delete_includes_pending_pk_files(native_rest_catalog):
+def test_partition_delete_includes_pending_pk_files(rest_client):
     from pypaimon.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 
-    table = _table(native_rest_catalog, {'bucket': '-2'}, mode='pk')
+    table = _table(rest_client, {'bucket': '-2'}, mode='pk')
     predicate = table.new_read_builder().new_predicate_builder().equal('p', 'a')
     messages = _delete(table, predicate)
     assert all(message.bucket == -2 for message in messages)
@@ -247,8 +243,8 @@ def test_partition_delete_includes_pending_pk_files(native_rest_catalog):
 
 
 @pytest.mark.parametrize('partition_delete', [False, True])
-def test_prepared_predicate_delete_preserves_later_appends(native_rest_catalog, partition_delete):
-    table = _table(native_rest_catalog)
+def test_prepared_predicate_delete_preserves_later_appends(rest_client, partition_delete):
+    table = _table(rest_client)
     builder = table.new_batch_write_builder()
     pb = table.new_read_builder().new_predicate_builder()
     with _core_only():

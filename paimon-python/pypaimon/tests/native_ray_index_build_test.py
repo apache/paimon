@@ -29,9 +29,6 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
-
 
 class _Reference:
     def __init__(self, function, args):
@@ -83,13 +80,11 @@ class _Ray(ModuleType):
 
 
 def _request(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
     catalog.create_table('default.vectors', Schema.from_pyarrow_schema(schema, options={
         'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true', 'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'commit.native.enabled': 'false',
     }), False)
     return GlobalIndexBuilder(catalog.get_table('default.vectors'), 'embedding', 'ivf-flat', options={
         'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'global-index.row-count-per-shard': '2'})
@@ -103,12 +98,11 @@ def native_protocol(monkeypatch):
     core.plan.return_value = SimpleNamespace(shards=lambda: shards, replacement_messages=lambda: [])
     core.build_shard.side_effect = lambda shard: ['message-' + str(shard.ordinal)]
     native_table = SimpleNamespace(new_global_index_build_builder=lambda: core)
-    sdk = ModuleType('pypaimon_rust.datafusion')
-    sdk.GlobalIndexBuildBuilder = SimpleNamespace(supports_index_type=lambda kind: True)
+    import pypaimon_rust.datafusion as sdk
     scheduler = _Ray()
     # Retain lazy imports between cases instead of restoring all of sys.modules,
     # which leaves stale package attributes for Python 3.10's mock resolver.
-    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', sdk)
+    monkeypatch.setattr(sdk, 'GlobalIndexBuildBuilder', SimpleNamespace(supports_index_type=lambda kind: True))
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
     with patch(module + '.native_runtime_available', return_value=True), \
             patch(module + '._native_table', return_value=native_table), \

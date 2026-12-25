@@ -24,7 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.table.rust_table import RustTable
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
@@ -34,9 +35,6 @@ from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUp
 from pypaimon.write.row_id_plan import native_row_id_update_selected
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_NATIVE = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, _NATIVE])]
 _OPERATIONS = ['row_id', 'incremental', 'groups', 'predicate', 'shard', 'merge']
 
 
@@ -51,14 +49,12 @@ def _append(table, data):
         commit.close()
 
 
-def _tables(catalog, native, selector):
+def _tables(catalog, selector):
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32()), ('keep', pa.int32())])
     name = 'default.historical_updates'
     catalog.create_table(name, Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         'deletion-vectors.enabled': 'true',
-        'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
     }), False)
     table = catalog.get_table(name)
     _append(table, pa.table({'id': [1, 2], 'value': [10, 20], 'keep': [100, 200]}, schema=schema))
@@ -87,21 +83,22 @@ def _commit(latest, messages):
         commit.close()
 
 
-def _update(table, operation, stream, native):
+def _update(table, operation, stream):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     kwargs = dict(commit_identifier=37) if stream else {}
     changed = pa.table({'_ROW_ID': [0], 'value': [11]})
-    guard = patch.object(PythonTableUpdateByRowId, 'update_columns',
-                         side_effect=AssertionError('Python historical update fallback')) if native else ExitStack()
-    with guard:
+    with ExitStack() as stack:
+        if isinstance(table, RustTable):
+            stack.enter_context(patch.object(PythonTableUpdateByRowId, 'update_columns',
+                                             side_effect=AssertionError('Python historical update fallback')))
         if operation == 'row_id':
             return update.update_by_arrow_with_row_id(changed, **kwargs)
         if operation == 'groups':
             return update.update_by_arrow_batches_with_row_id(iter([changed]), **kwargs)
         if operation == 'incremental':
             updater = update.new_update_by_row_id(**kwargs)
-            assert native_row_id_update_selected(updater) == native
+            assert native_row_id_update_selected(updater) == isinstance(table, RustTable)
             return updater.update_columns(changed, ['value'])
         if operation == 'predicate':
             predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
@@ -111,7 +108,7 @@ def _update(table, operation, stream, native):
             return update.merge_into(source, on=['id'], when_matched=[
                 WhenMatched.update({'value': source_col('value')})], **kwargs)
         shard = update.new_shard_updator(0, 1)
-        if native:
+        if isinstance(table, RustTable):
             assert isinstance(shard, NativeShardTableUpdator)
         try:
             seen = []
@@ -124,19 +121,18 @@ def _update(table, operation, stream, native):
             assert sorted(seen) == [1, 2]
             return shard.prepare_commit()
         finally:
-            if native:
+            if isinstance(table, RustTable):
                 shard.close()
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('selector', ['scan.snapshot-id', 'scan.tag-name'])
 @pytest.mark.parametrize('operation,stream', [
     (operation, stream) for operation in _OPERATIONS for stream in (False, True)
     if operation != 'groups' or not stream])
 def test_historical_update_commits_old_schema_with_snapshot_conflict_baseline(
-        native_rest_catalog, native, stream, selector, operation):
-    latest, historical, snapshot_id = _tables(native_rest_catalog, native, selector)
-    messages = _update(historical, operation, stream, native)
+        rest_client, stream, selector, operation):
+    latest, historical, snapshot_id = _tables(rest_client, selector)
+    messages = _update(historical, operation, stream)
     assert messages
     assert all(message.check_from_snapshot == snapshot_id for message in messages)
     assert all(file.schema_id == historical.table_schema.id for message in messages for file in message.new_files)
@@ -145,24 +141,24 @@ def test_historical_update_commits_old_schema_with_snapshot_conflict_baseline(
     assert _rows(latest) == expected
     # A second operation still observes the historical group. Its conflict
     # baseline must not silently move to latest just before publication.
-    stale = _update(historical, 'row_id', stream, native)
+    stale = _update(historical, 'row_id', stream)
     assert all(message.check_from_snapshot == snapshot_id for message in stale)
     with pytest.raises(RuntimeError, match='(?i)conflict'):
         _commit(latest, stale)
     assert _rows(latest) == expected
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row_id', 'predicate'])
-def test_historical_delete_does_not_delete_newer_rows(native_rest_catalog, native, stream, operation):
-    latest, historical, snapshot_id = _tables(native_rest_catalog, native, 'scan.snapshot-id')
+def test_historical_delete_does_not_delete_newer_rows(rest_client, stream, operation):
+    latest, historical, snapshot_id = _tables(rest_client, 'scan.snapshot-id')
     builder = historical.new_stream_write_builder() if stream else historical.new_batch_write_builder()
     update = builder.new_update()
     kwargs = dict(commit_identifier=37) if stream else {}
-    guard = patch('pypaimon.write.table_delete.TableDeleteByRowId.delete',
-                  side_effect=AssertionError('Python historical delete fallback')) if native else ExitStack()
-    with guard:
+    with ExitStack() as stack:
+        if isinstance(rest_client, RustCatalog):
+            stack.enter_context(patch('pypaimon.write.table_delete.TableDeleteByRowId.delete',
+                                      side_effect=AssertionError('Python historical delete fallback')))
         if operation == 'row_id':
             messages = update.delete_by_row_id([0, 0], **kwargs)
         else:
@@ -174,7 +170,7 @@ def test_historical_delete_does_not_delete_newer_rows(native_rest_catalog, nativ
     assert _rows(latest) == {'id': [2, 3], 'value': [20, 30], 'keep': [200, 300], 'extra': [None, 999]}
 
 
-def _append_mutation(table, native, operation, only_matched=False, stream=False):
+def _append_mutation(table, operation, only_matched=False, stream=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     kwargs = dict(commit_identifier=37) if stream else {}
@@ -183,7 +179,7 @@ def _append_mutation(table, native, operation, only_matched=False, stream=False)
                      'keep': [101] if only_matched else [101, 400]},
                     schema=pa.schema([('id', pa.int32()), ('value', pa.int32()), ('keep', pa.int32())]))
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for method in (
                     'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert._upsert_partition',
                     'pypaimon.execution.python.write.table_upsert_by_key.PythonTableUpsert._upsert_row_partition',
@@ -200,14 +196,13 @@ def _append_mutation(table, native, operation, only_matched=False, stream=False)
             when_not_matched=[WhenNotMatched('*')], **kwargs)
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['upsert', 'row-upsert', 'merge'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('only_matched', [False, True], ids=['mixed', 'matched'])
 def test_historical_append_mutations_preserve_schema_and_conflict_baseline(
-        native_rest_catalog, native, operation, stream, only_matched):
-    latest, historical, snapshot_id = _tables(native_rest_catalog, native, 'scan.snapshot-id')
-    messages = _append_mutation(historical, native, operation, only_matched, stream)
+        rest_client, operation, stream, only_matched):
+    latest, historical, snapshot_id = _tables(rest_client, 'scan.snapshot-id')
+    messages = _append_mutation(historical, operation, only_matched, stream)
     assert any(message.check_from_snapshot == snapshot_id for message in messages)
     assert all(message.check_from_snapshot in (None, snapshot_id) for message in messages)
     assert all(file.schema_id == historical.table_schema.id for message in messages for file in message.new_files)
@@ -221,18 +216,17 @@ def test_historical_append_mutations_preserve_schema_and_conflict_baseline(
         for name, value in zip(('id', 'value', 'keep', 'extra'), (4, 40, 400, None)):
             expected[name].append(value)
     assert _rows(latest) == expected
-    stale = _append_mutation(historical, native, operation, only_matched, stream)
+    stale = _append_mutation(historical, operation, only_matched, stream)
     with pytest.raises(RuntimeError, match='(?i)conflict'):
         _commit(latest, stale)
     assert _rows(latest) == expected
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['upsert', 'merge'])
-def test_captured_empty_append_mutations_use_new_row_ids(native_rest_catalog, native, operation):
-    latest, historical, _ = _tables(native_rest_catalog, native, 'scan.snapshot-id')
+def test_captured_empty_append_mutations_use_new_row_ids(rest_client, operation):
+    latest, historical, _ = _tables(rest_client, 'scan.snapshot-id')
     empty = historical._copy_with_snapshot(None)
-    messages = _append_mutation(empty, native, operation)
+    messages = _append_mutation(empty, operation)
     assert messages
     assert all(message.check_from_snapshot is None for message in messages)
     assert all(file.first_row_id is None and file.schema_id == historical.table_schema.id
@@ -245,12 +239,11 @@ def test_captured_empty_append_mutations_use_new_row_ids(native_rest_catalog, na
         'keep': [100, 101, 200, 300, 400], 'extra': [None, None, None, 999, None]}
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('change', ['rename', 'drop_readd', 'widen'])
 @pytest.mark.parametrize('operation', ['row-id', 'upsert', 'merge'])
-def test_historical_partial_files_keep_original_field_ids(native_rest_catalog, native, change, operation):
-    latest, historical, snapshot_id = _tables(native_rest_catalog, native, 'scan.snapshot-id')
-    catalog, name = native_rest_catalog, 'default.historical_updates'
+def test_historical_partial_files_keep_original_field_ids(rest_client, change, operation):
+    latest, historical, snapshot_id = _tables(rest_client, 'scan.snapshot-id')
+    catalog, name = rest_client, 'default.historical_updates'
     if change == 'rename':
         catalog.alter_table(name, [SchemaChange.rename_column('value', 'renamed')])
     elif change == 'drop_readd':
@@ -263,8 +256,8 @@ def test_historical_partial_files_keep_original_field_ids(native_rest_catalog, n
     values = {'id': [4], value_name: [2 ** 40 if change == 'widen' else 40], 'keep': [400], 'extra': [1000]}
     from pypaimon.schema.data_types import PyarrowFieldParser
     _append(latest, pa.table(values, schema=PyarrowFieldParser.from_paimon_schema(latest.fields)))
-    messages = (_update(historical, 'row_id', False, native) if operation == 'row-id' else
-                _append_mutation(historical, native, operation))
+    messages = (_update(historical, 'row_id', False) if operation == 'row-id' else
+                _append_mutation(historical, operation))
     assert all(message.check_from_snapshot in (None, snapshot_id) for message in messages)
     for message in messages:
         for file in message.new_files:
@@ -296,16 +289,15 @@ def test_historical_partial_files_keep_original_field_ids(native_rest_catalog, n
         expected['keep'].append(400)
         expected['extra'].append(None)
     assert _rows(latest) == expected
-    stale = (_update(historical, 'row_id', False, native) if operation == 'row-id' else
-             _append_mutation(historical, native, operation))
+    stale = (_update(historical, 'row_id', False) if operation == 'row-id' else
+             _append_mutation(historical, operation))
     with pytest.raises(RuntimeError, match='(?i)conflict'):
         _commit(historical, stale)
     assert _rows(latest) == expected
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
-def test_historical_deletion_vector_does_not_restore_concurrent_deletion(native_rest_catalog, native):
-    latest, historical, snapshot_id = _tables(native_rest_catalog, native, 'scan.snapshot-id')
+def test_historical_deletion_vector_does_not_restore_concurrent_deletion(rest_client):
+    latest, historical, snapshot_id = _tables(rest_client, 'scan.snapshot-id')
     newer = latest.new_batch_write_builder().new_update().delete_by_row_id([1])
     _commit(latest, newer)
     stale = historical.new_batch_write_builder().new_update().delete_by_row_id([0])
@@ -316,10 +308,9 @@ def test_historical_deletion_vector_does_not_restore_concurrent_deletion(native_
         'id': [1, 3], 'value': [10, 30], 'keep': [100, 300], 'extra': [None, 999]}
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['predicate', 'delete', 'shard', 'merge'])
-def test_captured_empty_update_view_stays_empty(native_rest_catalog, native, operation):
-    latest, _, _ = _tables(native_rest_catalog, native, 'scan.snapshot-id')
+def test_captured_empty_update_view_stays_empty(rest_client, operation):
+    latest, _, _ = _tables(rest_client, 'scan.snapshot-id')
     captured = latest._copy_with_snapshot(None)
     update = captured.new_batch_write_builder().new_update().with_update_type(['value'])
     assignment = Mock(side_effect=AssertionError('An empty view must not evaluate assignments'))
@@ -333,13 +324,13 @@ def test_captured_empty_update_view_stays_empty(native_rest_catalog, native, ope
                 WhenMatched.update({'value': assignment})])
     else:
         shard = update.new_shard_updator(0, 1)
-        if native:
+        if isinstance(rest_client, RustCatalog):
             assert isinstance(shard, NativeShardTableUpdator)
         try:
             assert list(shard.arrow_reader()) == []
             messages = shard.prepare_commit()
         finally:
-            if native:
+            if isinstance(rest_client, RustCatalog):
                 shard.close()
     assert messages == []
     assignment.assert_not_called()
@@ -347,11 +338,10 @@ def test_captured_empty_update_view_stays_empty(native_rest_catalog, native, ope
         'id': [1, 2, 3], 'value': [10, 20, 30], 'keep': [100, 200, 300], 'extra': [None, None, 999]}
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('source_view', [
     'latest', 'snapshot', 'captured', 'empty', 'same-current', 'same-captured'])
-def test_row_id_merge_respects_independent_source_read_view(native_rest_catalog, native, source_view):
-    latest, historical, snapshot_id = _tables(native_rest_catalog, native, 'scan.snapshot-id')
+def test_row_id_merge_respects_independent_source_read_view(rest_client, source_view):
+    latest, historical, snapshot_id = _tables(rest_client, 'scan.snapshot-id')
     builder = latest.new_batch_write_builder()
     _commit(latest, builder.new_update().update_by_arrow_with_row_id(
         pa.table({'_ROW_ID': [0], 'value': [99]})))
@@ -371,9 +361,10 @@ def test_row_id_merge_respects_independent_source_read_view(native_rest_catalog,
     else:
         source = latest
     assignment = Mock(side_effect=lambda batch: batch['s.value'])
-    guard = patch('pypaimon.execution.python.write.merge_into._build_tables',
-                  side_effect=AssertionError('Python MERGE fallback')) if native else ExitStack()
-    with guard:
+    with ExitStack() as stack:
+        if isinstance(rest_client, RustCatalog):
+            stack.enter_context(patch('pypaimon.execution.python.write.merge_into._build_tables',
+                                      side_effect=AssertionError('Python MERGE fallback')))
         messages = target.new_batch_write_builder().new_update().merge_into(
             source, on=['_ROW_ID'], when_matched=[WhenMatched.update({'keep': assignment})])
     expected = {'id': [1, 2, 3], 'value': [99, 20, 30], 'keep': [100, 200, 300],

@@ -326,7 +326,7 @@ class TestRESTCommit(RESTBaseTest):
         self.assertEqual(
             sorted(actual.column('id').to_pylist()), [1, 2, 3, 4, 5, 6])
 
-    @pytest.mark.python_commit
+    @pytest.mark.python_only
     def test_commit_succeeded_on_server_but_client_fails(self):
         pa_schema = pa.schema([('id', pa.int32()), ('name', pa.string())])
         opts = {

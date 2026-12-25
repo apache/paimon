@@ -31,9 +31,6 @@ from pypaimon.execution.native.write.native_write import NativePostponeFixedBuck
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 def test_public_postpone_input_planning_does_not_load_either_backend(tmp_path):
     source = r'''
 import importlib.abc
@@ -91,8 +88,7 @@ def _table(tmp_path, partition_name='p'):
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), (partition_name, pa.string()), ('value', pa.int64())]),
         primary_keys=['id', partition_name], partition_keys=[partition_name], options={
-            'bucket': '-2', 'write.native.enabled': 'true',
-            'postpone.batch-write-fixed-bucket': 'true',
+            'bucket': '-2', 'postpone.batch-write-fixed-bucket': 'true',
             'postpone.target-row-num-per-bucket': '2',
             'postpone.batch-write-fixed-bucket.max-parallelism': '8',
         }), False)

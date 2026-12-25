@@ -85,9 +85,6 @@ class RayShuffleTest(unittest.TestCase):
                     partition_keys=None, options=None):
         identifier = 'default.{}'.format(table_name)
         options = dict(options or {})
-        # Pytest's patched defaults do not propagate to Ray worker processes.
-        options.setdefault('write.native.enabled', str(
-            os.environ.get('PYPAIMON_TEST_NATIVE_WRITE') == '1').lower())
         schema = Schema.from_pyarrow_schema(
             pa_schema,
             primary_keys=primary_keys,

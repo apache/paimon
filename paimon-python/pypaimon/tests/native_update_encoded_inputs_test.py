@@ -28,9 +28,6 @@ from pypaimon.tests.native_update_container_casts_test import (
 )
 
 
-pytestmark = pytest.mark.native_plan
-
-
 def _wrap(source, target, expected, shape):
     if shape == 'row':
         source = pa.StructArray.from_arrays([source], names=['nested'])
@@ -72,17 +69,16 @@ def _scalar_case(kind):
     return source, target, expected
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('shape', ['root', 'row', 'array', 'map'])
 @pytest.mark.parametrize('kind', ['fixed_binary', 'empty_fixed_binary', 'half_float',
                                   'decimal_double', 'decimal_float', 'decimal256_double', 'decimal256_float',
                                   'decimal256_wide_double', 'decimal256_wide_float'])
-def test_scalar_input_encodings_keep_values(tmp_path, native, stream, operation, shape, kind):
+def test_scalar_input_encodings_keep_values(tmp_path, stream, operation, shape, kind):
     source, target, expected = _wrap(*_scalar_case(kind), shape)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, stream, operation)
     _check(table, expected)
 
 
@@ -115,42 +111,39 @@ def _numeric_union(dense, kind='number'):
     return union.slice(1, 4), target, expected
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
 @pytest.mark.parametrize('shape', ['root', 'row', 'array', 'map'])
 @pytest.mark.parametrize('dense', [False, True], ids=['sparse', 'dense'])
 @pytest.mark.parametrize('kind', ['number', 'array', 'row'])
-def test_union_inputs_select_only_active_values(tmp_path, native, stream, operation, shape, dense, kind):
+def test_union_inputs_select_only_active_values(tmp_path, stream, operation, shape, dense, kind):
     source, target, expected = _wrap(*_numeric_union(dense, kind), shape)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, stream, operation)
     _check(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
 @pytest.mark.parametrize('shape', ['root', 'row', 'array', 'map'])
 @pytest.mark.parametrize('dense', [False, True], ids=['sparse', 'dense'])
-def test_dictionary_union_keeps_null_indices_and_active_nulls(tmp_path, native, stream, operation, shape, dense):
+def test_dictionary_union_keeps_null_indices_and_active_nulls(tmp_path, stream, operation, shape, dense):
     source, target, expected = _numeric_union(dense)
     source = pa.DictionaryArray.from_arrays(pa.array([3, None, 0, 1], type=pa.int8()), source)
     expected = [expected[3], None, expected[0], expected[1]]
     source, target, expected = _wrap(source, target, expected, shape)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, stream, operation)
     _check(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
 @pytest.mark.parametrize('shape,dense', [('row', False), ('row', True), ('fixed_array', True)],
                          ids=['sparse-row', 'dense-row', 'dense-fixed-array'])
 @pytest.mark.parametrize('encoded', [False, True], ids=['union', 'dictionary_union'])
 def test_union_children_below_null_parents_are_not_converted(
-        tmp_path, native, stream, operation, shape, encoded, dense):
+        tmp_path, stream, operation, shape, encoded, dense):
     ids = pa.array([42, 7, 7, 42], type=pa.int8())
     if dense:
         source = pa.UnionArray.from_dense(
@@ -168,30 +161,28 @@ def test_union_children_below_null_parents_are_not_converted(
     else:
         source = pa.FixedSizeListArray.from_arrays(source, 1, mask=nulls)
         target, expected = pa.list_(pa.int32()), [None, [1], [2], None]
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, stream, operation)
     _check(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
 @pytest.mark.parametrize('dense', [False, True], ids=['sparse', 'dense'])
-def test_map_union_values_do_not_fill_missing_row_fields(tmp_path, native, stream, operation, dense):
+def test_map_union_values_do_not_fill_missing_row_fields(tmp_path, stream, operation, dense):
     ids = pa.array([7] * 4, type=pa.int8())
     children = [pa.array([1, 2, 3, 4], type=pa.int32())]
     values = (pa.UnionArray.from_dense(ids, pa.array(range(4), type=pa.int32()), children, type_codes=[7])
               if dense else pa.UnionArray.from_sparse(ids, children, type_codes=[7]))
     source = pa.MapArray.from_arrays(pa.array(range(5), type=pa.int32()), pa.array(['n'] * 4), values)
     target = pa.struct([('n', pa.int32()), ('v', pa.string())])
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, stream, operation)
     _check(table, [{'n': i, 'v': None} for i in range(1, 5)])
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
-def test_union_import_aligns_foreign_children_and_row_siblings(tmp_path, native, operation):
+def test_union_import_aligns_foreign_children_and_row_siblings(tmp_path, operation):
     raw = bytearray(b'x' + np.array([1, 2, 3, 4], dtype='<i4').tobytes())
     buffer = pa.py_buffer(memoryview(raw)[1:])
     assert buffer.address % 4 != 0
@@ -199,16 +190,15 @@ def test_union_import_aligns_foreign_children_and_row_siblings(tmp_path, native,
     union = pa.UnionArray.from_sparse(pa.array([7] * 4, type=pa.int8()), [numbers], type_codes=[7])
     source = pa.StructArray.from_arrays([union, numbers], names=['n', 'sibling'])
     target = pa.struct([('n', pa.int32()), ('sibling', pa.int32())])
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, False, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, False, operation)
     _check(table, [{'n': i, 'sibling': i} for i in range(1, 5)])
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
 @pytest.mark.parametrize('shape', ['nested_sibling', 'nested_child', 'masked_struct', 'masked_fixed_array'])
-def test_sparse_union_import_normalizes_all_parent_coordinates(tmp_path, native, stream, operation, shape):
+def test_sparse_union_import_normalizes_all_parent_coordinates(tmp_path, stream, operation, shape):
     ids = pa.array([7] * 6, type=pa.int8())
     numbers = pa.array([None, 1, 2, None, 4, None], type=pa.int32())
     nested_type = pa.struct([('a', pa.struct([('b', pa.int32())]))])
@@ -234,32 +224,30 @@ def test_sparse_union_import_normalizes_all_parent_coordinates(tmp_path, native,
         expected = [{'u': i, 'ordinary': item} for i, item in enumerate(ordinary.to_pylist()[1:5], 1)]
     source = source.slice(1, 4)
     source.validate(full=True)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, stream, operation)
     _check(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('precision,scale', [(39, 1), (76, 39)])
-def test_wide_decimal_floating_input_does_not_require_decimal128(tmp_path, native, operation, precision, scale):
+def test_wide_decimal_floating_input_does_not_require_decimal128(tmp_path, operation, precision, scale):
     coefficient = '1508079088755887087797858531882816082' + '0' * (scale - 1)
     value = Decimal(coefficient + 'e-' + str(scale))
     source = pa.array([value, None, value.copy_negate(), Decimal('1.0')], type=pa.decimal256(precision, scale))
-    table = _table(tmp_path, pa.float64(), native)
-    _apply(table, source, native, False, operation)
+    table = _table(tmp_path, pa.float64())
+    _apply(table, source, False, operation)
     _check(table, [1.508079088755887e35, None, -1.508079088755887e35, 1.0])
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['predicate_array', 'predicate_callable', 'merge'])
 @pytest.mark.parametrize('shape', ['root', 'row', 'array', 'map'])
-def test_union_does_not_relax_safe_assignment_contract(tmp_path, native, operation, shape):
+def test_union_does_not_relax_safe_assignment_contract(tmp_path, operation, shape):
     source, target, _ = _wrap(*_numeric_union(True), shape)
-    table = _table(tmp_path, target, native)
+    table = _table(tmp_path, target)
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises((ValueError, TypeError, NotImplementedError)):
-        _apply(table, source, native, False, operation)
+        _apply(table, source, False, operation)
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * 4)
 
@@ -272,62 +260,57 @@ def _pair_union():
     return source, pa.map_(pa.int32(), pa.int64()), [[(1, 2)], None, [(3, 4)], []]
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
-def test_union_root_map_uses_existing_pair_constructor(tmp_path, native, operation):
+def test_union_root_map_uses_existing_pair_constructor(tmp_path, operation):
     source, target, expected = _pair_union()
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, False, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, False, operation)
     _check(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('shape', ['row', 'array', 'map'])
-def test_union_map_pair_constructor_does_not_leak_into_nested_values(tmp_path, native, shape):
+def test_union_map_pair_constructor_does_not_leak_into_nested_values(tmp_path, shape):
     source, target, _ = _wrap(*_pair_union(), shape)
-    table = _table(tmp_path, target, native)
+    table = _table(tmp_path, target)
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises((ValueError, TypeError, NotImplementedError)):
-        _apply(table, source, native, False, 'row_id')
+        _apply(table, source, False, 'row_id')
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * 4)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
-def test_union_wrapped_dict_preserves_explicit_null_map_values(tmp_path, native, operation):
+def test_union_wrapped_dict_preserves_explicit_null_map_values(tmp_path, operation):
     rows = pa.array([{'a': 1, 'b': None}, {'a': 2, 'b': 3}], type=pa.struct([('a', pa.int32()), ('b', pa.int32())]))
     source = pa.UnionArray.from_dense(
         pa.array([42, 42, 42, 42], type=pa.int8()), pa.array([0, 1, 0, 1], type=pa.int32()),
         [rows], field_names=['row'], type_codes=[42])
     target = pa.map_(pa.string(), pa.int64())
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, False, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, False, operation)
     _check(table, [[('a', 1), ('b', None)], [('a', 2), ('b', 3)]] * 2)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['row_id', 'upsert'])
-def test_union_constructor_does_not_retry_safe_casts_per_child(tmp_path, native, operation):
+def test_union_constructor_does_not_retry_safe_casts_per_child(tmp_path, operation):
     source = pa.UnionArray.from_dense(
         pa.array([7, 42, 7, 42], type=pa.int8()), pa.array([0, 0, 1, 1], type=pa.int32()),
         [pa.array([1.5, 2.5]), pa.array(['3', '4'])], type_codes=[7, 42])
-    table = _table(tmp_path, pa.int32(), native)
+    table = _table(tmp_path, pa.int32())
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises((ValueError, TypeError, NotImplementedError)):
-        _apply(table, source, native, False, operation)
+        _apply(table, source, False, operation)
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * 4)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
-def test_invalid_fixed_binary_text_does_not_commit(tmp_path, native, operation):
+def test_invalid_fixed_binary_text_does_not_commit(tmp_path, operation):
     source = pa.array([b'abc', None, b'\xffab', b'xyz'], type=pa.binary(3))
-    table = _table(tmp_path, pa.string(), native)
+    table = _table(tmp_path, pa.string())
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises((ValueError, TypeError)):
-        _apply(table, source, native, False, operation)
+        _apply(table, source, False, operation)
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * 4)
 
@@ -339,40 +322,37 @@ def _decimal_type(width, precision, scale):
     return factory(precision, scale)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('width,precision,scale', [
     (32, 9, -128), (64, 18, -90), (128, 38, -2), (256, 60, -40), (256, 76, -128),
 ])
-def test_zero_decimal_inputs_cross_physical_scale_boundaries(tmp_path, native, operation, width, precision, scale):
+def test_zero_decimal_inputs_cross_physical_scale_boundaries(tmp_path, operation, width, precision, scale):
     source_type = _decimal_type(width, precision, scale)
     source = pa.array([Decimal('0'), None, Decimal('0'), None], type=source_type)
     target = pa.decimal128(38, 38)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, False, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, False, operation)
     _check(table, [Decimal('0'), None, Decimal('0'), None])
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('width,precision', [(32, 9), (64, 18), (128, 38), (256, 76)])
-def test_decimal_input_widths_keep_exact_rescaling(tmp_path, native, operation, width, precision):
+def test_decimal_input_widths_keep_exact_rescaling(tmp_path, operation, width, precision):
     source_type = _decimal_type(width, precision, 3)
     source = pa.array([Decimal('1.250'), None, Decimal('-2.500'), Decimal('3.000')], type=source_type)
     target = pa.decimal128(10, 2)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, False, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, False, operation)
     _check(table, [Decimal('1.25'), None, Decimal('-2.50'), Decimal('3.00')])
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
-def test_union_update_casts_do_not_relax_append_validation(tmp_path, native):
+def test_union_update_casts_do_not_relax_append_validation(tmp_path):
     source, target, _ = _numeric_union(True)
-    table = _table(tmp_path, target, native)
+    table = _table(tmp_path, target)
     data = pa.table({'id': pa.array([0, 1, 2, 99], type=pa.int32()), 'value': source})
     builder = table.new_batch_write_builder()
     snapshot = table.snapshot_manager().get_latest_snapshot().id
-    with _native_only(native), pytest.raises((ValueError, TypeError, NotImplementedError)):
+    with _native_only(table), pytest.raises((ValueError, TypeError, NotImplementedError)):
         builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(data, ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * 4)

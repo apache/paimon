@@ -21,12 +21,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
 SCHEMA = pa.schema([('id', pa.int64()), ('p', pa.string()), ('v', pa.string())])
 
 
@@ -34,7 +35,7 @@ def _table(tmp_path, options=None, catalog=None):
     catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     opts = {'bucket': '-1', 'file.format': 'parquet',
-            'dynamic-bucket.target-row-num': '2', 'write.native.enabled': 'true'}
+            'dynamic-bucket.target-row-num': '2'}
     opts.update(options or {})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         SCHEMA, primary_keys=['id', 'p'], partition_keys=['p'], options=opts), False)
@@ -50,14 +51,13 @@ def _indexes(table):
     return IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
 
 
-def _write(table, batch, native=True):
-    table = table.copy({'write.native.enabled': str(native).lower()})
+def _write(table, batch):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    assert isinstance(writer, NativeTableWrite) == native
+    assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
     try:
         writer.write_arrow_batch(batch)
-        if native:
+        if isinstance(table, RustTable):
             assert writer._native_writer is not None
         messages = writer.prepare_commit()
         commit.commit(messages)
@@ -67,12 +67,11 @@ def _write(table, batch, native=True):
         commit.close()
 
 
-def _rows(table, native):
-    builder = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                          'read.native.enabled': str(native).lower()}).new_read_builder()
+def _rows(table):
+    builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
     reader = builder.new_read()
-    if native:
+    if isinstance(table, RustTable):
         with patch(
             'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
             side_effect=AssertionError('fallback')
@@ -83,6 +82,7 @@ def _rows(table, native):
     return sorted(rows, key=lambda row: (row['p'], row['id']))
 
 
+@pytest.mark.execution_defaults
 def test_python_commit_accepts_java_hash_replacement(tmp_path):
     from pypaimon_rust.datafusion import PaimonCatalog
 
@@ -100,22 +100,21 @@ def test_python_commit_accepts_java_hash_replacement(tmp_path):
         writer.close()
     assert len(_indexes(table)) == 1
     assert _indexes(table)[0].index_file.row_count == 2
-    for native in (False, True):
-        assert _rows(table, native) == _batch([1, 2]).to_pylist()
+    assert _rows(table) == _batch([1, 2]).to_pylist()
 
 
 @pytest.mark.parametrize('bucket_local', [False, True])
-@pytest.mark.parametrize('first_native', [False, True])
-def test_dynamic_cross_backend_restart(tmp_path, bucket_local, first_native):
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('python_first', [False, True])
+def test_dynamic_cross_backend_restart(tmp_path, bucket_local, python_first):
     table = _table(tmp_path, {
         'index-file-in-data-file-dir': str(bucket_local).lower(),
         'data-file.path-directory': 'data',
         'dynamic-bucket.max-buckets': '1',
     })
-    for native, ids, value in [(first_native, [1, 2, 3], 'old'),
-                               (not first_native, [2, 4], 'new'),
-                               (first_native, [1, 5], 'last')]:
-        messages = _write(table, _batch(ids, 'a/b', value), native)
+    first, second = (python_table(table), table) if python_first else (table, python_table(table))
+    for target, ids, value in [(first, [1, 2, 3], 'old'), (second, [2, 4], 'new'), (first, [1, 5], 'last')]:
+        messages = _write(target, _batch(ids, 'a/b', value))
         assert {m.bucket for m in messages} == {0}
         indexes = _indexes(table)
         assert len(indexes) == 1
@@ -126,14 +125,12 @@ def test_dynamic_cross_backend_restart(tmp_path, bucket_local, first_native):
     assert _indexes(table)[0].index_file.row_count == 5
     expected = [{'id': i, 'p': 'a/b', 'v': v} for i, v in
                 [(1, 'last'), (2, 'new'), (3, 'old'), (4, 'new'), (5, 'last')]]
-    for native in (False, True):
-        assert _rows(table, native) == expected
+    assert _rows(table) == expected
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_stream_dynamic_index_checkpoints(tmp_path, native_rest_catalog, native_commit):
-    table = _table(tmp_path, {'commit.native.enabled': str(native_commit).lower(),
-                              'dynamic-bucket.max-buckets': '1'}, native_rest_catalog)
+@pytest.mark.execution_defaults
+def test_stream_dynamic_index_checkpoints(tmp_path, rest_client):
+    table = _table(tmp_path, {'dynamic-bucket.max-buckets': '1'}, rest_client)
     builder = table.new_stream_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     assert isinstance(writer, NativeTableWrite)
@@ -143,7 +140,7 @@ def test_stream_dynamic_index_checkpoints(tmp_path, native_rest_catalog, native_
             messages = writer.prepare_commit(checkpoint)
             adds = [entry for m in messages for entry in m.index_adds]
             assert len(adds) == (0 if checkpoint == 2 else 1)
-            if native_commit:
+            if isinstance(table, RustTable):
                 with patch('pypaimon.execution.python.write.file_store_commit.'
                            'FileStoreCommit.commit',
                            side_effect=AssertionError('Python commit fallback')):
@@ -155,14 +152,14 @@ def test_stream_dynamic_index_checkpoints(tmp_path, native_rest_catalog, native_
     finally:
         writer.close()
         commit.close()
-    for native in (False, True):
-        assert _rows(table, native) == [
-            {'id': 1, 'p': 'a', 'v': '1'}, {'id': 2, 'p': 'a', 'v': '2'},
-            {'id': 3, 'p': 'a', 'v': '3'}]
+    assert _rows(table) == [
+        {'id': 1, 'p': 'a', 'v': '1'}, {'id': 2, 'p': 'a', 'v': '2'},
+        {'id': 3, 'p': 'a', 'v': '3'}]
 
 
 @pytest.mark.parametrize('bucket_local', [False, True])
 @pytest.mark.parametrize('commit_first', [False, True])
+@pytest.mark.execution_defaults
 def test_dynamic_abort_index_ownership(tmp_path, bucket_local, commit_first):
     table = _table(tmp_path, {'index-file-in-data-file-dir': str(bucket_local).lower()})
     builder = table.new_batch_write_builder()
@@ -181,11 +178,10 @@ def test_dynamic_abort_index_ownership(tmp_path, bucket_local, commit_first):
                for m in messages for f in m.new_files)
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_hash_index_requires_configured_directory(tmp_path, native):
+def test_hash_index_requires_configured_directory(tmp_path):
     # A file in table/index cannot replace a missing bucket-local index.
     table = _table(tmp_path, {'index-file-in-data-file-dir': 'true'})
-    _write(table, _batch([1]), False)
+    _write(table, _batch([1]))
     old = _indexes(table)[0]
     assert old.index_file.external_path is None
     paths = table.path_factory()
@@ -193,16 +189,17 @@ def test_hash_index_requires_configured_directory(tmp_path, native):
     table.file_io.mkdirs(paths.index_path())
     assert table.file_io.rename(src, f'{paths.index_path()}/{old.index_file.file_name}')
     with pytest.raises((FileNotFoundError, ValueError)) as error:
-        _write(table, _batch([2]), native)
+        _write(table, _batch([2]))
     assert old.index_file.file_name in str(error.value)
     assert table.snapshot_manager().get_latest_snapshot().id == 1
     assert _indexes(table) == [old]
 
 
 @pytest.mark.parametrize('missing_all', [False, True])
+@pytest.mark.execution_defaults
 def test_native_rejects_incomplete_hash_index(tmp_path, missing_all):
     table = _table(tmp_path, {'dynamic-bucket.target-row-num': '1'})
-    builder = table.copy({'write.native.enabled': 'false'}).new_batch_write_builder()
+    builder = table.new_batch_write_builder()
     writer = builder.new_write()
     writer.write_arrow_batch(_batch([1, 2]))
     messages = writer.prepare_commit()
@@ -223,13 +220,12 @@ def test_native_rejects_incomplete_hash_index(tmp_path, missing_all):
     assert table.snapshot_manager().get_latest_snapshot().id == 1
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('dynamic', [False, True])
+@pytest.mark.execution_defaults
 def test_dynamic_overwrite_resets_only_replaced_indexes(
-        tmp_path, native_rest_catalog, native_commit, dynamic):
+        tmp_path, rest_client, dynamic):
     table = _table(
-        tmp_path, {'commit.native.enabled': str(native_commit).lower(),
-                   'dynamic-partition-overwrite': str(dynamic).lower()}, native_rest_catalog)
+        tmp_path, {'dynamic-partition-overwrite': str(dynamic).lower()}, rest_client)
     _write(table, _batch([1, 2], 'a'))
     _write(table, _batch([3], 'b'))
     previous_b = next(e.index_file.file_name for e in _indexes(table) if e.partition.values == ['b'])
@@ -243,8 +239,7 @@ def test_dynamic_overwrite_resets_only_replaced_indexes(
     assert counts == [(('a',), 1), (('b',), 1)]
     assert next(e.index_file.file_name for e in _indexes(table) if e.partition.values == ['b']) == previous_b
     _write(table, _batch([4, 5], 'a', 'next'))
-    for native in (False, True):
-        assert _rows(table, native) == _batch([4, 5], 'a', 'next').to_pylist() + _batch([3], 'b').to_pylist()
+    assert _rows(table) == _batch([4, 5], 'a', 'next').to_pylist() + _batch([3], 'b').to_pylist()
     # Static empty overwrite removes the old partition's HASH as well as data.
     builder = table.copy({'dynamic-partition-overwrite': 'false'}).new_batch_write_builder().overwrite({'p': 'a'})
     writer = builder.new_write()
@@ -253,11 +248,9 @@ def test_dynamic_overwrite_resets_only_replaced_indexes(
     assert [e.partition.values for e in _indexes(table)] == [['b']]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('bucket_key', ['id', ''])
-def test_dynamic_writer_rejects_custom_bucket_key(tmp_path, native, bucket_key):
-    table = _table(tmp_path).copy({'write.native.enabled': str(native).lower(),
-                                  'bucket-key': bucket_key})
+def test_dynamic_writer_rejects_custom_bucket_key(tmp_path, bucket_key):
+    table = _table(tmp_path).copy({'bucket-key': bucket_key})
     with pytest.raises(Exception, match="Cannot define 'bucket-key'"):
         table.new_batch_write_builder().new_write()
 
@@ -274,8 +267,8 @@ def test_dynamic_external_indexes_cross_backends(tmp_path, bucket_local):
     else:
         options['global-index.external-path'] = external.as_uri()
     table = _table(tmp_path, options)
-    for native, ids in [(True, [1]), (False, [2]), (True, [3])]:
-        _write(table, _batch(ids), native)
+    for target, ids in [(table, [1]), (python_table(table), [2]), (table, [3])]:
+        _write(target, _batch(ids))
         indexes = _indexes(table)
         assert len(indexes) == 1
         path = indexes[0].index_file.external_path
@@ -283,5 +276,4 @@ def test_dynamic_external_indexes_cross_backends(tmp_path, bucket_local):
         assert '/external-index/' in path
         assert ('/data/p=a/bucket-0/' in path) == bucket_local
         assert table.file_io.exists(path)
-    for native in (False, True):
-        assert _rows(table, native) == _batch([1, 2, 3]).to_pylist()
+    assert _rows(table) == _batch([1, 2, 3]).to_pylist()

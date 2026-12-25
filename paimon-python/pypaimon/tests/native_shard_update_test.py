@@ -26,7 +26,7 @@ import pytest
 
 from pypaimon import Schema
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(catalog, rows=None, partitions=False):
@@ -34,7 +34,7 @@ def _table(catalog, rows=None, partitions=False):
     catalog.create_table('default.shards', Schema.from_pyarrow_schema(
         schema, partition_keys=['p'] if partitions else [], options={
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-            'deletion-vectors.enabled': 'true', 'write.native.enabled': 'true',
+            'deletion-vectors.enabled': 'true',
         }), False)
     table = catalog.get_table('default.shards')
     if rows:
@@ -69,13 +69,13 @@ def _rows(table):
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'shard'])
-def test_direct_public_mutation_constructors_select_native(native_rest_catalog, operation):
+def test_direct_public_mutation_constructors_select_native(rest_client, operation):
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
     from pypaimon.write.table_delete import TableDeleteByRowId
     from pypaimon.write.table_update import ShardTableUpdator
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
-    table, _ = _table(native_rest_catalog, [
+    table, _ = _table(rest_client, [
         dict(p='a', id=1, value=10), dict(p='a', id=2, value=20)])
     builder = table.new_batch_write_builder()
     if operation == 'update':
@@ -109,8 +109,8 @@ def test_direct_public_mutation_constructors_select_native(native_rest_catalog, 
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_native_shard_updates_use_the_captured_reader_order(native_rest_catalog, stream):
-    table, schema = _table(native_rest_catalog, [
+def test_native_shard_updates_use_the_captured_reader_order(rest_client, stream):
+    table, schema = _table(rest_client, [
         dict(p='a', id=1, value=10), dict(p='a', id=2, value=20)])
     updater = _updater(table, stream=stream)
     _append(table, [dict(p='a', id=3, value=30)], schema)
@@ -128,8 +128,8 @@ def test_native_shard_updates_use_the_captured_reader_order(native_rest_catalog,
 
 @pytest.mark.parametrize('partitions', [False, True])
 @pytest.mark.parametrize('count', [1, 3, 7])
-def test_native_shards_are_balanced_by_file_group(native_rest_catalog, partitions, count):
-    table, schema = _table(native_rest_catalog, partitions=partitions)
+def test_native_shards_are_balanced_by_file_group(rest_client, partitions, count):
+    table, schema = _table(rest_client, partitions=partitions)
     # Keep five independent file groups for the shard distribution check.
     table = table.copy({'write-only': 'true'})
     for i in range(5):
@@ -160,8 +160,8 @@ def test_native_shards_are_balanced_by_file_group(native_rest_catalog, partition
         assert sum(batch.num_rows for batch in reader) == 1
 
 
-def test_native_shard_deleted_rows_do_not_shift_updates(native_rest_catalog):
-    table, _ = _table(native_rest_catalog, [dict(p='a', id=i, value=i * 10) for i in range(1, 5)])
+def test_native_shard_deleted_rows_do_not_shift_updates(rest_client):
+    table, _ = _table(rest_client, [dict(p='a', id=i, value=i * 10) for i in range(1, 5)])
     builder = table.new_batch_write_builder()
     builder.new_commit().commit(builder.new_update().delete_by_row_id([1, 3]))
     updater = _updater(table, projection=('id', '_ROW_ID'))
@@ -176,8 +176,8 @@ def test_native_shard_deleted_rows_do_not_shift_updates(native_rest_catalog):
 
 
 @pytest.mark.parametrize('bad', ['wrong_column', 'wrong_type', 'excess_rows'])
-def test_native_shard_invalid_batch_does_not_consume_row_ids(native_rest_catalog, bad):
-    table, _ = _table(native_rest_catalog, [dict(p='a', id=i, value=i * 10) for i in range(1, 4)])
+def test_native_shard_invalid_batch_does_not_consume_row_ids(rest_client, bad):
+    table, _ = _table(rest_client, [dict(p='a', id=i, value=i * 10) for i in range(1, 4)])
     updater = _updater(table)
     with updater.arrow_reader() as reader:
         assert sum(batch.num_rows for batch in reader) == 3
@@ -204,8 +204,8 @@ def test_native_shard_invalid_batch_does_not_consume_row_ids(native_rest_catalog
         updater.update_by_arrow_batch(data)
 
 
-def test_native_shard_closed_reader_cannot_prepare_an_incomplete_update(native_rest_catalog):
-    table, schema = _table(native_rest_catalog, [dict(p='a', id=1, value=10)])
+def test_native_shard_closed_reader_cannot_prepare_an_incomplete_update(rest_client):
+    table, schema = _table(rest_client, [dict(p='a', id=1, value=10)])
     _append(table, [dict(p='a', id=2, value=20)], schema)
     updater = _updater(table)
     reader = updater.arrow_reader()
@@ -220,8 +220,8 @@ def test_native_shard_closed_reader_cannot_prepare_an_incomplete_update(native_r
     assert _rows(table)['value'] == [10, 20]
 
 
-def test_native_shard_no_row_count_rolling_and_full_column_update(native_rest_catalog):
-    table, _ = _table(native_rest_catalog, [dict(p='a', id=i, value=i * 10) for i in range(5)])
+def test_native_shard_no_row_count_rolling_and_full_column_update(rest_client):
+    table, _ = _table(rest_client, [dict(p='a', id=i, value=i * 10) for i in range(5)])
     table = table.copy({'target-file-row-num': '1'})
     # All-column updates follow the same contract as a column subset.
     updater = _updater(table, projection=('id',), columns=('p', 'id', 'value'))
@@ -240,8 +240,8 @@ def test_native_shard_no_row_count_rolling_and_full_column_update(native_rest_ca
     assert _rows(table) == dict(p=['new'] * 5, id=list(range(10, 15)), value=list(range(100, 105)))
 
 
-def test_native_empty_shard_and_configuration_validation(native_rest_catalog):
-    table, _ = _table(native_rest_catalog)
+def test_native_empty_shard_and_configuration_validation(rest_client):
+    table, _ = _table(rest_client)
     updater = _updater(table, 2, 4)
     with updater.arrow_reader() as reader:
         assert list(reader) == []
@@ -253,8 +253,8 @@ def test_native_empty_shard_and_configuration_validation(native_rest_catalog):
         _updater(table, columns=())
 
 
-def test_native_shard_rejects_changing_partition_values(native_rest_catalog):
-    table, _ = _table(native_rest_catalog, [dict(p='a', id=1, value=10)], partitions=True)
+def test_native_shard_rejects_changing_partition_values(rest_client):
+    table, _ = _table(rest_client, [dict(p='a', id=1, value=10)], partitions=True)
     updater = _updater(table, columns=('p',))
     try:
         with updater.arrow_reader() as reader:
@@ -275,13 +275,12 @@ def test_native_shard_rejects_changing_partition_values(native_rest_catalog):
     (pa.struct([('a', pa.int32()), ('b', pa.string())]),
      [dict(a=1, b='before'), None], [dict(a=None, b='after'), dict(a=2, b=None)]),
 ])
-def test_native_shard_updates_existing_complex_column_types(native_rest_catalog, data_type, original, replacement):
+def test_native_shard_updates_existing_complex_column_types(rest_client, data_type, original, replacement):
     schema = pa.schema([('id', pa.int32()), ('value', data_type)])
-    native_rest_catalog.create_table('default.complex_shards', Schema.from_pyarrow_schema(schema, options={
+    rest_client.create_table('default.complex_shards', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true',
     }), False)
-    table = native_rest_catalog.get_table('default.complex_shards')
+    table = rest_client.get_table('default.complex_shards')
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     writer.write_arrow(pa.table({'id': [1, 2], 'value': original}, schema=schema))
@@ -296,8 +295,8 @@ def test_native_shard_updates_existing_complex_column_types(native_rest_catalog,
 
 
 @pytest.mark.parametrize('projection, expected_names', [(None, ['p', 'id', 'value']), ((), [])])
-def test_native_shard_default_and_empty_projection_preserve_rows(native_rest_catalog, projection, expected_names):
-    table, _ = _table(native_rest_catalog, [dict(p='a', id=i, value=i * 10) for i in range(1, 4)])
+def test_native_shard_default_and_empty_projection_preserve_rows(rest_client, projection, expected_names):
+    table, _ = _table(rest_client, [dict(p='a', id=i, value=i * 10) for i in range(1, 4)])
     updater = _updater(table, projection=projection)
     with updater.arrow_reader() as reader:
         count = 0
@@ -318,16 +317,16 @@ def test_native_shard_default_and_empty_projection_preserve_rows(native_rest_cat
     ({'source': 'id'}, {'source': [1, 2, 3]}),
 ])
 def test_native_shard_read_type_preserves_nested_map_and_alias_outputs(
-        native_rest_catalog, stream, projection, expected):
+        rest_client, stream, projection, expected):
     schema = pa.schema([
         ('id', pa.int32()), ('value', pa.int32()),
         ('payload', pa.struct([('a', pa.int32()), ('b', pa.int32())])),
         ('attributes', pa.map_(pa.string(), pa.int32())),
     ])
-    native_rest_catalog.create_table('default.projected_shards', Schema.from_pyarrow_schema(schema, options={
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true', 'write.native.enabled': 'true',
+    rest_client.create_table('default.projected_shards', Schema.from_pyarrow_schema(schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
     }), False)
-    table = native_rest_catalog.get_table('default.projected_shards')
+    table = rest_client.get_table('default.projected_shards')
     _append(table, [
         dict(id=1, value=10, payload=dict(a=100, b=3), attributes=[('key', 5), ('other', 9)]),
         dict(id=2, value=20, payload=None, attributes=None),
@@ -347,9 +346,9 @@ def test_native_shard_read_type_preserves_nested_map_and_alias_outputs(
     assert result['attributes'] == [[('key', 5), ('other', 9)], None, []]
 
 
-def test_native_shard_rejects_malformed_read_type_before_starting(native_rest_catalog):
+def test_native_shard_rejects_malformed_read_type_before_starting(rest_client):
     from pypaimon.execution.native.write.native_commit import create_native_write_table
-    table, _ = _table(native_rest_catalog, [dict(p='a', id=1, value=10)])
+    table, _ = _table(rest_client, [dict(p='a', id=1, value=10)])
     native = create_native_write_table(table)
     update = native.new_batch_write_builder().new_update().with_update_type(['value'])
     for read_type in ('{', '{"type": "INT"}'):
@@ -365,16 +364,16 @@ def test_native_shard_rejects_malformed_read_type_before_starting(native_rest_ca
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_native_shard_read_type_preserves_variant_extraction(native_rest_catalog, stream):
+def test_native_shard_read_type_preserves_variant_extraction(rest_client, stream):
     from pypaimon.data.generic_variant import GenericVariant
     payloads = [dict(v=1.5), None, dict(v=3.0)]
     variants = GenericVariant.to_arrow_array([
         GenericVariant.from_python(value) if value is not None else None for value in payloads])
     schema = pa.schema([('id', pa.int32()), ('payload', variants.type), ('value', pa.float32())])
-    native_rest_catalog.create_table('default.variant_shards', Schema.from_pyarrow_schema(schema, options={
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true', 'write.native.enabled': 'true',
+    rest_client.create_table('default.variant_shards', Schema.from_pyarrow_schema(schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
     }), False)
-    table = native_rest_catalog.get_table('default.variant_shards')
+    table = rest_client.get_table('default.variant_shards')
     data = pa.table({'id': [1, 2, 3], 'payload': variants, 'value': [0.0] * 3}, schema=schema)
     _append(table, data.to_pylist(), schema)
     updater = _updater(table, projection={

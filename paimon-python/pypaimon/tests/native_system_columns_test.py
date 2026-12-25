@@ -24,8 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 
-pytestmark = pytest.mark.native_plan
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32()), ('w', pa.int32())])
 
 
@@ -36,9 +36,8 @@ def _create_table(tmp_path, schema, options):
     return catalog.get_table('default.t')
 
 
-def _table(tmp_path, evolution, native_write=True, deletion_vectors=False):
+def _table(tmp_path, evolution, deletion_vectors=False):
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': str(evolution).lower(),
-               'write.native.enabled': str(native_write).lower(),
                'deletion-vectors.enabled': str(deletion_vectors).lower()}
     table = _create_table(tmp_path, _SCHEMA, options)
     for start in (100, 200):
@@ -65,9 +64,8 @@ def _update(table, field, row_id, value):
         commit.close()
 
 
-def _read(table, native, projection, predicate=None, limit=None):
-    copy = table.copy({'read.native.enabled': str(native).lower(),
-                       'scan.native-plan.enabled': str(native).lower()})
+def _read(table, projection, predicate=None, limit=None):
+    copy = table
     builder = copy.new_read_builder().with_projection(projection)
     if predicate is not None:
         builder.with_filter(predicate)
@@ -75,7 +73,7 @@ def _read(table, native, projection, predicate=None, limit=None):
         builder.with_limit(limit)
     reader = builder.new_read()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')
@@ -83,16 +81,14 @@ def _read(table, native, projection, predicate=None, limit=None):
         return reader.to_arrow(builder.new_scan().plan().splits(), parallelism=1)
 
 
-@pytest.mark.parametrize('native', [False, True])
-@pytest.mark.parametrize('native_write', [False, True])
 @pytest.mark.parametrize('deletion_vectors', [False, True])
-def test_partial_column_updates_keep_latest_metadata_provider(tmp_path, native, native_write, deletion_vectors):
-    table = _table(tmp_path, True, native_write, deletion_vectors)
+def test_partial_column_updates_keep_latest_metadata_provider(tmp_path, deletion_vectors):
+    table = _table(tmp_path, True, deletion_vectors)
     _update(table, 'v', 0, 77)
     _update(table, 'w', 1, 88)
     for projection in (['_SEQUENCE_NUMBER'], ['id', '_SEQUENCE_NUMBER'],
                        ['_SEQUENCE_NUMBER', 'w', '_ROW_ID', 'v', 'id']):
-        result = _read(table, native, projection)
+        result = _read(table, projection)
         assert result.column_names == projection
         assert result['_SEQUENCE_NUMBER'].null_count == 0
         if 'id' in projection:
@@ -107,9 +103,8 @@ def test_partial_column_updates_keep_latest_metadata_provider(tmp_path, native, 
             assert sorted(result['_SEQUENCE_NUMBER'].to_pylist()) == [2, 2, 4, 4]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('evolution', [False, True])
-def test_metadata_predicates_with_unprojected_columns(tmp_path, native, evolution):
+def test_metadata_predicates_with_unprojected_columns(tmp_path, evolution):
     table = _table(tmp_path, evolution)
     if evolution:
         _update(table, 'v', 0, 77)
@@ -124,23 +119,21 @@ def test_metadata_predicates_with_unprojected_columns(tmp_path, native, evolutio
         (pb.or_predicates([pb.equal('_SEQUENCE_NUMBER', 2), pb.equal('_ROW_ID', 0)]), [100, 200, 201]),
     ]
     for predicate, expected in cases:
-        result = _read(table, native, ['id'], predicate).sort_by('id')
+        result = _read(table, ['id'], predicate).sort_by('id')
         assert result.column_names == ['id']
         assert result['id'].to_pylist() == expected
-    result = _read(table, native, ['id'], pb.equal('_SEQUENCE_NUMBER', latest), limit=1)
+    result = _read(table, ['id'], pb.equal('_SEQUENCE_NUMBER', latest), limit=1)
     assert result.num_rows == 1
     assert result['id'][0].as_py() in [100, 101]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_physical_versions_override_manifest_only_when_not_null(tmp_path, native):
+def test_physical_versions_override_manifest_only_when_not_null(tmp_path):
     from dataclasses import replace
     from pathlib import Path
     import pyarrow.parquet as pq
 
     table = _create_table(tmp_path, _SCHEMA, {
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true'})
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -155,19 +148,17 @@ def test_physical_versions_override_manifest_only_when_not_null(tmp_path, native
     finally:
         writer.close()
         commit.close()
-    result = _read(table, native, ['id', '_SEQUENCE_NUMBER']).sort_by('id')
+    result = _read(table, ['id', '_SEQUENCE_NUMBER']).sort_by('id')
     assert result['_SEQUENCE_NUMBER'].to_pylist() == [7, 1]
     pb = table.new_read_builder().with_projection(['id', '_SEQUENCE_NUMBER']).new_predicate_builder()
-    assert _read(table, native, ['id'], pb.equal('_SEQUENCE_NUMBER', 7))['id'].to_pylist() == [100]
-    assert _read(table, native, ['id'], pb.equal('_SEQUENCE_NUMBER', 1))['id'].to_pylist() == [101]
+    assert _read(table, ['id'], pb.equal('_SEQUENCE_NUMBER', 7))['id'].to_pylist() == [100]
+    assert _read(table, ['id'], pb.equal('_SEQUENCE_NUMBER', 1))['id'].to_pylist() == [101]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_case_sensitive_user_column_does_not_shadow_metadata(tmp_path, native):
+def test_case_sensitive_user_column_does_not_shadow_metadata(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('_sequence_number', pa.int32())])
     table = _create_table(tmp_path, schema, {
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': 'true'})
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -179,17 +170,18 @@ def test_case_sensitive_user_column_does_not_shadow_metadata(tmp_path, native):
     projection = ['id', '_sequence_number', '_SEQUENCE_NUMBER']
     pb = table.new_read_builder().with_projection(projection).new_predicate_builder()
     predicate = pb.and_predicates([pb.equal('_SEQUENCE_NUMBER', 1), pb.equal('_sequence_number', 50)])
-    assert _read(table, native, projection, predicate).to_pydict() == {
+    assert _read(table, projection, predicate).to_pydict() == {
         'id': [101], '_sequence_number': [50], '_SEQUENCE_NUMBER': [1]}
 
 
 @pytest.mark.parametrize('user_field,metadata', [
     ('_sequence_number', '_SEQUENCE_NUMBER'), ('_row_id', '_ROW_ID')])
+@pytest.mark.execution_defaults
 def test_insensitive_metadata_name_collision_is_ambiguous(tmp_path, user_field, metadata):
     from pypaimon.execution.native.write.native_commit import create_native_write_table
 
     table = _create_table(tmp_path, pa.schema([(user_field, pa.int32())]), {
-        'row-tracking.enabled': 'true', 'write.native.enabled': 'true'})
+        'row-tracking.enabled': 'true'})
     reader = create_native_write_table(table).new_read_builder().with_case_sensitive(False)
     for name in (metadata, user_field):
         with pytest.raises(ValueError, match='Ambiguous'):

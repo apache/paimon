@@ -89,7 +89,7 @@ def boost_query(positive, negative, negative_boost):
 
 
 # These fixtures use Python index readers and synthetic table metadata.
-pytestmark = pytest.mark.python_read
+pytestmark = pytest.mark.python_only
 
 
 class _StubSchema:

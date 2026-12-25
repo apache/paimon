@@ -22,6 +22,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
+from pypaimon.table.rust_table import RustTable
 from pypaimon.api.api_response import GetTableSnapshotResponse, ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import native_runtime_available
@@ -31,8 +33,7 @@ from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilder
 from pypaimon.tests import native_sorted_index_build_test as indexes
 from pypaimon.tests.vector_search_filter_test import match_query, boost_query
 
-rest_catalog = indexes.rest_catalog
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 SCHEMA = pa.schema([('id', pa.int32()), ('content', pa.string()), ('label', pa.string()), ('pt', pa.int32())])
 
@@ -43,7 +44,7 @@ def _rows(start, count):
 
 
 def _table(catalog, options=None, *, indexed=True, partial=False):
-    settings = {'read.native.enabled': 'true', 'full-text-index.search-mode': 'full',
+    settings = {'full-text-index.search-mode': 'full',
                 'scalar-index.search-mode': 'full', 'global-index.row-count-per-shard': '4'}
     settings.update(options or {})
     table = indexes._create(catalog, schema=SCHEMA, partitioned=True, options=settings)
@@ -74,7 +75,7 @@ def _scores(result):
 
 def _compare(table, *, expect_native=True, **kwargs):
     from pypaimon.execution.python.read.search.full_text_read import DataEvolutionFullTextRead
-    classic = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = python_table(table)
     expected = _scores(_builder(classic, **kwargs).execute_local())
     with patch.object(DataEvolutionFullTextRead, 'read_plan', autospec=True,
                       side_effect=DataEvolutionFullTextRead.read_plan) as read:
@@ -207,7 +208,7 @@ def test_prefix_filters_are_exact_before_refinement(rest_catalog, refine, partia
 def test_btree_unicode_prefix_bounds_keep_indexed_and_raw_matches(rest_catalog, prefix, method):
     catalog, _ = rest_catalog
     table = indexes._create(catalog, schema=SCHEMA, options={
-        'read.native.enabled': 'true', 'global-index.filter.refine-from-data': 'false'})
+        'global-index.filter.refine-from-data': 'false'})
     indexes._append(table, [
         {'id': i, 'content': 'paimon', 'label': label, 'pt': 0}
         for i, label in enumerate([prefix, prefix + 'a', None, 'keep'])], schema=SCHEMA)
@@ -230,7 +231,7 @@ def test_btree_unicode_prefix_bounds_keep_indexed_and_raw_matches(rest_catalog, 
 def test_empty_string_filters_preserve_java_refinement(rest_catalog, refine, partial, index_type, method, literal):
     catalog, _ = rest_catalog
     table = indexes._create(catalog, schema=SCHEMA, partitioned=True, options={
-        'read.native.enabled': 'true', 'full-text-index.search-mode': 'full',
+        'full-text-index.search-mode': 'full',
         'scalar-index.search-mode': 'full', 'global-index.filter.refine-from-data': str(refine).lower()})
     labels = ['', None, 'keep', 'drop', '', 'keep', 'drop', None]
     indexes._append(table, [
@@ -255,7 +256,7 @@ def test_empty_string_filters_preserve_java_refinement(rest_catalog, refine, par
 def test_escaped_bitmap_like_is_exact_without_prefix_rewrite(rest_catalog, refine):
     catalog, _ = rest_catalog
     table = indexes._create(catalog, schema=SCHEMA, partitioned=True, options={
-        'read.native.enabled': 'true', 'scalar-index.search-mode': 'fast',
+        'scalar-index.search-mode': 'fast',
         'global-index.filter.refine-from-data': str(refine).lower()})
     indexes._append(table, [
         {'id': 0, 'content': 'paimon', 'label': 'ke%', 'pt': 0},
@@ -360,13 +361,12 @@ def test_rest_snapshot_response_is_authoritative(rest_catalog, response):
     assert indexes._ids(table) == list(range(12))
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_missing_index_errors_propagate_without_search_retry(rest_catalog, native):
+def test_missing_index_errors_propagate_without_search_retry(rest_catalog):
     catalog, _ = rest_catalog
-    table = _table(catalog, {'read.native.enabled': str(native).lower()})
+    table = _table(catalog, {})
     file = indexes._files(table)[0]
     table.file_io.delete(indexes._path(table, file))
-    if native:
+    if isinstance(table, RustTable):
         with patch.object(FullTextSearchBuilderImpl, 'new_full_text_scan',
                           side_effect=AssertionError('Unexpected Python retry')):
             with pytest.raises(Exception, match='NotFound|not found|No such file|does not exist'):
@@ -377,11 +377,10 @@ def test_missing_index_errors_propagate_without_search_retry(rest_catalog, nativ
     assert indexes._ids(table) == list(range(8))
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('case', ['limit', 'query', 'missing-column', 'partition', 'dsl'])
-def test_invalid_search_inputs_fail(rest_catalog, native, case):
+def test_invalid_search_inputs_fail(rest_catalog, case):
     catalog, _ = rest_catalog
-    table = _table(catalog, {'read.native.enabled': str(native).lower()})
+    table = _table(catalog, {})
     if case == 'limit':
         builder = _builder(table, limit=0)
     elif case == 'query':
@@ -458,11 +457,10 @@ def test_deleted_indexed_and_raw_rows_are_excluded_before_top_k(rest_catalog, mo
     assert indexes._ids(table) == [2, 3, 4, 5, 6, 7, 10, 11]
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('limit', [-1, 0])
-def test_invalid_limit_has_same_value_error(rest_catalog, native, limit):
+def test_invalid_limit_has_same_value_error(rest_catalog, limit):
     catalog, _ = rest_catalog
-    table = _table(catalog, {'read.native.enabled': str(native).lower()})
+    table = _table(catalog, {})
     with pytest.raises(ValueError, match='Limit must be positive'):
         _builder(table, limit=limit).execute_local()
     assert indexes._ids(table) == list(range(8))
@@ -493,11 +491,10 @@ def test_unrepresentable_literal_qualifies_before_native_execution(rest_catalog)
     assert indexes._ids(table) == list(range(8))
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_query_auth_rejects_search_before_index_access(rest_catalog, native):
+def test_query_auth_rejects_search_before_index_access(rest_catalog):
     catalog, _ = rest_catalog
     table = _table(catalog)
-    authorized = table.copy({'query-auth.enabled': 'true', 'read.native.enabled': str(native).lower()})
+    authorized = table.copy({'query-auth.enabled': 'true'})
     with pytest.raises(Exception, match='query-auth'):
         _builder(authorized).execute_local()
     assert indexes._ids(table) == list(range(8))

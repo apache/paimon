@@ -96,10 +96,7 @@ class FileScannerSchemaFieldsShortCircuitTest(unittest.TestCase):
         scanner.table.schema_manager.get_schema.assert_not_called()
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.python_write
-@pytest.mark.python_commit
+@pytest.mark.python_only
 @pytest.mark.parametrize('guarded', [False, True])
 def test_transported_query_auth_files_retain_snapshot_statistics(tmp_path, guarded):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -107,8 +104,6 @@ def test_transported_query_auth_files_retain_snapshot_statistics(tmp_path, guard
     schema = pa.schema([('id', pa.int32()), ('value', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'metadata.stats-mode': 'full',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()

@@ -23,7 +23,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.manifest_list_manager import ManifestListManager
@@ -32,14 +34,13 @@ from pypaimon.utils.range import Range
 from pypaimon.execution.native.write.native_commit import validate_file_store_messages
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 _SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.int64()), ('w', pa.int64()), ('p', pa.string())])
 
 
 def _table(catalog, options=None):
     settings = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                'commit.native.enabled': 'true', 'write.native.enabled': 'true',
                 'manifest.sidecar.enabled': 'true'}
     settings.update(options or {})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
@@ -73,15 +74,14 @@ def _commit(builder, messages, identifier=None, overwrite=False):
         commit.close()
 
 
-def _read(table, native=False, metadata=False):
-    read_table = table.copy({'read.native.enabled': str(native).lower(),
-                             'scan.native-plan.enabled': str(native).lower()})
+def _read(table, metadata=False):
+    read_table = table
     builder = read_table.new_read_builder()
     if metadata:
         builder.with_projection(['id', 'v', 'w', 'p', '_ROW_ID', '_SEQUENCE_NUMBER'])
     read = builder.new_read()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')
@@ -97,12 +97,10 @@ def _delta(table):
     return snapshot, metas, entries
 
 
-@pytest.mark.parametrize('native_write', [False, True])
 @pytest.mark.parametrize('group', [False, True])
 def test_append_groups_partitions_assigns_versions_and_publishes_sidecars(
-        native_rest_catalog, native_write, group):
-    table = _table(native_rest_catalog, {
-        'write.native.enabled': str(native_write).lower(),
+        rest_client, group):
+    table = _table(rest_client, {
         'row-tracking.partition-group-on-commit': str(group).lower()})
     builder = table.new_batch_write_builder()
     messages = (_prepare(builder, [10, 11], 'a') + _prepare(builder, [20], 'b')
@@ -122,17 +120,17 @@ def test_append_groups_partitions_assigns_versions_and_publishes_sidecars(
         path = table.table_path + '/manifest/' + meta.file_name
         assert read_sidecar(table.file_io, path, meta, [Range(0, 0)]).blocks
         assert not read_sidecar(table.file_io, path, meta, [Range(4, 4)]).blocks
-    for native in (False, True):
-        rows = _read(table, native, metadata=True)
+    for view in (python_table(table), table):
+        rows = _read(view, metadata=True)
         assert rows['id'] == [10, 11, 12, 20]
         assert rows['_ROW_ID'] == ([0, 1, 2, 3] if group else [0, 1, 3, 2])
-        if not native:
+        if view is not table:
             assert rows['_SEQUENCE_NUMBER'] == [1, 1, 1, 1]
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_partial_column_update_keeps_row_ids_and_checks_conflicts(native_rest_catalog, stream):
-    table = _table(native_rest_catalog)
+def test_partial_column_update_keeps_row_ids_and_checks_conflicts(rest_client, stream):
+    table = _table(rest_client)
     seed = table.new_batch_write_builder()
     _commit(seed, _prepare(seed, [1, 2]))
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
@@ -157,16 +155,14 @@ def test_partial_column_update_keeps_row_ids_and_checks_conflicts(native_rest_ca
     snapshot, _, entries = _delta(table)
     assert snapshot.next_row_id == 2
     assert all(e.file.first_row_id == 0 for e in entries)
-    for native in (False, True):
-        rows = _read(table, native, metadata=True)
-        assert rows['v'] == [10, 2]
-        assert rows['w'] == [30, 2]
-        assert rows['_ROW_ID'] == [0, 1]
+    rows = _read(table, metadata=True)
+    assert rows['v'] == [10, 2]
+    assert rows['w'] == [30, 2]
+    assert rows['_ROW_ID'] == [0, 1]
 
 
-@pytest.mark.parametrize('native_write', [False, True])
-def test_overwrite_keeps_deleted_versions_and_allocates_fresh_row_ids(native_rest_catalog, native_write):
-    table = _table(native_rest_catalog, {'write.native.enabled': str(native_write).lower()})
+def test_overwrite_keeps_deleted_versions_and_allocates_fresh_row_ids(rest_client):
+    table = _table(rest_client, {})
     seed = table.new_batch_write_builder()
     _commit(seed, _prepare(seed, [1, 2], 'a') + _prepare(seed, [3], 'b'))
     builder = table.new_batch_write_builder().overwrite({'p': 'a'})
@@ -179,16 +175,16 @@ def test_overwrite_keeps_deleted_versions_and_allocates_fresh_row_ids(native_res
             for f in deleted] == [(0, 1, 1)]
     assert [(f.first_row_id, f.min_sequence_number, f.max_sequence_number)
             for f in added] == [(3, 2, 2)]
-    for native in (False, True):
-        rows = _read(table, native, metadata=True)
+    for view in (python_table(table), table):
+        rows = _read(view, metadata=True)
         assert rows['id'] == [3, 4]
         assert rows['_ROW_ID'] == [2, 3]
-        if not native:
+        if view is not table:
             assert rows['_SEQUENCE_NUMBER'] == [1, 2]
 
 
-def test_deletion_vector_commit_preserves_row_id_high_watermark(native_rest_catalog):
-    table = _table(native_rest_catalog, {'deletion-vectors.enabled': 'true'})
+def test_deletion_vector_commit_preserves_row_id_high_watermark(rest_client):
+    table = _table(rest_client, {'deletion-vectors.enabled': 'true'})
     seed = table.new_batch_write_builder()
     _commit(seed, _prepare(seed, [1, 2, 3]))
     builder = table.new_batch_write_builder()
@@ -197,17 +193,16 @@ def test_deletion_vector_commit_preserves_row_id_high_watermark(native_rest_cata
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot.next_row_id == 3
     assert snapshot.index_manifest
-    for native in (False, True):
-        rows = _read(table, native, metadata=True)
-        assert rows['id'] == [2]
-        assert rows['_ROW_ID'] == [1]
+    rows = _read(table, metadata=True)
+    assert rows['id'] == [2]
+    assert rows['_ROW_ID'] == [1]
 
 
 @pytest.mark.parametrize('rewrite_size', [None, '0 B', '256 MB'])
-def test_preassigned_row_id_updates_use_native_commit(native_rest_catalog, rewrite_size):
+def test_preassigned_row_id_updates_use_native_commit(rest_client, rewrite_size):
     options = {} if rewrite_size is None else {
         'data-evolution.row-id-conflict-rewrite.max-size': rewrite_size}
-    table = _table(native_rest_catalog, options)
+    table = _table(rest_client, options)
     seed = table.new_batch_write_builder()
     _commit(seed, _prepare(seed, [1, 2]))
     builder = table.new_batch_write_builder()
@@ -218,13 +213,12 @@ def test_preassigned_row_id_updates_use_native_commit(native_rest_catalog, rewri
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot.id == 2
     assert snapshot.next_row_id == 2
-    for native in (False, True):
-        assert _read(table, native)['v'] == [99, 2]
+    assert _read(table)['v'] == [99, 2]
 
 
 @pytest.mark.parametrize('group_option', ['off', '0', ' true '])
-def test_native_partition_group_option_uses_python_boolean_normalization(native_rest_catalog, group_option):
-    table = _table(native_rest_catalog, {'row-tracking.partition-group-on-commit': group_option})
+def test_native_partition_group_option_uses_python_boolean_normalization(rest_client, group_option):
+    table = _table(rest_client, {'row-tracking.partition-group-on-commit': group_option})
     builder = table.new_batch_write_builder()
     _commit(builder, _prepare(builder, [1], 'a') + _prepare(builder, [2], 'b')
             + _prepare(builder, [3], 'a'))
@@ -234,8 +228,8 @@ def test_native_partition_group_option_uses_python_boolean_normalization(native_
     assert [entry.partition.values for entry in entries] == expected
 
 
-def test_stream_abort_preserves_published_row_ids(native_rest_catalog):
-    table = _table(native_rest_catalog)
+def test_stream_abort_preserves_published_row_ids(rest_client):
+    table = _table(rest_client)
     builder = table.new_stream_write_builder()
     messages = _prepare(builder, [1, 2], identifier=7)
     _commit(builder, messages, 7)
@@ -252,19 +246,18 @@ def test_stream_abort_preserves_published_row_ids(native_rest_catalog):
     finally:
         commit.close()
     assert all(not table.file_io.exists(path) for path in pending_paths)
-    assert _read(table, True, metadata=True)['_ROW_ID'] == [0, 1]
+    assert _read(table, metadata=True)['_ROW_ID'] == [0, 1]
     _commit(builder, _prepare(builder, [4], identifier=9), 9)
     assert table.snapshot_manager().get_latest_snapshot().next_row_id == 3
-    assert _read(table, True, metadata=True)['_ROW_ID'] == [0, 1, 2]
+    assert _read(table, metadata=True)['_ROW_ID'] == [0, 1, 2]
 
 
 @pytest.mark.parametrize('external', [False, True])
 def test_blob_files_align_with_normal_files_after_native_rest_commit(
-        tmp_path, native_rest_catalog, external):
+        tmp_path, rest_client, external):
     from pypaimon.schema.data_types import AtomicType, DataField
 
     options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-               'write.native.enabled': 'true', 'commit.native.enabled': 'true',
                'blob.target-file-size': '1 B', 'manifest.sidecar.enabled': 'true',
                'manifest.target-file-size': '1 B'}
     if external:
@@ -273,9 +266,9 @@ def test_blob_files_align_with_normal_files_after_native_rest_commit(
               DataField(1, 'p', AtomicType('STRING')),
               DataField(2, 'left', AtomicType('BLOB')),
               DataField(3, 'right', AtomicType('BLOB'))]
-    native_rest_catalog.create_table('default.blobs', Schema(
+    rest_client.create_table('default.blobs', Schema(
         fields=fields, partition_keys=['p'], options=options), False)
-    table = native_rest_catalog.get_table('default.blobs')
+    table = rest_client.get_table('default.blobs')
     schema = pa.schema([('id', pa.int64()), ('p', pa.string()),
                         ('left', pa.large_binary()), ('right', pa.large_binary())])
     builder = table.new_stream_write_builder()
@@ -305,28 +298,25 @@ def test_blob_files_align_with_normal_files_after_native_rest_commit(
             assert min(file.first_row_id for file in column_files) == start
             assert sum(file.row_count for file in column_files) == 2
         assert all(meta.extra_files == [meta.file_name + SUFFIX] for meta in metas)
-        for native in (False, True):
-            readable = table.copy({'read.native.enabled': str(native).lower(),
-                                   'scan.native-plan.enabled': str(native).lower()})
-            read = readable.new_read_builder()
-            actual = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
-            assert actual.to_pylist() == expected
+        readable = table
+        read = readable.new_read_builder()
+        actual = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
+        assert actual.to_pylist() == expected
 
 
 @pytest.mark.parametrize('rewrite_size', [None, '256 MB'])
-def test_native_blob_update_rejects_stale_range_before_publication(native_rest_catalog, rewrite_size):
+def test_native_blob_update_rejects_stale_range_before_publication(rest_client, rewrite_size):
     from dataclasses import replace
 
     from pypaimon.schema.data_types import AtomicType, DataField
     from pypaimon.write.commit_message import CommitMessage
 
     fields = [DataField(0, 'id', AtomicType('BIGINT')), DataField(1, 'payload', AtomicType('BLOB'))]
-    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-               'write.native.enabled': 'true', 'commit.native.enabled': 'true'}
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     if rewrite_size is not None:
         options['data-evolution.row-id-conflict-rewrite.max-size'] = rewrite_size
-    native_rest_catalog.create_table('default.blobs', Schema(fields=fields, options=options), False)
-    table = native_rest_catalog.get_table('default.blobs')
+    rest_client.create_table('default.blobs', Schema(fields=fields, options=options), False)
+    table = rest_client.get_table('default.blobs')
     schema = pa.schema([('id', pa.int64()), ('payload', pa.large_binary())])
     builder = table.new_batch_write_builder()
 
@@ -355,12 +345,10 @@ def test_native_blob_update_rejects_stale_range_before_publication(native_rest_c
     assert table.snapshot_manager().get_latest_snapshot().id == before.id
     assert table.snapshot_manager().get_latest_snapshot().next_row_id == 10
     # Both engines must still be able to read the original, valid snapshot.
-    for native in (False, True):
-        read = table.copy({'read.native.enabled': str(native).lower(),
-                           'scan.native-plan.enabled': str(native).lower()}).new_read_builder()
-        actual = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
-        assert actual['id'].to_pylist() == list(range(10))
-        assert actual['payload'].to_pylist() == [b'value'] * 10
+    read = table.new_read_builder()
+    actual = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
+    assert actual['id'].to_pylist() == list(range(10))
+    assert actual['payload'].to_pylist() == [b'value'] * 10
     commit = builder.new_commit()
     try:
         commit.abort(staged)
@@ -369,10 +357,10 @@ def test_native_blob_update_rejects_stale_range_before_publication(native_rest_c
 
 
 @pytest.mark.parametrize('action', ['IGNORE', 'DROP_PARTITION_INDEX', 'THROW_ERROR'])
-def test_native_update_honors_java_global_index_policy(native_rest_catalog, action):
+def test_native_update_honors_java_global_index_policy(rest_client, action):
     from pypaimon.execution.python.write.global_index_update_checker import scan_global_index_entries
 
-    table = _table(native_rest_catalog, {'global-index.column-update-action': action})
+    table = _table(rest_client, {'global-index.column-update-action': action})
     seed = table.new_batch_write_builder()
     _commit(seed, _prepare(seed, [1, 2]))
     # A sorted index must carry the source snapshot and schema of its run.
@@ -396,4 +384,4 @@ def test_native_update_honors_java_global_index_policy(native_rest_catalog, acti
     indexes = scan_global_index_entries(table, snapshot)
     assert [entry.index_file.file_name for entry in indexes] == (
         [] if action == 'DROP_PARTITION_INDEX' else [indexed[0].index_file.file_name])
-    assert _read(table, True)['v'] == ([1, 2] if action == 'THROW_ERROR' else [99, 2])
+    assert _read(table)['v'] == ([1, 2] if action == 'THROW_ERROR' else [99, 2])

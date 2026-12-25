@@ -24,14 +24,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.native.write.native_write import create_native_write
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
-_NATIVE = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust is not installed')
-_ENGINES = [False, pytest.param(True, marks=_NATIVE)]
+pytestmark = pytest.mark.execution_defaults
+
+
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
 
 
@@ -41,8 +40,6 @@ def _table(catalog, primary_key, producer='none'):
             'file.format': 'parquet', 'bucket': '1' if primary_key else '-1',
             'changelog-producer': producer, 'changelog-file.format': 'avro',
             'dynamic-partition-overwrite': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         }), False)
     return catalog.get_table('default.t')
 
@@ -53,8 +50,8 @@ def _table(catalog, primary_key, producer='none'):
     (True, False, {}, 'input'), (True, False, {'pt': 'a'}, 'input'),
 ])
 def test_inactive_changelog_format_qualifies_for_native_write(
-        native_rest_catalog, primary_key, stream, partition, producer):
-    table = _table(native_rest_catalog, primary_key, producer)
+        rest_client, primary_key, stream, partition, producer):
+    table = _table(rest_client, primary_key, producer)
     native_table = Mock()
     with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
             patch(
@@ -75,8 +72,8 @@ def test_inactive_changelog_format_qualifies_for_native_write(
 
 @pytest.mark.parametrize('stream,partition', [(False, None), (True, None), (True, {})])
 def test_active_avro_input_changelog_uses_native_writer(
-        native_rest_catalog, stream, partition):
-    table = _table(native_rest_catalog, True, 'input')
+        rest_client, stream, partition):
+    table = _table(rest_client, True, 'input')
     with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.native_write.create_native_write_table') as create:
         writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
@@ -128,29 +125,24 @@ def _rows(table):
     return builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id').to_pylist()
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('primary_key', [False, True], ids=['append', 'pk'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 def test_parquet_writes_ignore_unused_non_parquet_changelog_format(
-        native_rest_catalog, native, primary_key, stream):
-    table = _table(native_rest_catalog, primary_key).copy({
-        'write.native.enabled': str(native).lower(), 'commit.native.enabled': str(native).lower()})
+        rest_client, primary_key, stream):
+    table = _table(rest_client, primary_key)
     rows = [dict(id=1, pt='a', value=10), dict(id=2, pt='b', value=20)]
     _write(table, rows, stream)
     assert _rows(table) == rows
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('primary_key', [False, True], ids=['append', 'pk'])
 @pytest.mark.parametrize('partition', [{}, {'pt': 'a'}], ids=['all', 'partition'])
 def test_overwrite_suppresses_inactive_non_parquet_input_changelog(
-        native_rest_catalog, native, primary_key, partition):
-    table = _table(native_rest_catalog, primary_key)
+        rest_client, primary_key, partition):
+    table = _table(rest_client, primary_key)
     seed = [dict(id=1, pt='a', value=10), dict(id=2, pt='b', value=20)]
     _write(table, seed)
-    table = table.copy({'changelog-producer': 'input' if primary_key else 'none',
-                        'write.native.enabled': str(native).lower(),
-                        'commit.native.enabled': str(native).lower()})
+    table = table.copy({'changelog-producer': 'input' if primary_key else 'none'})
     replacement = [dict(id=3, pt='a', value=30)]
     _write(table, replacement, overwrite=partition)
     expected = ([seed[1]] if partition else []) + replacement

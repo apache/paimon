@@ -28,9 +28,6 @@ from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 from pypaimon.write.table_write import BatchTableWrite
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 def _table(tmp_path, options=None, *, native=False):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
@@ -90,7 +87,7 @@ def test_native_adapter_owns_only_one_backend(tmp_path):
     core.close.assert_called_once_with()
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 def test_invalid_blob_configuration_keeps_the_configured_consumer(tmp_path):
     table = _table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
@@ -153,7 +150,7 @@ def test_native_facade_does_not_expose_execution_state(tmp_path, attribute):
     core.close.assert_called_once_with()
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_python_delete_matching_uses_python_reader(tmp_path):
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                               'deletion-vectors.enabled': 'true'})

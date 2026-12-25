@@ -763,7 +763,7 @@ class BucketPruningIntegrationTest(unittest.TestCase):
                          "Equal on PK still narrows to the writer's bucket "
                          "even when AND'd with a non-bucket-key predicate")
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_manifest_bucket_pruning_skips_file_reads(self):
         # This test observes Python FileIO calls; Rust uses its own file I/O.
         table = self._create_pk_table('manifest_bucket_pruning')
@@ -887,7 +887,7 @@ class BucketPruningIntegrationTest(unittest.TestCase):
         self.assertEqual(self._split_buckets(splits),
                          self._expected_buckets(table, [17]))
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_per_partition_pruning_with_mixed_or(self):
         """``(part='a' AND id=1) OR (part='b' AND id=2)``: each partition
         sees only the bucket for its own ``id`` literal. Without

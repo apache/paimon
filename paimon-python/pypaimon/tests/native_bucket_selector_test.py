@@ -23,19 +23,18 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.native_scan_stats_test import _append, _create
-from pypaimon.tests import native_plan_rest_test
 
-rest_catalog = native_plan_rest_test.rest_catalog
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='Rust planner required')]
 
 
-def _selected(table, predicate, native, stats=True, partition_filter=None, limit=None):
-    reader = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                         'read.native.enabled': str(native).lower()}).new_read_builder()
+def _selected(table, predicate, stats=True, partition_filter=None, limit=None):
+    reader = table.new_read_builder()
     reader.with_filter(predicate)
     if limit is not None:
         reader.with_limit(limit)
@@ -43,7 +42,7 @@ def _selected(table, predicate, native, stats=True, partition_filter=None, limit
         reader.with_partition_filter(partition_filter)
     scan = reader.new_scan()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Native scan fell back')))
@@ -98,15 +97,15 @@ def test_native_bucket_selection_matches_java_compatible_python(rest_catalog, pr
     rows = [{'pt': pt, 'id': index, 'value': index} for pt in [1, 2] for index in range(64)]
     _append(table, rows, schema)
     predicate = _predicate(table.new_read_builder().new_predicate_builder(), case)
-    files, expected, python = _selected(table, predicate, False)
-    actual_files, actual, native = _selected(table, predicate, True)
+    files, expected, python = _selected(python_table(table), predicate)
+    actual_files, actual, native = _selected(table, predicate)
     assert actual == expected
     assert actual_files == files
     assert native.entries_potential_total is None
     assert native.entries_total <= python.entries_total
     assert native.planning_counters['manifest_entries_after_entry_pruning'] == python.entries_after_bucket
     assert native.planning_counters['manifest_entries_after_manifest_filters'] == python.entries_after_stats
-    assert _selected(table, predicate, True, stats=False)[:2] == (actual_files, actual)
+    assert _selected(table, predicate, stats=False)[:2] == (actual_files, actual)
     if case == 'partition-or':
         assert native.planning_counters['manifest_entries_after_entry_pruning'] == 2
     elif case == 'unconstrained-branch':
@@ -131,8 +130,8 @@ def test_native_composite_bucket_keys_preserve_java_clause_boundaries(rest_catal
         predicate = pb.and_predicates([pb.is_in('a', [1, 2, 3]), pb.is_in('a', [2, 3, 4]), pb.equal('b', 3)])
     else:
         predicate = pb.or_predicates([pb.equal('a', 1), pb.equal('b', 3)])
-    files, expected, python = _selected(table, predicate, False)
-    actual_files, actual, native = _selected(table, predicate, True)
+    files, expected, python = _selected(python_table(table), predicate)
+    actual_files, actual, native = _selected(table, predicate)
     assert (actual_files, actual) == (files, expected)
     assert native.planning_counters['manifest_entries_after_entry_pruning'] == python.entries_after_bucket
     assert native.planning_counters['manifest_entries_after_manifest_filters'] == python.entries_after_stats
@@ -174,8 +173,8 @@ def test_explicit_partition_filter_does_not_replace_partition_values_in_bucket_p
     pb = table.new_read_builder().new_predicate_builder()
     predicate = _predicate(pb, 'partition-or')
     selector = pb.equal('pt', 2)
-    files, expected, python = _selected(table, predicate, False, partition_filter=selector)
-    actual_files, actual, native = _selected(table, predicate, True, partition_filter=selector)
+    files, expected, python = _selected(python_table(table), predicate, partition_filter=selector)
+    actual_files, actual, native = _selected(table, predicate, partition_filter=selector)
     assert (actual_files, actual) == (files, expected)
     assert actual == [{'pt': 2, 'id': 7, 'value': 7}]
     assert native.planning_counters['manifest_entries_after_entry_pruning'] == python.entries_after_bucket == 1
@@ -204,14 +203,14 @@ def test_native_bucket_specialization_excludes_masked_inputs_and_keeps_safe_conj
         ])
     else:
         predicate = pb.and_predicates([pb.equal('id', 3), pb.equal('value', 'visible')])
-    files, expected, python = _selected(table, predicate, False)
-    actual_files, actual, native = _selected(table, predicate, True)
+    files, expected, python = _selected(python_table(table), predicate)
+    actual_files, actual, native = _selected(table, predicate)
     assert (actual_files, actual) == (files, expected)
     assert [row['id'] for row in actual] == [3, 3]
     assert all(row[masked] == 'visible' for row in actual)
     selected_entries = native.planning_counters['manifest_entries_after_entry_pruning']
     assert selected_entries == python.entries_after_bucket == (8 if masked == 'pt' else 2)
-    assert _selected(table, predicate, True, stats=False)[:2] == (actual_files, actual)
+    assert _selected(table, predicate, stats=False)[:2] == (actual_files, actual)
 
 
 @pytest.mark.parametrize('limit', [0, 1])
@@ -221,14 +220,14 @@ def test_native_correlated_bucket_statistics_preserve_limit(rest_catalog, limit)
     table, _ = _create(catalog, schema, ['pt'], ['pt', 'id'], {'bucket': '4', 'bucket-key': 'id'})
     _append(table, [{'pt': pt, 'id': index, 'value': index} for pt in [1, 2] for index in range(64)], schema)
     predicate = _predicate(table.new_read_builder().new_predicate_builder(), 'partition-or')
-    files, actual, stats = _selected(table, predicate, True, limit=limit)
+    files, actual, stats = _selected(table, predicate, limit=limit)
     assert stats.entries_potential_total is None
     assert stats.planning_counters['manifest_entries_read'] == (0 if limit == 0 else 8)
     assert stats.planning_counters['manifest_entries_after_entry_pruning'] == (0 if limit == 0 else 2)
     assert len(actual) == limit
     matches = [{'pt': 1, 'id': 3, 'value': 3}, {'pt': 2, 'id': 7, 'value': 7}]
     assert all(row in matches for row in actual)
-    plain_files, plain_rows, _ = _selected(table, predicate, True, stats=False, limit=limit)
+    plain_files, plain_rows, _ = _selected(table, predicate, stats=False, limit=limit)
     assert plain_files == files
     assert len(plain_rows) == limit
     # PK bucket scans have no row order, so LIMIT may select either matching row.
@@ -254,10 +253,10 @@ def test_native_incremental_bucket_specialization_preserves_physical_events(rest
         table.file_io.overwrite_file_utf8(path, json.dumps(metadata))
     table = table.copy({'incremental-between-timestamp': '0,2000'})
     predicate = _predicate(table.new_read_builder().new_predicate_builder(), 'partition-or')
-    files, expected, python = _selected(table, predicate, False)
-    actual_files, actual, native = _selected(table, predicate, True)
+    files, expected, python = _selected(python_table(table), predicate)
+    actual_files, actual, native = _selected(table, predicate)
     assert (actual_files, actual) == (files, expected)
     assert len(actual) == 4
     assert native.planning_counters['manifest_entries_after_entry_pruning'] == python.entries_after_bucket == 4
     assert native.planning_counters['manifest_entries_after_manifest_filters'] == python.entries_after_stats
-    assert _selected(table, predicate, True, stats=False)[:2] == (actual_files, actual)
+    assert _selected(table, predicate, stats=False)[:2] == (actual_files, actual)

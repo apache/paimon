@@ -107,7 +107,7 @@ def test_tag_manager_keeps_the_supplied_snapshot_across_branches(tmp_path):
     from pypaimon.tests.native_stream_consumer_branch_test import _append, _tables
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     catalog.create_database("default", True)
-    main, dev, _ = _tables(catalog, True, 1)
+    main, dev, _ = _tables(catalog, 1)
     _append(dev, 12)
     source = dev.latest_snapshot()
     current = main.latest_snapshot()

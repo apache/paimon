@@ -17,6 +17,7 @@
 
 """Equivalent Arrow container inputs must work on the existing update APIs."""
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
@@ -31,8 +32,6 @@ from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 
-
-pytestmark = pytest.mark.native_plan
 
 _CASES = [
     pytest.param(pa.int32(), pa.int64(), [1, None, 4], [1, None, 4], id='integer'),
@@ -71,13 +70,12 @@ def _layout(source_value_type, target_value_type, source_values, expected_values
     return source, target_type, expected
 
 
-def _table(tmp_path, value_type, native):
+def _table(tmp_path, value_type):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
     schema = pa.schema([('id', pa.int32()), ('value', value_type), ('keep', pa.int32())])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
     }), False)
     table = catalog.get_table('db.t')
     builder = table.new_batch_write_builder()
@@ -93,9 +91,9 @@ def _table(tmp_path, value_type, native):
 
 
 @contextmanager
-def _native_only(native):
+def _native_only(table):
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             for cls, method in [(PythonTableUpdateByRowId, '_load_existing_files_info'),
                                 (PythonTableUpdate, '_build_predicate_update_table'),
                                 (PythonTableUpsert, '_upsert_partition')]:
@@ -105,7 +103,7 @@ def _native_only(native):
         yield
 
 
-def _apply(table, source, native, stream, operation):
+def _apply(table, source, stream, operation):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
     # Include empty chunks and boundaries that differ from the target files.
@@ -113,7 +111,7 @@ def _apply(table, source, native, stream, operation):
                                source.slice(3, 0), source.slice(3)])
     ids = pa.array(range(len(source)), type=pa.int32())
     data = pa.table({'value': chunks, '_ROW_ID': pa.array(range(len(source)), type=pa.int64())})
-    with _native_only(native):
+    with _native_only(table):
         if operation == 'row_id':
             messages = (update.update_by_arrow_with_row_id(data, 31) if stream
                         else update.update_by_arrow_with_row_id(data))
@@ -150,44 +148,39 @@ def _apply(table, source, native, stream, operation):
 
 
 def _check(table, expected):
-    for native in (False, True):
-        view = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                           'read.native.enabled': str(native).lower()})
-        builder = view.new_read_builder().with_projection(['id', 'value', 'keep', '_ROW_ID'])
-        reader = builder.new_read()
-        with ExitStack() as stack:
-            if native:
-                stack.enter_context(patch(
-                    'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
-                    side_effect=AssertionError('Python read fallback')
-                ))
-            rows = reader.to_arrow(builder.new_scan().plan().splits()).sort_by('id')
-        assert rows['value'].to_pylist() == expected + [None] * (5 - len(expected))
-        assert rows['keep'].to_pylist() == list(range(10, 15))
-        assert rows['_ROW_ID'].to_pylist() == list(range(5))
+    builder = table.new_read_builder().with_projection(['id', 'value', 'keep', '_ROW_ID'])
+    reader = builder.new_read()
+    with ExitStack() as stack:
+        if isinstance(table, RustTable):
+            stack.enter_context(patch(
+                'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
+                side_effect=AssertionError('Python read fallback')
+            ))
+        rows = reader.to_arrow(builder.new_scan().plan().splits()).sort_by('id')
+    assert rows['value'].to_pylist() == expected + [None] * (5 - len(expected))
+    assert rows['keep'].to_pylist() == list(range(10, 15))
+    assert rows['_ROW_ID'].to_pylist() == list(range(5))
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('shape', ['root', 'row', 'array', 'map'])
 @pytest.mark.parametrize('source_type,target_type,values,expected', _CASES)
-def test_map_inputs_update_array_rows(tmp_path, native, stream, operation, shape,
+def test_map_inputs_update_array_rows(tmp_path, stream, operation, shape,
                                       source_type, target_type, values, expected):
     source, target_type, expected = _layout(source_type, target_type, values, expected, shape)
-    table = _table(tmp_path, target_type, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target_type)
+    _apply(table, source, stream, operation)
     _check(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', _OPERATIONS)
 @pytest.mark.parametrize('shape', ['root', 'row', 'array'])
-def test_invalid_map_child_cannot_change_existing_rows(tmp_path, native, operation, shape):
+def test_invalid_map_child_cannot_change_existing_rows(tmp_path, operation, shape):
     source, target_type, _ = _layout(pa.int64(), pa.int32(), [1, None, 2 ** 40], [1, None, 0], shape)
-    table = _table(tmp_path, target_type, native)
+    table = _table(tmp_path, target_type)
     before = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises((ValueError, TypeError, OverflowError)):
-        _apply(table, source, native, False, operation)
+        _apply(table, source, False, operation)
     assert table.snapshot_manager().get_latest_snapshot().id == before
     _check(table, [None] * 4)

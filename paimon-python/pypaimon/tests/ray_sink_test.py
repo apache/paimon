@@ -336,7 +336,7 @@ class RaySinkTest(unittest.TestCase):
         self.assertEqual({0, 1}, {message.bucket for message in messages})
         self.assertEqual({2}, {message.total_buckets for message in messages})
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_write_failure_preserves_prepared_dedicated_files(self):
         from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
 

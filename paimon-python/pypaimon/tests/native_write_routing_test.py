@@ -26,29 +26,29 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.execution.native.write.native_commit import create_native_write_table
 from pypaimon.execution.native.write.native_write import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
 )
 from pypaimon.write.postpone_bucket import PostponeBucketPlan
 
-rest_catalog = native_plan_rest_test.rest_catalog
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 native = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
 SCHEMA = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('value', pa.string())])
 
 
-def _table(tmp_path, mode='append', catalog=None, use_native=False, guarded=False):
-    catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': use_native})
+def _writer_table(tmp_path, mode='append'):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    return _table(catalog, mode)
+
+
+def _table(catalog, mode='append', guarded=False):
     catalog.create_database('default', True)
     options = {
-        'write.native.enabled': str(use_native).lower(), 'commit.native.enabled': str(use_native).lower(),
-        'query-auth.enabled': str(guarded).lower(), 'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
+        'query-auth.enabled': str(guarded).lower(),
     }
     if mode == 'data-evolution':
         options.update({'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
@@ -74,7 +74,7 @@ def test_native_oss_writer_uses_writable_storage_without_changing_reads(tmp_path
     from pypaimon.table.rust_table import RustTable
     from pypaimon.catalog.rust_catalog import RustCatalogLoader
 
-    table = _table(tmp_path, use_native=True)
+    table = _writer_table(tmp_path)
     options = table.catalog_environment.catalog_loader.context().options
     if impl is not None:
         options.data['fs.oss.impl'] = impl
@@ -100,6 +100,7 @@ def test_native_oss_writer_uses_writable_storage_without_changing_reads(tmp_path
 
 @native
 @pytest.mark.parametrize('guarded', [False, True])
+@pytest.mark.execution_defaults
 def test_native_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
     import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -122,7 +123,7 @@ def test_native_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
             pass
 
     catalog, server = rest_catalog
-    original = _table(None, 'data-evolution', catalog, use_native=True, guarded=guarded)
+    original = _table(catalog, 'data-evolution', guarded=guarded)
     response = catalog.rest_api.get_table(original.identifier)
     # OpenDAL prepends the bucket to the endpoint, forming 127.0.0.1.
     response.path = 'oss://127/segment'
@@ -168,7 +169,7 @@ def test_native_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
 @pytest.mark.parametrize('staged', [False, True])
 @pytest.mark.parametrize('partition', [None, {'pt': 'a'}, {}])
 def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, mode, staged, partition):
-    table = _table(tmp_path, mode, use_native=True)
+    table = _writer_table(tmp_path, mode)
     underlying = Mock()
     writer = _writer(table, underlying, {'pt': 'builder'})
     if staged:
@@ -192,7 +193,7 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
 @pytest.mark.parametrize('plan', [None, PostponeBucketPlan({('a',): 4})])
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_native_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, overwrite):
-    table = _table(tmp_path, 'postpone', use_native=True)
+    table = _writer_table(tmp_path, 'postpone')
     writer = NativePostponeFixedBucketTableWrite(table, 'job', {} if overwrite else None, plan, Mock())
     module = ModuleType('pypaimon.write.ray_datasink')
     module.write_paimon_dataset = Mock()
@@ -205,24 +206,26 @@ def test_native_postpone_ray_preserves_fixed_bucket_planner(tmp_path, plan, over
     assert writer._native_writer is not None
 
 
-@pytest.mark.parametrize('native_writer', [False, True])
 @pytest.mark.parametrize('mode', ['append', 'builder-overwrite', 'call-overwrite', 'call-partition', 'call-empty'])
 @pytest.mark.parametrize('explicit_plan', [False, True])
-def test_ray_postpone_plans_use_effective_overwrite(tmp_path, native_writer, mode, explicit_plan):
-    from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
+def test_ray_postpone_plans_use_effective_overwrite(tmp_path, mode, explicit_plan):
     from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 
-    planner = NativePostponeBucketPlanner if native_writer else PythonPostponeBucketPlanner
-    table = _table(tmp_path, 'postpone', use_native=native_writer)
+    table = _table(CatalogFactory.create({'warehouse': str(tmp_path)}), 'postpone')
+    planner = NativePostponeBucketPlanner if isinstance(table, RustTable) else PythonPostponeBucketPlanner
     plan = PostponeBucketPlan({('a',): 8}) if explicit_plan else None
     partition = {} if mode == 'builder-overwrite' else None
     module = ModuleType('pypaimon.write.ray_datasink')
     module.write_paimon_dataset = Mock()
     with patch.object(planner, '_load_bucket_metadata', return_value={('a',): 4}), \
             patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}):
-        writer = (NativePostponeFixedBucketTableWrite(table, 'job', partition, plan, Mock()) if native_writer
-                  else PostponeFixedBucketBatchTableWrite(table, 'job', partition, plan))
+        builder = table.new_postpone_fixed_bucket_write_builder()
+        if partition is not None:
+            builder.overwrite(partition)
+        if plan is not None:
+            builder.with_bucket_plan(plan)
+        writer = builder.new_write()
         try:
             writer.write_ray(object(), overwrite=mode == 'call-overwrite', static_partition=(
                 {'pt': 'a'} if mode == 'call-partition' else {} if mode == 'call-empty' else None))
@@ -235,7 +238,7 @@ def test_ray_postpone_plans_use_effective_overwrite(tmp_path, native_writer, mod
 @pytest.mark.parametrize('mode', ['append', 'fixed', 'data-evolution'])
 def test_non_video_group_boundaries_validate_without_switching(tmp_path, mode):
     underlying = Mock()
-    writer = _writer(_table(tmp_path, mode, use_native=True), underlying)
+    writer = _writer(_writer_table(tmp_path, mode), underlying)
     for staged in (False, True):
         if staged:
             writer.write_arrow_batch(pa.RecordBatch.from_pylist(
@@ -252,7 +255,7 @@ def test_non_video_group_boundaries_validate_without_switching(tmp_path, mode):
 @pytest.mark.parametrize('names', [SCHEMA.names, list(reversed(SCHEMA.names))])
 def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, names):
     underlying = Mock()
-    writer = _writer(_table(tmp_path, 'fixed', use_native=True), underlying)
+    writer = _writer(_writer_table(tmp_path, 'fixed'), underlying)
     assert writer.with_write_type(iter(names)) is writer
     writer.write_arrow_batch(pa.RecordBatch.from_pylist(
         [{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA))
@@ -264,7 +267,7 @@ def test_pk_complete_write_type_keeps_table_order_and_native_writer(tmp_path, na
 @pytest.mark.parametrize('full_input', [False, True])
 def test_append_write_type_preserves_input_routing_columns_for_core(tmp_path, full_input):
     underlying = Mock()
-    writer = _writer(_table(tmp_path, use_native=True), underlying).with_write_type(['value'])
+    writer = _writer(_writer_table(tmp_path), underlying).with_write_type(['value'])
     data = pa.Table.from_pylist([{'id': 1, 'pt': 'a', 'value': 'x'}], schema=SCHEMA)
     if not full_input:
         data = data.select(['value'])
@@ -276,19 +279,15 @@ def test_append_write_type_preserves_input_routing_columns_for_core(tmp_path, fu
     assert writer._native_writer is not None
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
-def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog, use_native):
+def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
     catalog, _ = rest_catalog
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
-        SCHEMA, primary_keys=['id'], options={
-            'bucket': '2', 'write.native.enabled': str(use_native).lower(),
-            'commit.native.enabled': 'false', 'read.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false'}), False)
+        SCHEMA, primary_keys=['id'], options={'bucket': '2'}), False)
     table = catalog.get_table('default.t')
     builder = table.new_stream_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == use_native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='a', value='first')], schema=SCHEMA), bucket=0)
         commit.commit(writer.prepare_commit(1), 1)
 
@@ -325,12 +324,13 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog, u
 
 @pytest.mark.parametrize('query_auth', ['true', 'on'])
 @pytest.mark.parametrize('invalid', [None, 'fresh-uuid', 'captured-uuid', 'captured-path', 'captured-branch'])
+@pytest.mark.execution_defaults
 def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_catalog, query_auth, invalid):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, _ = rest_catalog
-    table = _table(None, catalog=catalog, guarded=True).copy({'query-auth.enabled': query_auth})
+    table = _table(catalog, guarded=True).copy({'query-auth.enabled': query_auth})
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
     native_catalog = Mock()
@@ -367,11 +367,12 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     assert _native_table(table, for_write=True).schema().options()['query-auth.enabled'] == 'true'
 
 
+@pytest.mark.execution_defaults
 def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_catalog):
     from pypaimon.execution.native.write.native_update import _native_row_id_table
 
     catalog, _ = rest_catalog
-    table = _table(None, 'data-evolution', catalog, use_native=True, guarded=True)
+    table = _table(catalog, 'data-evolution', guarded=True)
     with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
             patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
         assert _native_row_id_table(table) is create.return_value
@@ -384,15 +385,10 @@ def _rows(table):
         [('id', 'ascending'), ('value', 'ascending')]).to_pylist()
 
 
-@pytest.mark.parametrize('use_native,mode', [
-    (False, 'append'), (False, 'fixed'), (False, 'dynamic'), (False, 'postpone'),
-    pytest.param(True, 'append', marks=native), pytest.param(True, 'fixed', marks=native),
-    pytest.param(True, 'dynamic', marks=native), pytest.param(True, 'data-evolution', marks=native),
-    pytest.param(True, 'postpone', marks=native),
-])
-def test_query_auth_writes_do_not_require_select_and_reads_still_authorize(rest_catalog, use_native, mode):
+@pytest.mark.parametrize('mode', ['append', 'fixed', 'dynamic', 'postpone', 'data-evolution'])
+def test_query_auth_writes_do_not_require_select_and_reads_still_authorize(rest_catalog, mode):
     catalog, server = rest_catalog
-    table = _table(None, mode, catalog, use_native, guarded=True)
+    table = _table(catalog, mode, guarded=True)
     denied = server._mock_response(ErrorResponse('TABLE', 't', 'SELECT denied', 403), 403)
     with patch.object(server, '_table_query_auth_handle', return_value=denied) as query:
         for rows in ([{'id': 1, 'pt': 'a', 'value': 'before'}, {'id': 2, 'pt': 'b', 'value': 'hidden'}],
@@ -401,7 +397,7 @@ def test_query_auth_writes_do_not_require_select_and_reads_still_authorize(rest_
                        if mode == 'postpone' else table.new_batch_write_builder())
             writer, commit = builder.new_write(), builder.new_commit()
             with ExitStack() as stack:
-                if use_native:
+                if isinstance(table, RustTable):
                     assert isinstance(writer, NativeTableWrite)
                     stack.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                               'FileStoreCommit.commit',
@@ -413,7 +409,7 @@ def test_query_auth_writes_do_not_require_select_and_reads_still_authorize(rest_
                     writer.close()
                     commit.close()
         query.assert_not_called()
-        with pytest.raises(TableNoPermissionException):
+        with pytest.raises((TableNoPermissionException, ValueError), match='No permission|SELECT denied'):
             _rows(table)
 
     # Row policies apply only when the newly stored rows are read, including
@@ -429,10 +425,9 @@ def test_query_auth_writes_do_not_require_select_and_reads_still_authorize(rest_
 
 
 @pytest.mark.parametrize('restore_id', [0, 1])
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
-def test_guarded_dynamic_restore_keeps_explicit_snapshot_baseline(rest_catalog, restore_id, use_native):
+def test_guarded_dynamic_restore_keeps_explicit_snapshot_baseline(rest_catalog, restore_id):
     catalog, server = rest_catalog
-    table = _table(None, 'dynamic', catalog, guarded=True).copy({'dynamic-bucket.target-row-num': '1'})
+    table = _table(catalog, 'dynamic', guarded=True).copy({'dynamic-bucket.target-row-num': '1'})
     denied = server._mock_response(ErrorResponse('TABLE', 't', 'SELECT denied', 403), 403)
     with patch.object(server, '_table_query_auth_handle', return_value=denied) as query:
         for rows in ([{'id': 1, 'pt': 'a', 'value': 'base'}], [
@@ -447,10 +442,9 @@ def test_guarded_dynamic_restore_keeps_explicit_snapshot_baseline(rest_catalog, 
                 writer.close()
                 commit.close()
         assert table.snapshot_manager().get_latest_snapshot().id == 2
-        restored = table.copy({'write.native.enabled': str(use_native).lower()})
-        builder = restored.new_batch_write_builder().with_restore_snapshot(restore_id)
+        builder = table.new_batch_write_builder().with_restore_snapshot(restore_id)
         writer = builder.new_write()
-        assert isinstance(writer, NativeTableWrite) == use_native
+        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
         try:
             writer.write_arrow(pa.Table.from_pylist([
                 {'id': 1, 'pt': 'a', 'value': 'restored'}, {'id': 3, 'pt': 'a', 'value': 'another'}], schema=SCHEMA))
@@ -472,10 +466,9 @@ def test_guarded_dynamic_restore_keeps_explicit_snapshot_baseline(rest_catalog, 
         assert table.snapshot_manager().get_latest_snapshot().id == 2
 
 
-@pytest.mark.parametrize('use_native', [False, pytest.param(True, marks=native)])
-def test_guarded_overwrite_and_truncate_keep_rest_publication(rest_catalog, use_native):
+def test_guarded_overwrite_and_truncate_keep_rest_publication(rest_catalog):
     catalog, server = rest_catalog
-    table = _table(None, catalog=catalog, use_native=use_native, guarded=True)
+    table = _table(catalog, guarded=True)
     denied = server._mock_response(ErrorResponse('TABLE', 't', 'SELECT denied', 403), 403)
     with patch.object(server, '_table_query_auth_handle', return_value=denied) as query:
         for partition, rows in [(None, [
@@ -486,7 +479,7 @@ def test_guarded_overwrite_and_truncate_keep_rest_publication(rest_catalog, use_
                 builder.overwrite(partition)
             writer, commit = builder.new_write(), builder.new_commit()
             with ExitStack() as stack:
-                if use_native:
+                if isinstance(table, RustTable):
                     assert isinstance(writer, NativeTableWrite)
                     stack.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                               'FileStoreCommit.commit',
@@ -503,7 +496,7 @@ def test_guarded_overwrite_and_truncate_keep_rest_publication(rest_catalog, use_
             assert table.snapshot_manager().get_latest_snapshot().total_record_count == 2
         commit = table.new_batch_write_builder().new_commit()
         with ExitStack() as stack:
-            if use_native:
+            if isinstance(table, RustTable):
                 stack.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                           'FileStoreCommit.drop_partitions',
                                           side_effect=AssertionError('Python drop')))

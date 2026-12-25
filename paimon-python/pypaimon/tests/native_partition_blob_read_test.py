@@ -24,15 +24,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.table.rust_table import RustTable
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
-
-
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_write, pytest.mark.python_commit]
-_ENGINES = [pytest.param(False, marks=pytest.mark.python_read), pytest.param(
-    True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-        not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
 def _append(table, start):
@@ -58,8 +52,7 @@ def _table(catalog, nullable, historical):
     catalog.create_table('default.partition_blobs', Schema(fields=fields, partition_keys=['p'], options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         'deletion-vectors.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false', 'read.batch-size': '2',
+        'read.batch-size': '2',
     }), False)
     table = catalog.get_table('default.partition_blobs')
     _append(table, 1)
@@ -72,8 +65,8 @@ def _table(catalog, nullable, historical):
     return table
 
 
-def _read(table, splits, native, projection, predicate=None, limit=None):
-    builder = table.copy({'read.native.enabled': str(native).lower()}).new_read_builder()
+def _read(table, splits, projection, predicate=None, limit=None):
+    builder = table.new_read_builder()
     builder.with_projection(projection)
     if predicate is not None:
         builder.with_filter(predicate)
@@ -81,7 +74,7 @@ def _read(table, splits, native, projection, predicate=None, limit=None):
         builder.with_limit(limit)
     reader = builder.new_read()
     with ExitStack() as guard:
-        if native:
+        if isinstance(table, RustTable):
             guard.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python partition-BLOB read fallback')
@@ -89,28 +82,26 @@ def _read(table, splits, native, projection, predicate=None, limit=None):
         return reader.to_arrow(splits, parallelism=1)
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 @pytest.mark.parametrize('nullable', [True, False], ids=['nullable', 'not-null'])
 @pytest.mark.parametrize('historical', [False, True], ids=['current', 'historical'])
 def test_partition_columns_without_physical_providers_filter_before_blob_limit(
-        native_rest_catalog, native, nullable, historical):
-    table = _table(native_rest_catalog, nullable, historical)
+        rest_client, nullable, historical):
+    table = _table(rest_client, nullable, historical)
     plan = table.new_read_builder().new_scan().plan()
     pb = table.new_read_builder().new_predicate_builder()
     predicate = pb.or_predicates([pb.equal('p', 'a'), pb.equal('id', 999)])
     expected = [{'id': 1, 'payload': b'one'}, {'id': 3, 'payload': b'three'}]
     for limit in [None, 1]:
-        result = _read(table, plan.splits(), native, ['id', 'payload'], predicate, limit)
+        result = _read(table, plan.splits(), ['id', 'payload'], predicate, limit)
         assert result.sort_by('id').to_pylist() == expected[:limit]
-        assert _read(table, plan.splits(), native, [], predicate, limit).num_rows == len(expected[:limit])
-    partitions = _read(table, plan.splits(), native, ['p'])
+        assert _read(table, plan.splits(), [], predicate, limit).num_rows == len(expected[:limit])
+    partitions = _read(table, plan.splits(), ['p'])
     assert partitions.column('p').to_pylist().count('a') == 2
     assert partitions.column('p').to_pylist().count('b') == 2
 
 
-@pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
-def test_omitted_partitions_survive_partial_updates_and_deletion_vectors(native_rest_catalog, native):
-    table = _table(native_rest_catalog, False, False)
+def test_omitted_partitions_survive_partial_updates_and_deletion_vectors(rest_client):
+    table = _table(rest_client, False, False)
     read = table.new_read_builder().with_projection(['id', '_ROW_ID'])
     data = read.new_read().to_arrow(read.new_scan().plan().splits())
     row_ids = dict(zip(data.column('id').to_pylist(), data.column('_ROW_ID').to_pylist()))
@@ -125,8 +116,8 @@ def test_omitted_partitions_survive_partial_updates_and_deletion_vectors(native_
     splits = table.new_read_builder().new_scan().plan().splits()
     pb = table.new_read_builder().new_predicate_builder()
     predicate = pb.or_predicates([pb.equal('p', 'a'), pb.equal('id', 999)])
-    assert _read(table, splits, native, ['id', 'payload'], predicate, 1).to_pylist() == [
+    assert _read(table, splits, ['id', 'payload'], predicate, 1).to_pylist() == [
         {'id': 11, 'payload': b'one'}]
-    assert _read(table, splits, native, [], predicate, 1).num_rows == 1
-    assert _read(table, splits, native, ['p'], predicate, 1).to_pylist() == [{'p': 'a'}]
-    assert sorted(_read(table, splits, native, ['p']).column('p').to_pylist()) == ['a', 'b', 'b']
+    assert _read(table, splits, [], predicate, 1).num_rows == 1
+    assert _read(table, splits, ['p'], predicate, 1).to_pylist() == [{'p': 'a'}]
+    assert sorted(_read(table, splits, ['p']).column('p').to_pylist()) == ['a', 'b', 'b']

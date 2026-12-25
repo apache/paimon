@@ -34,7 +34,7 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.rust_table import RustTable
 
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 native_required = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust required')
 
 
@@ -62,7 +62,7 @@ def test_native_filesystem_uses_configured_disk_cache(tmp_path, shared):
 
 
 def _append(table, sample_id):
-    writer_table = table.copy({'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+    writer_table = table.copy({})
     builder = writer_table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:

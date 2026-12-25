@@ -23,11 +23,10 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.tests.native_write_routing_test import SCHEMA, _table
+from pypaimon.tests.native_write_routing_test import SCHEMA, _writer_table
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
 _OPERATIONS = ['batch-write', 'stream-write', 'commit', 'upsert', 'row-id-updater', 'update', 'batch-update',
                'predicate-update', 'delete', 'predicate-delete', 'direct-row-id-updater', 'direct-row-id-delete']
 
@@ -42,7 +41,7 @@ class _PythonFallbackEntered(RuntimeError):
 
 @contextmanager
 def _operation(tmp_path, operation):
-    table = _table(tmp_path, mode='data-evolution', use_native=True)
+    table = _writer_table(tmp_path, mode='data-evolution')
     data = pa.table({'id': pa.array([1], pa.int64()), 'pt': ['a'], 'value': ['new']}, schema=SCHEMA)
     updater = table.new_batch_write_builder().new_update().with_update_type(['value'])
     pure = Mock(side_effect=_PythonFallbackEntered)
@@ -161,7 +160,7 @@ def test_native_preparation_failures_never_retry_in_python(tmp_path, operation, 
 def test_merge_native_failures_never_restart_python_execution(tmp_path, phase):
     from pypaimon.table.data_evolution_merge_into import merge_into
 
-    table = _table(tmp_path, mode='data-evolution', use_native=True)
+    table = _writer_table(tmp_path, mode='data-evolution')
     failure = _ForkSafetyError('Jindo SDK cannot be reused after process fork')
     native = Mock()
     native.prepare_commit.side_effect = failure

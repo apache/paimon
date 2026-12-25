@@ -30,10 +30,9 @@ from pypaimon.tests import native_hybrid_search_test as hybrid, native_vector_se
 from pypaimon.tests.native_full_text_search_test import _scores
 from pypaimon.tests.vector_search_filter_test import match_query
 
-rest_catalog = hybrid.rest_catalog
 golden_catalog = vectors.golden_catalog
 pk_vector_table = vectors.pk_vector_table
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 @contextmanager
@@ -81,7 +80,7 @@ def test_retained_tag_metadata_is_used_without_original_snapshot_file(rest_catal
     fixed = table.copy({'scan.tag-name': 'before'})._copy_with_snapshot(snapshot)
     hybrid.indexes._append(table, hybrid._rows(8, 4), schema=hybrid.SCHEMA)
     table.file_io.delete(table.snapshot_manager().get_snapshot_path(snapshot.id))
-    classic = fixed.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = fixed
     expected = _search(classic, family)
     with _native_only():
         result = _search(fixed, family)
@@ -119,7 +118,7 @@ def test_native_search_and_lookup_use_one_view_across_commit(rest_catalog, famil
     schema = pa.schema([pa.field('embedding', pa.list_(pa.float32(), 2))
                         if field.name == 'embedding' else field for field in hybrid.SCHEMA])
     table = hybrid.indexes._create(catalog, schema=schema, partitioned=True, options={
-        'read.native.enabled': 'true', 'vector-index.search-mode': 'full',
+        'vector-index.search-mode': 'full',
         'full-text-index.search-mode': 'full'})
     hybrid.indexes._append(table, hybrid._rows(), schema=schema)
     table.create_global_index('content', index_type='full-text')
@@ -165,7 +164,7 @@ def test_captured_view_skips_rest_snapshot_lookup_and_keeps_cache_isolated(rest_
     table = hybrid._table(catalog)
     first = table.snapshot_manager().get_latest_snapshot()
     fixed = table._copy_with_snapshot(first).copy({'read.batch-size': '1'})
-    expected = _search(fixed.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), family)
+    expected = _search(fixed, family)
     hybrid.indexes._append(table, hybrid._rows(8, 4), schema=hybrid.SCHEMA)
     reply = ErrorResponse('TABLE', 'indexes', 'latest must not be loaded', 503)
     with patch.object(server, '_table_snapshot_handle', return_value=server._mock_response(reply, 503)) as latest:
@@ -277,9 +276,9 @@ def test_primary_key_vector_search_uses_captured_metadata(pk_vector_table, view)
         return (read_table.new_vector_search_builder().with_vector_column('embedding')
                 .with_query_vector([1., 0., 0., 0.]).with_limit(2).execute_local())
 
-    classic = fixed.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    classic = fixed
     expected = search(classic)
-    native = fixed.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'})
+    native = fixed
     with _native_only(), patch.object(PrimaryKeyVectorRead, 'read_plan',
                                       side_effect=AssertionError('Python primary-key vector read')):
         result = search(native)

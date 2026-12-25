@@ -58,7 +58,7 @@ def _mosaic_supports_nested_row():
     return True
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @unittest.skipUnless(native_runtime_available(),
                      'pypaimon-rust not installed')
 class NativePlanIntegrationTest(unittest.TestCase):
@@ -82,14 +82,11 @@ class NativePlanIntegrationTest(unittest.TestCase):
         c.close()
 
     def _python_table(self, name):
-        return self.cat.get_table('default.%s' % name).copy({
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-        })
+        catalog = CatalogFactory.create({'warehouse': self.cat.warehouse, 'native.enabled': False})
+        return catalog.get_table('default.%s' % name)
 
     def _plan_and_read(self, name, native):
-        t = self._python_table(name)
-        if native:
-            t = t.copy({'scan.native-plan.enabled': 'true'})
+        t = self.cat.get_table('default.%s' % name) if native else self._python_table(name)
         rb = t.new_read_builder()
         scan = rb.new_scan()
         plan = scan.plan()
@@ -106,8 +103,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self.assertIsNotNone(sid_r)
         # Guard against a false green where native silently fell back to Python: assert the
         # native planner was (or was not) actually used, as expected for this table.
-        native_table = self.cat.get_table('default.%s' % name).copy(
-            {'scan.native-plan.enabled': 'true'})
+        native_table = self.cat.get_table('default.%s' % name)
         self.assertEqual(
             native_table.new_read_builder().explain().native_planned, expect_native)
 
@@ -130,9 +126,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
                 self._write(name, [
                     {'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}, {'k': 3, 'v': 'c'},
                 ])
-                table = self.cat.get_table('default.' + name).copy({
-                    'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
-                })
+                table = self.cat.get_table('default.' + name)
                 predicates = (table.new_read_builder()
                               .with_projection(['k', '_ROW_ID'])
                               .new_predicate_builder())
@@ -165,7 +159,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('snapopt_t', [{'k': 1, 'v': 'a'}])   # snapshot 1
         self._write('snapopt_t', [{'k': 2, 'v': 'b'}])   # snapshot 2
         historical = self.cat.get_table('default.snapopt_t').copy({'scan.snapshot-id': '1'})
-        native = historical.copy({'scan.snapshot-id': None, 'scan.native-plan.enabled': 'true'})
+        native = historical.copy({'scan.snapshot-id': None})
         builder = native.new_read_builder()
         scan = builder.new_scan()
         with patch(
@@ -202,8 +196,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('native_read_t', [
             {'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}, {'k': 3, 'v': 'c'}])
 
-        table = self.cat.get_table('default.native_read_t').copy(
-            {'read.native.enabled': 'true'})
+        table = self.cat.get_table('default.native_read_t')
         builder = table.new_read_builder().with_projection(['k']).with_limit(2)
         builder.with_filter(builder.new_predicate_builder().greater_or_equal('k', 2))
         plan = builder.new_scan().plan()
@@ -225,8 +218,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self.cat.create_table('default.filters', Schema.from_pyarrow_schema(self.schema), False)
         self._write('filters', [
             {'k': 1, 'v': 'apple'}, {'k': 2, 'v': None}, {'k': 3, 'v': 'other'}])
-        table = self.cat.get_table('default.filters').copy({
-            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+        table = self.cat.get_table('default.filters')
         pb = table.new_read_builder().new_predicate_builder()
         with patch('pypaimon.execution.python.read.table_scan.PythonTableScan',
                    side_effect=AssertionError('Python scan fallback')), \
@@ -253,11 +245,9 @@ class NativePlanIntegrationTest(unittest.TestCase):
             Schema.from_pyarrow_schema(self.schema), False)
         self._write('python_plan_native_read', [
             {'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}, {'k': 3, 'v': 'c'}])
-        table = self.cat.get_table('default.python_plan_native_read').copy({
-            'read.native.enabled': 'true', 'scan.native-plan.enabled': 'false',
-        })
+        table = self.cat.get_table('default.python_plan_native_read')
         builder = table.new_read_builder().with_projection(['k'])
-        scan = builder.new_scan()
+        scan = self._python_table('python_plan_native_read').new_read_builder().with_projection(['k']).new_scan()
         plan = scan.plan()
         self.assertTrue(plan.splits())
         self.assertTrue(all(
@@ -288,9 +278,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             }), False)
         self._write('python_indexed_native_read', [
             {'k': 10, 'v': 'a'}, {'k': 20, 'v': 'b'}, {'k': 30, 'v': 'c'}])
-        table = self.cat.get_table('default.python_indexed_native_read').copy({
-            'read.native.enabled': 'true', 'scan.native-plan.enabled': 'false',
-        })
+        table = self.cat.get_table('default.python_indexed_native_read')
         builder = table.new_read_builder()
         scan = builder.new_scan().with_row_ranges([Range(1, 1)])
         plan = scan.plan()
@@ -314,9 +302,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             {'k': 2, 'v': 'eng'},
             {'k': 3, 'v': 'eng'},
         ])
-        table = self.cat.get_table('default.query_auth_native_read').copy({
-            'read.native.enabled': 'true',
-        })
+        table = self.cat.get_table('default.query_auth_native_read')
         auth_filter = json.dumps({
             'kind': 'LEAF',
             'transform': {
@@ -376,7 +362,6 @@ class NativePlanIntegrationTest(unittest.TestCase):
         write.close()
 
         native_table = table.copy({
-            'read.native.enabled': 'true',
             'read.parallelism': '2',
         })
         builder = native_table.new_read_builder()
@@ -423,8 +408,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('native_read_pk', [{'k': 2, 'v': 'new'}, {'k': 3, 'v': 'c'}])
 
         normal = self._plan_and_read('native_read_pk', native=False)[1]
-        table = self.cat.get_table('default.native_read_pk').copy(
-            {'read.native.enabled': 'true'})
+        table = self.cat.get_table('default.native_read_pk')
         builder = table.new_read_builder()
         plan = builder.new_scan().plan()
         with patch(
@@ -529,10 +513,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
                 write_builder.new_commit().commit(write.prepare_commit())
                 write.close()
 
-                native_table = table.copy({
-                    'scan.native-plan.enabled': 'true',
-                    'read.native.enabled': 'true',
-                })
+                native_table = table
                 builder = native_table.new_read_builder().with_projection(
                     projection)
                 plan = builder.new_scan().plan()
@@ -574,10 +555,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             write_builder.new_commit().commit(write.prepare_commit())
             write.close()
 
-        native_table = table.copy({
-            'scan.native-plan.enabled': 'true',
-            'read.native.enabled': 'true',
-        })
+        native_table = table
         builder = native_table.new_read_builder().with_projection(
             ['id', 'payload.score'])
         plan = builder.new_scan().plan()
@@ -625,10 +603,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             write_builder.new_commit().commit(table_write.prepare_commit())
             table_write.close()
 
-        native_table = table.copy({
-            'scan.native-plan.enabled': 'true',
-            'read.native.enabled': 'true',
-        })
+        native_table = table
         builder = native_table.new_read_builder().with_projection(
             ['id', 'payload.score'])
         plan = builder.new_scan().plan()
@@ -699,8 +674,6 @@ class NativePlanIntegrationTest(unittest.TestCase):
         ])
 
         native_table = table.copy({
-            'scan.native-plan.enabled': 'true',
-            'read.native.enabled': 'true',
             'read.parallelism': '3',
         })
         builder = native_table.new_read_builder().with_projection(
@@ -749,8 +722,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             for i, partition in enumerate(['p2', 'p1', 'p2', 'p2'])])
 
         def read(native, shard=None, slice_=None, limit=None):
-            table = self.cat.get_table('default.interleaved_t').copy(
-                {'scan.native-plan.enabled': str(native).lower(), 'read.native.enabled': 'false'})
+            table = self.cat.get_table('default.interleaved_t')
             builder = table.new_read_builder()
             if limit is not None:
                 builder.with_limit(limit)
@@ -786,7 +758,6 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('search_mode_t', [{'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}])
 
         table = self.cat.get_table('default.search_mode_t').copy({
-            'scan.native-plan.enabled': 'true',
             'scalar-index.search-mode': 'full',
         })
         builder = table.new_read_builder()
@@ -831,8 +802,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
 
         self._assert_matches('de_t')
 
-        native_table = self.cat.get_table('default.de_t').copy(
-            {'read.native.enabled': 'true'})
+        native_table = self.cat.get_table('default.de_t')
         predicate = native_table.new_read_builder().new_predicate_builder().equal(
             'v', 'b2')
         builder = (native_table.new_read_builder()
@@ -916,7 +886,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         left.close()
         right.close()
 
-        native_table = table.copy({'read.native.enabled': 'true'})
+        native_table = table
         builder = native_table.new_read_builder()
         plan = builder.new_scan().plan()
         rows = self._native_rows(builder, plan)
@@ -950,7 +920,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         table.new_batch_write_builder().new_commit().commit(write.prepare_commit())
         write.close()
 
-        native_table = table.copy({'read.native.enabled': 'true'})
+        native_table = table
         builder = native_table.new_read_builder().with_projection(['id', 'img'])
         plan = builder.new_scan().plan()
         self.assertTrue(any(
@@ -1006,7 +976,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             write.prepare_commit())
         write.close()
 
-        native_table = table.copy({'read.native.enabled': 'true'})
+        native_table = table
         builder = native_table.new_read_builder()
         plan = builder.new_scan().plan()
         self.assertTrue(any(
@@ -1050,8 +1020,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         table.new_batch_write_builder().new_commit().commit(write.prepare_commit())
         write.close()
 
-        native_table = table.copy({
-            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+        native_table = table
         builder = native_table.new_read_builder().with_limit(1)
         plan = builder.new_scan().plan()
         self.assertTrue(all(getattr(split, '_native_split', None) is not None
@@ -1085,9 +1054,6 @@ class NativePlanIntegrationTest(unittest.TestCase):
         table.new_batch_write_builder().new_commit().commit(writer.prepare_commit())
         writer.close()
 
-        table = table.copy({
-            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
-        })
         for field, value in (('id', 2), ('payload', b'selected')):
             with self.subTest(predicate_field=field):
                 builder = table.new_read_builder().with_limit(1)
@@ -1128,9 +1094,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         view.new_batch_write_builder().new_commit().commit(writer.prepare_commit())
         writer.close()
 
-        view = view.copy({
-            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
-        })
+        view = view
         for current in (view, pickle.loads(pickle.dumps(view)),
                         view.copy({'data-evolution.enabled': 'false'})):
             builder = current.new_read_builder()
@@ -1170,7 +1134,6 @@ class NativePlanIntegrationTest(unittest.TestCase):
             for value in ('true', 'false', True, False):
                 with self.subTest(value=value):
                     builder = table.copy({
-                        'read.native.enabled': 'true',
                         'blob-as-descriptor': value,
                     }).new_read_builder()
                     splits = builder.new_scan().plan().splits()
@@ -1186,7 +1149,6 @@ class NativePlanIntegrationTest(unittest.TestCase):
             # Descriptor queries must still work when the payload is unavailable.
             os.remove(path)
             builder = table.copy({
-                'read.native.enabled': 'true',
                 'blob-as-descriptor': 'true',
             }).new_read_builder()
             splits = builder.new_scan().plan().splits()
@@ -1231,8 +1193,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
                 write.prepare_commit())
             write.close()
 
-            native_table = table.copy({
-                'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+            native_table = table
             builder = native_table.new_read_builder().with_limit(1)
             plan = builder.new_scan().plan()
             self.assertTrue(all(getattr(split, '_native_split', None) is not None
@@ -1275,8 +1236,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             table.new_batch_write_builder().new_commit().commit(write.prepare_commit())
             write.close()
 
-            native_table = table.copy({
-                'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+            native_table = table
             builder = native_table.new_read_builder().with_limit(1)
             builder.with_filter(builder.new_predicate_builder().equal('id', 2))
             plan = builder.new_scan().plan()
@@ -1320,7 +1280,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
                     write.prepare_commit())
                 write.close()
 
-                native_table = table.copy({'read.native.enabled': 'true'})
+                native_table = table
                 builder = native_table.new_read_builder()
                 plan = builder.new_scan().plan()
                 with patch(
@@ -1347,8 +1307,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             {'k': 2, 'v': 'b'},
             {'k': 3, 'v': 'c'},
         ])
-        table = self.cat.get_table('default.de_range_t').copy(
-            {'read.native.enabled': 'true'})
+        table = self.cat.get_table('default.de_range_t')
         builder = table.new_read_builder()
         scan = builder.new_scan().with_global_index_result(
             GlobalIndexResult.from_range(Range(1, 1)))
@@ -1391,8 +1350,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         normal_builder.with_filter(predicate)
         normal_plan = normal_builder.new_scan().plan()
 
-        native_builder = table.copy(
-            {'scan.native-plan.enabled': 'true'}).new_read_builder()
+        native_builder = self.cat.get_table('default.filter_t').new_read_builder()
         predicate = native_builder.new_predicate_builder().equal('k', 2)
         native_builder.with_filter(predicate)
         native_plan = native_builder.new_scan().plan()
@@ -1414,8 +1372,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
 
         table = self._python_table('limit_t')
         normal = table.new_read_builder().with_limit(1).new_scan().plan()
-        native_builder = table.copy(
-            {'scan.native-plan.enabled': 'true'}).new_read_builder().with_limit(1)
+        native_builder = self.cat.get_table('default.limit_t').new_read_builder().with_limit(1)
         native = native_builder.new_scan().plan()
         rows = native_builder.new_read().to_arrow(native.splits()).to_pylist()
 
@@ -1437,7 +1394,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         normal_rows = normal_builder.new_read().to_arrow(
             normal_plan.splits()).to_pylist()
 
-        native_table = normal_table.copy({'scan.native-plan.enabled': 'true'})
+        native_table = self.cat.get_table('default.travel_t').copy(options)
         native_builder = native_table.new_read_builder()
         native_plan = native_builder.new_scan().plan()
         native_rows = native_builder.new_read().to_arrow(
@@ -1455,7 +1412,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('split_t', [{'k': 2, 'v': 'b'}])
         options = {'source.split.target-size': '1b'}
         normal_table = self._python_table('split_t').copy(options)
-        native_table = normal_table.copy({'scan.native-plan.enabled': 'true'})
+        native_table = self.cat.get_table('default.split_t').copy(options)
 
         normal = normal_table.new_read_builder().new_scan().plan()
         native = native_table.new_read_builder().explain()
@@ -1476,7 +1433,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self._write('open_cost_t', [{'k': 3, 'v': 'c'}])
         base_table = self._python_table('open_cost_t')
         normal_table = base_table.copy({'source.split.open-file-cost': '64mb'})
-        native_table = normal_table.copy({'scan.native-plan.enabled': 'true'})
+        native_table = self.cat.get_table('default.open_cost_t').copy({'source.split.open-file-cost': '64mb'})
 
         baseline = base_table.new_read_builder().new_scan().plan()
         normal = normal_table.new_read_builder().new_scan().plan()
@@ -1501,7 +1458,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             'source.split.open-file-cost': None,
         }
         normal_table = self._python_table('split_reset_t').copy(reset_options)
-        native_table = normal_table.copy({'scan.native-plan.enabled': 'true'})
+        native_table = self.cat.get_table('default.split_reset_t').copy(reset_options)
 
         normal = normal_table.new_read_builder().new_scan().plan()
         native = native_table.new_read_builder().explain()
@@ -1546,8 +1503,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
             'default.ex_t', Schema.from_pyarrow_schema(self.schema), False)
         self._write('ex_t', [{'k': 1, 'v': 'a'}, {'k': 2, 'v': 'b'}])
         normal = self._python_table('ex_t').new_read_builder().explain()
-        native = self.cat.get_table('default.ex_t').copy(
-            {'scan.native-plan.enabled': 'true'}).new_read_builder().explain()
+        native = self.cat.get_table('default.ex_t').new_read_builder().explain()
         self.assertFalse(normal.native_planned)
         self.assertTrue(native.native_planned)
         self.assertEqual(native.split_count, normal.split_count)
@@ -1562,8 +1518,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
                 self.schema, options={'metadata.stats-mode': 'full'}), False)
         self._write('explain_metadata_t', [{'k': 1, 'v': 'a'}])
         self._write('explain_metadata_t', [{'k': 8, 'v': 'b'}])
-        table = self.cat.get_table('default.explain_metadata_t').copy(
-            {'scan.native-plan.enabled': 'true'})
+        table = self.cat.get_table('default.explain_metadata_t')
         builder = table.new_read_builder()
         builder.with_filter(builder.new_predicate_builder().equal('k', 8))
         result = builder.explain()
@@ -1590,8 +1545,7 @@ class NativePlanIntegrationTest(unittest.TestCase):
         self.cat.create_table(
             'default.empty_t', Schema.from_pyarrow_schema(self.schema), False)
         normal = self._python_table('empty_t').new_read_builder().explain()
-        native = self.cat.get_table('default.empty_t').copy(
-            {'scan.native-plan.enabled': 'true'}).new_read_builder().explain()
+        native = self.cat.get_table('default.empty_t').new_read_builder().explain()
 
         self.assertEqual(native.native_planned,
                          native_runtime_available())

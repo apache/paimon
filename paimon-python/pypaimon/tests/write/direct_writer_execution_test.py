@@ -37,7 +37,7 @@ from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableW
 
 WRITERS = [TableWrite, BatchTableWrite, StreamTableWrite, PostponeFixedBucketBatchTableWrite]
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _table(tmp_path, writer_class, primary_key=False, native=True):
@@ -358,8 +358,6 @@ schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
 catalog.create_table('default.direct', Schema.from_pyarrow_schema(
     schema, primary_keys=['id'] if postpone else [], options={
         'bucket': '-2' if postpone else '-1', 'postpone.default-bucket-num': '2',
-        'write.native.enabled': 'true', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
 from pypaimon.table.rust_table import RustTable
 source = catalog.get_table('default.direct')

@@ -26,9 +26,6 @@ from pypaimon.tests.native_update_container_casts_test import _apply, _check, _t
 from pypaimon.tests.native_update_encoded_inputs_test import _wrap
 
 
-pytestmark = pytest.mark.native_plan
-
-
 def _pairs(kind):
     keys = [99, 1, 3, 99, 99, 5, 99]
     values = [99, 2, None, 99, 99, -6, 99]
@@ -64,45 +61,42 @@ def _pairs(kind):
     return source, pa.list_(pa.list_(target)), expected
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('stream', [False, True], ids=['batch', 'stream'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
 @pytest.mark.parametrize('shape', ['root', 'row', 'array', 'map'])
 @pytest.mark.parametrize('kind', ['integer', 'float', 'decimal', 'string', 'binary', 'array'])
 @pytest.mark.parametrize('encoded', [False, True], ids=['map', 'dictionary_map'])
-def test_map_pairs_construct_nested_arrays(tmp_path, native, stream, operation, shape, kind, encoded):
+def test_map_pairs_construct_nested_arrays(tmp_path, stream, operation, shape, kind, encoded):
     source, target, expected = _pairs(kind)
     if encoded:
         source = pa.DictionaryArray.from_arrays(pa.array([0, 1, 2, 3], type=pa.int8()), source)
     source, target, expected = _wrap(source, target, expected, shape)
-    table = _table(tmp_path, target, native)
-    _apply(table, source, native, stream, operation)
+    table = _table(tmp_path, target)
+    _apply(table, source, stream, operation)
     _check(table, expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['predicate_array', 'predicate_callable', 'merge'])
 @pytest.mark.parametrize('shape', ['root', 'row', 'array', 'map'])
-def test_map_pairs_keep_safe_assignment_boundary(tmp_path, native, operation, shape):
+def test_map_pairs_keep_safe_assignment_boundary(tmp_path, operation, shape):
     source, target, expected = _wrap(*_pairs('integer'), shape)
-    table = _table(tmp_path, target, native)
+    table = _table(tmp_path, target)
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises((ValueError, TypeError, NotImplementedError)):
-        _apply(table, source, native, False, operation)
+        _apply(table, source, False, operation)
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * len(expected))
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('operation', ['row_id', 'incremental', 'upsert'])
 @pytest.mark.parametrize('side', ['key', 'value'])
-def test_map_pair_integer_overflow_cannot_change_rows(tmp_path, native, operation, side):
+def test_map_pair_integer_overflow_cannot_change_rows(tmp_path, operation, side):
     keys, values = [1, 2, 3, 4], [5, 6, 7, 8]
     (keys if side == 'key' else values)[2] = 2 ** 40
     source = pa.MapArray.from_arrays(pa.array(range(5), type=pa.int32()), pa.array(keys), pa.array(values))
-    table = _table(tmp_path, pa.list_(pa.list_(pa.int32())), native)
+    table = _table(tmp_path, pa.list_(pa.list_(pa.int32())))
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with pytest.raises((ValueError, TypeError, OverflowError)):
-        _apply(table, source, native, False, operation)
+        _apply(table, source, False, operation)
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * 4)

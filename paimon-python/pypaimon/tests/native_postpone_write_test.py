@@ -23,9 +23,10 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 _SCHEMA = pa.schema([('id', pa.int32()), ('p', pa.string()),
                      ('v', pa.int32()), ('op', pa.string())])
 
@@ -34,7 +35,7 @@ def _table(tmp_path, options=None, catalog=None):
     catalog = catalog or CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     opts = {'bucket': '-2', 'file.format': 'parquet', 'rowkind.field': 'op',
-            'target-file-row-num': '3', 'write.native.enabled': 'true'}
+            'target-file-row-num': '3'}
     opts.update(options or {})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         _SCHEMA, primary_keys=['id', 'p'], partition_keys=['p'], options=opts), False)
@@ -59,11 +60,10 @@ def _file_rows(table, files):
     return rows
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
 @pytest.mark.parametrize('stream', [False, True])
 def test_postpone_native_files_roll_and_preserve_replay_order(
-        tmp_path, native_rest_catalog, native_commit, stream):
-    table = _table(tmp_path, {'commit.native.enabled': str(native_commit).lower()}, native_rest_catalog)
+        tmp_path, rest_client, stream):
+    table = _table(tmp_path, {}, rest_client)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     assert isinstance(writer, NativeTableWrite)
@@ -81,7 +81,7 @@ def test_postpone_native_files_roll_and_preserve_replay_order(
             assert all('-u-' + builder.commit_user + '-s-' in f.file_name for f in files)
             assert [(f.min_key.values, f.max_key.values) for f in files] == [([5], [2]), ([1], [1])]
             assert _file_rows(table, files) == data
-            if native_commit:
+            if isinstance(table, RustTable):
                 with patch('pypaimon.execution.python.write.file_store_commit.'
                            'FileStoreCommit.commit',
                            side_effect=AssertionError('Python commit fallback')):
@@ -94,15 +94,12 @@ def test_postpone_native_files_roll_and_preserve_replay_order(
         writer.close()
         commit.close()
     # Postpone records become visible only after assignment to real buckets.
-    for native in (False, True):
-        read = table.copy({'scan.native-plan.enabled': str(native).lower(),
-                           'read.native.enabled': str(native).lower()}).new_read_builder()
-        assert read.new_scan().plan().splits() == []
+    read = table.new_read_builder()
+    assert read.new_scan().plan().splits() == []
 
 
-@pytest.mark.parametrize('native_commit', [False, True])
-def test_postpone_native_overwrite_and_abort(tmp_path, native_rest_catalog, native_commit):
-    table = _table(tmp_path, {'commit.native.enabled': str(native_commit).lower()}, native_rest_catalog)
+def test_postpone_native_overwrite_and_abort(tmp_path, rest_client):
+    table = _table(tmp_path, {}, rest_client)
     all_files = []
     for overwrite in (False, True):
         builder = table.new_batch_write_builder()
@@ -116,7 +113,7 @@ def test_postpone_native_overwrite_and_abort(tmp_path, native_rest_catalog, nati
             files = [f for m in messages for f in m.new_files]
             assert _file_rows(table, files) == [(1, 'a', 20 if overwrite else 10, '+I')]
             all_files.extend(files)
-            if native_commit:
+            if isinstance(table, RustTable):
                 with patch('pypaimon.execution.python.write.file_store_commit.'
                            'FileStoreCommit.commit',
                            side_effect=AssertionError('Python commit fallback')):
@@ -195,7 +192,7 @@ def test_postpone_first_retract_state_survives_checkpoints_and_is_partition_loca
 
 @pytest.mark.parametrize('operation', ['truncate_table', 'truncate_partition', 'delete_partition'])
 def test_pending_files_participate_in_partition_metadata_deletes(tmp_path, operation):
-    table = _table(tmp_path, {'commit.native.enabled': 'false'})
+    table = _table(tmp_path, {})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:

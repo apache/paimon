@@ -26,11 +26,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
-
-
-pytestmark = pytest.mark.native_plan
 
 
 def _table(path, mode):
@@ -40,8 +38,7 @@ def _table(path, mode):
                         ('amount', pa.decimal128(12, 2)), ('instant', pa.timestamp('ms'))])
     schema = pa.schema([('id', pa.int32()), ('profile', pa.struct([('detail', detail), ('unused', pa.string())])),
                        ('keep', pa.string())])
-    options = {'bucket': '1' if mode == 'pk' else '-1', 'write.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false', 'parquet.block.size': '1'}
+    options = {'bucket': '1' if mode == 'pk' else '-1', 'parquet.block.size': '1'}
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if mode == 'pk' else None, options=options), False)
     table = catalog.get_table('db.t')
@@ -86,9 +83,8 @@ _CASES = [
 ]
 
 
-def _read(table, native, stream, case, projection, limit, compound):
-    view = table.copy({'read.native.enabled': str(native).lower(),
-                       'scan.native-plan.enabled': str(native).lower()})
+def _read(table, stream, case, projection, limit, compound):
+    view = table
     builder = view.new_stream_read_builder() if stream else view.new_read_builder()
     column, method, literals = case
     leaf = 'profile.detail.' + column
@@ -113,14 +109,14 @@ def _read(table, native, stream, case, projection, limit, compound):
     else:
         scan = builder.new_scan()
         with ExitStack() as stack:
-            if native:
+            if isinstance(table, RustTable):
                 stack.enter_context(patch(
                     'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                     side_effect=AssertionError('Python scan fallback')))
             splits = scan.plan().splits()
     read = builder.new_read()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python read fallback')
@@ -134,8 +130,8 @@ def _read(table, native, stream, case, projection, limit, compound):
 @pytest.mark.parametrize('case', _CASES, ids=[c[0] + '-' + c[1] for c in _CASES])
 def test_nested_projection_filters_stay_native(tmp_path, mode, stream, case):
     table = _table(tmp_path, mode)
-    expected = _read(table, False, stream, case, None, None, None)
-    actual = _read(table, True, stream, case, None, None, None)
+    expected = _read(table, stream, case, None, None, None)
+    actual = _read(table, stream, case, None, None, None)
     assert actual == expected
     if case == ('score', 'equal', [7]):
         assert [row['id'] for row in actual] == ([2] if mode == 'pk' else [1, 2])
@@ -153,12 +149,12 @@ def test_nested_projection_filters_stay_native(tmp_path, mode, stream, case):
 def test_nested_filter_composition_and_projection_changes(tmp_path, mode, projection, compound, limit):
     table = _table(tmp_path, mode)
     case = ('score', 'equal', [7])
-    expected = _read(table, False, False, case, projection, limit, compound)
-    actual = _read(table, True, False, case, projection, limit, compound)
+    expected = _read(table, False, case, projection, limit, compound)
+    actual = _read(table, False, case, projection, limit, compound)
     # LIMIT has no row-order contract. Here all matching IDs are equal or the
     # OR includes id6; validate limited rows against the complete result.
     if limit:
-        allowed = _read(table, False, False, case, projection, None, compound)
+        allowed = _read(table, False, case, projection, None, compound)
         assert len(actual) == min(len(allowed), limit)
         assert all(row in allowed for row in actual)
     else:
@@ -166,14 +162,13 @@ def test_nested_filter_composition_and_projection_changes(tmp_path, mode, projec
 
 
 @pytest.mark.parametrize('mode', ['append', 'pk'])
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('nested_first', [False, True])
 @pytest.mark.parametrize('nested_filter', [False, True])
 @pytest.mark.parametrize('partitioned', [False, True])
 @pytest.mark.parametrize('compound', [None, 'and', 'or'])
 @pytest.mark.parametrize('reorder_projection', [False, True])
 def test_nested_predicate_alias_collisions(
-        tmp_path, mode, native, nested_first, nested_filter, partitioned, compound, reorder_projection):
+        tmp_path, mode, nested_first, nested_filter, partitioned, compound, reorder_projection):
     import pickle
 
     schema = pa.schema([('id', pa.int32()), ('a', pa.struct([('b', pa.int32())])), ('a_b', pa.int32())])
@@ -182,8 +177,7 @@ def test_nested_predicate_alias_collisions(
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, primary_keys=(['a_b', 'id'] if partitioned else ['id']) if mode == 'pk' else None,
         partition_keys=['a_b'] if partitioned else None,
-        options={'bucket': '8' if mode == 'pk' else '-1', 'write.native.enabled': 'false',
-                 'metadata.stats-mode': 'full'}), False)
+        options={'bucket': '8' if mode == 'pk' else '-1', 'metadata.stats-mode': 'full'}), False)
     table = catalog.get_table('db.t')
     for row in [
         {'id': 11, 'a': {'b': 7}, 'a_b': 99},
@@ -201,8 +195,6 @@ def test_nested_predicate_alias_collisions(
             writer.close()
             commit.close()
 
-    table = table.copy({'read.native.enabled': str(native).lower(),
-                        'scan.native-plan.enabled': str(native).lower()})
     projection = ['a.b', 'a_b', 'id'] if nested_first else ['a_b', 'a.b', 'id']
     builder = table.new_read_builder().with_projection(projection)
     # The second occurrence of a_b receives a suffix, whether its source is a
@@ -232,7 +224,7 @@ def test_nested_predicate_alias_collisions(
             builder.new_scan().with_chunk_shuffle(1, 2).plan()
     scan, read = builder.new_scan(), builder.new_read()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Python scan fallback')))
@@ -249,13 +241,12 @@ def test_nested_predicate_alias_collisions(
     assert sorted(row['id'] for row in rows) == sorted(expected)
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
-def test_removed_nested_filter_path_does_not_bind_to_colliding_column(tmp_path, native):
+def test_removed_nested_filter_path_does_not_bind_to_colliding_column(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
     schema = pa.schema([('a', pa.struct([('b', pa.int32())])), ('a_b', pa.int32())])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(schema), False)
-    table = catalog.get_table('db.t').copy({'read.native.enabled': str(native).lower()})
+    table = catalog.get_table('db.t')
     builder = table.new_read_builder().with_projection(['a.b', 'a_b'])
     predicate = builder.new_predicate_builder().equal('a_b', 7)
     builder.with_filter(predicate).with_projection(['a_b'])
@@ -264,20 +255,19 @@ def test_removed_nested_filter_path_does_not_bind_to_colliding_column(tmp_path, 
 
 
 @pytest.mark.parametrize('mode', ['append', 'pk'])
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
 @pytest.mark.parametrize('projected_predicate', [False, True], ids=['physical', 'projected'])
 @pytest.mark.parametrize('compound', [None, 'and', 'or'])
 @pytest.mark.parametrize('projection', [
     ['a.b', 'id'], ['a.b', 'a.b', 'id'], ['a', 'a.b', 'id'],
 ])
 def test_nested_projection_keeps_physical_filter_only_inputs(
-        tmp_path, mode, native, projected_predicate, compound, projection):
+        tmp_path, mode, projected_predicate, compound, projection):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
     schema = pa.schema([('id', pa.int32()), ('a', pa.struct([('b', pa.int32())])), ('a_b', pa.int32())])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if mode == 'pk' else None,
-        options={'bucket': '1' if mode == 'pk' else '-1', 'write.native.enabled': 'false'}), False)
+        options={'bucket': '1' if mode == 'pk' else '-1'}), False)
     table = catalog.get_table('db.t')
     for rows in [
         [{'id': 1, 'a': {'b': 30}, 'a_b': 99}],
@@ -292,8 +282,6 @@ def test_nested_projection_keeps_physical_filter_only_inputs(
         finally:
             writer.close()
             commit.close()
-    table = table.copy({'read.native.enabled': str(native).lower(),
-                        'scan.native-plan.enabled': str(native).lower()})
     builder = table.new_read_builder().with_projection(['a_b', 'id'])
     predicates = builder.new_predicate_builder() if projected_predicate else PredicateBuilder(table.fields)
     physical = predicates.equal('a_b', 7)
@@ -311,7 +299,7 @@ def test_nested_projection_keeps_physical_filter_only_inputs(
     scan, read = builder.new_scan(), builder.new_read()
     schema_names = [field.name for field in builder._output_fields()]
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Python scan fallback')))
@@ -331,13 +319,12 @@ def test_nested_projection_keeps_physical_filter_only_inputs(
         [2] if compound == 'and' else [1, 2, 4] if compound == 'or' else [2, 4])
 
 
-@pytest.mark.parametrize('native', [False, True], ids=['python', 'native'])
-def test_nested_projection_keeps_synthesized_row_id_filter_input(tmp_path, native):
+def test_nested_projection_keeps_synthesized_row_id_filter_input(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', True)
     schema = pa.schema([('id', pa.int32()), ('_ROW', pa.struct([('ID', pa.int64())]))])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
-        schema, options={'bucket': '-1', 'row-tracking.enabled': 'true', 'write.native.enabled': 'false'}), False)
+        schema, options={'bucket': '-1', 'row-tracking.enabled': 'true'}), False)
     table = catalog.get_table('db.t')
     write_builder = table.new_batch_write_builder()
     writer, commit = write_builder.new_write(), write_builder.new_commit()
@@ -348,14 +335,12 @@ def test_nested_projection_keeps_synthesized_row_id_filter_input(tmp_path, nativ
     finally:
         writer.close()
         commit.close()
-    table = table.copy({'read.native.enabled': str(native).lower(),
-                        'scan.native-plan.enabled': str(native).lower()})
     builder = table.new_read_builder().with_projection(['_ROW_ID', 'id'])
     predicate = builder.new_predicate_builder().equal('_ROW_ID', 0)
     builder.with_filter(predicate).with_projection(['_ROW.ID', 'id'])
     read, scan = builder.new_read(), builder.new_scan()
     with ExitStack() as stack:
-        if native:
+        if isinstance(table, RustTable):
             stack.enter_context(patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError('Python scan fallback')))
@@ -392,6 +377,6 @@ def test_nested_predicate_schema_evolution(tmp_path, mode, evolution, projection
     table = catalog.get_table('db.t')
     if projection == 'full':
         projection = ['profile', 'profile.detail.' + case[0], 'id']
-    expected = _read(table, False, False, case, projection, None, None)
-    actual = _read(table, True, False, case, projection, None, None)
+    expected = _read(table, False, case, projection, None, None)
+    actual = _read(table, False, case, projection, None, None)
     assert actual == expected

@@ -127,8 +127,8 @@ def test_native_read_accepts_orc_map_files_after_option_changes(tmp_path, layout
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_native_default_bucketed_append_restores_advancing_sequence_ranges(native_rest_catalog, stream):
-    catalog = native_rest_catalog
+def test_native_default_bucketed_append_restores_advancing_sequence_ranges(rest_client, stream):
+    catalog = rest_client
     schema = pa.schema([('id', pa.int32()), ('seq', pa.int32())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, options={'bucket': '1', 'bucket-key': 'id'}), False)

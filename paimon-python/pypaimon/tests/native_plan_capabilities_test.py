@@ -17,6 +17,7 @@
 
 """Native/Python planner parity on persisted snapshots and data files."""
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
 import tempfile
@@ -40,7 +41,7 @@ from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 @unittest.skipUnless(native_runtime_available(),
                      'pypaimon-rust not installed')
 class NativePlanCapabilitiesTest(unittest.TestCase):
@@ -111,11 +112,8 @@ class NativePlanCapabilitiesTest(unittest.TestCase):
     def _assert_parity(self, table, expected_rows, snapshot_id,
                        row_ranges=None, predicate=None, projection=None):
         plans = []
-        for native in (False, True):
-            read_table = table.copy({
-                'scan.native-plan.enabled': str(native).lower(),
-                'read.native.enabled': str(native).lower(),
-            })
+        for view in (python_table(table), table):
+            read_table = view
             builder = read_table.new_read_builder()
             if predicate is not None:
                 builder.with_filter(predicate)
@@ -124,7 +122,7 @@ class NativePlanCapabilitiesTest(unittest.TestCase):
             scan = builder.new_scan()
             if row_ranges is not None:
                 scan.with_row_ranges(row_ranges)
-            if native:
+            if view is table:
                 # Make an implicit Python fallback fail the test, including
                 # empty plans for which a row comparison alone proves nothing.
                 with patch(
@@ -134,7 +132,7 @@ class NativePlanCapabilitiesTest(unittest.TestCase):
                     plan = scan.plan()
             else:
                 plan = scan.plan()
-            if native:
+            if view is table:
                 self.assertTrue(all(
                     getattr(split, '_native_split', None) is not None
                     for split in plan.splits()))
@@ -231,7 +229,6 @@ class NativePlanCapabilitiesTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'watermark'):
                     table.copy({
                         'scan.watermark': '101',
-                        'scan.native-plan.enabled': 'false',
                     }).new_read_builder().new_scan().plan()
                 with self.assertRaisesRegex(Exception, '(?i)watermark'):
                     rust_table.new_read_builder({

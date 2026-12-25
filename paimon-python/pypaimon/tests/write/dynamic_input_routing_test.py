@@ -18,13 +18,13 @@
 """Distributed dynamic routing keeps Native errors and Arrow batches intact."""
 
 import pickle
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.write.input_routing import (
@@ -34,9 +34,6 @@ from pypaimon.execution.python.write.input_routing import (
     PythonDynamicBucketAssigner, PythonDynamicBucketAssignerRouter,
 )
 from pypaimon.write.input_adapter import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
-
-
-pytestmark = pytest.mark.mixed_execution
 
 
 @pytest.mark.parametrize('row_count', [0, 3])
@@ -109,14 +106,13 @@ def _uncombined_table(batch):
     return data
 
 
-def _table(tmp_path, native=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+def _table(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('p', pa.string()), ('value', pa.string())]),
         primary_keys=['id', 'p'], partition_keys=['p'], options={
-            'bucket': '-1', 'write.native.enabled': str(native).lower(),
-            'dynamic-bucket.target-row-num': '1',
+            'bucket': '-1', 'dynamic-bucket.target-row-num': '1',
         }), False)
     return catalog.get_table('default.t')
 
@@ -124,12 +120,14 @@ def _table(tmp_path, native=True):
 @pytest.fixture
 def sdk(monkeypatch):
     module = SimpleNamespace(DynamicBucketAssignerRouter=Mock(), DynamicBucketAssigner=Mock())
-    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', module)
+    import pypaimon_rust.datafusion as sdk
+    monkeypatch.setattr(sdk, 'DynamicBucketAssignerRouter', module.DynamicBucketAssignerRouter)
+    monkeypatch.setattr(sdk, 'DynamicBucketAssigner', module.DynamicBucketAssigner)
     return module
 
 
 def test_python_dynamic_router_and_assigner_share_arrow_contract(tmp_path):
-    table = _table(tmp_path, False)
+    table = python_table(_table(tmp_path))
     batch = pa.table({'p': ['west', 'west', 'east'], 'id': [1, 2, 1]})
     router = create_dynamic_bucket_assigner_router(table, 1, 1)
     assert isinstance(router, PythonDynamicBucketAssignerRouter)
@@ -149,7 +147,7 @@ def test_python_dynamic_router_and_assigner_share_arrow_contract(tmp_path):
     (pa.array([1, 2], type=pa.int64()), TypeError),
 ])
 def test_python_dynamic_hash_transport_rejects_invalid_arrays(tmp_path, hashes, error):
-    assigner = create_dynamic_bucket_assigner(_table(tmp_path, False), 1, 1, 0, base_snapshot_id=0)
+    assigner = create_dynamic_bucket_assigner(python_table(_table(tmp_path)), 1, 1, 0, base_snapshot_id=0)
     with pytest.raises(error):
         assigner.assign(pa.table({'id': [1, 2], 'p': ['west', 'west']}), hashes)
 
@@ -321,6 +319,6 @@ def test_missing_native_environment_requires_explicit_python(tmp_path, operation
     with patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=False):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             create(table)
-        execution = create(table.copy({'write.native.enabled': 'false'}))
+        execution = create(python_table(table))
     expected_type = PythonDynamicBucketAssignerRouter if operation == 'route' else PythonDynamicBucketAssigner
     assert isinstance(execution, expected_type)

@@ -21,33 +21,16 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import ConfigResponse, ErrorResponse, GetTableSnapshotResponse
-from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.table.rust_table import RustTable
+from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.api.api_response import ErrorResponse, GetTableSnapshotResponse
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table.row.blob import BlobViewStruct
-from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
-
-
-@pytest.fixture
-def rest_catalog(tmp_path):
-    server = RESTCatalogServer(str(tmp_path), BearTokenAuthProvider('test-token'),
-                               ConfigResponse(defaults={'prefix': 'native-test'}), 'warehouse')
-    server.start()
-    try:
-        from pypaimon.execution.native.runtime import native_runtime_available
-        catalog = CatalogFactory.create({
-            'native.enabled': native_runtime_available(),
-            'metastore': 'rest', 'uri': server.get_url(), 'warehouse': 'warehouse',
-            'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
-        catalog.create_database('default', True)
-        yield catalog, server
-    finally:
-        server.shutdown()
 
 
 @pytest.fixture
@@ -93,8 +76,7 @@ def test_catalog_snapshot_failure_never_reads_disk(rest_source, code):
         with pytest.raises(Exception, match='snapshot unavailable|does not exist|permission'):
             native_plan(table)
         with pytest.raises(Exception):
-            table.copy({'scan.native-plan.enabled': 'false',
-                        'read.native.enabled': 'false'}).new_read_builder().new_scan().plan()
+            table.new_read_builder().new_scan().plan()
 
 
 @pytest.mark.parametrize('from_tag', [False, True], ids=['empty-branch', 'tagged-branch'])
@@ -122,7 +104,7 @@ def test_dynamic_branch_uses_native_catalog(rest_source, rest_catalog, from_tag)
     if from_tag:
         catalog.create_tag(table.identifier, 'first', 1)
     catalog.create_branch(table.identifier, 'dev', tag_name='first' if from_tag else None)
-    branch = table.copy({'branch': 'dev', 'read.native.enabled': 'true'})
+    branch = table.copy({'branch': 'dev'})
     assert branch.catalog_environment.rest_table_response == table.catalog_environment.rest_table_response
     assert _resolved_rest_table_response(branch) is None
     plan = native_plan(branch)
@@ -267,9 +249,6 @@ def test_rest_blob_view_limit_filters_before_resolving_unselected_view(rest_cata
     views.new_batch_write_builder().new_commit().commit(writer.prepare_commit())
     writer.close()
 
-    views = views.copy({
-        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
-    })
     builder = views.new_read_builder().with_limit(1)
     builder.with_filter(builder.new_predicate_builder().equal('id', 11))
     scan = builder.new_scan()
@@ -443,21 +422,17 @@ def _require_blob_view_read_via(server, expected):
     return patch.object(server, '_route_request', side_effect=require_read_via), requests
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.python_only
 @pytest.mark.parametrize('nested', [False, True])
-def test_rest_blob_view_dependency_read_via(rest_blob_views, native, nested):
+def test_rest_blob_view_dependency_read_via(rest_blob_views, nested):
     from contextlib import ExitStack
     from pypaimon.table.row.blob import BlobDescriptor
 
     _, server, _, middle, root = rest_blob_views
     root = root if nested else middle
-    root = root.copy({'scan.native-plan.enabled': str(native).lower(),
-                      'read.native.enabled': str(native).lower()})
     guard, requests = _require_blob_view_read_via(server, root.identifier)
     with guard, ExitStack() as stack:
-        if native:
+        if isinstance(root, RustTable):
             stack.enter_context(patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                                       side_effect=AssertionError('native Blob view read fell back')))
         builder = root.new_read_builder()
@@ -470,10 +445,8 @@ def test_rest_blob_view_dependency_read_via(rest_blob_views, native, nested):
     assert requests and all(identifier == root.identifier for _, identifier in requests)
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.parametrize('native', [False, True])
-def test_rest_blob_view_merge_source_keeps_dependency_context(rest_blob_views, native):
+@pytest.mark.python_only
+def test_rest_blob_view_merge_source_keeps_dependency_context(rest_blob_views):
     from contextlib import ExitStack
     from pypaimon.table.data_evolution_merge_into import WhenNotMatched
 
@@ -481,15 +454,12 @@ def test_rest_blob_view_merge_source_keeps_dependency_context(rest_blob_views, n
     schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
     catalog.create_table('default.target', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'write.native.enabled': str(native).lower(),
-        'read.native.enabled': str(native).lower(),
-        'scan.native-plan.enabled': str(native).lower(),
     }), False)
     target = catalog.get_table('default.target')
     builder = target.new_batch_write_builder()
     guard, requests = _require_blob_view_read_via(server, root.identifier)
     with guard, ExitStack() as stack:
-        if native:
+        if isinstance(catalog, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.write.merge_into._normalize_source',
                                       side_effect=AssertionError('Python MERGE source materialization')))
         messages = builder.new_update().merge_into(root, on=['id'], when_not_matched=[WhenNotMatched('*')])
@@ -500,10 +470,8 @@ def test_rest_blob_view_merge_source_keeps_dependency_context(rest_blob_views, n
     assert requests and all(identifier == root.identifier for _, identifier in requests)
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.parametrize('native', [False, True])
-def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views, native):
+@pytest.mark.python_only
+def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views):
     import json
     import time
     from contextlib import ExitStack
@@ -601,12 +569,10 @@ def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views, native):
         with patch.object(rest_server, '_table_handle', side_effect=remote_table), \
                 patch.object(rest_server, '_table_token_handle', side_effect=token), \
                 patch.object(RESTTokenFileIO, '_TOKEN_CACHE', {}):
-            view = CatalogFactory.create(options).get_table('default.middle').copy({
-                'scan.native-plan.enabled': str(native).lower(),
-                'read.native.enabled': str(native).lower()})
+            view = CatalogFactory.create(options).get_table('default.middle')
             guard, dependency_requests = _require_blob_view_read_via(rest_server, view.identifier)
             with guard, ExitStack() as stack:
-                if native:
+                if isinstance(view, RustTable):
                     stack.enter_context(patch(
                         'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                         side_effect=AssertionError('token view read fell back')))
@@ -623,8 +589,6 @@ def test_rest_blob_view_payload_uses_upstream_token(rest_blob_views, native):
         store.server_close()
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
 def test_native_rest_blob_views_group_upstream_fields_by_id(rest_catalog):
     from pypaimon.schema.schema_change import SchemaChange
 
@@ -646,8 +610,7 @@ def test_native_rest_blob_views_group_upstream_fields_by_id(rest_catalog):
     schema = pa.schema([('id', pa.int32()), ('left', pa.large_binary()), ('right', pa.large_binary())])
     catalog.create_table('default.grouped', Schema.from_pyarrow_schema(
         schema, options=dict(options, **{'blob-view-field': 'left,right'})), False)
-    view = catalog.get_table('default.grouped').copy({
-        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
+    view = catalog.get_table('default.grouped')
     picture_id = source.field_dict['picture'].id
     thumbnail_id = source.field_dict['thumbnail'].id
     refs = [dict(id=i, left=BlobViewStruct('default.upstream', picture_id, 1 - i).serialize(),
@@ -672,12 +635,10 @@ def test_native_rest_blob_views_group_upstream_fields_by_id(rest_catalog):
     assert len(metadata) == len(snapshots) == 1
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.python_only
 @pytest.mark.parametrize('branch', [None, 'dev'])
 @pytest.mark.parametrize('explicit', [False, True])
-def test_rest_blob_view_keeps_branch_and_explicit_outer_context(rest_blob_views, native, branch, explicit):
+def test_rest_blob_view_keeps_branch_and_explicit_outer_context(rest_blob_views, branch, explicit):
     from contextlib import ExitStack
     from pypaimon.api.rest_api import RESTApi
     from pypaimon.api.rest_util import RESTUtil
@@ -694,12 +655,11 @@ def test_rest_blob_view_keeps_branch_and_explicit_outer_context(rest_blob_views,
     options = dict(catalog.context.options.to_map())
     if explicit:
         options[RESTApi.HEADER_PREFIX + RESTApi.READ_VIA_HEADER] = header
-    view = CatalogFactory.create(options).get_table(identifier).copy({
-        'scan.native-plan.enabled': str(native).lower(), 'read.native.enabled': str(native).lower()})
+    view = CatalogFactory.create(options).get_table(identifier)
     expected = outer if explicit else view.identifier
     guard, requests = _require_blob_view_read_via(server, expected)
     with guard, ExitStack() as stack:
-        if native:
+        if isinstance(catalog, RustCatalog):
             stack.enter_context(patch('pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                                       side_effect=AssertionError('branch view read fell back')))
         builder = view.new_read_builder()
@@ -708,11 +668,8 @@ def test_rest_blob_view_keeps_branch_and_explicit_outer_context(rest_blob_views,
     assert requests and all(actual == expected for _, actual in requests)
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
 def test_native_rest_blob_view_does_not_bypass_denied_dependency(rest_blob_views):
     _, server, _, _, root = rest_blob_views
-    root = root.copy({'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
     route = server._route_request
 
     def deny_upstream(method, path, parameters, data, headers):

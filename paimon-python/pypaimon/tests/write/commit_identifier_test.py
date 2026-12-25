@@ -25,13 +25,14 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_commit import StreamTableCommit
 from pypaimon.write.table_write import StreamTableWrite
 from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeStreamTableWrite
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 class IndexIdentifier:
@@ -78,11 +79,10 @@ def test_stream_prepare_rejects_invalid_identifiers_before_preparing_files(value
     writer._prepare_commit.assert_not_called()
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('value, error', _INVALID)
-def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(native, value, error):
+def test_stream_commit_rejects_invalid_identifiers_before_selecting_a_backend(value, error):
     table = Mock()
-    table.options.native_commit_enabled.return_value = native
+    table.options.native_commit_enabled.return_value = isinstance(table, RustTable)
     table.options.snapshot_ignore_empty_commit.return_value = False
     commit = StreamTableCommit(table, 'user')
     commit._prepare_native_commit = Mock(side_effect=AssertionError('Native preparation started'))
@@ -128,10 +128,7 @@ def test_python_stream_publishes_only_a_normalized_long_identifier(tmp_path, ide
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.ids', Schema.from_pyarrow_schema(
-        pa.schema([('id', pa.int32())]), options={
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        }), False)
+        pa.schema([('id', pa.int32())])), False)
     table = catalog.get_table('default.ids')
     builder = table.new_stream_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()

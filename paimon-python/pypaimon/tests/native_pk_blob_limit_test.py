@@ -28,15 +28,14 @@ from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 def _table(tmp_path, engine='deduplicate', batch_size=8192, partitioned=False):
     from pypaimon_rust.datafusion import SQLContext
 
     options = {'bucket': '1', 'merge-engine': engine, 'read.batch-size': str(batch_size),
-               'blob-descriptor-field': 'payload,output', 'read.native.enabled': 'true',
-               'write.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}
+               'blob-descriptor-field': 'payload,output'}
     if engine == 'aggregation':
         options['fields.default-aggregate-function'] = 'last_value'
     ctx = SQLContext()

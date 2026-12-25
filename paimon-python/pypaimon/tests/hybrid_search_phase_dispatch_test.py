@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 import pytest
 import pyarrow as pa
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
@@ -33,17 +34,13 @@ from pypaimon.table.source.hybrid_search_builder import (
 )
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 @pytest.fixture
 def search_table(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('default', True)
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
-        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': 'true'}), False)
+        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
     from pypaimon.table.rust_table import RustTable
     table = catalog.get_table('default.search')
     return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
@@ -146,7 +143,7 @@ def test_result_conversion_is_shared_validation_without_selecting_a_backend():
 
 
 def test_python_phases_do_not_load_native(search_table):
-    builder = _builder(search_table.copy({'read.native.enabled': 'false'}))
+    builder = _builder(python_table(search_table))
     with patch('pypaimon.execution.native.read.native_hybrid_search.try_native_hybrid_routes',
                side_effect=AssertionError('Loaded disabled route backend')), \
             patch('pypaimon.execution.native.read.native_hybrid_search.rank_hybrid_results',

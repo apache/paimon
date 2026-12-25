@@ -32,9 +32,7 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.execution.native.read.system_table import _NATIVE_TABLES
 from pypaimon.table.system.system_table_loader import load
-from pypaimon.tests import native_plan_rest_test
 
-rest_catalog = native_plan_rest_test.rest_catalog
 pytestmark = [pytest.mark.execution_defaults,
               pytest.mark.skipif(not native_runtime_available(), reason='Native system-table reader required')]
 
@@ -239,8 +237,7 @@ def test_vertical_file_statistics_use_physical_columns(rest_catalog):
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.vertical', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'metadata.stats-mode': 'full', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'file.format': 'parquet',
+        'metadata.stats-mode': 'full', 'file.format': 'parquet',
     }), False)
     table = catalog.get_table('default.vertical')
     builder = table.new_batch_write_builder()
@@ -268,8 +265,7 @@ def test_primary_key_ranges_are_java_arrays(rest_catalog):
     catalog, _ = rest_catalog
     catalog.create_table('default.keyed', Schema.from_pyarrow_schema(
         SCHEMA, partition_keys=['pt'], primary_keys=['pt', 'id'], options={
-            'bucket': '1', 'file.format': 'parquet', 'write.native.enabled': 'false',
-            'commit.native.enabled': 'false'}), False)
+            'bucket': '1', 'file.format': 'parquet'}), False)
     table = catalog.get_table('default.keyed')
     _append(table, [{'id': 2, 'value': 'b', 'pt': 'a'}, {'id': 1, 'value': 'a', 'pt': 'a'}])
     for name in ('files', 'file_key_ranges'):
@@ -315,8 +311,7 @@ def test_metadata_temporal_cells_use_java_object_strings(rest_catalog, keyed):
     catalog.create_table('default.temporal', Schema.from_pyarrow_schema(
         schema, primary_keys=['day', 'clock', 'ts'] if keyed else [], options={
             'bucket': '1' if keyed else '-1', 'file.format': 'parquet',
-            'metadata.stats-mode': 'full', 'write.native.enabled': 'false',
-            'commit.native.enabled': 'false'}), False)
+            'metadata.stats-mode': 'full'}), False)
     table = catalog.get_table('default.temporal')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()

@@ -21,15 +21,15 @@ import pytest
 
 from pypaimon.tests import native_commit_test
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 @native_commit_test.requires_native
 @pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
 @pytest.mark.parametrize('properties', [None, {}, {'source': 'capture', 'label': '中文'}])
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_rest_native_snapshot_properties(tmp_path, native_rest_catalog, mode, properties, overwrite):
-    table = native_commit_test._table(tmp_path, mode, catalog=native_rest_catalog)
+def test_rest_native_snapshot_properties(tmp_path, rest_client, mode, properties, overwrite):
+    table = native_commit_test._table(tmp_path, mode, catalog=rest_client)
     native_commit_test._seed(table)
     builder = table.new_batch_write_builder()
     if overwrite:
@@ -51,8 +51,8 @@ def test_rest_native_snapshot_properties(tmp_path, native_rest_catalog, mode, pr
 
 @native_commit_test.requires_native
 @pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
-def test_stream_properties_do_not_leak_between_checkpoints(tmp_path, native_rest_catalog, mode):
-    table = native_commit_test._table(tmp_path, mode, catalog=native_rest_catalog)
+def test_stream_properties_do_not_leak_between_checkpoints(tmp_path, rest_client, mode):
+    table = native_commit_test._table(tmp_path, mode, catalog=rest_client)
     builder = table.new_stream_write_builder()
     commit = builder.new_commit()
     properties = {'checkpoint': 'first'}
@@ -73,8 +73,8 @@ def test_stream_properties_do_not_leak_between_checkpoints(tmp_path, native_rest
 
 @native_commit_test.requires_native
 @pytest.mark.parametrize('ignore_empty', [False, True])
-def test_empty_append_properties_follow_empty_commit_option(tmp_path, native_rest_catalog, ignore_empty):
-    table = native_commit_test._table(tmp_path, catalog=native_rest_catalog).copy(
+def test_empty_append_properties_follow_empty_commit_option(tmp_path, rest_client, ignore_empty):
+    table = native_commit_test._table(tmp_path, catalog=rest_client).copy(
         {'snapshot.ignore-empty-commit': str(ignore_empty).lower()})
     commit = table.new_batch_write_builder().new_commit()
     try:
@@ -93,8 +93,8 @@ def test_empty_append_properties_follow_empty_commit_option(tmp_path, native_res
 
 @native_commit_test.requires_native
 @pytest.mark.parametrize('mode', ['append', 'de'])
-def test_empty_static_overwrite_records_properties(tmp_path, native_rest_catalog, mode):
-    table = native_commit_test._table(tmp_path, mode, catalog=native_rest_catalog).copy(
+def test_empty_static_overwrite_records_properties(tmp_path, rest_client, mode):
+    table = native_commit_test._table(tmp_path, mode, catalog=rest_client).copy(
         {'dynamic-partition-overwrite': 'false'})
     native_commit_test._seed(table)
     builder = table.new_batch_write_builder().overwrite({'pt': 'a'})
@@ -112,8 +112,8 @@ def test_empty_static_overwrite_records_properties(tmp_path, native_rest_catalog
 
 
 @native_commit_test.requires_native
-def test_empty_dynamic_overwrite_does_not_publish_properties(tmp_path, native_rest_catalog):
-    table = native_commit_test._table(tmp_path, catalog=native_rest_catalog).copy(
+def test_empty_dynamic_overwrite_does_not_publish_properties(tmp_path, rest_client):
+    table = native_commit_test._table(tmp_path, catalog=rest_client).copy(
         {'dynamic-partition-overwrite': 'true'})
     native_commit_test._seed(table)
     commit = table.new_batch_write_builder().overwrite().new_commit()
@@ -130,8 +130,8 @@ def test_empty_dynamic_overwrite_does_not_publish_properties(tmp_path, native_re
 
 @native_commit_test.requires_native
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_properties_survive_publication_response_loss(tmp_path, native_rest_catalog, overwrite):
-    table = native_commit_test._table(tmp_path, catalog=native_rest_catalog)
+def test_properties_survive_publication_response_loss(tmp_path, rest_client, overwrite):
+    table = native_commit_test._table(tmp_path, catalog=rest_client)
     builder = table.new_batch_write_builder()
     if overwrite:
         builder.overwrite({'pt': 'a'})

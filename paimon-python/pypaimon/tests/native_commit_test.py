@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.options.core_options import CoreOptions
@@ -38,24 +39,20 @@ from pypaimon.execution.native.write.native_commit import (
 from pypaimon.write.table_write import StreamTableWrite
 
 
-pytestmark = pytest.mark.python_write
-
-
 def requires_native(test):
-    # Exercise the companion Rust release in the Native CI job.
-    test = pytest.mark.native_plan(test)
+    test = pytest.mark.execution_defaults(test)
     return pytest.mark.skipif(
         not native_runtime_available(), reason='pypaimon-rust not installed')(test)
 
 
 def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
-    options = {'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': native_runtime_available()}
+    options = {'warehouse': str(tmp_path / 'warehouse')}
     if backend == 'jdbc':
         options.update({'metastore': 'jdbc', 'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
     if catalog is None:
         catalog = CatalogFactory.create(options)
         catalog.create_database('default', True)
-    options = {'file.format': 'parquet', 'commit.native.enabled': 'true'}
+    options = {'file.format': 'parquet'}
     if mode == 'pk':
         options['bucket'] = '1'
     elif mode == 'de':
@@ -67,7 +64,7 @@ def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
     table = catalog.get_table('default.t')
     if backend == 'path':
         from pypaimon.table.table import Table
-        table = Table.from_path(table.table_path, {'native.enabled': native_runtime_available()})
+        table = Table.from_path(table.table_path)
     if backend == 'jdbc':
         catalog.close()
     return table
@@ -96,7 +93,7 @@ def _must_not_fallback(commit, method='commit'):
 
 
 def _seed(table):
-    builder = table.copy({'commit.native.enabled': 'false'}).new_batch_write_builder()
+    builder = table.new_batch_write_builder()
     commit = builder.new_commit()
     try:
         commit.commit(_prepare(builder, [
@@ -139,8 +136,8 @@ def test_overwrite_builder_api_is_batch_only(tmp_path):
 
 @requires_native
 @pytest.mark.parametrize('mode', ['append', 'pk'])
-def test_native_batch_roundtrip_preserves_identity(tmp_path, native_rest_catalog, mode):
-    table = _table(tmp_path, mode, catalog=native_rest_catalog)
+def test_native_batch_roundtrip_preserves_identity(tmp_path, rest_client, mode):
+    table = _table(tmp_path, mode, catalog=rest_client)
     builder = table.new_batch_write_builder()
     rows = [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': None}]
     messages = _prepare(builder, rows)
@@ -159,15 +156,15 @@ def test_native_batch_roundtrip_preserves_identity(tmp_path, native_rest_catalog
 
 
 @requires_native
-def test_replaced_rest_table_rejects_stale_commit(tmp_path, native_rest_catalog):
-    table = _table(tmp_path, catalog=native_rest_catalog)
+def test_replaced_rest_table_rejects_stale_commit(tmp_path, rest_client):
+    table = _table(tmp_path, catalog=rest_client)
     table.catalog_environment.uuid = 'stale-table-id'
     assert create_native_commit(table, 'job') is None
 
 
 @requires_native
-def test_native_stream_reuses_commit_user_and_identifiers(tmp_path, native_rest_catalog):
-    table = _table(tmp_path, catalog=native_rest_catalog)
+def test_native_stream_reuses_commit_user_and_identifiers(tmp_path, rest_client):
+    table = _table(tmp_path, catalog=rest_client)
     builder = table.new_stream_write_builder()
     commit = builder.new_commit()
     try:
@@ -190,8 +187,8 @@ def test_native_stream_reuses_commit_user_and_identifiers(tmp_path, native_rest_
     ('unpartitioned', True, {}),
 ])
 def test_native_overwrite_replaces_only_target_rows(
-        tmp_path, native_rest_catalog, mode, dynamic, spec):
-    table = _table(tmp_path, mode, catalog=native_rest_catalog).copy({
+        tmp_path, rest_client, mode, dynamic, spec):
+    table = _table(tmp_path, mode, catalog=rest_client).copy({
         'dynamic-partition-overwrite': str(dynamic).lower(), 'commit.user-prefix': 'python'})
     _seed(table)
     builder = table.new_batch_write_builder().overwrite(spec)
@@ -225,8 +222,8 @@ def test_native_overwrite_replaces_only_target_rows(
     ('pk', True, {}, []),
 ])
 def test_native_empty_overwrite_semantics(
-        tmp_path, native_rest_catalog, mode, dynamic, spec, remaining):
-    table = _table(tmp_path, mode, catalog=native_rest_catalog).copy({
+        tmp_path, rest_client, mode, dynamic, spec, remaining):
+    table = _table(tmp_path, mode, catalog=rest_client).copy({
         'dynamic-partition-overwrite': str(dynamic).lower()})
     _seed(table)
     builder = table.new_batch_write_builder().overwrite(spec)
@@ -248,8 +245,8 @@ def test_native_empty_overwrite_semantics(
 
 @requires_native
 @pytest.mark.parametrize('value', ['off', '0', ' false '])
-def test_native_overwrite_normalizes_python_boolean_option(tmp_path, native_rest_catalog, value):
-    table = _table(tmp_path, catalog=native_rest_catalog).copy({
+def test_native_overwrite_normalizes_python_boolean_option(tmp_path, rest_client, value):
+    table = _table(tmp_path, catalog=rest_client).copy({
         'dynamic-partition-overwrite': value, 'snapshot.ignore-empty-commit': value})
     _seed(table)
     commit = table.new_batch_write_builder().overwrite({'pt': 'a'}).new_commit()
@@ -261,14 +258,12 @@ def test_native_overwrite_normalizes_python_boolean_option(tmp_path, native_rest
         commit.close()
 
 
-@pytest.mark.parametrize('native', [False, pytest.param(True, marks=pytest.mark.native_plan)])
 @pytest.mark.parametrize('case', ['unpartitioned', 'static-empty', 'static-missing', 'dynamic-empty'])
-def test_empty_overwrite_records_java_snapshot(tmp_path, native_rest_catalog, native, case):
-    if native and not native_runtime_available():
+def test_empty_overwrite_records_java_snapshot(tmp_path, rest_client, case):
+    if isinstance(rest_client, RustCatalog) and not native_runtime_available():
         pytest.skip('pypaimon-rust not installed')
     table = _table(tmp_path, 'unpartitioned' if case == 'unpartitioned' else 'append',
-                   catalog=native_rest_catalog).copy({
-                       'commit.native.enabled': str(native).lower(),
+                   catalog=rest_client).copy({
                        'dynamic-partition-overwrite': str(case == 'dynamic-empty').lower(),
                    })
     if case == 'static-missing':
@@ -277,7 +272,7 @@ def test_empty_overwrite_records_java_snapshot(tmp_path, native_rest_catalog, na
         {'pt': 'missing'} if case.startswith('static') else {})
     commit = builder.new_commit()
     try:
-        if native:
+        if isinstance(rest_client, RustCatalog):
             with _must_not_fallback(commit, 'overwrite'):
                 commit.commit([])
         else:
@@ -299,8 +294,8 @@ def test_empty_overwrite_records_java_snapshot(tmp_path, native_rest_catalog, na
 @pytest.mark.parametrize('mode', ['batch', 'stream'])
 @pytest.mark.parametrize('ignore', [True, False])
 def test_native_empty_commit_preserves_python_option(
-        tmp_path, native_rest_catalog, mode, ignore):
-    table = _table(tmp_path, catalog=native_rest_catalog).copy({
+        tmp_path, rest_client, mode, ignore):
+    table = _table(tmp_path, catalog=rest_client).copy({
         'snapshot.ignore-empty-commit': str(ignore).lower()})
     commit = getattr(table, 'new_' + mode + '_write_builder')().new_commit()
     try:
@@ -321,8 +316,8 @@ def test_native_empty_commit_preserves_python_option(
 
 @requires_native
 @pytest.mark.parametrize('overwrite', [False, True])
-def test_native_abort_removes_uncommitted_files(tmp_path, native_rest_catalog, overwrite):
-    table = _table(tmp_path, catalog=native_rest_catalog)
+def test_native_abort_removes_uncommitted_files(tmp_path, rest_client, overwrite):
+    table = _table(tmp_path, catalog=rest_client)
     builder = table.new_batch_write_builder()
     if overwrite:
         builder.overwrite()
@@ -344,10 +339,10 @@ def test_native_abort_removes_uncommitted_files(tmp_path, native_rest_catalog, o
 @requires_native
 @pytest.mark.parametrize('serialized', [False, True])
 def test_python_written_escaped_partition_supports_native_abort(
-        tmp_path, native_rest_catalog, serialized):
+        tmp_path, rest_client, serialized):
     from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
 
-    table = _table(tmp_path, catalog=native_rest_catalog)
+    table = _table(tmp_path, catalog=rest_client)
     builder = table.new_batch_write_builder()
     messages = _prepare(builder, [{'id': 1, 'pt': 'a/b'}])
     file = messages[0].new_files[0]
@@ -371,6 +366,7 @@ def test_python_written_escaped_partition_supports_native_abort(
 
 
 @pytest.mark.parametrize('failure', ['construction', 'conversion'])
+@pytest.mark.execution_defaults
 def test_native_commit_preparation_error_does_not_publish(tmp_path, failure):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -398,6 +394,7 @@ def test_native_commit_preparation_error_does_not_publish(tmp_path, failure):
 
 @pytest.mark.parametrize('method', ['commit', 'abort'])
 @pytest.mark.parametrize('overwrite', [False, True])
+@pytest.mark.execution_defaults
 def test_native_mutation_failure_never_falls_back_or_aborts(tmp_path, method, overwrite):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
@@ -431,8 +428,8 @@ def test_native_mutation_failure_never_falls_back_or_aborts(tmp_path, method, ov
 @requires_native
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_publication_response_loss_does_not_duplicate_or_delete_files(
-        tmp_path, native_rest_catalog, overwrite):
-    table = _table(tmp_path, catalog=native_rest_catalog)
+        tmp_path, rest_client, overwrite):
+    table = _table(tmp_path, catalog=rest_client)
     builder = table.new_batch_write_builder()
     if overwrite:
         builder.overwrite()
@@ -482,10 +479,10 @@ def test_filesystem_snapshot_properties_follow_backend(tmp_path, properties, ove
 @requires_native
 @pytest.mark.parametrize('warmup', [False, True])
 def test_callbacks_added_after_construction_use_native(
-        tmp_path, native_rest_catalog, warmup):
+        tmp_path, rest_client, warmup):
     if warmup and not native_runtime_available():
         pytest.skip('native warmup requires the commit bindings')
-    table = _table(tmp_path, catalog=native_rest_catalog)
+    table = _table(tmp_path, catalog=rest_client)
     builder = table.new_stream_write_builder()
     commit = builder.new_commit()
     if warmup:
@@ -504,6 +501,7 @@ def test_callbacks_added_after_construction_use_native(
     callback.close.assert_called_once()
 
 
+@pytest.mark.execution_defaults
 def test_truncate_fails_when_native_publication_is_unavailable(tmp_path):
     table = _table(tmp_path)
     _seed(table)
@@ -520,6 +518,7 @@ def test_truncate_fails_when_native_publication_is_unavailable(tmp_path):
     assert _rows(table)
 
 
+@pytest.mark.execution_defaults
 def test_overwrite_conversion_failure_leaves_all_partitions_unchanged(tmp_path):
     table = _table(tmp_path).copy({'dynamic-partition-overwrite': 'false'})
     _seed(table)
@@ -560,8 +559,9 @@ def test_filesystem_overwrite_callbacks_follow_backend(tmp_path):
     callback.close.assert_called_once()
 
 
+@pytest.mark.python_only
 def test_disabled_option_never_initializes_native(tmp_path):
-    table = _table(tmp_path).copy({'commit.native.enabled': 'false'})
+    table = _table(tmp_path)
     builder = table.new_batch_write_builder()
     commit = builder.new_commit()
     with patch('pypaimon.execution.native.write.native_commit.create_native_commit') as create:
@@ -573,8 +573,8 @@ def test_disabled_option_never_initializes_native(tmp_path):
 
 @pytest.mark.parametrize('kind', ['custom-env', 'custom-io'])
 def test_incompatible_publication_environment_is_not_reconstructed(
-        tmp_path, native_rest_catalog, kind):
-    table = _table(tmp_path, catalog=native_rest_catalog)
+        tmp_path, rest_client, kind):
+    table = _table(tmp_path, catalog=rest_client)
     if kind == 'custom-env':
         class CustomEnvironment(CatalogEnvironment):
             pass
@@ -588,9 +588,9 @@ def test_incompatible_publication_environment_is_not_reconstructed(
 
 
 @pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
-def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, native_rest_catalog, option):
+def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, rest_client, option):
     from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
-    table = _table(tmp_path, catalog=native_rest_catalog)
+    table = _table(tmp_path, catalog=rest_client)
     unused = Mock(side_effect=AssertionError('Inactive IO loader was invoked'))
     setattr(table.catalog_environment.catalog_loader.context(), option, unused)
     from pypaimon.table.rust_table import RustTable
@@ -599,8 +599,8 @@ def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, n
 
 
 def test_missing_runtime_declines_commit_without_reconstructing_table(
-        tmp_path, native_rest_catalog):
-    table = _table(tmp_path, catalog=native_rest_catalog)
+        tmp_path, rest_client):
+    table = _table(tmp_path, catalog=rest_client)
     with patch('pypaimon.execution.native.write.native_commit.native_runtime_available', return_value=False), \
             patch('pypaimon.execution.native.write.native_commit._native_rest_table') as resolve:
         assert create_native_commit(table, 'job') is None
@@ -609,8 +609,8 @@ def test_missing_runtime_declines_commit_without_reconstructing_table(
 
 @pytest.mark.parametrize('write_cols', [None, ['id']])
 def test_preassigned_row_id_messages_use_native_publication(
-        tmp_path, native_rest_catalog, write_cols):
-    table = _table(tmp_path, 'de', catalog=native_rest_catalog)
+        tmp_path, rest_client, write_cols):
+    table = _table(tmp_path, 'de', catalog=rest_client)
     validate_file_store_messages(table, [CommitMessage((), 0, [])])
     validate_file_store_messages(table, [CommitMessage((), 0, [], check_from_snapshot=7)])
     messages = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
@@ -626,10 +626,10 @@ def test_preassigned_row_id_messages_use_native_publication(
 
 @requires_native
 @pytest.mark.parametrize('mode', ['append', 'de'])
-def test_custom_manifest_target_uses_native_commit(tmp_path, native_rest_catalog, mode):
+def test_custom_manifest_target_uses_native_commit(tmp_path, rest_client, mode):
     from pypaimon.manifest.manifest_list_manager import ManifestListManager
 
-    table = _table(tmp_path, mode, catalog=native_rest_catalog).copy({
+    table = _table(tmp_path, mode, catalog=rest_client).copy({
         'manifest.target-file-size': '1 B'})
     builder = table.new_batch_write_builder()
     commit = builder.new_commit()
@@ -663,14 +663,13 @@ def test_close_releases_callbacks_once_even_if_executor_close_fails(tmp_path):
 @pytest.mark.parametrize('mode', ['append', 'pk', 'de'])
 @pytest.mark.parametrize('overwrite', [False, True])
 def test_native_callbacks_keep_python_context_and_allow_native_read(
-        tmp_path, native_rest_catalog, mode, overwrite):
+        tmp_path, rest_client, mode, overwrite):
     from pypaimon.manifest.schema.manifest_entry import ManifestEntry
     from pypaimon.table.row.generic_row import GenericRow
     from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
 
-    table = _table(tmp_path, mode, catalog=native_rest_catalog)
+    table = _table(tmp_path, mode, catalog=rest_client)
     table = table.copy({
-        'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
         'dynamic-partition-overwrite': 'false'})
     builder = table.new_batch_write_builder()
     if overwrite:
@@ -727,10 +726,10 @@ def test_native_callbacks_keep_python_context_and_allow_native_read(
 @pytest.mark.parametrize('lose_response', [False, True])
 @pytest.mark.parametrize('callback_fails', [False, True])
 def test_native_callback_recovery_and_error_preserve_files(
-        tmp_path, native_rest_catalog, lose_response, callback_fails):
+        tmp_path, rest_client, lose_response, callback_fails):
     from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
-    table = _table(tmp_path, 'de', catalog=native_rest_catalog)
+    table = _table(tmp_path, 'de', catalog=rest_client)
     table = table.copy({'commit.min-retry-wait': '0 ms', 'commit.max-retry-wait': '0 ms'})
     builder = table.new_batch_write_builder()
     messages = _prepare(builder, [{'id': 1, 'pt': 'a/b%'}])
@@ -784,8 +783,8 @@ def test_native_callback_recovery_and_error_preserve_files(
 
 
 @requires_native
-def test_native_callback_empty_commit_and_prepublication_failure(tmp_path, native_rest_catalog):
-    table = _table(tmp_path, catalog=native_rest_catalog).copy({'snapshot.ignore-empty-commit': 'false'})
+def test_native_callback_empty_commit_and_prepublication_failure(tmp_path, rest_client):
+    table = _table(tmp_path, catalog=rest_client).copy({'snapshot.ignore-empty-commit': 'false'})
     builder = table.new_stream_write_builder()
     commit = builder.new_commit()
     callback = Mock()
@@ -809,8 +808,8 @@ def test_native_callback_empty_commit_and_prepublication_failure(tmp_path, nativ
 
 @requires_native
 def test_native_callbacks_added_between_commits_share_context_and_close_once(
-        tmp_path, native_rest_catalog):
-    table = _table(tmp_path, catalog=native_rest_catalog)
+        tmp_path, rest_client):
+    table = _table(tmp_path, catalog=rest_client)
     builder = table.new_stream_write_builder()
     commit = builder.new_commit()
     first, second = Mock(), Mock()
@@ -847,11 +846,11 @@ def test_native_callbacks_added_between_commits_share_context_and_close_once(
 
 @requires_native
 @pytest.mark.parametrize('close', [False, True])
-def test_native_commit_callback_cycle_is_collected(tmp_path, native_rest_catalog, close):
+def test_native_commit_callback_cycle_is_collected(tmp_path, rest_client, close):
     import gc
     import weakref
 
-    table = _table(tmp_path, catalog=native_rest_catalog)
+    table = _table(tmp_path, catalog=rest_client)
     builder = table.new_stream_write_builder()
     commit = builder.new_commit()
     callback = Mock()

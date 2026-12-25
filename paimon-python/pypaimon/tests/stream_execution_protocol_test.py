@@ -34,7 +34,7 @@ from pypaimon.read.plan import Plan
 
 
 _ENGINES = [False, pytest.param(True, marks=[
-    pytest.mark.native_plan,
+    pytest.mark.execution_defaults,
     pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed'),
 ])]
 

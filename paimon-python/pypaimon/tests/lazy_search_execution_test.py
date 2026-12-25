@@ -46,8 +46,7 @@ def search_table(tmp_path):
     catalog.create_database('default', True)
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
-        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': 'true'}), False)
+        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
     return _adapter_table(catalog.get_table('default.search'))
 
 
@@ -79,7 +78,7 @@ def test_native_search_routes_use_shared_index_options(search_table, tmp_path, f
     })
     if legacy:
         from pypaimon.tests.native_index_options_test import _table
-        table = _adapter_table(_table(tmp_path / 'pk', True, dict(options, **{'read.native.enabled': 'true'})))
+        table = _adapter_table(_table(tmp_path / 'pk', True, options))
     else:
         table = search_table.copy(options)
     core = Mock()
@@ -168,8 +167,7 @@ def test_native_configuration_needs_only_standard_builder_api(search_table, tmp_
                    if legacy else {'global-index.ivf-flat.index-columns': 'embedding'})
     if legacy:
         from pypaimon.tests.native_index_options_test import _table
-        table = _adapter_table(_table(tmp_path / 'pk', True, dict(
-            declaration if configured else {}, **{'read.native.enabled': 'true'})))
+        table = _adapter_table(_table(tmp_path / 'pk', True, declaration if configured else {}))
     else:
         table = search_table.copy(declaration if configured else {})
     core = Mock(spec=['with_limit', 'with_ranker', 'with_options', 'with_vector_column',
@@ -284,7 +282,7 @@ def test_native_hybrid_vector_columns_keep_independent_types(tmp_path):
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('embedding', pa.list_(pa.float32())), ('other', pa.list_(pa.float32()))]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': 'true', 'global-index.ivf-pq.index-columns': 'embedding',
+                 'global-index.ivf-pq.index-columns': 'embedding',
                  'global-index.diskann.index-column': 'other'}), False)
     table = _adapter_table(catalog.get_table('default.search'))
     builder = (table.new_hybrid_search_builder().with_limit(2)
@@ -311,7 +309,6 @@ def test_native_hybrid_full_text_routes_preserve_each_field_analyzer(tmp_path, s
     catalog.create_table('default.search', Schema.from_pyarrow_schema(
         pa.schema([('body', pa.string()), ('title', pa.string())]),
         options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                 'read.native.enabled': 'true',
                  'fields.body.index-options': '{"tokenizer":"raw"}',
                  'fields.title.index-options': '{"tokenizer":"%s"}' % ('raw' if same_analyzer else 'jieba')}),
         False)

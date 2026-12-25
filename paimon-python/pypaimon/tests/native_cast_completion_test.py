@@ -37,8 +37,7 @@ from pypaimon.schema.data_types import DataTypeParser, PyarrowFieldParser
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests import native_query_auth_test
 
-rest_catalog = native_query_auth_test.rest_catalog
-pytestmark = native_query_auth_test.pytestmark
+pytestmark = [pytest.mark.execution_defaults, native_query_auth_test.pytestmark]
 
 
 @pytest.fixture(params=[
@@ -64,7 +63,7 @@ def native_only():
 
 def _read(table, projection=None, predicate=None, limit=None):
     with native_only():
-        return native_query_auth_test._read(table, True, projection, predicate, limit)
+        return native_query_auth_test._read(table, projection, predicate, limit)
 
 
 def _create_table(rest_catalog, table_mode, schema, data, logical_types=None):
@@ -201,7 +200,7 @@ def test_not_null_mask_adapts_only_output_schema(rest_catalog, table_mode, mask)
     result = _read(table, projection).sort_by([('id', 'ascending')])
     assert result.column('first').to_pylist() == expected == result.column('second').to_pylist()
     assert result.schema.field('first').nullable and result.schema.field('second').nullable
-    builder = table.copy({'read.native.enabled': 'true', 'scan.native-plan.enabled': 'true'}).new_read_builder()
+    builder = table.new_read_builder()
     builder.with_projection(['masked', 'id'])
     splits = builder.new_scan().plan().splits()
     reader = builder.new_read()
@@ -213,7 +212,7 @@ def test_not_null_mask_adapts_only_output_schema(rest_catalog, table_mode, mask)
     if mask == 'null':
         # Captured rules must still determine output nullability on the existing
         # fallback reader; no additional Python CAST implementation is needed.
-        fallback = table.copy({'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        fallback = table
         captured = fallback.new_read_builder().with_projection(['masked', 'id'])
         with captured.new_read().to_arrow_batch_reader(splits) as batches:
             batch = batches.read_next_batch()
