@@ -20,6 +20,6 @@ __all__ = ['SQLContext']
 
 def __getattr__(name):
     if name == "SQLContext":
-        from pypaimon_rust.datafusion import SQLContext
+        from pypaimon.sql.context import SQLContext
         return SQLContext
     raise AttributeError("module 'pypaimon.sql' has no attribute {}".format(name))
