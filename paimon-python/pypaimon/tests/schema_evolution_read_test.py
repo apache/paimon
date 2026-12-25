@@ -819,14 +819,11 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         name = 'default.evo_swap_direct'
         s0 = pa.schema([('k', pa.int64()), ('a', pa.string()), ('b', pa.string())])
         self.catalog.create_table(name, Schema.from_pyarrow_schema(s0), False)
-        # alter_table wraps the underlying ColumnAlreadyExistException in a
-        # RuntimeError (filesystem_catalog catch-all), so match on that.
-        with self.assertRaises(RuntimeError) as cm:
+        with self.assertRaisesRegex((RuntimeError, ValueError), 'already exists'):
             self.catalog.alter_table(name, [
                 SchemaChange.rename_column('a', 'b'),
                 SchemaChange.rename_column('b', 'a'),
             ], False)
-        self.assertIn('already exists', str(cm.exception))
 
     def test_evolution_column_swap_via_temp_name(self):
         # A15b (name-vs-field-id isolation): a 3-step swap via a temp name

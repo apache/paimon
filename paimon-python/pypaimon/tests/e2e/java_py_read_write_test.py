@@ -279,7 +279,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         ]
         for column, value in rejected:
             with self.subTest(column=column, value=value):
-                with self.assertRaisesRegex(RuntimeError, 'Unsupported default value'):
+                with self.assertRaisesRegex((RuntimeError, ValueError), 'Unsupported default value'):
                     self.catalog.alter_table(table_name, [
                         SchemaChange.update_column_default_value([column], value)])
         self.assertEqual(0, self.catalog.get_table(table_name).table_schema.id)

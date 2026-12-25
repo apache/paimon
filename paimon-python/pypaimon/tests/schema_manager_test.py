@@ -1054,7 +1054,7 @@ class TestColumnAndKeyValidation(unittest.TestCase):
             "default.t", self._schema(primary_keys=["id"]), False)
         # Each rename maps the old key once, so the key becomes 'middle'.
         with self.assertRaisesRegex(
-                RuntimeError, "should include all primary key constraint"):
+                (RuntimeError, ValueError), "should include all primary key constraint"):
             self.catalog.alter_table("default.t", [
                 SchemaChange.rename_column("id", "middle"),
                 SchemaChange.rename_column("middle", "new_id"),

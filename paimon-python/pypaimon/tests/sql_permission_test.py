@@ -37,6 +37,7 @@ from pypaimon.management.resource_type import ResourceType
 from pypaimon.management.row_filter import RowFilter
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.schema_change import SchemaChange
+from pypaimon.tests.rest.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 
@@ -201,7 +202,7 @@ def test_sql_and_pypaimon_manage_the_same_policies(clients):
         ('ROW_FILTER', None, EU_ONLY, None),
     ]
 
-    with pytest.raises(PolicyAlreadyExistException):
+    with raises_catalog_error(catalog, PolicyAlreadyExistException, 409):
         policies.create_policy(DataPolicy.row_filter(ORDERS, RowFilter(EU_ONLY), ANALYST))
     with pytest.raises(Exception, match='already exists'):
         context.sql("CALL sys.create_policy(database => 'default', table => 'orders', "

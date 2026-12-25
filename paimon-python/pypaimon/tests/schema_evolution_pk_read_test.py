@@ -395,7 +395,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 't0': [5], 'ts': [9], 'v': ['low']}, schema=schema))
 
-        with self.assertRaisesRegex(RuntimeError, "non-whitespace character"):
+        with self.assertRaisesRegex((RuntimeError, ValueError), "non-whitespace character"):
             self.catalog.alter_table('default.pk_rename_empty_sequence', [
                 SchemaChange.rename_column('ts', ' ,'),
                 SchemaChange.rename_column(' ,', ''),
@@ -418,7 +418,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         changes = [SchemaChange.rename_column('ts', ' ts'),
                    SchemaChange.rename_column(' ts', ''),
                    SchemaChange.rename_column('other_ts', 'ts')]
-        with self.assertRaisesRegex(RuntimeError, "non-whitespace character"):
+        with self.assertRaisesRegex((RuntimeError, ValueError), "non-whitespace character"):
             self.catalog.alter_table('default.' + name, changes)
         table = self.catalog.get_table('default.' + name)
         self.assertEqual([row['ts'] for row in self._read_sorted(table)], [10])
