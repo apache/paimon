@@ -118,7 +118,10 @@ def test_external_snapshots_use_filesystem(external_table, existing_snapshot, by
         assert environment.catalog_loader is None
         assert environment.supports_version_management
         assert environment.catalog_context() is catalog.context
-        assert json.loads(environment.rest_table_response)['isExternal'] is True
+        if isinstance(table, RustTable):
+            assert table._native_table().is_external()
+        else:
+            assert json.loads(environment.rest_table_response)['isExternal'] is True
         assert table.file_io.properties.to_map()['opaque.file-io.option'] == 'preserved'
         assert isinstance(table.new_snapshot_commit(), RenamingSnapshotCommit)
         assert _rows(table) == expected
@@ -186,8 +189,7 @@ def test_external_native_writer_uses_resolved_filesystem_schema(external_table):
         assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
     args, kwargs = module.Table.from_resolved_schema.call_args
     assert args[0] == table.table_path
-    assert json.loads(args[1])['fields'] == json.loads(
-        table.catalog_environment.rest_table_response)['schema']['fields']
+    assert [field['name'] for field in json.loads(args[1])['fields']] == table.field_names
     assert kwargs['options']['opaque.file-io.option'] == 'preserved'
     assert kwargs['database'] == 'default'
     assert kwargs['table'] == 'external'

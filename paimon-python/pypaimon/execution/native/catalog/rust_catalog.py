@@ -226,64 +226,44 @@ class RustCatalog(Catalog):
     def get_table_by_id(self, table_id):
         if not self._rest:
             return super().get_table_by_id(table_id)
-        native, response = self._native.load_rest_table_by_id(table_id)
-        return self._rest_table(native, response)
+        return self._wrap_table(self._native.get_table_by_id(table_id))
 
     def _load_data_table(self, identifier):
-        if self._rest:
-            native, response = self._native.load_rest_table(identifier_pair(identifier))
-            return self._rest_table(native, response, identifier)
-        return self._filesystem_table(identifier)
-
-    def _filesystem_table(self, identifier: Identifier):
-        from pypaimon_rust import TableType
-        from pypaimon.execution.native.table import retain_storage_table
-        from pypaimon.execution.native.rust_table import RustTable
-
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
+        if not self._rest and self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
             raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
-        table_path = self.get_table_path(identifier)
-        native_table = self._native.get_table(identifier_pair(identifier))
-        table_schema = TableSchema.from_json(native_table.schema_json())
-        table_type = native_table.table_type()
-        # Directory tables may use an external path. Workers also need a
-        # resolved location when the warehouse is relative.
-        if (relative_local_path(native_filesystem_path(self.warehouse))
-                or table_type in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)):
-            table_path = native_table.location()
+        return self._wrap_table(self._native.get_table(identifier_pair(identifier)), identifier)
 
-        environment = CatalogEnvironment(identifier=identifier, catalog_loader=self.catalog_loader())
-        table = RustTable(self.file_io, identifier, table_path, table_schema, environment, table_type=table_type)
-        retain_storage_table(table, native_table, catalog=self._native)
-        return table
-
-    def _rest_table(self, native, response, identifier=None):
+    def _wrap_table(self, native, identifier=None):
         from pypaimon_rust import TableType
         from pypaimon.execution.native.rust_table import RustTable
-        from pypaimon.execution.native.table import retain_rest_table
+        from pypaimon.execution.native.table import _TableRegistration, retain_storage_table, _native_table
 
-        metadata = JSON.from_json(response, _responses.GetTableResponse)
-        if identifier is None:
-            identifier = Identifier.create(metadata.get_database(), metadata.get_name())
-        path = metadata.get_path()
-        if native is None:
-            # Iceberg and Lance are metadata-only without their own table engine.
-            schema = TableSchema.from_schema(metadata.schema_id, metadata.get_schema())
-            kind = TableType(schema.options['type'])
+        identifier = identifier or Identifier.create(*native.identifier_parts())
+        schema = TableSchema.from_json(native.schema_json())
+        kind = native.table_type()
+        path = native.location()
+        if self._rest:
+            external = native.is_external()
+            standalone = external and kind not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)
+            environment = CatalogEnvironment(
+                identifier, native.uuid(), None if standalone else self._loader,
+                supports_version_management=True, catalog_context=self.context)
+            file_io = self.file_io_from_options(path) if external else self.file_io_for_data(path, identifier)
         else:
-            schema = TableSchema.from_json(native.schema_json())
-            kind = native.table_type()
-        schema.options[CoreOptions.PATH.key()] = path
-        metadata.put_audit_options_to(schema.options)
-        external = metadata.get_is_external()
-        standalone = external and kind not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)
-        environment = CatalogEnvironment(
-            identifier, metadata.get_id(), None if standalone else self.catalog_loader(),
-            supports_version_management=True, rest_table_response=response, catalog_context=self.context)
-        file_io = self.file_io_from_options(path) if external else self.file_io_for_data(path, identifier)
+            # Retain the warehouse URI for local paths, including the file: scheme.
+            if (not relative_local_path(native_filesystem_path(self.warehouse))
+                    and kind not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)):
+                path = self.get_table_path(identifier)
+            environment = CatalogEnvironment(identifier=identifier, catalog_loader=self._loader)
+            file_io = self.file_io
         table = RustTable(file_io, identifier, path, schema, environment, table_type=kind)
-        if native is not None:
-            retain_rest_table(table, native, self._native)
+        if self._rest and environment.catalog_loader is not None:
+            table._registration = _TableRegistration(identifier, environment.uuid, native.registration())
+            table._registration.get(self._native, resolved=native)
+            if 'query-auth.enabled' not in schema.options:
+                _native_table(table, resolved=native)
+        else:
+            retain_storage_table(table, native, catalog=None if self._rest else self._native)
         return table
 
     def file_io_from_options(self, table_path: str) -> FileIO:

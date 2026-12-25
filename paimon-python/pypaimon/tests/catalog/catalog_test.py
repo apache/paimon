@@ -394,18 +394,25 @@ def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noq
     assert server.requests[-1][1] == '/v1/test/databases/%2E/semantic-views/%2E%2E'
 
 
-def test_rest_table_uses_one_metadata_response(rest_catalog):  # noqa: F811
+@pytest.mark.parametrize('by_id', [True, False])
+def test_rest_table_uses_one_metadata_response(rest_catalog, by_id):  # noqa: F811
+    from pypaimon.execution.native.write.native_commit import create_native_write_table
+
     cat, server = rest_catalog
     assert type(cat) is RustCatalog
     _create(cat)
+    uuid = str(server.table_metadata_store['default.t'].uuid)
     with patch.object(server, '_table_handle', wraps=server._table_handle) as calls:
-        table = cat.get_table('default.t')
-        from pypaimon.execution.native.write.native_commit import create_native_write_table
-        import pickle
-
-        handle = _native_table(table)
-        assert handle.uuid() == table.catalog_environment.uuid
+        table = cat.get_table_by_id(uuid) if by_id else cat.get_table('default.t')
+        assert table.identifier.get_full_name() == 'default.t'
+        assert table.catalog_environment.uuid == uuid
+        assert table.catalog_environment.rest_table_response is None
+        assert table.options()['owner'] == 'owner'
+        assert table.options()['updatedAt'] == '1'
+        assert table.options()['path'] == table.table_path
         with patch('pypaimon.execution.native.table._resolved_schema', side_effect=AssertionError('rebuilt schema')):
+            handle = _native_table(table)
+            assert handle.uuid() == table.catalog_environment.uuid
             assert create_native_write_table(table) is handle
             assert _native_table(table) is handle
         worker = pickle.loads(pickle.dumps(table))

@@ -168,52 +168,24 @@ def _resolved_schema_json(table, *, for_write=False) -> str:
     return json.dumps(_resolved_schema(table, for_write=for_write), ensure_ascii=False)
 
 
-def _resolved_rest_table_response(table, identifier=None):
-    """Reuse REST metadata only when the standard loader can be reproduced."""
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+class _TableRegistration:
+    """Share one Rust catalog registration across views and rebind it on workers."""
 
-    environment = table.catalog_environment
-    identifier = table.identifier if identifier is None else identifier
-    response = getattr(environment, 'rest_table_response', None)
-    if (type(environment) is not CatalogEnvironment
-            or _catalog_metastore(environment.catalog_loader) != 'rest'
-            or not isinstance(response, str)):
-        return None
-    metadata = json.loads(response)
-    if (metadata.get('path') != table.table_path
-            or metadata.get('name') != identifier.get_object_name()
-            or metadata.get('database') not in (None, identifier.get_database_name())):
-        return None
-    return response
+    def __init__(self, identifier, uuid, registration):
+        self.identifier = identifier
+        self.uuid = uuid
+        self.registration = registration
+        self._handles = _ProcessLocalHandles()
 
-
-class _NativeRestTableCache(_ProcessLocalHandles):
-    """Reuse the unpinned table across views of one REST response."""
-
-    def get(self, response, database, table, catalog, token_loader=None, *, resolved=None):
+    def get(self, catalog, token_loader=None, *, resolved=None):
         def create():
             if resolved is not None:
                 return resolved
             token = token_loader() if token_loader else None
             initial = None if token is None else (dict(token.token), token.expire_at_millis)
-            return catalog.table_from_rest_response(
-                (database, table), response, initial_data_token=initial)
+            return catalog.restore_table(self.registration, initial_data_token=initial)
 
-        return self.get_or_create((catalog, response, database, table), create)
-
-
-def retain_rest_table(table, native, catalog):
-    """Share the opened table with copies of this REST response in this process."""
-    environment = table.catalog_environment
-    if environment.catalog_loader is None:
-        # External file-store tables read snapshots and commit directly on storage.
-        options = _resolved_schema_file_io_options(table)
-        if options is not None:
-            retain_storage_table(table, native, options=options)
-        return
-    cache = environment._native_rest_table_cache = _NativeRestTableCache()
-    cache.get(environment.rest_table_response, table.identifier.get_database_name(),
-              table.identifier.get_object_name(), catalog, resolved=native)
+        return self._handles.get_or_create(catalog, create)
 
 
 def _rest_data_token(table):
@@ -253,17 +225,10 @@ def _validate_native_fuse_binding(table):
     if file_io.path.rstrip('/') != table.table_path.rstrip('/'):
         raise RuntimeError('The bound FUSE FileIO belongs to a different table path')
     candidates = []
-    response = table.catalog_environment.rest_table_response
-    if isinstance(response, str):
-        metadata = json.loads(response)
-        if (metadata.get('path') == table.table_path
-                and metadata.get('database', table.identifier.get_database_name())
-                == table.identifier.get_database_name() and isinstance(metadata.get('name'), str)):
-            original = Identifier.create(table.identifier.get_database_name(), metadata['name'])
-            if original.get_table_name() == table.identifier.get_table_name():
-                candidates.append(original)
+    if table._registration is not None:
+        candidates.append(table._registration.identifier)
     candidates.append(table.identifier)
-    # A manually resolved view can omit the original REST response. Its usual
+    # A manually resolved view can omit the original registration. Its usual
     # main-table binding can still be reconstructed by the same catalog.
     candidates.append(Identifier.create(table.identifier.get_database_name(), table.identifier.get_table_name()))
     resolver = FusePathResolver(options, None)
@@ -314,7 +279,7 @@ def _native_table(table, *, for_write=False, resolved=None):
         native = load()
     else:
         # Options may be edited in place. Capture them independently of the schema object.
-        key = (storage, identifier.get_full_name(), environment.uuid, environment.rest_table_response,
+        key = (storage, identifier.get_full_name(), environment.uuid, table._registration,
                schema, schema.options.copy())
         native = table._native_handle.get_or_create(key, load, variant=normalize)
     if table.current_branch() != 'main' and native.branch() != table.current_branch():
@@ -361,6 +326,10 @@ def _table_catalog(table, options):
 
 def retain_storage_table(table, native, *, catalog=None, options=None):
     """Keep the opened FileIO across option copies, but never serialize it to workers."""
+    if catalog is None and options is None:
+        options = _resolved_schema_file_io_options(table)
+        if options is None:
+            return
     storage = _storage_key(table, catalog, options)
     if storage is None:
         return
@@ -399,17 +368,14 @@ def _load_filesystem_table(table, catalog, options, schema, storage):
 
 
 def _load_rest_table(table, identifier, catalog, schema):
-    rest_response = _resolved_rest_table_response(table, identifier)
-    if rest_response is not None:
-        cache = table.catalog_environment.__dict__.setdefault(
-            '_native_rest_table_cache', _NativeRestTableCache())
-        rt = cache.get(rest_response, identifier.get_database_name(), identifier.get_object_name(),
-                       catalog, token_loader=lambda: _rest_data_token(table))
-    else:
+    registration = table._registration
+    if registration is None:
         rt = catalog.get_table((identifier.get_database_name(), identifier.get_object_name()))
         if rt.location() != table.table_path:
             raise RuntimeError('Native catalog resolved a different table location')
+    else:
+        identifier = registration.identifier
+        rt = registration.get(catalog, token_loader=lambda: _rest_data_token(table))
     if identifier != table.identifier:
-        # The original branch owns the bound FUSE mount.
         rt = rt.copy({'branch': table.current_branch()})
     return rt.copy_with_resolved_schema(schema, branch=table.current_branch())

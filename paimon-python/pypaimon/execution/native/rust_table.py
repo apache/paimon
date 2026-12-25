@@ -38,6 +38,7 @@ class RustTable(Table):
 
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         self._native_handle = _ProcessLocalHandles()
+        self._registration = None
         self._applied_dynamic_options = {}
         self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=True)
         if self.table_type is TableType.OBJECT_TABLE and not self.fields:
@@ -102,6 +103,7 @@ class RustTable(Table):
             if env.identifier is not None:
                 env = env.copy(identifier)
         view = RustTable(self.file_io, identifier, self.table_path, schema, env, table_type=self.table_type)
+        view._registration = self._registration
         view._applied_dynamic_options = applied
         if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             validate_simple_table_read(view)

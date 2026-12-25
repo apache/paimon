@@ -888,49 +888,12 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(saved['schemaId'], 3)
         self.assertEqual(saved['schema']['fields'][0]['id'], 4)
 
-    def test_rest_response_requires_matching_path(self):
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.common.identifier import Identifier
-        from pypaimon.execution.native.table import _resolved_rest_table_response
-
-        table = Mock(table_path='/warehouse/t', identifier=Identifier('db', 't'))
-        loader = _rust_loader(CatalogContext.create_from_options(Options({'metastore': 'rest'})))
-        response = '{"path": "/warehouse/t", "name": "t"}'
-        table.catalog_environment = CatalogEnvironment(
-            catalog_loader=loader, rest_table_response=response)
-        self.assertEqual(_resolved_rest_table_response(table), response)
-        table.table_path = '/another/table'
-        self.assertIsNone(_resolved_rest_table_response(table))
-        table.table_path = '/warehouse/t'
-        table.catalog_environment.rest_table_response = None
-        self.assertIsNone(_resolved_rest_table_response(table))
-
-    def test_rest_response_requires_matching_identity(self):
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.common.identifier import Identifier
-        from pypaimon.execution.native.table import _resolved_rest_table_response
-
-        table = Mock(table_path='/warehouse/t', identifier=Identifier('db', 't', branch='dev'))
-        loader = _rust_loader(CatalogContext.create_from_options(Options({'metastore': 'rest'})))
-        table.catalog_environment = CatalogEnvironment(catalog_loader=loader)
-        for identity, matches in [
-                ({'name': 't'}, False),
-                ({}, False),
-                ({'name': 't$branch_dev'}, True),
-                ({'name': 't$branch_dev', 'database': 'db'}, True),
-                ({'name': 't$branch_dev', 'database': 'other'}, False)]:
-            with self.subTest(identity=identity):
-                response = json.dumps(dict(identity, path=table.table_path))
-                table.catalog_environment.rest_table_response = response
-                self.assertEqual(_resolved_rest_table_response(table), response if matches else None)
-
     def test_rest_native_builder_reuses_loaded_metadata(self):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
         from pypaimon.common.identifier import Identifier
         from pypaimon.execution.native.read.builder import _native_read_builder
 
-        response = json.dumps({'name': 't$branch_dev', 'path': 'oss://bucket/t',
-                               'id': 'uuid', 'isExternal': False})
+        from pypaimon.execution.native.table import _TableRegistration
         from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader
         loader = RustCatalogLoader(CatalogContext.create_from_options(Options({
             'metastore': 'rest', 'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
@@ -941,9 +904,9 @@ class PlanTest(unittest.TestCase):
         identifier = Identifier('db', 't', branch='dev')
         environment = CatalogEnvironment(
             identifier=identifier, uuid='uuid', catalog_loader=loader,
-            supports_version_management=True, rest_table_response=response)
+            supports_version_management=True)
         table = RustTable(Mock(), identifier, 'oss://bucket/t', TableSchema(), environment)
-        self.assertEqual(table.catalog_environment.copy(table.identifier).rest_table_response, response)
+        table._registration = _TableRegistration(identifier, 'uuid', b'registration')
         resolved = '{"id": 2, "options": {"blob-as-descriptor": "true"}}'
         native_table = Mock()
         native_table.copy_with_resolved_schema.return_value = native_table
@@ -952,7 +915,7 @@ class PlanTest(unittest.TestCase):
         fake_df.Table = Mock()
         fake_df.PaimonCatalog = Mock()
         catalog = fake_df.PaimonCatalog.return_value
-        catalog.table_from_rest_response.return_value = native_table
+        catalog.restore_table.return_value = native_table
         fake_module = ModuleType('pypaimon_rust')
         fake_module.datafusion = fake_df
         with patch.dict(sys.modules, {'pypaimon_rust': fake_module,
@@ -970,8 +933,8 @@ class PlanTest(unittest.TestCase):
         fake_df.PaimonCatalog.assert_called_once_with(
             dict(_catalog_options(table), metastore='rest'), config_required=False)
         self.assertEqual(fake_df.PaimonCatalog.call_args[0][0]['fs.oss.impl'], 'cpp')
-        catalog.table_from_rest_response.assert_called_once_with(
-            ('db', 't$branch_dev'), response, initial_data_token=None)
+        catalog.restore_table.assert_called_once_with(
+            b'registration', initial_data_token=None)
         fake_df.Table.from_rest_response.assert_not_called()
         self.assertEqual(native_table.copy_with_resolved_schema.call_args_list,
                          [call(resolved, branch='dev')])
@@ -979,45 +942,39 @@ class PlanTest(unittest.TestCase):
 
     def test_rest_cache_invalidation_and_serialization(self):
         import pickle
-        from pypaimon.execution.native.table import _NativeRestTableCache
+        from pypaimon.execution.native.table import _TableRegistration
 
         catalog = Mock()
-        catalog.table_from_rest_response.side_effect = lambda *args, **kwargs: object()
-        cache = _NativeRestTableCache()
-        original = cache.get('response', 'db', 't', catalog)
-        self.assertIs(cache.get('response', 'db', 't', catalog), original)
+        catalog.restore_table.side_effect = lambda *args, **kwargs: object()
+        cache = _TableRegistration(None, 'uuid', b'registration')
+        original = cache.get(catalog)
+        self.assertIs(cache.get(catalog), original)
         rotated = Mock()
-        rotated.table_from_rest_response.side_effect = lambda *args, **kwargs: object()
-        for response, db, table, client in [
-                ('response', 'db', 't', rotated),
-                ('new-response', 'db', 't', rotated),
-                ('new-response', 'db', 't$branch_dev', rotated),
-                ('new-response', 'other', 't$branch_dev', rotated)]:
-            replacement = cache.get(response, db, table, client)
-            self.assertIsNot(replacement, original)
-            original = replacement
+        rotated.restore_table.side_effect = lambda *args, **kwargs: object()
+        replacement = cache.get(rotated)
+        self.assertIsNot(replacement, original)
         restored = pickle.loads(pickle.dumps(cache))
-        self.assertEqual(restored._states, {})
-        self.assertIsNot(restored.get(response, db, table, client), original)
+        self.assertEqual(restored._handles._states, {})
+        self.assertIsNot(restored.get(rotated), replacement)
         with patch('pypaimon.execution.native.catalog.rust_catalog.os.getpid', return_value=-1):
-            self.assertIsNot(cache.get(response, db, table, client), original)
+            self.assertIsNot(cache.get(rotated), replacement)
 
     def test_rest_cache_lifetime_and_concurrent_access(self):
         import gc
         import weakref
         from concurrent.futures import ThreadPoolExecutor
-        from pypaimon.execution.native.table import _NativeRestTableCache
+        from pypaimon.execution.native.table import _TableRegistration
 
         class NativeTable:
             pass
 
         catalog = Mock()
-        catalog.table_from_rest_response.side_effect = lambda *args, **kwargs: NativeTable()
-        cache = _NativeRestTableCache()
+        catalog.restore_table.side_effect = lambda *args, **kwargs: NativeTable()
+        cache = _TableRegistration(None, 'uuid', b'registration')
         with ThreadPoolExecutor(max_workers=4) as pool:
-            tables = list(pool.map(lambda _: cache.get('response', 'db', 't', catalog), range(8)))
+            tables = list(pool.map(lambda _: cache.get(catalog), range(8)))
         self.assertTrue(all(table is tables[0] for table in tables))
-        catalog.table_from_rest_response.assert_called_once()
+        catalog.restore_table.assert_called_once()
         reference = weakref.ref(tables[0])
         del tables
         gc.collect()
@@ -1030,25 +987,25 @@ class PlanTest(unittest.TestCase):
         import multiprocessing
         import os
         from threading import Event, Lock, Thread, current_thread
-        from pypaimon.execution.native.table import _NativeRestTableCache
+        from pypaimon.execution.native.table import _TableRegistration
 
         if 'fork' not in multiprocessing.get_all_start_methods():
             self.skipTest('fork required')
         context = multiprocessing.get_context('fork')
         catalog = Mock()
-        catalog.table_from_rest_response.side_effect = lambda *args, **kwargs: object()
-        cache = _NativeRestTableCache()
+        catalog.restore_table.side_effect = lambda *args, **kwargs: object()
+        cache = _TableRegistration(None, 'uuid', b'registration')
         held, release = Event(), Event()
 
         def hold_parent_lock():
-            with cache._states[os.getpid()].lock:
+            with cache._handles._states[os.getpid()].lock:
                 held.set()
                 release.wait()
 
         def child(connection):
             creating, resume = Event(), Event()
             results = []
-            catalog.table_from_rest_response.reset_mock()
+            catalog.restore_table.reset_mock()
 
             def new_lock():
                 if current_thread().name == 'first':
@@ -1057,7 +1014,7 @@ class PlanTest(unittest.TestCase):
                 return Lock()
 
             def access():
-                results.append(cache.get('response', 'db', 't', catalog))
+                results.append(cache.get(catalog))
 
             with patch('pypaimon.execution.native.catalog.rust_catalog.Lock', side_effect=new_lock):
                 first = Thread(target=access, name='first', daemon=True)
@@ -1071,10 +1028,10 @@ class PlanTest(unittest.TestCase):
                 first.join(2)
                 connection.send((second_completed, not first.is_alive(),
                                  len(results) == 2 and results[0] is results[1],
-                                 catalog.table_from_rest_response.call_count))
+                                 catalog.restore_table.call_count))
             connection.close()
 
-        cache.get('response', 'db', 't', catalog)
+        cache.get(catalog)
         holder = Thread(target=hold_parent_lock, daemon=True)
         holder.start()
         self.assertTrue(held.wait(5))
@@ -1102,7 +1059,7 @@ class PlanTest(unittest.TestCase):
 
         from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
         from pypaimon.common.identifier import Identifier
-        from pypaimon.execution.native.table import _NativeRestTableCache, _rest_data_token
+        from pypaimon.execution.native.table import _TableRegistration, _rest_data_token
 
         if 'fork' not in multiprocessing.get_all_start_methods():
             self.skipTest('fork required')
@@ -1113,8 +1070,8 @@ class PlanTest(unittest.TestCase):
         table = SimpleNamespace(file_io=file_io, identifier=identifier,
                                 table_path=path, current_branch=lambda: 'main')
         catalog = Mock()
-        catalog.table_from_rest_response.return_value = object()
-        cache = _NativeRestTableCache()
+        catalog.restore_table.return_value = object()
+        cache = _TableRegistration(None, 'uuid', b'registration')
         held, release = Event(), Event()
 
         def hold_token_lock():
@@ -1125,7 +1082,7 @@ class PlanTest(unittest.TestCase):
         def child(connection):
             try:
                 native_table = cache.get(
-                    'response', 'default', 't', catalog,
+                    catalog,
                     token_loader=lambda: _rest_data_token(table))
                 connection.send(('ok', native_table is not None))
             except BaseException as exc:
@@ -1161,7 +1118,7 @@ class PlanTest(unittest.TestCase):
         from pypaimon.catalog.rest.rest_token import RESTToken
         from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
         from pypaimon.common.identifier import Identifier
-        from pypaimon.execution.native.table import _NativeRestTableCache, _rest_data_token
+        from pypaimon.execution.native.table import _TableRegistration, _rest_data_token
 
         identifier = Identifier('default', 't')
         path = 'oss://bucket/table'
@@ -1171,33 +1128,33 @@ class PlanTest(unittest.TestCase):
         table = SimpleNamespace(file_io=file_io, identifier=identifier,
                                 table_path=path, current_branch=lambda: 'main')
         catalog = Mock()
-        catalog.table_from_rest_response.return_value = object()
+        catalog.restore_table.return_value = object()
 
         with patch.object(file_io, 'valid_token', side_effect=AssertionError('must not refresh')):
-            cache = _NativeRestTableCache()
-            cache.get('response', 'default', 't', catalog,
+            cache = _TableRegistration(None, 'uuid', b'registration')
+            cache.get(catalog,
                       token_loader=lambda: _rest_data_token(table))
-            catalog.table_from_rest_response.assert_called_once_with(
-                ('default', 't'), 'response', initial_data_token=(token.token, token.expire_at_millis))
-            catalog.table_from_rest_response.reset_mock()
+            catalog.restore_table.assert_called_once_with(
+                b'registration', initial_data_token=(token.token, token.expire_at_millis))
+            catalog.restore_table.reset_mock()
 
             file_io.token = None
-            cache = _NativeRestTableCache()
-            cache.get('response', 'default', 't', catalog,
+            cache = _TableRegistration(None, 'uuid', b'registration')
+            cache.get(catalog,
                       token_loader=lambda: _rest_data_token(table))
-            catalog.table_from_rest_response.assert_called_once_with(
-                ('default', 't'), 'response', initial_data_token=None)
+            catalog.restore_table.assert_called_once_with(
+                b'registration', initial_data_token=None)
 
     def test_rest_cache_retries_failed_construction(self):
-        from pypaimon.execution.native.table import _NativeRestTableCache
+        from pypaimon.execution.native.table import _TableRegistration
 
         catalog = Mock()
         native_table = object()
-        catalog.table_from_rest_response.side_effect = [RuntimeError('unavailable'), native_table]
-        cache = _NativeRestTableCache()
+        catalog.restore_table.side_effect = [RuntimeError('unavailable'), native_table]
+        cache = _TableRegistration(None, 'uuid', b'registration')
         with self.assertRaisesRegex(RuntimeError, 'unavailable'):
-            cache.get('response', 'db', 't', catalog)
-        self.assertIs(cache.get('response', 'db', 't', catalog), native_table)
+            cache.get(catalog)
+        self.assertIs(cache.get(catalog), native_table)
 
     def test_plan_keeps_split_and_delays_file_conversion(self):
         keys = [object()]

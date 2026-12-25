@@ -173,7 +173,7 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
     target.uuid.return_value = original.catalog_environment.uuid if invalid != 'source-uuid' else 'replacement'
     target.branch.return_value = 'dev' if invalid != 'target-branch' else 'main'
     target.copy_with_resolved_schema.return_value = target
-    module.PaimonCatalog.return_value.table_from_rest_response.return_value = source
+    module.PaimonCatalog.return_value.restore_table.return_value = source
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
         if invalid == 'target-branch':
             with pytest.raises(RuntimeError, match='requested branch'):
@@ -188,14 +188,11 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
     assert schema['options']['branch'] == 'dev'
 
 
-@pytest.mark.parametrize('identity', [None, '', 123])
-def test_copied_fuse_write_requires_original_rest_uuid(tmp_path, rest_client, identity):
+def test_copied_fuse_write_requires_original_registration(tmp_path, rest_client):
     table = _table(tmp_path, rest_client)
     _bind_fuse(table, tmp_path / 'fuse')
     table = table.copy_without_time_travel({'branch': 'dev'})
-    response = json.loads(table.catalog_environment.rest_table_response)
-    response['id'] = identity
-    table.catalog_environment.rest_table_response = json.dumps(response)
+    table._registration = None
     assert not _rest_catalog_supported(table)
 
 

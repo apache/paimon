@@ -335,8 +335,7 @@ class RESTCatalogTest(RESTBaseTest):
     def test_get_table_by_id(self):
         from pypaimon.catalog.catalog_exception import (TableIdNoPermissionException,
                                                         TableIdNotExistException)
-        from pypaimon.execution.native.table import _resolved_rest_table_response
-        from pypaimon.table.table_factory import is_rust_table
+        import pickle
         # a dotted database name must come back unchanged
         identifier = Identifier.create("test.table_db", "get_table_by_id")
         self.rest_catalog.create_database(identifier.get_database_name(), False)
@@ -357,10 +356,7 @@ class RESTCatalogTest(RESTBaseTest):
         self.assertEqual(table_by_id.identifier.get_database_name(), "test.table_db")
         self.assertEqual(table_by_id.identifier.get_table_name(), "get_table_by_id")
         self.assertEqual(table_by_id.table_path, table.table_path)
-        if is_rust_table(table_by_id):
-            self.assertIsNotNone(_resolved_rest_table_response(table_by_id))
-        else:
-            self.assertIsNone(_resolved_rest_table_response(table_by_id))
+        table_by_id = pickle.loads(pickle.dumps(table_by_id))
         read_builder = table_by_id.new_read_builder()
         result = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
         self.assertEqual(result.column('col1').to_pylist(), [1])
