@@ -28,6 +28,8 @@ from daft.io.sink import DataSink, WriteResult
 from daft.recordbatch.micropartition import MicroPartition
 from daft.schema import Schema
 
+from pypaimon.utils.arrow_utils import cast_arrow
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -225,7 +227,7 @@ class PaimonDataSink(DataSink[list[Any]]):
         if batch.schema.names != self._target_schema.names:
             batch = batch.select(self._target_schema.names)
         if batch.schema != self._target_schema:
-            batch = batch.cast(self._target_schema)
+            batch = cast_arrow(batch, self._target_schema)
         return batch
 
     def write(self, micropartitions: Iterator[MicroPartition]) -> Iterator[WriteResult[list[Any]]]:
@@ -405,7 +407,7 @@ def _series_to_arrow_table(columns, schema: pa.Schema) -> pa.Table:
     arrays = [column.to_arrow() for column in columns]
     table = pa.Table.from_arrays(arrays, names=schema.names)
     if table.schema != schema:
-        table = table.cast(schema)
+        table = cast_arrow(table, schema)
     return table
 
 

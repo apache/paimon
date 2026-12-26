@@ -28,6 +28,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.split import DataSplit
 from pypaimon.read.table_read import TableRead
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import (
     DataField,
@@ -770,7 +771,7 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
     @staticmethod
     def _coerce_column(col: pa.Array, target_type: pa.DataType) -> pa.Array:
         try:
-            return col.cast(target_type)
+            return cast_arrow(col, target_type)
         except pa.lib.ArrowInvalid as error:
             if PythonTableUpdateByRowId._is_offset_overflow(error):
                 raise

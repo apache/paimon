@@ -51,7 +51,7 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.update_validation import predicate_fields
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 
 from pypaimon.write.update_validation import _authorize_update
 
@@ -291,13 +291,7 @@ class PythonTableUpdate:
         if array.type != data_type:
             PythonTableUpdate._validate_assignment_struct_fields(
                 array.type, data_type)
-            if isinstance(array, pa.ChunkedArray):
-                array = pa.chunked_array(
-                    [chunk.cast(data_type) for chunk in array.chunks],
-                    type=data_type,
-                )
-            else:
-                array = array.cast(data_type)
+            array = cast_arrow(array, data_type)
         return array
 
     @staticmethod

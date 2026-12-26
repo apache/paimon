@@ -21,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import (DeduplicateMergeFunction)
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import sparse_update_metadata
@@ -341,7 +342,7 @@ class KeyValueDataWriter(DataWriter):
             if field.name in supplied:
                 field_ids.append(field.id)
                 column = data.column(field.name)
-                arrays.append(column if column.type == arrow_field.type else column.cast(arrow_field.type))
+                arrays.append(column if column.type == arrow_field.type else cast_arrow(column, arrow_field.type))
             else:
                 default = convert_default_value(field.type, field.default_value)
                 if default is None and not arrow_field.nullable:
