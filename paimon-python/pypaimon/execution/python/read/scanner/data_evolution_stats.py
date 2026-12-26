@@ -15,13 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Callable, Dict, List, Tuple
+import heapq
+from typing import Callable, Dict, List, Optional, Tuple
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import AtomicType, DataField, RowType, VectorType
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.row.generic_row import GenericRow
 
@@ -29,6 +30,24 @@ from pypaimon.table.row.generic_row import GenericRow
 _KNOWN = 0
 _MISSING = 1
 _UNKNOWN = 2
+
+
+def _has_nested_path(fields, path):
+    for parent in fields:
+        prefix = parent.name + '.'
+        if not path.startswith(prefix):
+            continue
+        child = path[len(prefix):]
+        if isinstance(parent.type, RowType):
+            if any(f.name == child for f in parent.type.fields) or _has_nested_path(parent.type.fields, child):
+                return True
+        elif isinstance(parent.type, AtomicType):
+            if parent.type.type == 'VARIANT':
+                return True
+        elif '.' in child:
+            # Parquet lists and maps have an extra level before the leaf.
+            return True
+    return False
 
 
 class _FileLayout:
@@ -59,6 +78,16 @@ class DataEvolutionGroupStatsFilter:
         self.table_fields = table_fields
         self.schema_fields = schema_fields
         self._layout_cache: Dict[Tuple, _FileLayout] = {}
+        self._vector_null_fields = set()
+        pending = [self.predicate] if self.predicate is not None else []
+        while pending:
+            leaf = pending.pop()
+            if leaf.method in ('and', 'or'):
+                pending.extend(leaf.literals)
+            elif leaf.method in ('isNull', 'isNotNull'):
+                field = table_fields[leaf.index]
+                if isinstance(field.type, VectorType):
+                    self._vector_null_fields.add(field.id)
 
     def may_match(self, files: List[DataFileMeta]) -> bool:
         if not files:
@@ -80,6 +109,7 @@ class DataEvolutionGroupStatsFilter:
         normal_files = []
         special_field_ids = set()
         vector_versions = {}
+        vector_files = {}
         for file in files:
             layout = self._layout(file)
             is_vector = DataFileMeta.is_vector_file(file.file_name)
@@ -91,6 +121,8 @@ class DataEvolutionGroupStatsFilter:
                             vector_versions.get(field_id, file.max_sequence_number),
                             file.max_sequence_number,
                         )
+                        if field_id in self._vector_null_fields:
+                            vector_files.setdefault(field_id, []).append(file)
             else:
                 normal_files.append((file, layout))
         providers = {}
@@ -109,10 +141,17 @@ class DataEvolutionGroupStatsFilter:
         max_values = []
         null_counts = []
         states = []
-        for field_index, field in enumerate(self.table_fields):
+        for field in self.table_fields:
             provider = providers.get(field.id)
             if provider is None:
-                if field.id in special_field_ids:
+                if field.id in vector_files:
+                    count = self._vector_null_count(
+                        field, vector_files[field.id], group_start, group_end)
+                    min_values.append(None)
+                    max_values.append(None)
+                    null_counts.append(count)
+                    states.append(_KNOWN if count is not None else _UNKNOWN)
+                elif field.id in special_field_ids:
                     self._append_unknown(
                         min_values, max_values, null_counts, states)
                 else:
@@ -133,11 +172,10 @@ class DataEvolutionGroupStatsFilter:
             file = provider.file
             layout = provider.layout
             file_range = file.non_null_row_id_range()
-            source_field = layout.data_fields[field.id]
             # Partial-file stats do not describe the complete logical group.
             if (file_range.from_ != group_start
                     or file_range.to != group_end
-                    or source_field.type != field.type
+                    or not self._compatible_stats(layout, field, file)
                     or field.id not in layout.stats_offsets):
                 self._append_unknown(
                     min_values, max_values, null_counts, states)
@@ -169,6 +207,55 @@ class DataEvolutionGroupStatsFilter:
             states,
             row_count,
         )
+
+    @staticmethod
+    def _compatible_stats(layout, target, file):
+        source = layout.data_fields[target.id]
+        # Older Parquet writers looked up stats by dotted path, even for literal column names.
+        return source.type == target.type and not (
+            isinstance(source.type, VectorType) and '.' in source.name
+            and file.file_name.lower().endswith('.parquet')
+            and _has_nested_path(layout.data_fields.values(), source.name))
+
+    def _vector_null_count(self, field, files, start, end) -> Optional[int]:
+        """Sum counts only when the latest whole files cover the group exactly once."""
+        files.sort(key=lambda f: (f.first_row_id, -f.max_sequence_number))
+        cursor = start
+        latest_sequence = None
+        count = 0
+        spanning = []
+        for file in files:
+            sequence = file.max_sequence_number
+            stop = file.first_row_id + file.row_count
+            if file.first_row_id < cursor:
+                if latest_sequence is None or sequence >= latest_sequence:
+                    # A tie or a partial overwrite makes a whole-file count unsafe.
+                    return None
+                if stop > cursor:
+                    # An older file may still be the latest provider for later rows.
+                    heapq.heappush(spanning, (-sequence, stop))
+                continue
+            if file.first_row_id != cursor:
+                return None
+            while spanning and spanning[0][1] <= cursor:
+                heapq.heappop(spanning)
+            if spanning and -spanning[0][0] >= sequence:
+                return None
+
+            layout = self._layout(file)
+            offset = layout.stats_offsets.get(field.id)
+            stats = file.value_stats
+            if (not file.file_name.lower().endswith('.parquet')
+                    or not self._compatible_stats(layout, field, file)
+                    or offset is None or not stats.null_counts or offset >= len(stats.null_counts)
+                    or stats.null_counts[offset] is None):
+                return None
+            self._validate_stats(stats.min_values.get_field(offset), stats.max_values.get_field(offset),
+                                 stats.null_counts[offset], file.row_count)
+            count += stats.null_counts[offset]
+            latest_sequence = sequence
+            cursor = stop
+        return count if cursor == end + 1 else None
 
     @staticmethod
     def _append_unknown(min_values, max_values, null_counts, states):
