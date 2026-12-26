@@ -49,7 +49,7 @@ def _operation(tmp_path, operation):
         if operation.endswith('write'):
             streaming = operation == 'stream-write'
             builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
-            context.enter_context(patch('pypaimon.write.table_write.create_python_write', pure))
+            context.enter_context(patch('pypaimon.execution.python.write.builder.new_writer', pure))
             factory = 'create_native_write'
             module = 'pypaimon.execution.native.write.native_write.'
             invoke = builder.new_write

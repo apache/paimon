@@ -17,31 +17,20 @@
 
 """Polling adapters for Native stateful streaming scans."""
 
-import asyncio
 from copy import copy
-from typing import AsyncGenerator, Iterator
 
 from pypaimon.execution.native.read.plan import native_stream_scan, _from_native_plan
-from pypaimon.read.plan import Plan
 
 
 class StreamTableScan:
-    """Python iterator adapter for Rust's stateful StreamTableScan.
-
-    Rust owns snapshot selection, split planning, checkpoints and consumer
-    persistence. Python only polls, converts splits and acknowledges a yielded
-    plan when the caller resumes the iterator after processing it.
-    """
+    """Adapt a single Rust planning step and roll it back if conversion fails."""
 
     def __init__(self, table, predicate=None, read_type=None, poll_interval_ms=1000,
                  bucket_filter=None, consumer_id=None):
         self.table = table
-        self.poll_interval = poll_interval_ms / 1000.0
         self._scan = native_stream_scan(
             table, predicate=predicate, read_type=read_type,
             bucket_filter=bucket_filter, consumer_id=consumer_id)
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
         self._closed = False
         self._generation = 0
 
@@ -63,8 +52,6 @@ class StreamTableScan:
         self._require_open()
         self._scan.restore(next_snapshot_id)
         self._generation += 1
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None
 
     def notify_checkpoint_complete(self, next_snapshot):
         self._require_open()
@@ -89,49 +76,6 @@ class StreamTableScan:
                 self._scan = previous
             raise
 
-    def _flush_pending_consumer(self):
-        if self._pending_consumer_snapshot is not None:
-            self.notify_checkpoint_complete(self._pending_consumer_snapshot)
-            self._pending_consumer_snapshot = None
-            self._pending_consumer_owner = None
-
-    async def stream(self) -> AsyncGenerator[Plan, None]:
-        owner = object()
-        try:
-            while True:
-                self._flush_pending_consumer()
-                checkpoint = self.checkpoint()
-                plan = self.plan()
-                if plan is None:
-                    next_snapshot = self.checkpoint()
-                    if next_snapshot is not None and next_snapshot != checkpoint:
-                        # Skipped frames have no rows awaiting caller processing.
-                        self._pending_consumer_snapshot = next_snapshot
-                        self._pending_consumer_owner = owner
-                        self._flush_pending_consumer()
-                    await asyncio.sleep(self.poll_interval)
-                    continue
-                self._pending_consumer_snapshot = self.checkpoint()
-                self._pending_consumer_owner = owner
-                yield plan
-        except (GeneratorExit, asyncio.CancelledError):
-            if self._pending_consumer_owner is owner:
-                self._pending_consumer_snapshot = None
-                self._pending_consumer_owner = None
-            raise
-
-    def stream_sync(self) -> Iterator[Plan]:
-        loop = asyncio.new_event_loop()
-        iterator = self.stream()
-        try:
-            while True:
-                yield loop.run_until_complete(iterator.__anext__())
-        finally:
-            try:
-                loop.run_until_complete(iterator.aclose())
-            finally:
-                loop.close()
-
     def _require_open(self):
         if self._closed:
             raise RuntimeError("stream scan is closed")
@@ -148,5 +92,3 @@ class StreamTableScan:
         """Stop polling without acknowledging a plan still owned by the caller."""
         self._closed = True
         self._generation += 1
-        self._pending_consumer_snapshot = None
-        self._pending_consumer_owner = None

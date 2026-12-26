@@ -17,7 +17,6 @@
 
 """Builder to build hybrid search."""
 
-from pypaimon.common.native_support import require_native, unsupported_native
 import ctypes
 import math
 from abc import ABC, abstractmethod
@@ -241,16 +240,15 @@ class HybridSearchBuilder(ABC):
         return self._execute(executor)
 
     def _execute(self, executor=None):
+        return self._search().execute_hybrid(self, executor)
+
+    def _search(self):
         table = getattr(self, "_table", None)
-        if table is not None and table.options.native_enabled():
-            if not _standard_hybrid_builder(self):
-                unsupported_native('custom hybrid search hooks')
-            from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_search
-            result = (try_native_hybrid_search(self) if executor is None else
-                      try_native_hybrid_search(self, executor=executor))
-            return require_native(result, 'this hybrid search')
-        from pypaimon.execution.python.read.search.hybrid_search import execute
-        return execute(self, executor)
+        if table is None:
+            # Custom hybrid implementations can supply their own routes without a table.
+            from pypaimon.execution.python.read.search import factories
+            return factories
+        return table._search
 
 
 class HybridSearchBuilderImpl(HybridSearchBuilder):
@@ -301,11 +299,7 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
     def route_builders(self) -> List[HybridSearchRouteBuilder]:
         from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
         reject_search_under_query_auth(self._table)
-        if self._table is not None and self._table.options.native_enabled():
-            from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_routes
-            return require_native(try_native_hybrid_routes(self), 'these hybrid search routes')
-        from pypaimon.execution.python.read.search.hybrid_search import route_builders
-        return route_builders(self)
+        return self._search().route_builders(self)
 
     def to_route_result(
             self, route_builder: HybridSearchRouteBuilder,
@@ -324,11 +318,7 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
 
     def rank(self, route_results: List[HybridSearchRouteResult]) -> ScoredGlobalIndexResult:
         self._validate_search()
-        if self._table is not None and self._table.options.native_enabled():
-            from pypaimon.execution.native.read.native_hybrid_search import rank_hybrid_results as rank
-        else:
-            from pypaimon.execution.python.read.search.hybrid_search import rank
-        return rank(self, route_results)
+        return self._search().rank(self, route_results)
 
     def _validate_search(self):
         if not self._routes:
@@ -413,10 +403,3 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
                 [cls._rebuild_leaf_indices_by_name(c, name_to_idx)
                  for c in (predicate.literals or [])])
         return predicate.new_index(name_to_idx[predicate.field])
-
-
-def _standard_hybrid_builder(builder):
-    # Instance and subclass hooks own their execution protocol. Native cannot
-    # replace them, and copying their owner would change observable side effects.
-    return type(builder) is HybridSearchBuilderImpl and not any(name in vars(builder) for name in (
-        'route_builders', 'to_route_result', 'rank', '_new_vector_search_builder', '_new_full_text_search_builder'))

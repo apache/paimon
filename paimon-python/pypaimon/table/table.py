@@ -72,13 +72,11 @@ class Table(ABC):
 
     def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment, *, native):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.schema.schema_manager import SchemaManager
         self.file_io = file_io
         self.identifier = identifier
         self.table_path = table_path
         self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
 
-        self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
         self._set_schema(table_schema, native)
 
     def _set_schema(self, table_schema, native):
@@ -353,9 +351,3 @@ class Table(ABC):
 
     def new_snapshot_commit(self):
         return self.metadata_reader().new_snapshot_commit()
-
-    def _with_schema(self, schema: "TableSchema") -> "Table":
-        view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
-        view._applied_dynamic_options = {
-            key: schema.options.get(key) for key in getattr(self, '_applied_dynamic_options', ())}
-        return view

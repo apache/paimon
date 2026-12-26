@@ -207,10 +207,10 @@ def test_pinned_incremental_worker_keeps_bounds_and_uses_current_grant(source):
     server.table_query_auth_store[name] = AuthTableQueryResponse()
     selected = table.copy({'incremental-between': '0,2', 'incremental-between-scan-mode': 'delta'})
     view = selected.pin_read_view()
-    captured = pickle.dumps(view.metadata_reader().pinned_view())
+    captured = pickle.dumps(view)
     _write(plain, [{'id': 5, 'name': 'erin', 'p': 'a'}])
     server.table_query_auth_store[name] = _policy('GREATER_THAN', 2)
-    restored = pickle.loads(captured).restore(table)
+    restored = pickle.loads(captured)
     builder = restored.new_read_builder().with_projection(['id', 'name'])
     plan = builder.new_scan().plan()
     assert plan.snapshot_id == 2

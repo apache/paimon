@@ -78,6 +78,8 @@ class _FakeTable:
 
 class _FakeScan(TableScan):
     def __init__(self, plan, identifier=None, auth_result=None):
+        from pypaimon.execution.python.read.table_scan import PythonTableScan
+        self._planner_type = PythonTableScan
         self._plan = plan
         self._query_auth_fn = None
         self.table = _FakeTable(identifier)

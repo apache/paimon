@@ -54,7 +54,7 @@ def table(tmp_path):
 
 @pytest.mark.parametrize('operation', ['row-id', 'delete', 'shard'])
 def test_explicit_python_factory_keeps_captured_state_and_committable_results(table, operation):
-    with patch('pypaimon.write.table_update.prepare_native',
+    with patch('pypaimon.execution.native.write.builder.prepare_native',
                side_effect=AssertionError('Selected Python operation reopened Native')):
         if operation == 'row-id':
             updater = TableUpdateByRowId._from_python(table, 'writer', BATCH_COMMIT_IDENTIFIER)
@@ -99,7 +99,7 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
 def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selection):
     from pypaimon.execution.python.write.table_write import PythonTableWrite
     from pypaimon.common import native_support
-    from pypaimon.write import table_write
+    from pypaimon.execution.python.write import builder as table_write
     from pypaimon.write.table_write import BatchTableWrite
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': selection == 'unsupported-table'})
@@ -128,7 +128,7 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             patch('pypaimon.execution.native.read.plan.native_plan',
                   side_effect=AssertionError('Selected Python writer entered Native')) as native_plan:
         if selection == 'explicit-python':
-            writer = table_write.create_python_write(table, 'selected-python')
+            writer = table_write.new_writer(table, 'selected-python')
         else:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 BatchTableWrite(table, 'selected-python')

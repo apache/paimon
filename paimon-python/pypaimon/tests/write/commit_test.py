@@ -108,13 +108,21 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
             assert messages[0].bucket == 0
             assert not messages[0].is_empty()
             assert messages[0].written_files()
-            other = _table(tmp_path / 'other').new_batch_write_builder().new_commit()
+            transported = pickle.loads(pickle.dumps(messages))
+            assert messages[0]._native is not None
+            assert transported[0]._native is not None
+            assert transported[0]._table is None
+            assert native_commit.to_native_commit_messages(table, transported) == [transported[0]._native]
+            target = _table(tmp_path / 'other')
+            with pytest.raises(ValueError, match='different table'):
+                native_commit.to_native_commit_messages(target, transported)
+            other = target.new_batch_write_builder().new_commit()
             try:
                 with pytest.raises(ValueError, match='different table'):
                     other.commit(messages)
             finally:
                 other.close()
-            commit.commit(messages)
+            commit.commit(transported)
     finally:
         commit.close()
 

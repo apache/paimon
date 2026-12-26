@@ -113,7 +113,7 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
     source = pa.table({'id': [1, 3], 'value': [11, 30]}, schema=schema)
     matched = WhenMatched.update({'value': SourceColumnRef('value')}) if action == 'update' else WhenMatched.delete()
     with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into') as select, \
-            patch('pypaimon.write.table_update.prepare_native',
+            patch('pypaimon.execution.native.write.builder.prepare_native',
                   side_effect=AssertionError('Python MERGE tried to select Native update')) as select_update, \
             patch('pypaimon.execution.native.write.native_update.create_native_row_id_delete',
                   side_effect=AssertionError('Python MERGE tried to select Native delete')) as select_delete, \

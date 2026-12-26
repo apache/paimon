@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from itertools import chain
 from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING
 
 import pandas
@@ -24,28 +23,19 @@ import pyarrow
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import OutputProjection, output_schema, reader_adapter
 from pypaimon.read.blob_read_support import deferred_blob_field_names
-from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
+from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
-from pypaimon.write.row_id_conflict import resolve_write_fields
 
 from pypaimon.read.constants import ROW_KIND_COLUMN
 
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table
-
-
-def _widened_numeric_type(old, new):
-    if isinstance(old, ArrayType) and isinstance(new, ArrayType):
-        old, new = old.element, new.element
-    return (isinstance(old, AtomicType) and isinstance(new, AtomicType)
-            and (old.type, new.type) in {('INT', 'BIGINT'), ('FLOAT', 'DOUBLE')})
 
 
 class TableRead(source.TableRead):
@@ -71,20 +61,7 @@ class TableRead(source.TableRead):
         if table.is_primary_key_table:
             check_sequence_field_valid(table)
         self.table: "Table" = table
-        if table.options.native_enabled():
-            from pypaimon_rust import TableType
-            from pypaimon.execution.native.read.table_read import NativeTableRead
-            from pypaimon.table.table_factory import is_rust_table
-            self._reader_type = NativeTableRead
-            if is_rust_table(table) and table.table_type is TableType.OBJECT_TABLE:
-                # Directory entries have fixed metadata fields with no schema evolution.
-                from pypaimon.schema.data_types import PyarrowFieldParser
-                self._schema_for_read = PyarrowFieldParser.from_paimon_schema
-        else:
-            from pypaimon.execution.python.read.merge_engine_support import validate_read
-            from pypaimon.execution.python.read.table_read import PythonTableRead
-            validate_read(self)
-            self._reader_type = PythonTableRead
+        self._reader_type = table._read_builder_type.reader_type(self)
         self.predicate = predicate
         self.read_type = read_type
         self.output_projection = output_projection
@@ -133,33 +110,6 @@ class TableRead(source.TableRead):
         self._read_parallelism = self.table.options.read_parallelism()
         self._parquet_row_group_cache = None
 
-    def _check_split_schema(self, splits):
-        # A long-lived reader can receive files from a later snapshot. Do not
-        # feed widened values through the narrowing casts of the captured schema.
-        files = (file for split in splits for file in getattr(split, 'files', ())
-                 if isinstance(file, DataFileMeta))
-        first_file = next(files, None)
-        if first_file is None or not self.table.options.data_evolution_enabled():
-            return
-        schema_id = self.table.schema().id
-        newer_layouts = {
-            (file.schema_id, tuple(file.write_cols) if file.write_cols is not None else None)
-            for file in chain((first_file,), files) if file.schema_id > schema_id
-        }
-        if not newer_layouts:
-            return
-        requested_ids = {field.id for field in self._scan_read_type}
-        fields = {field.id: field for field in self.table.fields if field.id in requested_ids}
-        for newer_id, write_cols in newer_layouts:
-            schema = self.table.metadata_reader().schema(newer_id)
-            for field in resolve_write_fields(schema, write_cols):
-                old = fields.get(field.id)
-                if old is not None and _widened_numeric_type(old.type, field.type):
-                    raise ValueError(
-                        "Table %s uses an older schema for widened column %s (%s versus %s). "
-                        "Reopen the table or read the original snapshot."
-                        % (self.table.identifier, old.name, old.type, field.type))
-
     def to_iterator(self, splits: List[Split]) -> Iterator:
         """Lazily read InternalRows, using native reads when available.
 
@@ -170,14 +120,8 @@ class TableRead(source.TableRead):
         Named columns and nested paths retain their projection order. Named
         VARIANT extraction expressions require native reading.
         """
-        self._check_split_schema(splits)
-        self._begin_auth_read(splits)
-
-        def rows():
-            if self.limit is None or self.limit > 0:
-                yield from self._reader_type(self).read_rows(splits)
-
-        return rows()
+        if self.limit is None or self.limit > 0:
+            yield from self._reader_type(self).read_rows(splits)
 
     def to_arrow_batch_reader(
             self,
@@ -218,7 +162,6 @@ class TableRead(source.TableRead):
             splits: List[Split],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
-        self._check_split_schema(splits)
         schema = self._arrow_schema(splits)
         batches = self._reader_type(self).read_batches(
             splits, schema, parallelism=parallelism, blob_parallelism=blob_parallelism)
@@ -286,7 +229,6 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        self._check_split_schema(splits)
         return self._reader_type(self)._materialize(
             splits, self._arrow_schema(splits), parallelism, blob_parallelism)
 
@@ -409,35 +351,6 @@ class TableRead(source.TableRead):
         from pypaimon.read.read_support import _cap_blob_parallelism
         return _cap_blob_parallelism(cls, workers, blob_parallelism)
 
-    def _should_run_parallel(
-            self,
-            splits: List[Split],
-            effective: int,
-    ) -> bool:
-        """Decide whether to take the parallel read path.
-
-        ``effective == 1`` falls back to the serial path (no thread pool
-        overhead, no behavior change). A single split is never
-        parallelized since there is nothing to fan out across.
-        """
-        from pypaimon.read.read_support import _should_run_parallel
-        return _should_run_parallel(self, splits, effective)
-
-    def _deferred_blob_limit_may_prune(self, splits: List[Split]) -> bool:
-        from pypaimon.read.read_support import _deferred_blob_limit_may_prune
-        return _deferred_blob_limit_may_prune(self, splits)
-
-    def _requires_batch_iterator_cleanup(self, splits: List[Split], effective: int) -> bool:
-        # A serial Core stream owns resources too. PyArrow's reader does not
-        # close the Python iterator supplied to from_batches on an early close.
-        from pypaimon.read.read_support import _requires_batch_iterator_cleanup
-        return _requires_batch_iterator_cleanup(self, splits, effective)
-
-    def _limit_covers_all_splits(self, splits: List[Split]) -> bool:
-        """Return whether split metadata proves that LIMIT cannot drop rows."""
-        from pypaimon.read.read_support import _limit_covers_all_splits
-        return _limit_covers_all_splits(self, splits)
-
     def _add_row_kind_column_to_batch(
         self,
         batch: pyarrow.RecordBatch,
@@ -511,7 +424,6 @@ class TableRead(source.TableRead):
         if override_num_blocks is not None and override_num_blocks < 1:
             raise ValueError(f"override_num_blocks must be at least 1, got {override_num_blocks}")
 
-        self._check_split_schema(splits)
         from pypaimon.read.datasource.ray_datasource import RayDatasource
         from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
 
@@ -587,7 +499,6 @@ class TableRead(source.TableRead):
         if streaming and blob_parallelism is not None:
             raise ValueError("blob_parallelism requires streaming=False")
         valid_batch_formats = {"row", "pyarrow", "torch"}
-        self._check_split_schema(splits)
         if batch_format not in valid_batch_formats:
             raise ValueError(
                 "batch_format must be one of %s, got %r"
@@ -720,16 +631,6 @@ class TableRead(source.TableRead):
         if self.table.options.row_tracking_enabled():
             fields = SpecialFields.row_type_with_row_tracking(fields)
         return fields
-
-    def _begin_auth_read(self, splits):
-        """Refresh the schema the rules are validated against, once for this read.
-
-        Splits are read concurrently and temporal alignment gives each one its own rule object,
-        so a per-split refresh would ask the catalog once per worker; a per-reader one would let
-        a later read reuse a schema fetched for an earlier one.
-        """
-        from pypaimon.read.read_support import _begin_auth_read
-        return _begin_auth_read(self, splits)
 
     @staticmethod
     def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:

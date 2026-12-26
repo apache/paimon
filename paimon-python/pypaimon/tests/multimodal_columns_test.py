@@ -1403,7 +1403,7 @@ def test_update_columns_by_row_id_does_not_replay_failed_native_execution(frames
     backend = Mock()
     backend.update_by_arrow_with_row_id.side_effect = OSError("native execution failed")
     snapshot = _snapshot(frames)
-    with patch("pypaimon.write.table_update.prepare_native", return_value=backend) as prepare:
+    with patch("pypaimon.execution.native.write.builder.prepare_native", return_value=backend) as prepare:
         with patch("pypaimon.execution.python.write.table_update.PythonTableUpdate",
                    side_effect=AssertionError("must not replay after execution")):
             with pytest.raises(pmm.ColumnUpdateError) as failure:

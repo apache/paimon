@@ -151,7 +151,8 @@ class TestTableCommit(unittest.TestCase):
         commit._execution = PythonTableCommit(Mock(), overwrite_partition)
         commit._batch_committed = False
         commit._commit_callbacks = []
-        commit._native = False
+        from pypaimon.execution.python.write import builder
+        commit.table._write = builder
         return commit, python_commit(commit).file_store_commit
 
     # -- Overwrite mode: should always call overwrite(), even with empty messages --

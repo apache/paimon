@@ -76,7 +76,8 @@ def _scan(native_enabled, file_scanner):
     """Build a TableScan without running its heavy __init__."""
     scan = TableScan.__new__(TableScan)
     scan.table = Mock()
-    scan.table.options.native_enabled.return_value = native_enabled
+    from pypaimon.execution.python.read.table_scan import PythonTableScan
+    scan._planner_type = NativeTableScan.prepare if native_enabled else PythonTableScan
     scan.table.options.options.contains_key.return_value = False   # no time-travel
     scan.table.options.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row

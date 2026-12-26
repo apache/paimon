@@ -18,7 +18,7 @@
 """Captured scan configuration and metadata-only rules shared by backends."""
 
 from dataclasses import dataclass, replace
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.push_down_utils import (
@@ -26,7 +26,6 @@ from pypaimon.read.push_down_utils import (
     predicate_for_physical_fields, predicate_matches_physical_names,
     rewrite_predicate_indices, trim_and_transform_predicate, trim_predicate_by_fields)
 from pypaimon.read.scan_distribution import validate_shard, validate_slice
-from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.range import Range
 
@@ -72,7 +71,8 @@ class ScanRequest:
             partition_keys=tuple(table.partition_keys or ()),
             predicate=predicate,
             user_predicate=predicate,
-            partition_key_predicate=scan_partition_predicate(table, predicate, partition_predicate),
+            partition_key_predicate=(scan_partition_predicate(table, predicate, partition_predicate)
+                                     if partition_predicate is not None else None),
             explicit_partition_filter=partition_predicate is not None,
             limit=limit,
             data_evolution=table.options.data_evolution_enabled(),
@@ -139,35 +139,6 @@ def validate_chunk_shuffle_compat(
                 "got non-partition fields: "
                 f"{sorted(non_partition_fields)}"
             )
-
-
-def apply_push_down_limit(
-        splits: List[DataSplit], *, limit, data_evolution,
-        deletion_vectors_enabled, non_partition_filter,
-        auth_has_non_partition_filter, explicit_partition_filter,
-        predicate) -> List[DataSplit]:
-    """Apply Java's DV-aware metadata LIMIT only when no row filter remains."""
-    if limit is None:
-        return splits
-    if data_evolution and deletion_vectors_enabled:
-        return splits
-    if (non_partition_filter or auth_has_non_partition_filter
-            # An explicit selector replaces ordinary partition pruning.
-            # Count rows only after the reader has checked the full filter.
-            or (explicit_partition_filter and predicate is not None)):
-        return splits
-
-    scanned_row_count = 0
-    limited_splits: List[DataSplit] = []
-    for split in splits:
-        merged = split.merged_row_count()
-        if merged is None:
-            return splits
-        limited_splits.append(split)
-        scanned_row_count += merged
-        if scanned_row_count >= limit:
-            return limited_splits
-    return splits
 
 
 def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Sequence[str]) -> bool:

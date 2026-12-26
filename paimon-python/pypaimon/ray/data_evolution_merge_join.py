@@ -319,8 +319,6 @@ def distributed_self_merge_update_apply(
 ) -> Tuple[list, int, list]:
     """Stage self-merge updates in scan tasks without a routing shuffle."""
     import ray
-    from pypaimon.read.plan import Plan
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
 
     captured = plan.row_id_plan
     if not captured.groups:
@@ -359,8 +357,7 @@ def distributed_self_merge_update_apply(
             return False
         # Transport only this canonical group. Ray deserializes shared Python
         # objects per task, so broadcasting the full plan repeats all metadata.
-        group_plan = CapturedRowIdPlan(
-            captured.table, Plan([group[2]], captured.plan.snapshot_id), [group])
+        group_plan = captured.for_group(group)
         pending.add(apply_remote.remote(
             context, group_plan, collect_row_ids
         ))

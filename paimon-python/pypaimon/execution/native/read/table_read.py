@@ -44,6 +44,11 @@ def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=
 class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
+    @staticmethod
+    def requires_batch_iterator_cleanup(read, splits, effective):
+        # A serial Rust stream also needs to be closed when iteration stops early.
+        return True
+
     def __init__(self, read):
         self._read = read
 

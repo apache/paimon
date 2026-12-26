@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.read.read_type import OutputProjection
 
 from pypaimon.read.stream_read_builder import StreamReadBuilder
@@ -42,7 +43,8 @@ def mock_table():
     table = MagicMock()
     table.fields = []
     table.options.row_tracking_enabled.return_value = False
-    table.options.native_enabled.return_value = False
+    table._read_builder_type = PythonReadBuilder
+    table.new_read_builder.side_effect = lambda: table._read_builder_type(table)
     return table
 
 
@@ -61,7 +63,8 @@ def mock_scan_table():
     table.table_path = "/tmp/test"
     table.fields = []
     table.options.row_tracking_enabled.return_value = False
-    table.options.native_enabled.return_value = False
+    table._read_builder_type = PythonReadBuilder
+    table.new_read_builder.side_effect = lambda: table._read_builder_type(table)
     table.catalog_environment.table_query_auth.return_value = None
     return table
 
@@ -175,7 +178,8 @@ if __name__ == '__main__':
 
 class TestStreamFactory:
     def test_initialization_failure_is_propagated(self, mock_scan_table):
-        mock_scan_table.options.native_enabled.return_value = True
+        from pypaimon.execution.native.rust_table import NativeReadBuilder
+        mock_scan_table._read_builder_type = NativeReadBuilder
         builder = StreamReadBuilder(mock_scan_table)
         with patch('pypaimon.execution.native.read.streaming_table_scan.StreamTableScan',
                    side_effect=ImportError('optional native runtime unavailable')):
@@ -184,7 +188,8 @@ class TestStreamFactory:
 
     def test_planning_failure_is_not_retried_with_python(self, mock_scan_table):
         failure = LookupError('native planning failed')
-        mock_scan_table.options.native_enabled.return_value = True
+        from pypaimon.execution.native.rust_table import NativeReadBuilder
+        mock_scan_table._read_builder_type = NativeReadBuilder
         native = MagicMock()
         native.plan.side_effect = failure
         with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=native):

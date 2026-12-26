@@ -18,6 +18,7 @@
 from pathlib import Path
 from dataclasses import replace
 
+import pickle
 import pyarrow as pa
 import pytest
 
@@ -581,7 +582,7 @@ class TestTimeTravelSchemaEvolution:
         for value in ('payload_v2', None):
             configured = current.copy({'vector-field': value})
             pinned = configured.copy_with_snapshot(current.snapshot(1))
-            worker = pinned.metadata_reader().pinned_view().restore(current)
+            worker = pickle.loads(pickle.dumps(pinned))
             for source in (configured, worker):
                 _, captured = source.metadata_reader().snapshot_view(1)
                 assert captured.table_schema.options.get('vector-field') == value

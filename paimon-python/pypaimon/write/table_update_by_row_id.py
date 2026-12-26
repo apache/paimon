@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.common.native_support import prepare_native, unsupported_native
 from typing import TYPE_CHECKING, List, Optional
 
 import pyarrow as pa
@@ -81,12 +80,4 @@ def create_row_id_update_execution(table, commit_user, commit_identifier, precom
     from pypaimon.write.row_id_plan import CapturedRowIdPlan, _validate_captured_row_id_plan
     if isinstance(precomputed, CapturedRowIdPlan):
         _validate_captured_row_id_plan(table, precomputed)
-    elif precomputed is not None and table.options.native_enabled():
-        unsupported_native('row ID update with Python file metadata')
-    if table.options.native_enabled():
-        from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
-        return prepare_native(
-            'row ID update', create_native_update_by_row_id, table, commit_user, commit_identifier, precomputed)
-    from pypaimon.write.update_validation import _authorize_update
-    _authorize_update(table)
-    return create_python_row_id_update(table, commit_user, commit_identifier, precomputed)
+    return table._write.create_row_id_update(table, commit_user, commit_identifier, precomputed)

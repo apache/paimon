@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.common.options import CoreOptions, Options
 from pypaimon.read.query_auth_split import QueryAuthSplit
@@ -810,6 +811,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
 
     def _table(self, cached, latest):
         return SimpleNamespace(
+            _read_builder_type=PythonReadBuilder,
             fields=cached, options=CoreOptions(Options({})),
             is_primary_key_table=False,
             metadata_reader=_exploding_metadata_reader,
@@ -889,6 +891,7 @@ class TestReaderAppliesTheRules(unittest.TestCase):
         latest_schema = SimpleNamespace(fields=fields if latest is None else latest)
         metadata = SimpleNamespace(latest_schema=lambda: latest_schema)
         table = SimpleNamespace(
+            _read_builder_type=PythonReadBuilder,
             fields=fields, options=CoreOptions(Options({})), is_primary_key_table=False,
             metadata_reader=lambda: metadata)
         read = TableRead(table, None, fields if projected is None else projected)

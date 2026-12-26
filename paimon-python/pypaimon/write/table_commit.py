@@ -18,7 +18,6 @@
 from typing import Dict, List, Optional
 
 from pypaimon.table import Table, sink
-from pypaimon.common.native_support import prepare_native
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback
@@ -47,7 +46,6 @@ class TableCommit:
 
         self._commit_callbacks: List[CommitCallback] = []
         self._execution = None
-        self._native = table.options.native_enabled()
         self._closed = False
 
     def add_commit_callback(self, callback: CommitCallback) -> None:
@@ -71,16 +69,7 @@ class TableCommit:
         return execution.commit(messages, identifier, snapshot_properties=snapshot_properties)
 
     def _prepare(self, messages):
-        if self._native:
-            return self._prepare_native_commit(messages)
-        if self._execution is None:
-            from pypaimon.execution.python.write.table_commit import create_python_commit
-            self._execution = create_python_commit(self)
-        return self._execution, messages
-
-    def _prepare_native_commit(self, messages):
-        from pypaimon.execution.native.write.commit import prepare_native_commit
-        return prepare_native('table commit', prepare_native_commit, self, messages)
+        return self.table._write.prepare_commit(self, messages)
 
     def abort(self, commit_messages: List[CommitMessage]):
         """Delete explicitly abandoned, known-uncommitted files.

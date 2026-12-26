@@ -3303,7 +3303,7 @@ def test_stale_read_rejects_widened_columns(setup, native, column):
     reader = builder.new_read()
     assert reader.to_arrow(old_splits).num_rows == 5
     latest_splits = builder.new_scan().plan().splits()
-    for method in (reader.to_arrow, reader.to_arrow_batch_reader, reader.to_iterator):
+    for method in (reader.to_arrow, reader.to_arrow_batch_reader, lambda splits: next(reader.to_iterator(splits))):
         with pytest.raises(ValueError, match="older schema for widened column " + column):
             method(latest_splits)
     assert old.scan().select(["timestamp"]).to_arrow().num_rows == 10

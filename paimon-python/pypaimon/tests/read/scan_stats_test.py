@@ -155,7 +155,7 @@ def test_statistics_follow_distributed_limit(rest_catalog, selection, limit):
         scan.with_shard(0, 1 if selection == 'whole_shard' else 2)
     else:
         scan.with_slice(0 if selection == 'whole_slice' else 1, 3)
-    with patch('pypaimon.read.scan_request.apply_push_down_limit',
+    with patch('pypaimon.execution.python.read.scanner.file_scanner.apply_push_down_limit',
                side_effect=AssertionError('Python reapplied the distributed LIMIT')), \
             patch('pypaimon.read.scan_stats.ScanStats.from_native',
                   side_effect=AssertionError('planning eagerly converted Native statistics')):

@@ -1,0 +1,180 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Construct writers and mutation operations for FileStoreTable."""
+
+
+def new_writer(table, commit_user, static_partition=None, stream=False,
+               restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
+    from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
+    if fixed_bucket:
+        from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
+        writer_type = PostponeFixedBucketBatchTableWrite
+    else:
+        writer_type = StreamTableWrite if stream else BatchTableWrite
+    writer = object.__new__(writer_type)
+    initialize_write(writer, table, commit_user, static_partition, stream,
+                     restore_snapshot_id, fixed_bucket, bucket_plan)
+    return writer
+
+
+def initialize_write(owner, table, commit_user, static_partition, stream,
+                     restore_snapshot_id, fixed_bucket, bucket_plan):
+    if fixed_bucket:
+        from pypaimon.execution.python.write.postpone_batch_table_write import PythonPostponeFixedBucketWrite
+        execution = PythonPostponeFixedBucketWrite(owner)
+        execution.initialize(table, commit_user, static_partition, bucket_plan)
+    else:
+        from pypaimon.execution.python.write.table_write import PythonTableWrite
+        execution = PythonTableWrite(owner)
+        execution.initialize(table, commit_user, static_partition,
+                             restore_snapshot_id=restore_snapshot_id)
+    owner.table = table
+    owner.commit_user = commit_user
+    owner.static_partition = static_partition
+    owner._execution = execution
+    from pypaimon.write.table_write import BatchTableWrite
+    if isinstance(owner, BatchTableWrite):
+        owner._batch_committed = False
+
+
+def prepare_commit(owner, messages):
+    if owner._execution is None:
+        from pypaimon.execution.python.write.table_commit import create_python_commit
+        owner._execution = create_python_commit(owner)
+    return owner._execution, messages
+
+
+def row_id_updater(table, commit_user, commit_identifier, precomputed):
+    from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+    return TableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
+
+
+def new_shard_updator(update, shard, count, stream):
+    from pypaimon.write.table_update import ShardTableUpdator
+    return ShardTableUpdator._from_python(
+        update.table, update.projection, update.update_cols, update.commit_user, shard, count)
+
+
+def row_update(update, columns, commit_identifier):
+    from pypaimon.execution.python.write.table_update import PythonTableUpdate
+    return PythonTableUpdate(update, commit_identifier)
+
+
+def predicate_update(request, predicate, assignments, commit_identifier, has_callable, has_array):
+    from pypaimon.execution.python.write.table_update import PythonTableUpdate
+    return PythonTableUpdate(request, commit_identifier, predicate,
+                             has_callable=has_callable, has_array=has_array)
+
+
+def predicate_delete(request, predicate, commit_identifier):
+    from pypaimon.execution.python.write.table_update import PythonTableUpdate
+    return PythonTableUpdate(request, commit_identifier, predicate)
+
+
+def row_id_delete(request, commit_identifier):
+    from pypaimon.execution.python.write.table_update import PythonTableUpdate
+    return PythonTableUpdate(request, commit_identifier)
+
+
+def shard_update(table, projection, columns, commit_user, shard, count, plan):
+    from pypaimon.write.table_update import create_python_shard_updator
+    return create_python_shard_updator(table, projection, columns, commit_user, shard, count,
+                                       splits=None if plan is None else plan.splits())
+
+
+def create_row_id_update(table, commit_user, commit_identifier, precomputed):
+    from pypaimon.write.table_update_by_row_id import create_python_row_id_update
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
+    return create_python_row_id_update(table, commit_user, commit_identifier, precomputed)
+
+
+def create_row_id_delete(table, precomputed):
+    from pypaimon.write.table_delete import create_python_row_id_delete
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
+    return create_python_row_id_delete(table, precomputed)
+
+
+def upsert(request, data, upsert_keys, update_cols, rows):
+    from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
+    return PythonTableUpsert(request, data, upsert_keys, update_cols, rows=rows)
+
+
+def create_postpone_bucket_planner(table, known_num_buckets=None):
+    from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
+    return PythonPostponeBucketPlanner(table, known_num_buckets=known_num_buckets)
+
+
+def create_input_router(table, bucket_plan=None):
+    if bucket_plan is not None:
+        from pypaimon.execution.python.write.input_routing import PostponeFixedBucketInputRouter
+        return PostponeFixedBucketInputRouter(table, bucket_plan)
+    from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
+    return FixedBucketInputRouter(table.schema())
+
+
+def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
+    from pypaimon.execution.python.write.input_routing import PythonDynamicBucketAssignerRouter
+    return PythonDynamicBucketAssignerRouter(table, num_channels, num_assigners)
+
+
+def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
+                                   ignore_existing=False, base_snapshot_id=None):
+    from pypaimon.execution.python.write.input_routing import PythonDynamicBucketAssigner
+    return PythonDynamicBucketAssigner(
+        table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
+
+
+def load_postpone_bucket_metadata(table):
+    from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
+    return PythonPostponeBucketPlanner._load_bucket_metadata(table)
+
+
+def create_row_id_plan_execution(table, plan):
+    from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
+    return PythonRowIdPlan(plan)
+
+
+def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
+    from pypaimon.execution.python.write.commit.row_id_conflict import check_row_id_conflicts as check
+    check(table, messages, latest_snapshot_id, check_from_snapshot)
+
+
+def check_update_access(table):
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
+
+
+def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+    if request._centroid_sharding or request._multi_vector:
+        feature = 'Centroid-sharded vector indexes' if request._centroid_sharding else 'MultiVector indexes'
+        raise NotImplementedError(
+            '%s require native.enabled and a supported pypaimon-rust runtime and table.'
+            % feature)
+    from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
+    return PythonGlobalIndexBuilder(request).build(
+        partition_filter, execution=execution, concurrency=concurrency,
+        ray_remote_args=ray_remote_args)
+
+
+def build_global_index_drop(request, partition_filter):
+    from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as execute
+    return execute(request, partition_filter)

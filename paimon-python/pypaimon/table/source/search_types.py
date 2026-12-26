@@ -28,7 +28,7 @@ from pypaimon.table.source.search_execution import SearchTaskExecutor
 
 
 class _SearchScanPlan:
-    """Expose the same split list to shallow copies and serialize only public sources."""
+    """Keep a captured execution plan until the mutable split list is requested."""
 
     def __init__(self, splits, snapshot=None):
         self._splits = splits if isinstance(splits, (list, tuple)) else list(splits)
@@ -41,12 +41,15 @@ class _SearchScanPlan:
             del self._native_plan
         return self._splits
 
+    def __copy__(self):
+        # A shallow copy shares the mutable public list with the original.
+        self.splits()
+        other = type(self).__new__(type(self))
+        vars(other).update(vars(self))
+        return other
+
     def snapshot(self):
         return self._snapshot
-
-    def __getstate__(self):
-        self.splits()
-        return vars(self).copy()
 
 
 class VectorSearchScanPlan(_SearchScanPlan):

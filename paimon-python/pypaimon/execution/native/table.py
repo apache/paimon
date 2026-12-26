@@ -128,17 +128,14 @@ def copy_native_table(table, overrides, applied, *, resolve):
     from pypaimon.schema.table_schema import TableSchema
     from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 
-    # A different branch or snapshot can replace the schema. Replay earlier
-    # overrides and removals only when the new copy can select another schema.
-    selectors = table.table_schema.options.keys() | overrides.keys()
-    select_schema = resolve and ('branch' in overrides or not selectors.isdisjoint(SCAN_KEYS))
-    if select_schema:
-        overrides = applied
-    changes = _native_option_changes(overrides)
-    if not select_schema and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
-        schema = NativeSchema.copy_with_options(_resolved_schema_json(table), changes)
+    if (table._native is None and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)
+            and (not resolve or ('branch' not in overrides and
+                                 (table.table_schema.options.keys() | overrides.keys()).isdisjoint(SCAN_KEYS)))):
+        schema = NativeSchema.copy_with_options(_resolved_schema_json(table), _native_option_changes(overrides))
         return TableSchema.from_json(schema.to_json()), None
-    native = _native_table(table).copy(changes)
+    base = _native_table(table)
+    changes = _native_option_changes(applied if table._native is None else overrides)
+    native = base.copy(changes) if resolve else base.copy_without_time_travel(changes)
     return TableSchema.from_json(native.schema_json()), native
 
 

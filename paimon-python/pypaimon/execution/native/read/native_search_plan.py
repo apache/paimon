@@ -23,8 +23,7 @@ from functools import cached_property, partial
 from pypaimon.common.native_support import require_native
 from pypaimon.common.json_util import JSON
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
-from pypaimon.execution.native.read.split_adapter import from_native_split
-from pypaimon.read import split_serializer
+from pypaimon.execution.native.read.split_adapter import from_native_split, plan_split
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
@@ -82,7 +81,10 @@ def _plan_from_native(table, native, full_text, primary_key):
     else:
         plan = (FullTextScanPlan if full_text else VectorSearchScanPlan)([], snapshot)
     plan._native_plan = native
-    plan._splits = partial(_public_splits, table, native, full_text)
+    from types import SimpleNamespace
+    layout = SimpleNamespace(partition_keys_fields=table.partition_keys_fields,
+                             trimmed_primary_keys_fields=table.trimmed_primary_keys_fields) if primary_key else None
+    plan._splits = partial(_public_splits, layout, native, full_text)
     return plan
 
 
@@ -118,7 +120,7 @@ def _split_to_native(split, full_text, snapshot=None):
         if data_split.snapshot_id is None and snapshot is not None:
             data_split = copy(data_split)
             data_split.snapshot_id = snapshot.id
-        return cls(sdk.Split.deserialize(split_serializer.serialize_split_v1(data_split)), files(split.payloads),
+        return cls(plan_split(data_split), files(split.payloads),
                    list(split.uncovered_data_files),
                    {name: ranges(values) for name, values in split.row_ranges_by_file.items()})
     if isinstance(split, IndexFullTextSearchSplit):
@@ -219,7 +221,7 @@ def to_native_scored_result(result, *, default_score=None):
 
 def to_native_index_result(result):
     """Adapt the public scan selection once, retaining physical PK splits."""
-    from pypaimon_rust import GlobalIndexResult, Split
+    from pypaimon_rust import GlobalIndexResult
 
     if isinstance(result, GlobalIndexResult):
         return result
@@ -228,7 +230,7 @@ def to_native_index_result(result):
             # An uncommitted table uses snapshot 0 in Java and None in Rust.
             if result._native_result.snapshot_id() is not None:
                 return result._native_result
-        splits = [Split.deserialize(split_serializer.serialize_split_v1(split)) for split in result.splits]
+        splits = [plan_split(split) for split in result.splits]
         return GlobalIndexResult.from_splits(result.snapshot_id, splits)
     if isinstance(result, ScoredGlobalIndexResult):
         return to_native_scored_result(result)
@@ -391,7 +393,7 @@ def native_vector_read(builder, batch=False):
     reader_type = _BatchSearchRead if batch else _SingleSearchRead
     return reader_type(
         builder._table, reader, builder._is_primary_key_vector_search(), False,
-        _capture_builder(builder), batch)
+        builder, batch)
 
 
 def native_full_text_scan(builder):
@@ -408,3 +410,66 @@ def native_full_text_read(builder):
     return None if native is None else _SingleSearchRead(
         builder._table, native.new_full_text_read(),
         builder._primary_key_full_text_definition() is not None, True, _capture_builder(builder))
+
+
+def new_vector_scan(request):
+    return require_native(native_vector_scan(request, request._native_batch_search), 'this vector search scan')
+
+
+def execute_vector(request):
+    from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
+    return require_native(try_native_vector_search(request, request._query_vector), 'this vector search')
+
+
+def new_vector_read(request):
+    return require_native(native_vector_read(_capture_builder(request)), 'this vector search read')
+
+
+def execute_batch_vector(request):
+    from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
+    return require_native(try_native_vector_search(request, request._query_vectors, batch=True), 'this vector search')
+
+
+def new_batch_vector_read(request):
+    return require_native(native_vector_read(_capture_builder(request), batch=True), 'this vector search read')
+
+
+def execute_full_text(request):
+    from pypaimon.execution.native.read.native_full_text_search import try_native_full_text_search
+    return require_native(try_native_full_text_search(request), 'this full-text search')
+
+
+def new_full_text_scan(request):
+    return require_native(native_full_text_scan(request), 'this full-text search scan')
+
+
+def new_full_text_read(request):
+    return require_native(native_full_text_read(request), 'this full-text search read')
+
+
+def execute_hybrid(builder, executor):
+    from pypaimon.common.native_support import unsupported_native
+    from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_search
+    if not _standard_hybrid_builder(builder):
+        unsupported_native('custom hybrid search hooks')
+    result = (try_native_hybrid_search(builder) if executor is None else
+              try_native_hybrid_search(builder, executor=executor))
+    return require_native(result, 'this hybrid search')
+
+
+def route_builders(builder):
+    from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_routes
+    return require_native(try_native_hybrid_routes(builder), 'these hybrid search routes')
+
+
+def rank(builder, results):
+    from pypaimon.execution.native.read.native_hybrid_search import rank_hybrid_results
+    return rank_hybrid_results(builder, results)
+
+
+def _standard_hybrid_builder(builder):
+    from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+    # Instance and subclass hooks own their execution protocol. Native cannot
+    # replace them, and copying their owner would change observable side effects.
+    return type(builder) is HybridSearchBuilderImpl and not any(name in vars(builder) for name in (
+        'route_builders', 'to_route_result', 'rank', '_new_vector_search_builder', '_new_full_text_search_builder'))

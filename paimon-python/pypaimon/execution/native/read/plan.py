@@ -112,6 +112,17 @@ class NativeTableScan:
     def __init__(self, scan):
         self._scan = scan
 
+    @classmethod
+    def prepare(cls, scan):
+        if scan._has_scanner_hooks():
+            unsupported_native('custom Python scanner hooks')
+        execution = cls(scan)
+        if not execution._native_plan_supported():
+            if scan.table.options.options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
+                unsupported_native('incremental-to-auto-tag')
+            unsupported_native('this scan configuration')
+        return execution
+
     def plan(self, *, base=False):
         # Core requests and captures query authorization with its own plan.
         return require_native(self._plan(), 'scan planning')
