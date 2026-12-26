@@ -331,6 +331,24 @@ public class DataEvolutionUtils {
         return anchor;
     }
 
+    /** Returns the row-ID span of an overlapping group containing only dedicated files. */
+    @Nullable
+    public static Range groupRowRangeWithoutNormalFile(List<DataFileMeta> files) {
+        long from = Long.MAX_VALUE;
+        long to = Long.MIN_VALUE;
+        for (DataFileMeta file : files) {
+            if (!isBlobFile(file.fileName()) && !isVectorStoreFile(file.fileName())) {
+                return null;
+            }
+            if (file.rowCount() > 0) {
+                Range range = file.nonNullRowIdRange();
+                from = Math.min(from, range.from);
+                to = Math.max(to, range.to);
+            }
+        }
+        return from > to ? null : new Range(from, to);
+    }
+
     /** Check files row ranges. */
     public static Range checkContiguousRowRange(List<DataFileMeta> files) {
         checkArgument(!files.isEmpty(), "%s should not be empty.", "Data evolution compact files");

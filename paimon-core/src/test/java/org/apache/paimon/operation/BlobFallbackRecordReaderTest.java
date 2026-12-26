@@ -36,6 +36,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.operation.BlobFallbackRecordReader.BlobSequenceGroupRecordReader;
+import org.apache.paimon.reader.EmptyFileRecordReader;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.RecordReader;
@@ -236,8 +237,10 @@ public class BlobFallbackRecordReaderTest {
         assertThat(rows.sequenceNumbers).containsExactly(2L, 1L, 2L, 1L, 1L);
     }
 
-    @Test
-    public void testBlobFallbackRecordReaderSkipsStaleRecords() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testBlobFallbackRecordReaderSkipsStaleRecords(boolean padLostRows)
+            throws Exception {
         DataFileMeta newFile = blobFile("new-file", 0, 3, 2);
         DataFileMeta oldFile = blobFile("old-file", 0, 3, 1);
         Map<String, ReadCounts> counts = new HashMap<>();
@@ -258,7 +261,8 @@ public class BlobFallbackRecordReaderTest {
                                 null,
                                 READ_ROW_TYPE,
                                 BLOB_INDEX,
-                                false));
+                                false,
+                                padLostRows));
 
         assertThat(rows.sequenceNumbers).containsExactly(2L, 2L, 2L);
         assertThat(counts.get(newFile.fileName()).nextCount).isEqualTo(3);
@@ -267,8 +271,10 @@ public class BlobFallbackRecordReaderTest {
         assertThat(counts.get(oldFile.fileName()).skipCount).isEqualTo(3);
     }
 
-    @Test
-    public void testBlobFallbackRecordReaderReadsOldRecordForPlaceholder() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testBlobFallbackRecordReaderReadsOldRecordForPlaceholder(boolean padLostRows)
+            throws Exception {
         DataFileMeta newFile = blobFile("new-file", 0, 3, 2);
         DataFileMeta oldFile = blobFile("old-file", 0, 3, 1);
         Map<String, ReadCounts> counts = new HashMap<>();
@@ -289,7 +295,8 @@ public class BlobFallbackRecordReaderTest {
                                 null,
                                 READ_ROW_TYPE,
                                 BLOB_INDEX,
-                                false));
+                                false,
+                                padLostRows));
 
         assertThat(rows.sequenceNumbers).containsExactly(2L, 1L, 2L);
         assertThat(counts.get(oldFile.fileName()).nextCount).isOne();
@@ -689,6 +696,173 @@ public class BlobFallbackRecordReaderTest {
             assertThat(rowIds).containsExactly(0L, 1L, 2L, 3L, 4L);
             assertThat(sequenceNumbers).containsExactly(2L, 1L, 2L, 1L, 1L);
         }
+    }
+
+    @Test
+    public void testBlobFallbackRecordReaderPadsSkippedGroupFile() throws Exception {
+        DataFileMeta oldFile = blobFile("old-file", 0, 4, 1);
+        DataFileMeta newFile = blobFile("new-file", 1, 2, 2);
+
+        // Newer file skipped (empty reader): its rows 1 and 2 are dropped instead of falling back,
+        // and the newer group's gaps at 0 and 3 still resolve to the older file.
+        ReadResult newerSkipped =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFile, oldFile),
+                                file ->
+                                        file == newFile
+                                                ? new EmptyFileRecordReader<>()
+                                                : oneRowPerBatchReader(
+                                                        file,
+                                                        fileRows(
+                                                                file,
+                                                                null,
+                                                                Collections.emptySet())),
+                                (reader, range) -> reader,
+                                enclosingRange(Arrays.asList(newFile, oldFile)),
+                                null,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true),
+                        READ_ROW_TYPE);
+        assertThat(newerSkipped.rowIds).containsExactly(0L, 3L);
+        assertThat(newerSkipped.sequenceNumbers).containsExactly(1L, 1L);
+        assertThat(newerSkipped.nullBlobRowCount).isZero();
+
+        // Older full-range file skipped: rows 0 and 3 only had a version there, so they are dropped
+        // rather than read as NULL.
+        ReadResult olderSkipped =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFile, oldFile),
+                                file ->
+                                        file == oldFile
+                                                ? new EmptyFileRecordReader<>()
+                                                : oneRowPerBatchReader(
+                                                        file,
+                                                        fileRows(
+                                                                file,
+                                                                null,
+                                                                Collections.emptySet())),
+                                (reader, range) -> reader,
+                                enclosingRange(Arrays.asList(newFile, oldFile)),
+                                null,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true),
+                        READ_ROW_TYPE);
+        assertThat(olderSkipped.rowIds).containsExactly(1L, 2L);
+        assertThat(olderSkipped.sequenceNumbers).containsExactly(2L, 2L);
+        assertThat(olderSkipped.nullBlobRowCount).isZero();
+        assertThat(olderSkipped.placeholderRowCount).isZero();
+
+        // Newer full-range file skipped: every row's newest version is lost.
+        DataFileMeta newFullFile = blobFile("new-full-file", 0, 4, 2);
+        ReadResult newerFullSkipped =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFullFile, oldFile),
+                                file ->
+                                        file == newFullFile
+                                                ? new EmptyFileRecordReader<>()
+                                                : oneRowPerBatchReader(
+                                                        file,
+                                                        fileRows(
+                                                                file,
+                                                                null,
+                                                                Collections.emptySet())),
+                                (reader, range) -> reader,
+                                enclosingRange(Arrays.asList(newFullFile, oldFile)),
+                                null,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true),
+                        READ_ROW_TYPE);
+        assertThat(newerFullSkipped.rowIds).isEmpty();
+        assertThat(newerFullSkipped.nullBlobRowCount).isZero();
+        assertThat(newerFullSkipped.placeholderRowCount).isZero();
+    }
+
+    @Test
+    public void testBlobFallbackRecordReaderDropsRowsOfCorruptTail() throws Exception {
+        DataFileMeta newFile = blobFile("new-file", 0, 3, 2);
+        DataFileMeta oldFile = blobFile("old-file", 0, 3, 1);
+        Map<String, ReadCounts> counts = new HashMap<>();
+
+        // The newer file is corrupt after its first row, so rows 1 and 2 are dropped and the older
+        // file is only skipped.
+        ReadResult rows =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFile, oldFile),
+                                file -> {
+                                    List<InternalRow> fileRows = fileRows(file, null);
+                                    return oneRowPerBatchReader(
+                                            file,
+                                            file == newFile ? fileRows.subList(0, 1) : fileRows,
+                                            counts.computeIfAbsent(
+                                                    file.fileName(), ignored -> new ReadCounts()));
+                                },
+                                (reader, range) -> reader,
+                                enclosingRange(Arrays.asList(newFile, oldFile)),
+                                null,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true));
+
+        assertThat(rows.rowIds).containsExactly(0L);
+        assertThat(rows.sequenceNumbers).containsExactly(2L);
+        assertThat(rows.nullBlobRowCount).isZero();
+        assertThat(counts.get(oldFile.fileName()).nextCount).isZero();
+        assertThat(counts.get(oldFile.fileName()).skipCount).isEqualTo(3);
+    }
+
+    @Test
+    public void testBlobFallbackRecordReaderPadsCorruptTailWithDeletionVectorAndRowRanges()
+            throws Exception {
+        DataFileMeta newFile = blobFile("new-file", 0, 4, 2);
+        DataFileMeta oldFile = blobFile("old-file", 0, 8, 1);
+        List<Range> rowRanges = ranges(0, 2, 4, 5, 7, 7);
+        BitmapDeletionVector deletionVector = new BitmapDeletionVector();
+        deletionVector.delete(2);
+        deletionVector.delete(5);
+
+        // The newer file is corrupt after row 0. Its padding over rows 1 to 3 must skip deleted
+        // row 2 and unselected row 3, and its gap over rows 4 to 7 must skip deleted row 5 and
+        // unselected row 6, so both groups stay aligned: row 1 is dropped, rows 4 and 7 come from
+        // the older file.
+        ReadResult rows =
+                ReadResult.read(
+                        new BlobFallbackRecordReader(
+                                Arrays.asList(newFile, oldFile),
+                                file -> {
+                                    List<InternalRow> fileRows = fileRows(file, rowRanges);
+                                    return new ApplyDeletionVectorReader(
+                                            oneRowPerBatchReader(
+                                                    file,
+                                                    file == newFile
+                                                            ? fileRows.subList(0, 1)
+                                                            : fileRows),
+                                            deletionVector,
+                                            file.nonNullFirstRowId());
+                                },
+                                (reader, range) ->
+                                        new ApplyDeletionVectorReader(
+                                                reader, deletionVector, range.from),
+                                enclosingRange(Arrays.asList(newFile, oldFile)),
+                                rowRanges,
+                                READ_ROW_TYPE,
+                                BLOB_INDEX,
+                                false,
+                                true));
+
+        assertThat(rows.rowIds).containsExactly(0L, 4L, 7L);
+        assertThat(rows.sequenceNumbers).containsExactly(2L, 1L, 1L);
+        assertThat(rows.nullBlobRowCount).isZero();
     }
 
     private static Range enclosingRange(List<DataFileMeta> files) {

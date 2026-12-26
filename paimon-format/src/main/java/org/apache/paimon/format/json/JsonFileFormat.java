@@ -66,6 +66,11 @@ public class JsonFileFormat extends FileFormat {
     }
 
     @Override
+    public boolean canSkipRecords() {
+        return options.ignoreParseErrors();
+    }
+
+    @Override
     public void validateDataFields(RowType rowType) {
         List<DataType> fieldTypes = rowType.getFieldTypes();
         for (DataType dataType : fieldTypes) {

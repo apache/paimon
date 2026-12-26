@@ -24,8 +24,10 @@ import org.apache.paimon.data.BlobMapPlaceholder;
 import org.apache.paimon.data.BlobPlaceholder;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.mergetree.compact.ConcatRecordReader;
+import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReader;
@@ -61,6 +63,9 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  */
 public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
 
+    /** Marks a row of a lost or corrupt blob file, which is not a version of that row. */
+    private static final InternalRow LOST_ROW = new GenericRow(0);
+
     private final List<RecordReader<InternalRow>> groupReaders = new ArrayList<>();
     private final GenericRow nullBlobRow;
     private final int rowIdIndex;
@@ -77,6 +82,29 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
             RowType readRowType,
             int blobIndex,
             boolean keepPlaceholders)
+            throws IOException {
+        this(
+                files,
+                readerFactory,
+                readerWrapper,
+                logicalRange,
+                rowRanges,
+                readRowType,
+                blobIndex,
+                keepPlaceholders,
+                false);
+    }
+
+    BlobFallbackRecordReader(
+            List<DataFileMeta> files,
+            BlobFileReaderFactory readerFactory,
+            ReaderWrapper readerWrapper,
+            Range logicalRange,
+            List<Range> rowRanges,
+            RowType readRowType,
+            int blobIndex,
+            boolean keepPlaceholders,
+            boolean padLostRows)
             throws IOException {
         this.nullBlobRow = new GenericRow(readRowType.getFieldCount());
         this.rowIdIndex = readRowType.getFieldIndex(SpecialFields.ROW_ID.name());
@@ -171,7 +199,8 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
                                     readRowType,
                                     blobIndex,
                                     firstRowId,
-                                    lastRowId)));
+                                    lastRowId,
+                                    padLostRows)));
         }
     }
 
@@ -206,10 +235,23 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
             @Nullable
             @Override
             public InternalRow next() throws IOException {
+                InternalRow row;
+                do {
+                    row = nextPosition();
+                } while (row == LOST_ROW);
+                return row;
+            }
+
+            /**
+             * Returns {@link #LOST_ROW} if the newest version of the row at this position may be in
+             * a lost or corrupt file, so an older version is not a valid fallback.
+             */
+            @Nullable
+            private InternalRow nextPosition() throws IOException {
                 InternalRow result = null;
                 long rowId = -1L;
                 // We should always move each iterator forward, but stale blobs do not need to be
-                // materialized after finding a newer non-placeholder record.
+                // materialized after finding a newer non-placeholder record or a lost one.
                 for (int i = 0; i < iterators.length; i++) {
                     RecordIterator<InternalRow> iterator = iterators[i];
                     // If result is not null, skip all older blobs.
@@ -236,11 +278,11 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
                         }
                         return null;
                     }
-                    // result is the first non-placeholder record
-                    if (result == null && !isPlaceHolder(row)) {
+                    // result is the first lost or non-placeholder record
+                    if (row == LOST_ROW || !isPlaceHolder(row)) {
                         result = row;
                     }
-                    if (rowIdIndex >= 0 && rowId < 0) {
+                    if (rowIdIndex >= 0 && rowId < 0 && row != LOST_ROW) {
                         rowId = row.getLong(rowIdIndex);
                     }
                 }
@@ -270,7 +312,7 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
         return blobGetter.getFieldOrNull(row) == blobPlaceholder;
     }
 
-    private static Object blobPlaceholder(RowType rowType, int blobIndex) {
+    static Object blobPlaceholder(RowType rowType, int blobIndex) {
         DataTypeRoot typeRoot = rowType.getTypeAt(blobIndex).getTypeRoot();
         switch (typeRoot) {
             case ARRAY:
@@ -363,6 +405,31 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
                 long firstRowId,
                 long lastRowId)
                 throws IOException {
+            this(
+                    maxSeq,
+                    files,
+                    readerFactory,
+                    readerWrapper,
+                    rowRanges,
+                    readRowType,
+                    blobIndex,
+                    firstRowId,
+                    lastRowId,
+                    false);
+        }
+
+        BlobSequenceGroupRecordReader(
+                long maxSeq,
+                List<DataFileMeta> files,
+                BlobFileReaderFactory readerFactory,
+                ReaderWrapper readerWrapper,
+                List<Range> rowRanges,
+                RowType readRowType,
+                int blobIndex,
+                long firstRowId,
+                long lastRowId,
+                boolean padLostRows)
+                throws IOException {
             this.reader =
                     ConcatRecordReader.create(
                             createReaders(
@@ -374,7 +441,8 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
                                     readRowType,
                                     blobIndex,
                                     firstRowId,
-                                    lastRowId));
+                                    lastRowId,
+                                    padLostRows));
         }
 
         private List<ReaderSupplier<InternalRow>> createReaders(
@@ -386,7 +454,8 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
                 RowType readRowType,
                 int blobIndex,
                 long firstRowId,
-                long lastRowId) {
+                long lastRowId,
+                boolean padLostRows) {
             List<ReaderSupplier<InternalRow>> suppliers = new ArrayList<>();
             long nextRowId = firstRowId;
             for (DataFileMeta file : files) {
@@ -407,7 +476,20 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
                                                     maxSeq),
                                             gapRange));
                 }
-                suppliers.add(() -> readerFactory.create(file));
+                if (padLostRows) {
+                    suppliers.add(
+                            () ->
+                                    new LostRowsPaddingReader(
+                                            readerFactory.create(file),
+                                            fileRange,
+                                            readerWrapper,
+                                            rowRanges,
+                                            readRowType,
+                                            blobIndex,
+                                            maxSeq));
+                } else {
+                    suppliers.add(() -> readerFactory.create(file));
+                }
                 nextRowId = fileRange.to + 1;
             }
             if (nextRowId <= lastRowId) {
@@ -438,6 +520,126 @@ public class BlobFallbackRecordReader implements RecordReader<InternalRow> {
         @Override
         public void close() throws IOException {
             reader.close();
+        }
+    }
+
+    /**
+     * Reads a blob file and then emits {@link #LOST_ROW} for the rest of its row range. A lost file
+     * reads no rows and a corrupt file stops early, so this keeps every group as long as the others
+     * and lets the merge skip stale versions instead of reading them to match row IDs. A row whose
+     * newest version is lost is dropped rather than read from an older version.
+     */
+    private static class LostRowsPaddingReader implements RecordReader<InternalRow> {
+
+        private final FileRecordReader<InternalRow> reader;
+        private final Range fileRange;
+        private final ReaderWrapper readerWrapper;
+        private final List<Range> rowRanges;
+        private final RowType readRowType;
+        private final int blobIndex;
+        private final long maxSeq;
+
+        private long nextRowId;
+        @Nullable private FileRecordReader<InternalRow> lostRowsReader;
+
+        private LostRowsPaddingReader(
+                FileRecordReader<InternalRow> reader,
+                Range fileRange,
+                ReaderWrapper readerWrapper,
+                List<Range> rowRanges,
+                RowType readRowType,
+                int blobIndex,
+                long maxSeq) {
+            this.reader = reader;
+            this.fileRange = fileRange;
+            this.readerWrapper = readerWrapper;
+            this.rowRanges = rowRanges;
+            this.readRowType = readRowType;
+            this.blobIndex = blobIndex;
+            this.maxSeq = maxSeq;
+            this.nextRowId = fileRange.from;
+        }
+
+        @Nullable
+        @Override
+        public RecordIterator<InternalRow> readBatch() throws IOException {
+            if (lostRowsReader == null) {
+                FileRecordIterator<InternalRow> batch = reader.readBatch();
+                if (batch != null) {
+                    return new PositionTrackingIterator(batch);
+                }
+                if (nextRowId > fileRange.to) {
+                    return null;
+                }
+                Range lostRange = new Range(nextRowId, fileRange.to);
+                // The same wrapper drops deleted rows, as the other groups do for this range.
+                lostRowsReader =
+                        readerWrapper.wrap(
+                                new AllPlaceholdersRecordReader(
+                                        lostRange.from,
+                                        lostRange.count(),
+                                        rowRanges,
+                                        readRowType,
+                                        blobIndex,
+                                        maxSeq),
+                                lostRange);
+            }
+            FileRecordIterator<InternalRow> lostRows = lostRowsReader.readBatch();
+            return lostRows == null ? null : lostRows.transform(row -> LOST_ROW);
+        }
+
+        @Override
+        public void close() throws IOException {
+            try {
+                reader.close();
+            } finally {
+                if (lostRowsReader != null) {
+                    lostRowsReader.close();
+                }
+            }
+        }
+
+        private class PositionTrackingIterator implements FileRecordIterator<InternalRow> {
+
+            private final FileRecordIterator<InternalRow> iterator;
+
+            private PositionTrackingIterator(FileRecordIterator<InternalRow> iterator) {
+                this.iterator = iterator;
+            }
+
+            @Nullable
+            @Override
+            public InternalRow next() throws IOException {
+                InternalRow row = iterator.next();
+                if (row != null) {
+                    nextRowId = fileRange.from + iterator.returnedPosition() + 1;
+                }
+                return row;
+            }
+
+            @Override
+            public boolean skip() throws IOException {
+                boolean skipped = iterator.skip();
+                if (skipped) {
+                    nextRowId = fileRange.from + iterator.returnedPosition() + 1;
+                }
+                return skipped;
+            }
+
+            @Override
+            public long returnedPosition() {
+                return iterator.returnedPosition();
+            }
+
+            @Override
+            public Path filePath() {
+                return iterator.filePath();
+            }
+
+            @Override
+            public void releaseBatch() {
+                iterator.releaseBatch();
+            }
         }
     }
 

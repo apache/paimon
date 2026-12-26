@@ -25,23 +25,34 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 
-/**
- * The batch which is made up by several batches, it assumes that all iterators are aligned, and as
- * long as one returns null, the others will also have no data.
- */
+/** Merges batches by position or aligns them by row ID when ignored files can leave gaps. */
 public class DataEvolutionIterator implements RecordIterator<InternalRow> {
 
     private final DataEvolutionRow row;
     private final RecordIterator<InternalRow>[] iterators;
+    @Nullable private final int[] rowIdOffsets;
+    @Nullable private final InternalRow[] candidates;
 
     public DataEvolutionIterator(DataEvolutionRow row, RecordIterator<InternalRow>[] iterators) {
+        this(row, iterators, null);
+    }
+
+    DataEvolutionIterator(
+            DataEvolutionRow row,
+            RecordIterator<InternalRow>[] iterators,
+            @Nullable int[] rowIdOffsets) {
         this.row = row;
         this.iterators = iterators;
+        this.rowIdOffsets = rowIdOffsets;
+        this.candidates = rowIdOffsets == null ? null : new InternalRow[iterators.length];
     }
 
     @Nullable
     @Override
     public InternalRow next() throws IOException {
+        if (rowIdOffsets != null) {
+            return nextByRowId();
+        }
         for (int i = 0; i < iterators.length; i++) {
             if (iterators[i] != null) {
                 InternalRow next = iterators[i].next();
@@ -49,6 +60,52 @@ public class DataEvolutionIterator implements RecordIterator<InternalRow> {
                     return null;
                 }
                 row.setRow(i, next);
+            }
+        }
+        return row;
+    }
+
+    @Nullable
+    private InternalRow nextByRowId() throws IOException {
+        long target = Long.MIN_VALUE;
+        for (int i = 0; i < iterators.length; i++) {
+            if (iterators[i] == null) {
+                continue;
+            }
+            InternalRow next = iterators[i].next();
+            if (next == null) {
+                return null;
+            }
+            candidates[i] = next;
+            target = Math.max(target, next.getLong(rowIdOffsets[i]));
+        }
+
+        int i = 0;
+        while (i < iterators.length) {
+            if (iterators[i] == null) {
+                i++;
+                continue;
+            }
+            InternalRow next = candidates[i];
+            long rowId = next.getLong(rowIdOffsets[i]);
+            while (rowId < target) {
+                next = iterators[i].next();
+                if (next == null) {
+                    return null;
+                }
+                rowId = next.getLong(rowIdOffsets[i]);
+            }
+            candidates[i] = next;
+            if (rowId > target) {
+                target = rowId;
+                i = 0;
+            } else {
+                i++;
+            }
+        }
+        for (i = 0; i < candidates.length; i++) {
+            if (candidates[i] != null) {
+                row.setRow(i, candidates[i]);
             }
         }
         return row;
