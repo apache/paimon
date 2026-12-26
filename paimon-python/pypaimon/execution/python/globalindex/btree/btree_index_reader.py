@@ -216,10 +216,9 @@ class BTreeIndexReader:
 
     def visit_in(self, literals: List[object]) -> Optional[GlobalIndexResult]:
         result = RoaringBitmap64()
-        for literal in literals:
-            if literal is None:
-                continue
-            result = RoaringBitmap64.or_(result, self._point_query(literal))
+        keys = (self.key_serializer.serialize(literal) for literal in literals if literal is not None)
+        for posting in self.reader.lookup_many(keys):
+            add_row_ids(posting, self.footer.version, result)
         return GlobalIndexResult.create(result)
 
     def visit_not_in(self, literals: List[object]) -> Optional[GlobalIndexResult]:

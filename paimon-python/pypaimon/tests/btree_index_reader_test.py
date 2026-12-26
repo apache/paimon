@@ -85,10 +85,13 @@ class BTreeIndexReaderTest(unittest.TestCase):
 
     def setUp(self):
         self.serializer = create_serializer(AtomicType('INT'))
+        self._write_index(block_size=32)
+
+    def _write_index(self, block_size):
         with tempfile.TemporaryDirectory() as directory:
             file_io = LocalFileIO()
             writer = BTreeIndexWriter(
-                file_io, directory, self.serializer, block_size=32)
+                file_io, directory, self.serializer, block_size=block_size)
             for key, row_id in (
                 (10, 7), (20, 10), (20, 30), (20, 60),
                 (30, 100), (30, 299), (None, 400),
@@ -121,6 +124,30 @@ class BTreeIndexReaderTest(unittest.TestCase):
                 finally:
                     reader.close()
                 self.assertTrue(file_io.input_stream.closed)
+
+    def test_in_reads_each_matching_data_block_once_per_query(self):
+        self._write_index(block_size=16)
+        for input_type in (_TrackingInput, _PreadInput):
+            with self.subTest(input_type=input_type):
+                file_io = self._file_io(self.data, input_type)
+                reader = self._reader(file_io)
+                self.addCleanup(reader.close)
+                reads = file_io.input_stream.read_ranges
+                reads.clear()
+                self.assertEqual([], reader.visit_in([]).results().to_list())
+                self.assertEqual([], reader.visit_in([None, None]).results().to_list())
+                self.assertEqual([], reads)
+                keys = [30, 10, None, 25, 20, 10, 99, 30]
+                for key in keys:
+                    if key is not None:
+                        reader.visit_equal(key)
+                blocks = set(reads)
+                self.assertGreater(len(blocks), 1)
+                for _ in range(2):
+                    reads.clear()
+                    result = reader.visit_in(keys)
+                    self.assertEqual([7, 10, 30, 60, 100, 299], result.results().to_list())
+                    self.assertCountEqual(reads, blocks)
 
     def test_string_prefix_intervals_are_exact(self):
         values = [None, '', '\x00', 'ke', 'keep', 'keep', 'keeper', 'kf', 'missing-after',
