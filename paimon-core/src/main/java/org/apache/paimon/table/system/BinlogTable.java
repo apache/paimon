@@ -30,6 +30,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.ArrayType;
@@ -139,7 +140,6 @@ public class BinlogTable extends AuditLogTable {
         @Override
         protected RecordReader<InternalRow> createLogReader(Split split, int[] readProjection)
                 throws IOException {
-            DataSplit dataSplit = (DataSplit) split;
             // When sequence number is enabled, the underlying data layout is:
             // [_SEQUENCE_NUMBER, pk, pt, col1, ...]
             // We need to offset the field index to skip the sequence number field.
@@ -152,7 +152,9 @@ public class BinlogTable extends AuditLogTable {
                                                     wrappedReadType.getTypeAt(i), i + offset))
                             .toArray(InternalRow.FieldGetter[]::new);
 
-            if (dataSplit.isStreaming()) {
+            if ((split instanceof DataSplit && ((DataSplit) split).isStreaming())
+                    || (split instanceof IncrementalSplit
+                            && ((IncrementalSplit) split).isStreaming())) {
                 RowType serializerType = wrappedReadType;
                 if (offset > 0) {
                     List<DataField> fields = new ArrayList<>(wrappedReadType.getFields());
