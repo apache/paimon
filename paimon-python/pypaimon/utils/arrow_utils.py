@@ -16,6 +16,7 @@
 # under the License.
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 
 def zero_column_batch(num_rows: int, metadata=None) -> pa.RecordBatch:
@@ -56,30 +57,75 @@ def clear_blob_data(batch):
 _FIX_MAP_CAST = int(pa.__version__.split('.')[0]) in (24, 25)
 
 
-def _has_map_bitmap(array):
-    if pa.types.is_map(array.type):
-        return (array.values.buffers()[0] is not None or array.keys.buffers()[0] is not None
-                or _has_map_bitmap(array.keys) or _has_map_bitmap(array.items))
-    if pa.types.is_struct(array.type):
-        return any(_has_map_bitmap(array.field(i)) for i in range(array.type.num_fields))
-    if (pa.types.is_list(array.type) or pa.types.is_large_list(array.type)
-            or pa.types.is_fixed_size_list(array.type)):
-        return _has_map_bitmap(array.values)
-    return False
+def _contains_map(dtype):
+    return pa.types.is_map(dtype) or any(
+        _contains_map(dtype.field(i).type) for i in range(dtype.num_fields))
+
+
+def _prepare_map(array):
+    dtype = array.type
+    # Arrow 24/25 can abort when a key cast produces an all-valid bitmap.
+    original_keys, original_items = array.keys, array.items
+    keys = original_keys.dictionary_decode() if pa.types.is_dictionary(original_keys.type) else original_keys
+    if keys.null_count:
+        raise pa.ArrowInvalid("Map keys must not contain nulls")
+    if keys.buffers()[0] is not None:
+        keys = pa.concat_arrays([keys])
+    keys = _prepare_array(keys)
+    items = _prepare_array(original_items)
+    if keys is original_keys and items is original_items and array.values.buffers()[0] is None:
+        return array
+    target = pa.map_(dtype.key_field.with_type(keys.type), dtype.item_field.with_type(items.type),
+                     keys_sorted=dtype.keys_sorted)
+    entries = pa.StructArray.from_arrays([keys, items], fields=[target.key_field, target.item_field])
+    return pa.Array.from_buffers(target, len(array), array.buffers()[:2],
+                                 children=[entries], offset=array.offset)
 
 
 def _prepare_array(array):
-    # Arrow 24/25 can abort after take(). Concatenation drops redundant
-    # all-valid bitmaps on MAP entries and keys without changing the values.
-    if not _FIX_MAP_CAST:
+    if not _FIX_MAP_CAST or not array.type.num_fields:
         return array
     if isinstance(array, pa.ChunkedArray):
         chunks = array.chunks
         prepared = [_prepare_array(chunk) for chunk in chunks]
         if any(a is not b for a, b in zip(chunks, prepared)):
-            return pa.chunked_array(prepared, type=array.type)
+            return pa.chunked_array(prepared)
         return array
-    return pa.concat_arrays([array]) if _has_map_bitmap(array) else array
+
+    dtype = array.type
+    if pa.types.is_map(dtype):
+        return _prepare_map(array)
+
+    if pa.types.is_list_view(dtype) or pa.types.is_large_list_view(dtype):
+        if not _contains_map(dtype.value_type):
+            return array
+        # Views may overlap or reference child ranges out of order.
+        sizes = pc.list_value_length(array).fill_null(0)
+        offsets = pc.cumulative_sum_checked(pa.concat_arrays([pa.array([0], type=sizes.type), sizes]))
+        values = _prepare_array(array.flatten())
+        factory = pa.LargeListArray if pa.types.is_large_list_view(dtype) else pa.ListArray
+        return factory.from_arrays(offsets, values, mask=array.is_null())
+
+    if pa.types.is_struct(dtype):
+        fields = [array.field(i) for i in range(dtype.num_fields)]
+        children = [_prepare_array(child) for child in fields]
+        if all(a is b for a, b in zip(fields, children)):
+            return array
+        return pa.StructArray.from_arrays(children, fields=[
+            field.with_type(child.type) for field, child in zip(dtype, children)], mask=array.is_null())
+
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
+        values = array.values
+        child = _prepare_array(values)
+        if child is not values:
+            field = dtype.value_field.with_type(child.type)
+            if pa.types.is_large_list(dtype):
+                target = pa.large_list(field)
+            else:
+                target = pa.list_(field, dtype.list_size if pa.types.is_fixed_size_list(dtype) else -1)
+            return pa.Array.from_buffers(target, len(array), array.buffers()[:dtype.num_buffers],
+                                         children=[child], offset=array.offset)
+    return array
 
 
 def _prepare_batch(data, schema):
@@ -90,7 +136,7 @@ def _prepare_batch(data, schema):
             source = data.column(i)
             prepared = _prepare_array(source)
             if prepared is not source:
-                data = data.set_column(i, field, prepared)
+                data = data.set_column(i, field.with_type(prepared.type), prepared)
     return data
 
 

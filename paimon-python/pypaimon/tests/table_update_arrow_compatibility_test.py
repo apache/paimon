@@ -98,33 +98,43 @@ def test_cast_nested_map_after_take(chunked):
 
 @pytest.mark.skipif(int(pa.__version__.split('.')[0]) < 16, reason="Requires nested MAP cast support")
 @pytest.mark.parametrize("chunked", [False, True])
-def test_merge_insert_callback_casts_map_after_take(tmp_path, chunked):
+@pytest.mark.parametrize("layout", ["plain", "dictionary", "list_view", "large_list_view"])
+def test_merge_insert_callback_casts_map_after_take(tmp_path, layout, chunked):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': 'false'})
     catalog.create_database('db', True)
     target = pa.map_(pa.string(), pa.list_(pa.string()))
+    keys = pa.array(['a', 'b'], type=pa.large_string())
+    if layout in ('dictionary', 'large_list_view'):
+        keys = keys.dictionary_encode()
+    items = pa.array([['value', None], None], type=pa.list_(pa.large_string()))
+    maps = pa.MapArray.from_arrays([0, 1, 2], keys, items).take([0, 0, 1])
+    if layout in ('list_view', 'large_list_view'):
+        if int(pa.__version__.split('.')[0]) < 24:
+            pytest.skip("ListView to List casts require newer PyArrow")
+        view = pa.ListViewArray if layout == 'list_view' else pa.LargeListViewArray
+        maps = view.from_arrays([1, 0, 1], [2, 2, 1], maps, mask=pa.array([False, False, True]))
+        target = pa.list_(target)
+    expected = maps.to_pylist()
     schema = pa.schema([('id', pa.int64()), ('m', target)])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
     }), False)
-    row = [('key', ['value', None])]
 
     def values(batch):
-        dtype = pa.map_(pa.large_string(), pa.list_(pa.large_string()))
-        result = pa.array([row], type=dtype).take([0, 0])
         if chunked:
-            return pa.chunked_array([result.slice(0, 1), result.slice(1)])
-        return result
+            return pa.chunked_array([maps.slice(0, 1), maps.slice(1)])
+        return maps
 
     builder = catalog.get_table('db.t').new_batch_write_builder()
     messages = builder.new_update().merge_into(
-        pa.table({'id': [1, 2]}), on=['id'],
+        pa.table({'id': [1, 2, 3]}), on=['id'],
         when_not_matched=[WhenNotMatched({'id': source_col('id'), 'm': values})])
     builder.new_commit().commit(messages)
     reader = catalog.get_table('db.t').new_read_builder()
     result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
     assert result.column('m').type == target
-    assert sorted(result.column('id').to_pylist()) == [1, 2]
-    assert result.column('m').to_pylist() == [row, row]
+    assert sorted(result.to_pylist(), key=lambda row: row['id']) == [
+        {'id': i, 'm': value} for i, value in enumerate(expected, 1)]
 
 
 @pytest.fixture
