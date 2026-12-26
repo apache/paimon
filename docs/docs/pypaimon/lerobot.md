@@ -611,6 +611,45 @@ cover every source Episode. Keep destination tables exclusive during the merge.
 Failed merges abort unpublished files but retain created tables. Inspect the
 destination before removing it or retry with a new name.
 
+### Keep normalization consistent after a merge
+
+With LeRobot 0.7, the same frames can give different inputs to an ACT policy
+using `QUANTILES`. For `q01` and `q99`, LeRobot takes the lowest source `q01`
+and the highest source `q99`. A Paimon merge averages each quantile by sample
+count. Both the merged Dataset and its v3 export carry those weighted values.
+
+To reproduce a run, reuse its saved statistics. If the run used LeRobot's
+aggregate statistics for **all** sources, you can recover them from the
+original tagged group. This example assumes each source has statistics and
+your ACT configuration `cfg` uses quantiles for state and action only.
+
+```python
+from contextlib import closing
+
+from lerobot.policies.act import make_act_pre_post_processors
+from pypaimon.multimodal import PaimonMultiLeRobotDataset
+
+source_tag = "original"
+table = conn.get_table("robot_data_frames")
+with closing(PaimonMultiLeRobotDataset(table, tag_name=source_tag)) as sources:
+    stats = {key: sources.stats[key] for key in ("observation.state", "action")}
+
+conn.merge_lerobot_datasets(
+    "robot_train", "robot_data_frames", source_tag=source_tag, tag_name="s1"
+)
+preprocess, postprocess = make_act_pre_post_processors(cfg, stats)
+```
+
+Use the same processors for training and evaluation, whether reading
+`robot_train_frames` at `s1` or loading its export. For a subset merge, use
+statistics from just the selected sources. Filtering Episodes on a Multi
+reader still exposes full source summaries.
+
+For a new run with a held-out split, compute statistics from the training
+frames only. Count each frame once. For an action window starting at the
+current frame, use `batch["action"][:, 0]` to exclude future and padded
+actions. Save the statistics with the run and reuse them on the held-out split.
+
 ## Capture LeRobot frames directly into Paimon
 
 `PaimonLeRobotWriter` implements the write-side surface used by LeRobot's
@@ -769,7 +808,8 @@ Single-source `meta.stats` uses source-local statistics; it is `None` if the
 source has no Dataset statistics. On LeRobot 0.7, Multi exposes `stats`, aggregated
 by LeRobot from source-local summaries on first access. Missing source statistics
 raise on access; if all sources lack statistics, the result is `None`.
-Frame reads remain available.
+Frame reads remain available. For training with quantiles, see
+[Keep normalization consistent after a merge](#keep-normalization-consistent-after-a-merge).
 
 Without `tag_name`, the latest snapshots are used. Frame lookups use the BTree
 on `index`; payloads remain lazy. Ordinary MP4 sample tables locate target frames and GOPs; other videos use the
