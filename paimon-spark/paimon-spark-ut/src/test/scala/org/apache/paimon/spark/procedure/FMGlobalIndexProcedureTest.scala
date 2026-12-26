@@ -134,6 +134,23 @@ class FMGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest {
       checkAnswer(
         spark.table("T").where(col("content").contains("deleted")).select("id"),
         Seq.empty)
+
+      spark.sql("INSERT INTO T VALUES (7, 'needle-new')")
+      spark
+        .sql(
+          "CALL sys.create_global_index(" +
+            "table => 'test.T', index_column => 'content', index_type => 'fm', " +
+            "options => 'fm-index.partition-row-count=2,global-index.compaction.enabled=true')")
+        .collect()
+      val compacted = loadTable("T").store().newIndexFileHandler().scan("fm").asScala
+      assert(compacted.map(_.indexFile().rowCount()).sum == 8L)
+      assert(compacted.forall(_.indexFile().globalIndexMeta().rowRangeEnd() == 7L))
+      checkAnswer(
+        spark.table("T").where(col("content").contains("needle")).select("id"),
+        Seq(Row(2), Row(5), Row(7)))
+      checkAnswer(
+        spark.table("T").where(col("content").contains("deleted")).select("id"),
+        Seq.empty)
     }
   }
 }

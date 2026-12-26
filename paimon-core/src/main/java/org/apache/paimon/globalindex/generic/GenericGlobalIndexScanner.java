@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex.generic;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexRefreshPlanner;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -152,6 +153,18 @@ public class GenericGlobalIndexScanner implements Serializable {
                             scanResult.entries(),
                             currentIndexes,
                             indexFields));
+        }
+
+        if (mergedOptions.get(CoreOptions.GLOBAL_INDEX_COMPACTION_ENABLED)
+                && !currentIndexes.isEmpty()) {
+            deletedIndexEntries.addAll(
+                    GlobalIndexCompaction.genericIndexesToCompact(
+                            table,
+                            indexType,
+                            indexFields.get(0).name(),
+                            mergedOptions,
+                            currentIndexes,
+                            scanResult.entries()));
         }
 
         List<Range> rangesToBuild =

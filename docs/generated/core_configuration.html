@@ -957,6 +957,12 @@ under the License.
             <td>Defines the action to take when an update modifies columns that are covered by a global index. IGNORE leaves existing index files unchanged during the update and enables a later incremental index build to refresh affected row ranges.<br /><br />Possible values:<ul><li>"THROW_ERROR"</li><li>"DROP_PARTITION_INDEX"</li><li>"IGNORE"</li></ul></td>
         </tr>
         <tr>
+            <td><h5>global-index.compaction.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether create_global_index rebuilds adjacent small index ranges together in Spark and Flink.</td>
+        </tr>
+        <tr>
             <td><h5>global-index.enabled</h5></td>
             <td style="word-wrap: break-word;">true</td>
             <td>Boolean</td>

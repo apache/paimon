@@ -160,7 +160,12 @@ public class GlobalIndexBuilderUtils {
             Snapshot snapshot,
             List<IndexManifestEntry> currentIndexes,
             Collection<IndexManifestEntry> indexesToRefresh) {
-        List<Range> ranges = new ArrayList<>(unindexedRowRanges(snapshot, currentIndexes));
+        return rowRangesToBuild(unindexedRowRanges(snapshot, currentIndexes), indexesToRefresh);
+    }
+
+    public static List<Range> rowRangesToBuild(
+            List<Range> unindexed, Collection<IndexManifestEntry> indexesToRefresh) {
+        List<Range> ranges = new ArrayList<>(unindexed);
         for (IndexManifestEntry entry : indexesToRefresh) {
             ranges.add(entry.indexFile().globalIndexMeta().rowRange());
         }

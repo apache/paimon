@@ -57,7 +57,7 @@ public final class DataEvolutionIndexSchema {
                         readType.getField(file.globalIndexMeta().indexFieldId()).type());
     }
 
-    static boolean isArrayFieldIndex(String indexType, DataType type) {
+    public static boolean isArrayFieldIndex(String indexType, DataType type) {
         return MultiValueGlobalIndexerFactory.IDENTIFIER.equals(indexType)
                 && type instanceof ArrayType
                 && ((ArrayType) type).getElementType() instanceof RowType;

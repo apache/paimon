@@ -974,6 +974,34 @@ public class SortedGlobalIndexITCase extends CatalogITCaseBase {
     }
 
     @Test
+    public void testCompactBTreeIndexWithoutNewRows() throws Exception {
+        tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        sql(
+                "CREATE TABLE T_COMPACT (id INT, idx INT) WITH ("
+                        + "'bucket' = '-1', 'row-tracking.enabled' = 'true', "
+                        + "'data-evolution.enabled' = 'true', 'global-index.enabled' = 'true', "
+                        + "'scalar-index.search-mode' = 'fast', 'sorted-index.records-per-file' = '4')");
+        sql("INSERT INTO T_COMPACT VALUES (0, 1), (1, 2)");
+        buildBTreeIndexForTable("T_COMPACT", "idx");
+        sql("INSERT INTO T_COMPACT VALUES (2, 2), (3, 1)");
+        buildBTreeIndexForTable("T_COMPACT", "idx");
+
+        FileStoreTable table = paimonTable("T_COMPACT");
+        assertThat(btreeEntriesByRange(table).keySet()).containsExactlyInAnyOrder("0:1", "2:3");
+        long snapshot = table.snapshotManager().latestSnapshot().id();
+        sql(
+                "CALL sys.create_global_index(`table` => 'default.T_COMPACT', index_column => 'idx', "
+                        + "index_type => 'btree', options => 'global-index.compaction.enabled=true')");
+
+        assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(snapshot + 1);
+        assertThat(indexEntries(table, "btree"))
+                .extracting(entry -> entry.indexFile().globalIndexMeta().rowRange())
+                .containsExactly(new Range(0, 3));
+        assertThat(sql("SELECT id FROM T_COMPACT WHERE idx = 1"))
+                .containsExactlyInAnyOrder(Row.of(0), Row.of(3));
+    }
+
+    @Test
     public void testBTreeRefreshesUpdatedDataEvolutionRangeAtomically() throws Exception {
         tEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
         sql(

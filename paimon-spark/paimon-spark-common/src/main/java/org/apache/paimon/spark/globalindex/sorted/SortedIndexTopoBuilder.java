@@ -204,7 +204,10 @@ public class SortedIndexTopoBuilder implements GlobalIndexTopologyBuilder {
                 indexOptions.get(SortedIndexOptions.SORTED_INDEX_BUILD_MAX_PARALLELISM);
         checkArgument(maxParallelism > 0, "sorted-index.build.max-parallelism must be positive.");
         SortedGlobalIndexScanner indexScanner =
-                indexScannerSupplier.get().withIndexFields(indexNames);
+                indexScannerSupplier
+                        .get()
+                        .withIndexFields(indexNames)
+                        .withShardedBitmap(shardBitmap);
         if (partitionPredicate != null) {
             indexScanner = indexScanner.withPartitionPredicate(partitionPredicate);
         }

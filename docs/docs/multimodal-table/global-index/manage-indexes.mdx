@@ -91,13 +91,44 @@ PyPaimon global index build currently supports single-column BTree indexes,
 single-column Bitmap indexes, single-column paimon-vindex vector indexes,
 and single-column full-text indexes on tables with row tracking enabled.
 
-Re-running a build is incremental: it fills missing coverage. Spark and Flink can
+By default, re-running a build fills missing coverage. Spark and Flink can
 also refresh changed ranges under the `IGNORE` update policy; see
 [Update Indexed Columns](#update-indexed-columns) for the PyPaimon difference and
-the required source metadata. Changing a build option alone does not rebuild
-already covered rows. To replace existing tokenizer or vector-index settings,
+the required source metadata. Changing the shard width alone leaves existing
+index files in place. To replace existing tokenizer or vector-index settings,
 [drop the relevant index](#drop-an-index) and build it again, using the same
 partition scope when replacing only selected partitions.
+
+## Compact Small Index Files
+
+Building an index after each small append can leave many small index files.
+In Spark and Flink, enable compaction on a separate `create_global_index` call
+to rebuild adjacent ranges together, even when no rows have been added.
+
+```sql
+CALL sys.create_global_index(
+    `table` => 'db.my_table',
+    index_column => 'name',
+    index_type => 'btree',
+    options => 'global-index.compaction.enabled=true'
+);
+```
+
+The build reads the indexed columns and replaces the selected index files in
+one commit. It can include newly appended rows if they fit in the same range.
+Use the same row count target as the regular build. For example, with a Spark
+Bitmap shard width of four, `[4, 5]` and `[6, 7]` can become `[4, 7]`. Compaction
+stays within each partition and respects Row ID shard boundaries.
+
+For full-text indexes, pass the same tokenizer options used for the original
+build. Compaction skips files with different analysis options. Indexes that
+require refresh are still rebuilt using the current build options.
+Compacting full-text indexes may change BM25 scores and top-k results because
+scores are computed per shard.
+
+Compaction skips Multivalue indexes on `ARRAY<ROW>` because builds can select
+different child fields. It also skips vector indexes because the index
+manifest does not record the distance metric for range shards.
 
 ## Inspect Index Coverage
 
@@ -489,6 +520,7 @@ These table options affect global index build and read behavior:
 | `full-text-index.search-mode` | `fast` | Search mode for full-text queries. |
 | `global-index.external-paths` | Not set | Comma-separated root directories for index files, for example `s3://bucket-a/index,s3://bucket-b/index`. New index files use round-robin selection independently of data-file external path settings. An empty value uses the table index directory. Existing files remain at the paths recorded in their metadata. |
 | `global-index.column-update-action` | `THROW_ERROR` | Update policy: `THROW_ERROR`, `DROP_PARTITION_INDEX`, or `IGNORE`. See [Update Indexed Columns](#update-indexed-columns) for refresh requirements and engine differences. |
+| `global-index.compaction.enabled` | `false` | [Rebuild adjacent small index ranges together](#compact-small-index-files) in Spark and Flink. |
 | `sorted-index.records-per-file` | `25000000` | Expected number of records per sorted global index file for BTree, Bitmap, Multivalue, and R-tree builds. Falls back to `sorted-index.records-per-range`, then `btree-index.records-per-range`. R-tree builds can override this target with `rtree-index.records-per-file`. |
 | `sorted-index.build.max-parallelism` | `4096` | Maximum Flink or Spark parallelism for building sorted global indexes. |
 | `sorted-index.null-bitmap-shuffle.enabled` | `false` | Enable adaptive null bitmap compression during Spark/Flink single-column BTree and Bitmap index shuffle. Disabled builds retain their original shuffle paths. |

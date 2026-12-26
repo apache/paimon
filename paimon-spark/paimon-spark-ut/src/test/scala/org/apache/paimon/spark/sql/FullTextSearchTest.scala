@@ -73,6 +73,45 @@ class FullTextSearchTest extends PaimonSparkTestBase {
     }
   }
 
+  test("compact full-text indexes only with matching tokenizer options") {
+    withTable("T") {
+      spark.sql("""CREATE TABLE T (id INT, content STRING) TBLPROPERTIES (
+                  |  'bucket' = '-1', 'row-tracking.enabled' = 'true',
+                  |  'data-evolution.enabled' = 'true')
+                  |""".stripMargin)
+      def build(options: String): Unit = {
+        spark
+          .sql("CALL sys.create_global_index(table => 'test.T', index_column => 'content', " +
+            s"index_type => 'full-text', options => '$options')")
+          .collect()
+      }
+      val tokenizer = "full-text.tokenizer=ngram"
+      val compact = "global-index.compaction.enabled=true"
+      spark.sql("INSERT INTO T VALUES (1, 'paimon')")
+      build(tokenizer)
+      spark.sql("INSERT INTO T VALUES (2, 'paimon')")
+      build(tokenizer)
+
+      val table = loadTable("T")
+      def files = table.store().newIndexFileHandler().scan("full-text").asScala.map(_.indexFile())
+      def matches = spark
+        .sql("""SELECT id FROM full_text_search('T', 'content', '{"match":{"query":"aim"}}', 10)
+               |ORDER BY id""".stripMargin)
+        .collect()
+        .map(_.getInt(0))
+        .toList
+
+      val before = files
+      assert(before.size == 2)
+      build(compact)
+      assert(files == before)
+      assert(matches == List(1, 2))
+      build(s"$compact,$tokenizer")
+      assert(files.size == 1)
+      assert(matches == List(1, 2))
+    }
+  }
+
   // ========== Index Read/Search Tests ==========
 
   test("primary-key full-text search uses physical splits and exposes scores") {

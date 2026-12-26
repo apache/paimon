@@ -248,6 +248,38 @@ public class SortedGlobalIndexScannerTest extends TableTestBase {
     }
 
     @Test
+    public void testCompactOnlyAdjacentRowsInSamePartition() throws Exception {
+        write();
+        createIndex(null);
+        FileStoreTable table = getTableDefault();
+        Options options = new Options();
+        options.set(CoreOptions.GLOBAL_INDEX_COMPACTION_ENABLED, true);
+        options.set(SortedIndexOptions.SORTED_INDEX_RECORDS_PER_FILE, 2 * PART_ROW_NUM);
+        SortedGlobalIndexScanner scanner =
+                new SortedGlobalIndexScanner(table, "btree", options)
+                        .withIndexFields(Collections.singletonList("f0"));
+
+        // Each partition has several key ranges covering the same rows.
+        assertThat(scanner.incrementalScan()).isEmpty();
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(
+                    GenericRow.of(
+                            BinaryString.fromString("p1"), 42, BinaryString.fromString("new")));
+            commit.commit(write.prepareCommit());
+        }
+
+        ScanResult<DataSplit> result = scanner.incrementalScan().get();
+        assertThat(result.rowRangeIndex().ranges())
+                .containsExactly(new Range(PART_ROW_NUM, 2 * PART_ROW_NUM));
+        assertThat(result.deletedIndexEntries())
+                .hasSizeGreaterThan(1)
+                .extracting(e -> e.indexFile().globalIndexMeta().rowRange())
+                .containsOnly(new Range(PART_ROW_NUM, 2 * PART_ROW_NUM - 1));
+    }
+
+    @Test
     public void testIncrementalScanWithNewData() throws Exception {
         write();
         createIndex(null);

@@ -262,10 +262,11 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
                   |  'sorted-index.build.max-parallelism' = '4')
                   |""".stripMargin)
 
-      def build(): Unit = {
+      def build(compact: Boolean = false): Unit = {
+        val options = if (compact) ", options => 'global-index.compaction.enabled=true'" else ""
         spark
           .sql("CALL sys.create_global_index(table => 'test.T', index_column => 'name', " +
-            "index_type => 'bitmap')")
+            s"index_type => 'bitmap'$options)")
           .collect()
       }
 
@@ -312,6 +313,17 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
       checkAnswer(
         spark.sql("SELECT id FROM T WHERE name IS NOT NULL"),
         Seq(0, 1, 2, 4, 5, 7, 8).map(Row(_)))
+
+      def snapshotId: Long = table.snapshotManager().latestSnapshot().id()
+      val beforeCompaction = snapshotId
+      build(compact = true)
+      assert(snapshotId == beforeCompaction + 1)
+      assert(fileRanges == Seq((0L, 3L), (4L, 7L), (8L, 8L)))
+      checkAnswer(spark.sql("SELECT id FROM T WHERE name = 'B'"), Seq(0, 2, 5, 7, 8).map(Row(_)))
+      checkAnswer(spark.sql("SELECT id FROM T WHERE name IS NULL"), Seq(Row(3), Row(6)))
+
+      build(compact = true)
+      assert(snapshotId == beforeCompaction + 1)
     }
   }
 
@@ -502,8 +514,22 @@ class CreateGlobalIndexProcedureTest extends PaimonSparkTestBase with StreamTest
         .forEachRemaining(row => matched += row.getString(0).toString)
       assert(matched == Seq("r1"))
 
-      // Removing the selector after building the index must not break ordinary scans.
+      def checkCompactionSkipped(): Unit = {
+        val snapshot = table.snapshotManager().latestSnapshot().id()
+        spark
+          .sql(
+            "CALL sys.create_global_index(table => 'test.T_ROW_ARRAY', " +
+              "index_column => 'items', index_type => 'multivalue', " +
+              "options => 'global-index.compaction.enabled=true')")
+          .collect()
+        assert(table.snapshotManager().latestSnapshot().id() == snapshot)
+      }
+
+      spark.sql(
+        """ALTER TABLE T_ROW_ARRAY SET TBLPROPERTIES ('fields.items.index-options' = '{"fields":"f_key"}')""")
+      checkCompactionSkipped()
       spark.sql("ALTER TABLE T_ROW_ARRAY UNSET TBLPROPERTIES ('fields.items.index-options')")
+      checkCompactionSkipped()
       checkAnswer(
         spark.sql("SELECT id, seq FROM T_ROW_ARRAY WHERE items IS NULL"),
         Seq(org.apache.spark.sql.Row("r2", 2L)))
