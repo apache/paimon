@@ -351,6 +351,232 @@ class MultimodalTableTest(unittest.TestCase):
                 container.mux(packet)
         return path
 
+    def _raw_h264_file(self, b_frames=3, name="source.h264"):
+        av = pytest.importorskip("av")
+        import numpy as np
+        if "libx264" not in av.codecs_available:
+            self.skipTest("libx264 is unavailable")
+        path = os.path.join(self.temp_dir, name)
+        with av.open(path, "w", format="h264") as container:
+            stream = container.add_stream("libx264", rate=24)
+            stream.width = stream.height = 64
+            stream.pix_fmt = "yuv420p"
+            stream.codec_context.gop_size = 8
+            stream.codec_context.max_b_frames = b_frames
+            stream.codec_context.options = {
+                "preset": "ultrafast",
+                "x264-params": "log-level=none:threads=1:scenecut=0",
+            }
+            for i in range(24):
+                frame = av.VideoFrame.from_ndarray(
+                    np.full((64, 64, 3), i * 9, dtype=np.uint8), format="rgb24")
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        return path
+
+    def test_auto_video_raw_h264_remux_and_indexed_read(self):
+        av = pytest.importorskip("av")
+        import numpy as np
+        from fractions import Fraction
+        from pypaimon.multimodal.lerobot.dataset import _PyAVVideoDecoder
+        from pypaimon.multimodal.mp4 import ContainerFrameIndex
+
+        cases = [
+            (0, 24),
+            (3, Fraction(30000, 1001)),
+            (3, 59.94),
+            (3, Fraction(60000, 1001)),
+        ]
+        for number, (b_frames, fps) in enumerate(cases):
+            with self.subTest(b_frames=b_frames, fps=fps):
+                path = self._raw_h264_file(b_frames, name="auto_%d.h264" % number)
+                with av.open(path) as container:
+                    pixels = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+                table = self._auto_video_table("h264_%d" % number)
+                self.assertIs(table, table.add_video(path, source_fps=fps, metadata={"episode_id": 7}))
+                rows = sorted(table.scan().to_list(), key=lambda r: r["frame_index"])
+                self.assertEqual(24, len(rows))
+                np.testing.assert_allclose(
+                    [i / float(fps) for i in range(24)],
+                    [r["timestamp"] for r in rows],
+                    rtol=0,
+                    atol=1e-9,
+                )
+                descriptor = pmm.VideoFrameDescriptor.deserialize(rows[0]["video"])
+                self.assertGreater(descriptor.moov_length, 0)
+                _, bodies = table.scan().read_blobs("video")
+                payload = bodies["video"][0]
+                index = ContainerFrameIndex(io.BytesIO(payload), len(payload))
+                self.assertEqual(24, len(index.pts))
+                with av.open(io.BytesIO(payload)) as container:
+                    self.assertEqual("h264", container.streams.video[0].codec_context.name)
+                    actual = list(container.decode(video=0))
+                    self.assertEqual(24, len(actual))
+                    self.assertEqual(
+                        [i / Fraction(str(fps)) for i in range(24)],
+                        [frame.pts * frame.time_base for frame in actual],
+                    )
+                    for expected, frame in zip(pixels, actual):
+                        np.testing.assert_array_equal(expected, frame.to_ndarray(format="rgb24"))
+                try:
+                    import torch  # noqa: F401
+                except ImportError:
+                    continue
+                decoder = _PyAVVideoDecoder(io.BytesIO(payload), keyframe_index=index)
+                try:
+                    for i in [23, 0, 12, 7, 18, 1]:
+                        np.testing.assert_array_equal(pixels[i], decoder[i].permute(1, 2, 0).numpy())
+                finally:
+                    decoder.close()
+
+    def test_add_video_raw_h264_and_h265_with_frames_builds_moov(self):
+        av = pytest.importorskip("av")
+        import numpy as np
+        from pypaimon.multimodal.lerobot.dataset import _PyAVVideoDecoder
+        from pypaimon.multimodal.mp4 import ContainerFrameIndex
+
+        cases = [("h264", 0), ("h264", 3), ("hevc", 0), ("hevc", 3)]
+        for number, (codec, b_frames) in enumerate(cases):
+            with self.subTest(codec=codec, b_frames=b_frames):
+                path = (
+                    self._raw_h264_file(b_frames, name="frames_%d.h264" % number)
+                    if codec == "h264"
+                    else self._raw_hevc_file(b_frames)
+                )
+                with av.open(path) as container:
+                    pixels = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+                table = self.conn.create_table(
+                    "raw_frames_%d" % number,
+                    schema=pa.schema([
+                        pa.field("frame_index", pa.int64()),
+                        pa.field("episode_id", pa.int64()),
+                        pa.field("video", pa.large_binary()),
+                    ]),
+                    options={"video-frame-field": "video"},
+                )
+                frame_rows = [
+                    {"frame_index": i, "episode_id": number}
+                    for i in range(24)
+                ]
+                table.add_video(path, frame_rows)
+                rows = sorted(table.scan().to_list(), key=lambda r: r["frame_index"])
+                self.assertEqual(24, len(rows))
+                descriptor = pmm.VideoFrameDescriptor.deserialize(rows[0]["video"])
+                self.assertTrue(descriptor.uri.endswith(".video"))
+                self.assertGreater(descriptor.moov_length, 0)
+                _, bodies = table.scan().read_blobs("video")
+                payload = bodies["video"][0]
+                index = ContainerFrameIndex(io.BytesIO(payload), len(payload))
+                with av.open(io.BytesIO(payload)) as container:
+                    self.assertEqual(codec, container.streams.video[0].codec_context.name)
+                    decoded = list(container.decode(video=0))
+                    self.assertEqual(24, len(decoded))
+                    for expected, frame in zip(pixels, decoded):
+                        np.testing.assert_array_equal(expected, frame.to_ndarray(format="rgb24"))
+                try:
+                    import torch  # noqa: F401
+                except ImportError:
+                    continue
+                decoder = _PyAVVideoDecoder(io.BytesIO(payload), keyframe_index=index)
+                try:
+                    for i in [23, 0, 11, 5, 19, 2]:
+                        np.testing.assert_array_equal(pixels[i], decoder[i].permute(1, 2, 0).numpy())
+                finally:
+                    decoder.close()
+
+    def test_add_video_raw_bounds_subset_dedup_and_io(self):
+        pytest.importorskip("av")
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        h264_path = self._raw_h264_file(b_frames=2, name="validation.h264")
+        hevc_path = self._raw_hevc_file(b_frames=2)
+        mp4_path = self._auto_video_file(range(24))
+        original_mp4 = Path(mp4_path).read_bytes()
+
+        schema = pa.schema([
+            pa.field("frame_index", pa.int64()),
+            pa.field("episode_id", pa.int64()),
+            pa.field("video", pa.large_binary()),
+        ])
+        rows_24 = [{"frame_index": i, "episode_id": 1} for i in range(24)]
+        rows_25 = rows_24 + [{"frame_index": 24, "episode_id": 1}]
+
+        # 1. Out-of-bounds frame indices are rejected.
+        plain_table = self.conn.create_table(
+            "raw_bounds",
+            schema=schema,
+            options={"video-frame-field": "video"},
+        )
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            plain_table.add_video(h264_path, rows_25)
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            plain_table.add_video(h264_path, rows_24[:15], first_frame=10)
+
+        # 2. Subset of frames with first_frame=0 and replace_video are supported.
+        plain_table.add_video(h264_path, rows_24[:10], first_frame=0)
+        self.assertEqual(10, len(plain_table.scan().to_list()))
+        plain_table.replace_video("episode_id = 1", hevc_path, first_frame=0)
+        desc = pmm.VideoFrameDescriptor.deserialize(plain_table.scan().to_list()[0]["video"])
+        self.assertGreater(desc.moov_length, 0)
+
+        # 3. Consecutive slices of the same raw video deduplicate into one physical payload.
+        dedup_table = self.conn.create_table(
+            "raw_dedup",
+            schema=schema,
+            options={"video-frame-field": "video"},
+        )
+        dedup_table.add_videos([
+            (h264_path, rows_24[:12], 0),
+            (h264_path, rows_24[12:], 12),
+        ])
+        dedup_rows = sorted(dedup_table.scan().to_list(), key=lambda r: r["frame_index"])
+        first_desc = pmm.VideoFrameDescriptor.deserialize(dedup_rows[0]["video"])
+        second_desc = pmm.VideoFrameDescriptor.deserialize(dedup_rows[12]["video"])
+        self.assertEqual(first_desc.payload_descriptor, second_desc.payload_descriptor)
+        self.assertEqual(0, first_desc.frame_index)
+        self.assertEqual(12, second_desc.frame_index)
+
+        # 4. Temporary MP4 files are released once the writer moves to the next video.
+        with tempfile.TemporaryDirectory() as tmp_root:
+            with patch("tempfile.tempdir", tmp_root):
+                max_live = [0]
+                from pypaimon.multimodal import video as video_mod
+                orig_remux = video_mod._remux_raw_video
+
+                def tracking_remux(*args, **kwargs):
+                    result = orig_remux(*args, **kwargs)
+                    dirs = [d for d in os.listdir(tmp_root) if d.startswith("paimon_raw_video_")]
+                    max_live[0] = max(max_live[0], len(dirs))
+                    return result
+
+                with patch.object(video_mod, "_remux_raw_video", side_effect=tracking_remux):
+                    plain_table.add_videos([
+                        (h264_path, rows_24),
+                        (hevc_path, rows_24),
+                    ])
+                self.assertEqual(1, max_live[0])
+                self.assertEqual([], [d for d in os.listdir(tmp_root) if d.startswith("paimon_raw_video_")])
+
+        # 5. Existing MP4 writes incur zero extra I/O (new_input_stream called once).
+        mp4_table = self.conn.create_table(
+            "mp4_zero_extra_io",
+            schema=schema,
+            options={"video-frame-field": "video"},
+        )
+        uri = "oss://source-bucket/episode.mp4"
+        factory = mp4_table.raw_table.file_io.uri_reader_factory
+        orig_create = factory.create
+        reader = Mock()
+        reader.new_input_stream.side_effect = lambda p: io.BytesIO(original_mp4)
+        with patch.object(factory, "create", side_effect=lambda p: reader if p == uri else orig_create(p)):
+            mp4_table.add_video(pmm.BlobDescriptor(uri, 0, len(original_mp4)), rows_24)
+        reader.new_input_stream.assert_called_once_with(uri)
+        _, mp4_bodies = mp4_table.scan().read_blobs("video")
+        self.assertEqual(original_mp4, mp4_bodies["video"][0])
+
     def test_auto_video_raw_hevc_remux_and_indexed_read(self):
         av = pytest.importorskip("av")
         import numpy as np
@@ -465,14 +691,20 @@ class MultimodalTableTest(unittest.TestCase):
 
     def test_auto_video_raw_hevc_reuses_local_descriptor(self):
         from pathlib import Path
-        path = Path(self._raw_hevc_file())
-        original = path.read_bytes()
-        path.write_bytes(b"prefix" + original + b"suffix")
-        table = self._auto_video_table()
-        descriptor = pmm.BlobDescriptor(path.as_uri(), 6, len(original))
-        with patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")):
-            table.add_video(descriptor, source_fps=24)
-        self.assertEqual(24, len(table.scan().to_list()))
+        for codec in ("hevc", "h264"):
+            with self.subTest(codec=codec):
+                path = Path(
+                    self._raw_hevc_file()
+                    if codec == "hevc"
+                    else self._raw_h264_file(name="local_desc.h264")
+                )
+                original = path.read_bytes()
+                path.write_bytes(b"prefix" + original + b"suffix")
+                table = self._auto_video_table("reuse_%s" % codec)
+                descriptor = pmm.BlobDescriptor(path.as_uri(), 6, len(original))
+                with patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")):
+                    table.add_video(descriptor, source_fps=24)
+                self.assertEqual(24, len(table.scan().to_list()))
 
     @pytest.mark.python_only
     def test_auto_video_raw_hevc_remote_descriptor(self):

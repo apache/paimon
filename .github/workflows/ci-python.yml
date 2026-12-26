@@ -593,7 +593,9 @@ jobs:
           python -c 'import av; assert av.__version__ == "14.2.0"'
       - name: Test Episode remux
         working-directory: paimon-python
-        run: python -m pytest -q pypaimon/tests/video_remux_test.py
+        run: |
+          python -m pytest -q pypaimon/tests/video_remux_test.py
+          python -m pytest -q pypaimon/tests/multimodal_table_test.py -k "test_auto_video_raw_h264_ or test_add_video_raw_"
 
   torch:
     needs: rust-backend
