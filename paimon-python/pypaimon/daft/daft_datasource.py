@@ -53,6 +53,7 @@ from pypaimon.schema.data_types import (
     is_blob_type,
     is_map_blob_type,
 )
+from pypaimon.utils.arrow_utils import cast_arrow
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -122,7 +123,7 @@ def _promote_time32_schema_for_daft(schema: pa.Schema) -> pa.Schema:
 
 def _promote_time32_batch_for_daft(batch: pa.RecordBatch) -> pa.RecordBatch:
     schema = _promote_time32_schema_for_daft(batch.schema)
-    return batch if schema == batch.schema else batch.cast(schema, safe=False)
+    return batch if schema == batch.schema else cast_arrow(batch, schema, safe=False)
 
 
 def _native_read_fields_compatible(

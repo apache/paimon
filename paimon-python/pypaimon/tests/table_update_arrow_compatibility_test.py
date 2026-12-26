@@ -21,6 +21,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.arrow_schema import normalize_arrow_strings
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.write.merge_types import WhenNotMatched, source_col
 
 
@@ -102,9 +103,7 @@ def test_cast_nested_map_after_take(chunked):
     "plain", "dictionary", "list_view", "large_list_view",
     "struct_key", "list_view_key", "large_list_view_key",
 ])
-def test_merge_insert_callback_casts_map_after_take(tmp_path, layout, chunked):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': 'false'})
-    catalog.create_database('db', True)
+def test_cast_map_layout_after_take(layout, chunked):
     target = pa.map_(pa.string(), pa.list_(pa.string()))
     keys = pa.array(['a', 'b'], type=pa.large_string())
     if layout in ('dictionary', 'large_list_view'):
@@ -126,6 +125,20 @@ def test_merge_insert_callback_casts_map_after_take(tmp_path, layout, chunked):
     if layout.endswith('_key'):
         maps = pa.MapArray.from_arrays([0, 1, 2, 3], maps, pa.array([1, 2, 3]))
         target = pa.map_(target, pa.int64())
+    if chunked:
+        maps = pa.chunked_array([maps.slice(0, 1), maps.slice(1)])
+    result = cast_arrow(maps, target)
+    assert result.type == target
+    assert result.to_pylist() == maps.to_pylist()
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_merge_insert_callback_casts_map_after_take(tmp_path, map_after_take, chunked):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': 'false'})
+    catalog.create_database('db', True)
+    data, schema = map_after_take
+    maps = data.column(0).chunk(0)
+    target = schema.field('m').type
     expected = maps.to_pylist()
     schema = pa.schema([('id', pa.int64()), ('m', target)])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options={
@@ -171,6 +184,21 @@ def test_native_map_after_take(tmp_path, map_after_take):
     result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
     assert result.schema == schema
     assert result.to_pylist() == data.to_pylist()
+
+
+def test_read_map_after_take(map_after_take):
+    from pypaimon.execution.python.casting.schema_evolution import cast_array_for_schema_evolution
+    from pypaimon.execution.python.read.format_table_read import _align_file_columns
+    from pypaimon.read.read_support import _try_to_pad_batch_by_schema
+
+    data, schema = map_after_take
+    batch = data.to_batches()[0]
+    aligned = _align_file_columns(data, Schema.from_pyarrow_schema(schema).fields)
+    padded = _try_to_pad_batch_by_schema(batch, schema, allow_type_cast=True)
+    evolved = cast_array_for_schema_evolution(batch.column(0), schema.field('m').type)
+    for column in (aligned.column(0), padded.column(0), evolved):
+        assert column.type == schema.field('m').type
+        assert column.to_pylist() == data.column(0).to_pylist()
 
 
 def test_multimodal_map_after_take(map_after_take):

@@ -141,10 +141,10 @@ def _prepare_batch(data, schema):
     return data
 
 
-def cast_arrow(data, target):
-    """Safely cast writer inputs while preserving chunk boundaries."""
+def cast_arrow(data, target, safe: bool = True):
+    """Cast Arrow data while preserving chunk boundaries."""
     if isinstance(data, (pa.Table, pa.RecordBatch)):
-        return _prepare_batch(data, target).cast(target, safe=True)
+        return _prepare_batch(data, target).cast(target, safe=safe)
     if isinstance(data, pa.ChunkedArray):
-        return pa.chunked_array([cast_arrow(chunk, target) for chunk in data.chunks], type=target)
-    return _prepare_array(data).cast(target, safe=True)
+        return pa.chunked_array([cast_arrow(chunk, target, safe=safe) for chunk in data.chunks], type=target)
+    return _prepare_array(data).cast(target, safe=safe)

@@ -29,6 +29,7 @@ from pypaimon.daft.daft_datasource import (
     PaimonDataSource,
     _native_read_fields_compatible,
     _native_read_types_compatible,
+    _promote_time32_batch_for_daft,
     _promote_time32_schema_for_daft,
 )
 from pypaimon.schema.data_types import (
@@ -379,6 +380,16 @@ def test_read_types_reject_semantic_mismatch_recursively(
         wrap(file_type),
         wrap(current_type),
     )
+
+
+@pytest.mark.skipif(int(pa.__version__.split('.')[0]) < 20, reason="Requires STRUCT key cast support")
+def test_promote_time32_map_key_after_take():
+    key = pa.struct([('t', pa.time32('ms'))])
+    maps = pa.array([[({'t': 1}, 'x')], None], pa.map_(key, pa.string())).take([0, 0, 1])
+    batch = pa.record_batch([maps], names=['m'])
+    result = _promote_time32_batch_for_daft(batch)
+    assert result.column(0).type.key_type == pa.struct([('t', pa.time64('us'))])
+    assert result.to_pylist() == batch.to_pylist()
 
 
 def test_promote_time32_schema_for_daft_recursively():
