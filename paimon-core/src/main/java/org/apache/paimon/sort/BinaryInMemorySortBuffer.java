@@ -55,6 +55,11 @@ public class BinaryInMemorySortBuffer extends BinaryIndexedSortable implements S
     private long sortIndexBytes;
     private boolean isInitialized;
 
+    /** Whether the buffer can supply the minimum number of complete sort pages. */
+    public static boolean supportsBufferSize(long bufferSize, int pageSize) {
+        return bufferSize / pageSize >= MIN_REQUIRED_BUFFERS;
+    }
+
     /** Create a memory sorter in `insert` way. */
     public static BinaryInMemorySortBuffer createBuffer(
             NormalizedKeyComputer normalizedKeyComputer,
