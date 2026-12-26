@@ -30,6 +30,7 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SubstringTransformTest {
 
@@ -123,6 +124,13 @@ class SubstringTransformTest {
                 new SubstringTransform(Arrays.asList(BinaryString.fromString("A😀B"), 2, 1));
 
         assertThat(transform.transform(GenericRow.of())).isEqualTo(BinaryString.fromString("😀"));
+    }
+
+    @Test
+    public void testRejectBinarySourceAtConstruction() {
+        FieldRef binary = new FieldRef(0, "b", DataTypes.BYTES());
+        assertThatThrownBy(() -> new SubstringTransform(Arrays.asList(binary, 1, 2)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

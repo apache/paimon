@@ -21,8 +21,8 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.spark.{PaimonInputPartition, PaimonScan, PaimonSparkTestBase, SparkTable}
 import org.apache.paimon.table.source.{DataSplit, Split}
 
-import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal}
+import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal, Substring}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DYNAMIC_PRUNING_SUBQUERY, LIMIT, SORT}
 import org.apache.spark.sql.connector.read.{InputPartition, ScanBuilder, SupportsPushDownLimit, SupportsPushDownTopN}
@@ -349,6 +349,30 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
           Seq(Row(1, 100, "_hello"))
         )
       }
+    }
+  }
+
+  test("Paimon push down: skip SUBSTRING on a binary partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, b BINARY) USING paimon PARTITIONED BY (b)")
+      sql("INSERT INTO t VALUES (1, X'616263'), (2, NULL)")
+      val result = spark.sql("SELECT id FROM t WHERE SUBSTRING(b, 1, 2) IS NOT NULL")
+      checkAnswer(result, Seq(Row(1)))
+      assertSubstringFilter(result)
+    }
+  }
+
+  test("Paimon push down: prune string partitions alongside binary SUBSTRING") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, p STRING, b BINARY) USING paimon PARTITIONED BY (p, b)")
+      sql("INSERT INTO t VALUES (1, 'A', X'616263'), (2, 'A', NULL), (3, 'B', X'616263')")
+      val query = "SELECT id FROM t WHERE p = 'A' AND SUBSTRING(b, 1, 2) IS NOT NULL"
+      val result = spark.sql(query)
+      checkAnswer(result, Seq(Row(1)))
+      assertSubstringFilter(result)
+
+      val splits = getPaimonScan(query).inputSplits.map(_.asInstanceOf[DataSplit])
+      assert(splits.map(_.partition().getString(0).toString).toSet == Set("A"))
     }
   }
 
@@ -1012,6 +1036,13 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
 
   private def getScanBuilder(tableName: String = "T"): ScanBuilder = {
     SparkTable(loadTable(tableName)).newScanBuilder(CaseInsensitiveStringMap.empty())
+  }
+
+  private def assertSubstringFilter(result: DataFrame): Unit = {
+    assert(result.queryExecution.optimizedPlan.find {
+      case Filter(condition, _) => condition.find(_.isInstanceOf[Substring]).isDefined
+      case _ => false
+    }.isDefined)
   }
 
   def checkFilterExists(sql: String): Boolean = {
