@@ -398,8 +398,8 @@ def _rewrite_group(
         PreResolvedSplitProvider,
     )
 
-    read_type = [table.field_dict[name] for name in columns]
-    read_type.append(SpecialFields.ROW_ID)
+    # Match the column order of the shuffle sentinel in distributed_update_apply.
+    read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in columns]
     splits = [
         DataSplit(
             files=[candidate.file],

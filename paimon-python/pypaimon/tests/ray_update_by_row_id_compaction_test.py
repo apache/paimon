@@ -762,6 +762,29 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 self.assertEqual(output['age'], [11, 11, 11, 11, 10, 10])
                 self.assertNotIn(str(os.getpid()), staged_source_calls[-1].splitlines())
 
+    def test_recovery_reads_row_id_first(self):
+        from pypaimon.ray.data_evolution_merge_join import distributed_update_apply
+        from pypaimon.ray.update_by_row_id import _commit_update_messages
+
+        target = self._create_table()
+        self._write(target, self._source(ids=(1, 2)))
+        self._write(target, self._source(ids=(3, 4)))
+        table = self.catalog.get_table(target)
+        messages = table.new_batch_write_builder().new_update().update_by_arrow_with_row_id(
+            pa.table({'_ROW_ID': [0], 'age': [99], 'name': ['new']}))
+        self._compact_all_data_files(table)
+
+        with patch(
+            'pypaimon.ray.data_evolution_merge_join.distributed_update_apply', wraps=distributed_update_apply,
+        ) as recover:
+            _commit_update_messages(table, messages, num_partitions=1)
+
+        staged, _, columns = recover.call_args[0]
+        self.assertEqual(staged.schema().names, ['_ROW_ID'] + columns)
+        rows = self._read_sorted(target)
+        self.assertEqual(rows['age'], [99, 10, 10, 10])
+        self.assertEqual(rows['name'], ['new', 'x', 'x', 'x'])
+
     def test_row_id_update_rebases_again_after_second_compaction(self):
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
         from pypaimon.write.write_builder import BatchWriteBuilder
