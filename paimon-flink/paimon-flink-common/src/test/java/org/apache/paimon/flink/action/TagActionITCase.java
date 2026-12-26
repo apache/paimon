@@ -27,9 +27,11 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.TagManager;
 
 import org.apache.flink.types.Row;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 
@@ -416,5 +418,78 @@ public class TagActionITCase extends ActionITCaseBase {
                 throw new UnsupportedOperationException(invoker);
         }
         assertThat(tagManager.tagExists("tag2")).isTrue();
+    }
+
+    @Test
+    public void testCreateTagUsesDefaultRetention() throws Exception {
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {DataTypes.BIGINT(), DataTypes.STRING()},
+                        new String[] {"k", "v"});
+        FileStoreTable table =
+                createFileStoreTable(
+                        rowType,
+                        Collections.emptyList(),
+                        Collections.singletonList("k"),
+                        Collections.emptyList(),
+                        Collections.singletonMap("tag.default-time-retained", "1d"));
+
+        StreamWriteBuilder writeBuilder = table.newStreamWriteBuilder().withCommitUser(commitUser);
+        write = writeBuilder.newWrite();
+        commit = writeBuilder.newCommit();
+
+        writeData(rowData(1L, BinaryString.fromString("Hi")));
+        writeData(rowData(2L, BinaryString.fromString("Hello")));
+
+        createAction(
+                        CreateTagAction.class,
+                        "create_tag",
+                        "--warehouse",
+                        warehouse,
+                        "--database",
+                        database,
+                        "--table",
+                        tableName,
+                        "--tag_name",
+                        "latest")
+                .run();
+        createAction(
+                        CreateTagAction.class,
+                        "create_tag",
+                        "--warehouse",
+                        warehouse,
+                        "--database",
+                        database,
+                        "--table",
+                        tableName,
+                        "--tag_name",
+                        "by-id",
+                        "--snapshot",
+                        "1")
+                .run();
+        createAction(
+                        CreateTagAction.class,
+                        "create_tag",
+                        "--warehouse",
+                        warehouse,
+                        "--database",
+                        database,
+                        "--table",
+                        tableName,
+                        "--tag_name",
+                        "override",
+                        "--time_retained",
+                        "1h")
+                .run();
+
+        TagManager tagManager = table.tagManager();
+        assertThat(tagManager.getOrThrow("latest").id()).isEqualTo(2L);
+        assertThat(tagManager.getOrThrow("by-id").id()).isEqualTo(1L);
+        assertThat(tagManager.getOrThrow("latest").getTagTimeRetained())
+                .isEqualTo(Duration.ofDays(1));
+        assertThat(tagManager.getOrThrow("by-id").getTagTimeRetained())
+                .isEqualTo(Duration.ofDays(1));
+        assertThat(tagManager.getOrThrow("override").getTagTimeRetained())
+                .isEqualTo(Duration.ofHours(1));
     }
 }

@@ -45,7 +45,13 @@ public class CreateTagAction extends TableActionBase implements LocalAction {
 
     @Override
     public void executeLocally() {
-        if (snapshotId == null) {
+        if (timeRetained == null) {
+            if (snapshotId == null) {
+                table.createTag(tagName);
+            } else {
+                table.createTag(tagName, snapshotId);
+            }
+        } else if (snapshotId == null) {
             table.createTag(tagName, timeRetained);
         } else {
             table.createTag(tagName, snapshotId, timeRetained);
