@@ -20,6 +20,8 @@ package org.apache.paimon.operation;
 
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.BinaryArray;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.io.DataFileMeta;
@@ -37,6 +39,7 @@ import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
@@ -76,6 +79,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
     private boolean dropStats = false;
     @Nullable private RowType readType;
     private final boolean deletionVectorsEnabled;
+    private Set<Integer> filterFieldIds = Collections.emptySet();
 
     // Cache file's physical field id set per (schemaId, writeCols) to avoid recomputing during
     // per-file column pruning in postFilterManifestEntries.
@@ -130,6 +134,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         // overwrite to keep all filter here
         // TODO refactor this hacky
         this.inputFilter = predicate;
+        this.filterFieldIds = PredicateVisitor.collectFieldIds(schema.logicalRowType(), predicate);
         return this;
     }
 
@@ -259,9 +264,13 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
 
     private boolean filterByStats(List<ManifestEntry> entries) {
         EvolutionStats stats =
-                evolutionStats(schema, this::scanTableSchema, entries, evolutionStatsCache);
-        return inputFilter.test(
-                stats.rowCount(), stats.minValues(), stats.maxValues(), stats.nullCounts());
+                evolutionStats(
+                        schema,
+                        this::scanTableSchema,
+                        entries,
+                        evolutionStatsCache,
+                        filterFieldIds);
+        return stats.mayMatch(inputFilter);
     }
 
     /** Tests the complete end-snapshot group before projecting away any providers. */
@@ -305,24 +314,14 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         if (readType == null || group.size() <= 1) {
             return group;
         }
-        Set<Integer> filterFieldIds = comparison;
-        if (inputFilter != null) {
-            // executeFilter may need columns absent from the output projection. Keep their latest
-            // files too, otherwise widening the reader could see an older value or a null.
-            filterFieldIds = new HashSet<>(comparison);
-            Set<String> filterFields = PredicateVisitor.collectFieldNames(inputFilter);
-            for (DataField field : schema.fields()) {
-                if (filterFields.contains(field.name())) {
-                    filterFieldIds.add(field.id());
-                }
-            }
+        // Keep fields that executeFilter needs even when they are absent from the projection.
+        Set<Integer> required = filterFieldIds;
+        if (!comparison.isEmpty()) {
+            required = new HashSet<>(filterFieldIds);
+            required.addAll(comparison);
         }
         return pruneByReadType(
-                group,
-                readType,
-                filterFieldIds,
-                deletionVectorsEnabled,
-                this::fileFieldIdsForEntry);
+                group, readType, required, deletionVectorsEnabled, this::fileFieldIdsForEntry);
     }
 
     @VisibleForTesting
@@ -427,7 +426,8 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             TableSchema schema,
             Function<Long, TableSchema> scanTableSchema,
             List<ManifestEntry> metas,
-            EvolutionStatsCache evolutionStatsCache) {
+            EvolutionStatsCache evolutionStatsCache,
+            Set<Integer> filterFieldIds) {
         long groupStart =
                 metas.stream()
                         .map(ManifestEntry::file)
@@ -455,7 +455,6 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
                                                 .dataFileSchema().fields().stream()
                                                 .map(DataField::id))
                         .collect(Collectors.toSet());
-        // exclude blob and vector-store files, useless for predicate eval
         List<ManifestEntry> normalMetas =
                 metas.stream()
                         .filter(entry -> !isBlobFile(entry.file().fileName()))
@@ -474,18 +473,22 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         Arrays.fill(fieldOffsets, -1);
         Arrays.fill(latestSequences, Long.MIN_VALUE);
 
-        InternalRow[] min = new InternalRow[normalMetas.size()];
-        InternalRow[] max = new InternalRow[normalMetas.size()];
-        BinaryArray[] nullCounts = new BinaryArray[normalMetas.size()];
+        int normalCount = normalMetas.size();
+        boolean hasDedicatedFilter = !Collections.disjoint(excludedFileFieldIds, filterFieldIds);
+        int statsRows = normalCount + (hasDedicatedFilter ? 1 : 0);
+        DataEvolutionRow min = new DataEvolutionRow(statsRows, rowOffsets, fieldOffsets);
+        DataEvolutionRow max = new DataEvolutionRow(statsRows, rowOffsets, fieldOffsets);
+        DataEvolutionArray nullCounts =
+                new DataEvolutionArray(statsRows, rowOffsets, fieldOffsets, groupRowCount);
         EvolutionStatsCache.ProjectedFileSchema[] projectedSchemas =
                 new EvolutionStatsCache.ProjectedFileSchema[normalMetas.size()];
 
         for (int i = 0; i < normalMetas.size(); i++) {
             DataFileMeta file = normalMetas.get(i).file();
             SimpleStats stats = file.valueStats();
-            min[i] = stats.minValues();
-            max[i] = stats.maxValues();
-            nullCounts[i] = stats.nullCounts();
+            min.setRow(i, stats.minValues());
+            max.setRow(i, stats.maxValues());
+            nullCounts.setRow(i, stats.nullCounts());
             EvolutionStatsCache.ProjectedFileSchema projected =
                     evolutionStatsCache.get(scanTableSchema, file);
             projectedSchemas[i] = projected;
@@ -504,10 +507,29 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             }
         }
 
+        // Rolled vector files share a stats row with null bounds and one count per filtered column.
+        long[] vectorCounts = hasDedicatedFilter ? new long[filterFieldIds.size()] : null;
+        int vectorOffset = 0;
         for (int j = 0; j < fieldsCount; j++) {
             if (rowOffsets[j] == -1) {
-                if (excludedFileFieldIds.contains(allFields[j])) {
-                    rowOffsets[j] = -2;
+                if (!excludedFileFieldIds.contains(allFields[j])) {
+                    // Missing fields are NULL for every row in the group.
+                    continue;
+                }
+                rowOffsets[j] = -2;
+                if (targetTypes[j] instanceof VectorType && filterFieldIds.contains(allFields[j])) {
+                    Long count =
+                            vectorNullCount(
+                                    schema.fields().get(j),
+                                    scanTableSchema,
+                                    metas,
+                                    new Range(groupStart, groupEnd),
+                                    evolutionStatsCache);
+                    if (count != null) {
+                        rowOffsets[j] = normalCount;
+                        fieldOffsets[j] = vectorOffset;
+                        vectorCounts[vectorOffset++] = count;
+                    }
                 }
                 continue;
             }
@@ -523,8 +545,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             // composing partial-struct stats across files. Struct columns rarely carry useful
             // min/max and data evolution does not push predicates down, so little is lost.
             if (tiedLatestProviders[j]
-                    || !fileStats.hasStats()
-                    || !fileStats.type().equalsIgnoreFieldId(targetTypes[j])
+                    || !fileStats.hasUsableStats(targetTypes[j], file.fileName())
                     || fileRange.from != groupStart
                     || fileRange.to != groupEnd) {
                 rowOffsets[j] = -2;
@@ -537,25 +558,59 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             }
             fieldOffsets[j] = fieldOffset;
         }
-        DataEvolutionRow finalMin =
-                new DataEvolutionRow(normalMetas.size(), rowOffsets, fieldOffsets);
-        DataEvolutionRow finalMax =
-                new DataEvolutionRow(normalMetas.size(), rowOffsets, fieldOffsets);
-        // For null-count specifically, a field absent from every file in the group means every
-        // logical row is null for that field — encode as groupRowCount so stats predicates can
-        // prune non-null comparisons (e.g. `extra2 = 'x'`) instead of falling back to
-        // "unknown stats -> keep" in LeafPredicate.test.
-        DataEvolutionArray finalNullCounts =
-                new DataEvolutionArray(normalMetas.size(), rowOffsets, fieldOffsets, groupRowCount);
+        if (vectorOffset > 0) {
+            GenericRow bounds = new GenericRow(vectorOffset);
+            min.setRow(normalCount, bounds);
+            max.setRow(normalCount, bounds);
+            nullCounts.setRow(normalCount, new GenericArray(vectorCounts));
+        }
+        return new EvolutionStats(groupRowCount, min, max, nullCounts);
+    }
 
-        finalMin.setRows(min);
-        finalMax.setRows(max);
-        finalNullCounts.setRows(nullCounts);
-        return new EvolutionStats(groupRowCount, finalMin, finalMax, finalNullCounts);
+    /** Returns the null count for one vector column when its latest whole files cover the group. */
+    @Nullable
+    private static Long vectorNullCount(
+            DataField field,
+            Function<Long, TableSchema> scanTableSchema,
+            List<ManifestEntry> metas,
+            Range groupRange,
+            EvolutionStatsCache evolutionStatsCache) {
+        List<DataFileMeta> fieldFiles = new ArrayList<>();
+        for (ManifestEntry entry : metas) {
+            DataFileMeta file = entry.file();
+            if (isVectorStoreFile(file.fileName())
+                    && evolutionStatsCache.get(scanTableSchema, file).fieldStats(field.id())
+                            != null) {
+                fieldFiles.add(file);
+            }
+        }
+        List<DataFileMeta> selectedFiles =
+                DataEvolutionVectorReadPlanner.selectWholeFiles(fieldFiles, groupRange, null);
+        if (selectedFiles == null) {
+            return null;
+        }
+        long nullCount = 0;
+        for (DataFileMeta file : selectedFiles) {
+            SimpleStats stats = file.valueStats();
+            EvolutionStatsCache.FileFieldStats fileStats =
+                    evolutionStatsCache.get(scanTableSchema, file).fieldStats(field.id());
+            if (!fileStats.hasUsableStats(field.type(), file.fileName())
+                    || !isValidStats(stats, fileStats.index(), field.type(), file.rowCount())
+                    || stats.nullCounts().isNullAt(fileStats.index())) {
+                return null;
+            }
+            nullCount += stats.nullCounts().getLong(fileStats.index());
+        }
+        return nullCount;
     }
 
     private static boolean isValidStats(
             SimpleStats stats, int fieldOffset, DataType type, long rowCount) {
+        if (fieldOffset >= stats.minValues().getFieldCount()
+                || fieldOffset >= stats.maxValues().getFieldCount()
+                || fieldOffset >= stats.nullCounts().size()) {
+            return false;
+        }
         try {
             Object min = get(stats.minValues(), fieldOffset, type);
             Object max = get(stats.maxValues(), fieldOffset, type);
@@ -625,6 +680,10 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             this.minValues = minValues;
             this.maxValues = maxValues;
             this.nullCounts = nullCounts;
+        }
+
+        boolean mayMatch(Predicate predicate) {
+            return predicate.test(rowCount, minValues, maxValues, nullCounts);
         }
 
         public long rowCount() {

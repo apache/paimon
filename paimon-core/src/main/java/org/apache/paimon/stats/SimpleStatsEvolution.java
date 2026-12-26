@@ -32,7 +32,11 @@ import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.format.SimpleColStats;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.ProjectedArray;
 import org.apache.paimon.utils.ProjectedRow;
 
@@ -41,6 +45,7 @@ import javax.annotation.Nullable;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.IntStream;
 
 /** Converter for array of {@link SimpleColStats}. */
 public class SimpleStatsEvolution {
@@ -48,6 +53,7 @@ public class SimpleStatsEvolution {
     private final RowType dataRowType;
     private final List<String> fieldNames;
     @Nullable private final int[] indexMapping;
+    @Nullable private final int[] nullCountProjection;
     @Nullable private final CastFieldGetter[] castFieldGetters;
 
     private final Map<List<String>, int[]> indexMappings;
@@ -66,6 +72,45 @@ public class SimpleStatsEvolution {
         this.indexMappings = new ConcurrentHashMap<>();
         this.emptyValues = new GenericRow(fieldNames.size());
         this.emptyNullCounts = new GenericArray(new Object[fieldNames.size()]);
+
+        int[] projection = null;
+        for (int i = 0; i < fieldNames.size(); i++) {
+            if (hasAmbiguousVectorStats(rowType.getFields().get(i), rowType.getFields())) {
+                if (projection == null) {
+                    projection = IntStream.range(0, fieldNames.size()).toArray();
+                }
+                projection[i] = -1;
+            }
+        }
+        this.nullCountProjection = projection;
+    }
+
+    /** Older Parquet writers looked up stats by dotted path, even for literal column names. */
+    public static boolean hasAmbiguousVectorStats(DataField field, List<DataField> fileFields) {
+        return field.type() instanceof VectorType && hasNestedPath(fileFields, field.name());
+    }
+
+    private static boolean hasNestedPath(List<DataField> fields, String path) {
+        if (!path.contains(".")) {
+            return false;
+        }
+        for (DataField parent : fields) {
+            if (!path.startsWith(parent.name() + ".")) {
+                continue;
+            }
+            String child = path.substring(parent.name().length() + 1);
+            if (parent.type() instanceof RowType) {
+                RowType row = (RowType) parent.type();
+                if (row.containsField(child) || hasNestedPath(row.getFields(), child)) {
+                    return true;
+                }
+            } else if (parent.type().is(DataTypeRoot.VARIANT)
+                    || (parent.type().is(DataTypeFamily.CONSTRUCTED) && child.contains("."))) {
+                // Parquet lists and maps have an extra level before the leaf.
+                return true;
+            }
+        }
+        return false;
     }
 
     /** The row type of the files whose statistics this evolution reads, before any cast. */
@@ -101,7 +146,7 @@ public class SimpleStatsEvolution {
             InternalArray array, Long rowCount, @Nullable List<String> denseFields) {
         InternalArray nullCounts = array;
 
-        if (denseFields != null && denseFields.isEmpty()) {
+        if (array.size() == 0 || (denseFields != null && denseFields.isEmpty())) {
             // optimize for empty dense fields
             nullCounts = emptyNullCounts;
         } else if (denseFields != null) {
@@ -112,6 +157,13 @@ public class SimpleStatsEvolution {
             nullCounts = ProjectedArray.from(denseIndexMapping).replaceArray(nullCounts);
         }
 
+        return evolveNullCounts(nullCounts, rowCount);
+    }
+
+    private InternalArray evolveNullCounts(InternalArray nullCounts, Long rowCount) {
+        if (nullCountProjection != null) {
+            nullCounts = ProjectedArray.from(nullCountProjection).replaceArray(nullCounts);
+        }
         if (indexMapping != null) {
             if (rowCount == null) {
                 throw new RuntimeException("Schema Evolution for stats needs row count.");
@@ -128,6 +180,10 @@ public class SimpleStatsEvolution {
         InternalRow minValues = stats.minValues();
         InternalRow maxValues = stats.maxValues();
         InternalArray nullCounts = stats.nullCounts();
+        // The bounds can be present even when the file has no null counts.
+        if (nullCounts.size() == 0) {
+            nullCounts = emptyNullCounts;
+        }
 
         if (denseFields != null && denseFields.isEmpty()) {
             // optimize for empty dense fields
@@ -147,12 +203,6 @@ public class SimpleStatsEvolution {
         if (indexMapping != null) {
             minValues = ProjectedRow.from(indexMapping).replaceRow(minValues);
             maxValues = ProjectedRow.from(indexMapping).replaceRow(maxValues);
-
-            if (rowCount == null) {
-                throw new RuntimeException("Schema Evolution for stats needs row count.");
-            }
-
-            nullCounts = new NullCountsEvoArray(indexMapping, nullCounts, rowCount);
         }
 
         if (castFieldGetters != null) {
@@ -160,7 +210,7 @@ public class SimpleStatsEvolution {
             maxValues = CastedRow.from(castFieldGetters).replaceRow(maxValues);
         }
 
-        return new Result(minValues, maxValues, nullCounts);
+        return new Result(minValues, maxValues, evolveNullCounts(nullCounts, rowCount));
     }
 
     /** Result to {@link SimpleStats} evolution. */

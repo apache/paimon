@@ -27,7 +27,7 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.execution.python.read.scanner.data_evolution_stats import (DataEvolutionGroupStatsFilter)
-from pypaimon.schema.data_types import AtomicType, DataField, VectorType
+from pypaimon.schema.data_types import AtomicType, DataField, RowType, VectorType
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
@@ -323,6 +323,71 @@ class DataEvolutionGroupStatsFilterTest(unittest.TestCase):
                     write_cols=['embedding'], value_stats_cols=[])
                 self.assertEqual(may_match, stats_filter.may_match([inline, vector]))
                 self.assertFalse(scalar_filter.may_match([inline, vector]))
+
+    def test_vector_null_counts_require_whole_latest_files(self):
+        vector = VectorType(True, AtomicType('FLOAT'), 2)
+        fields = [DataField(0, 'id', AtomicType('INT')),
+                  DataField(1, 'a', vector), DataField(2, 'b', vector)]
+        base = _file('base.parquet', 10, 4, fields, [1], [4], write_cols=['id'])
+        shared = _file('shared.vector.parquet', 10, 4, fields, [None, None], [None, None],
+                       null_counts=[4, 0], write_cols=['a', 'b'], sequence=1)
+        left = _file('left.vector.parquet', 10, 2, fields, [None], [None],
+                     null_counts=[0], write_cols=['a'], sequence=2)
+        right = _file('right.vector.parquet', 12, 2, fields, [None], [None],
+                      null_counts=[0], write_cols=['a'], sequence=3)
+        builder = PredicateBuilder(fields)
+        either_null = builder.or_predicates([builder.is_null('a'), builder.is_null('b')])
+        check = self._filter(either_null, {0: fields}, 0)
+        self.assertFalse(check.may_match([base, right, shared, left]))
+        a_null = self._filter(builder.is_null('a'), {0: fields}, 0)
+        self.assertTrue(a_null.may_match([base, left]))  # Incomplete coverage.
+        self.assertTrue(check.may_match([base, shared, left]))  # Only part of shared is current.
+        # The old shared file still supplies the right half if it is newer
+        # than the right file. A tie also has no unambiguous whole-file count.
+        for sequence in (0, 1):
+            older_right = _file('older.vector.parquet', 12, 2, fields, [None], [None],
+                                null_counts=[0], write_cols=['a'], sequence=sequence)
+            self.assertTrue(check.may_match([base, shared, left, older_right]))
+
+        # Missing stats on the latest file affect only its own column.
+        right.value_stats = _empty_stats()
+        self.assertTrue(a_null.may_match([base, shared, left, right]))
+        self.assertFalse(self._filter(builder.is_null('b'), {0: fields}, 0).may_match(
+            [base, shared, left, right]))
+
+    def test_vector_null_counts_use_physical_field_identity(self):
+        vector = VectorType(True, AtomicType('FLOAT'), 2)
+        current = [DataField(5, 'embedding', vector)]
+        predicate = PredicateBuilder(current).is_not_null('embedding')
+        for path, name, typ, keep in [
+            ('data.vector.parquet', 'old', vector, False),
+            ('data.vector.parquet', 'nested.leaf', vector, False),
+            ('data.PARQUET', 'nested.leaf', vector, False),
+            ('data.vector.parquet', 'old', VectorType(True, AtomicType('FLOAT'), 3), True),
+        ]:
+            with self.subTest(path=path, name=name, typ=typ):
+                old = [DataField(5, name, typ)]
+                file = _file(path, 0, 4, old, [None], [None],
+                             null_counts=[4], write_cols=[name])
+                check = self._filter(predicate, {0: old, 1: current}, 1)
+                self.assertEqual(keep, check.may_match([file]))
+
+    def test_dotted_vector_only_conflicts_with_a_written_nested_field(self):
+        vector = VectorType(True, AtomicType('FLOAT'), 2)
+        current = [DataField(5, 'embedding', vector)]
+        predicate = PredicateBuilder(current).is_null('embedding')
+        nested = RowType(True, [DataField(7, 'b', AtomicType('INT'))])
+        for parent, write_cols, keep in [
+            (nested, ['a.b', 'a'], True),
+            (nested, ['a.b'], False),
+            (RowType(True, [DataField(7, 'c', AtomicType('INT'))]), ['a.b', 'a'], False),
+            (vector, ['a.b', 'a'], False),
+        ]:
+            old = [DataField(5, 'a.b', vector), DataField(6, 'a', parent)]
+            file = _file('data.parquet', 0, 4, old, [None], [None], null_counts=[0],
+                         write_cols=write_cols, value_stats_cols=['a.b'])
+            check = self._filter(predicate, {0: old, 1: current}, 1)
+            self.assertEqual(keep, check.may_match([file]))
 
     def test_partial_newer_file_fails_open(self):
         fields = [DataField(0, 'value', AtomicType('INT'))]

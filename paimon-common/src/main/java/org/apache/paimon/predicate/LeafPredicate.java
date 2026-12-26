@@ -27,6 +27,7 @@ import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.StringUtils;
 import org.apache.paimon.utils.TypeCheckUtils;
 
@@ -214,12 +215,21 @@ public class LeafPredicate implements Predicate {
         int index = fieldRef.index();
         DataType type = fieldRef.type();
 
-        Object min = get(minValues, index, type);
-        Object max = get(maxValues, index, type);
         Long nullCount =
-                nullCounts.size() == 0 || nullCounts.isNullAt(index)
+                nullCounts.size() <= index || nullCounts.isNullAt(index)
                         ? null
                         : nullCounts.getLong(index);
+        // Vector columns have no min/max. Their top-level null count is sufficient.
+        if (type instanceof VectorType
+                && (function instanceof IsNull || function instanceof IsNotNull)) {
+            return nullCount == null
+                    || nullCount < 0
+                    || nullCount > rowCount
+                    || function.test(type, rowCount, null, null, nullCount, literals);
+        }
+
+        Object min = get(minValues, index, type);
+        Object max = get(maxValues, index, type);
         if (nullCount == null || rowCount != nullCount) {
             // missing null counts
             // not all null
