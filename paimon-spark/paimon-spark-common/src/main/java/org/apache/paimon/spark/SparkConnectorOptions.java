@@ -259,6 +259,14 @@ public class SparkConnectorOptions {
                                     + "Skips the shuffle if this count is no greater than the existing input partition count. "
                                     + "Does not change the number of scan tasks.");
 
+    public static final ConfigOption<Long> READ_PARQUET_TARGET_ROWS_PER_TASK =
+            key("read.parquet.target-rows-per-task")
+                    .longType()
+                    .defaultValue(0L)
+                    .withDescription(
+                            "Target rows per task for a single Parquet file in an ordinary append "
+                                    + "table. Does not apply to Data Evolution tables. Set to zero to disable splitting.");
+
     public static final ConfigOption<Boolean> FORMAT_TABLE_REPAIR_COLLECT_STATISTICS =
             key("format-table.repair.collect-statistics")
                     .booleanType()

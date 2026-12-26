@@ -93,6 +93,12 @@ under the License.
             <td>Maximum number of prefetch threads shared by tasks in each executor. Set a positive value in the Spark application configuration before startup.</td>
         </tr>
         <tr>
+            <td><h5>read.parquet.target-rows-per-task</h5></td>
+            <td style="word-wrap: break-word;">0</td>
+            <td>Long</td>
+            <td>Target rows per task for a single Parquet file in an ordinary append table. Does not apply to Data Evolution tables. Set to zero to disable splitting.</td>
+        </tr>
+        <tr>
             <td><h5>read.repartition-large-blob-scan.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
