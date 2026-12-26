@@ -2084,7 +2084,36 @@ public class SchemaManagerTest {
     }
 
     @Test
-    public void testUpdateRowTypeInArrayAndMap() throws Exception {
+    public void testRejectMapKeyTypeChange() throws Exception {
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
+        TableSchema original =
+                manager.createTable(
+                        Schema.newBuilder()
+                                .column("m", DataTypes.MAP(DataTypes.INT(), DataTypes.INT()))
+                                .build());
+
+        assertThatThrownBy(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.updateColumnType(
+                                                new String[] {"m", "key"},
+                                                DataTypes.BIGINT(),
+                                                false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("m.key");
+        assertThat(manager.latest().get().id()).isEqualTo(original.id());
+
+        TableSchema updated =
+                manager.commitChanges(
+                        SchemaChange.updateColumnType(
+                                new String[] {"m", "value"}, DataTypes.BIGINT(), false));
+        assertThat(updated.fields().get(0).type())
+                .isEqualTo(DataTypes.MAP(DataTypes.INT(), DataTypes.BIGINT()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"value", "placeholder"})
+    public void testUpdateRowTypeInArrayAndMap(String mapValueMarker) throws Exception {
         RowType innerType =
                 RowType.of(
                         new DataField(2, "f1", DataTypes.INT()),
@@ -2107,15 +2136,17 @@ public class SchemaManagerTest {
 
         SchemaChange addColumn =
                 SchemaChange.addColumn(
-                        new String[] {"v", "element", "value", "f3"},
+                        new String[] {"v", "element", mapValueMarker, "f3"},
                         DataTypes.STRING(),
                         null,
                         SchemaChange.Move.first("f3"));
         SchemaChange dropColumn =
-                SchemaChange.dropColumn(new String[] {"v", "element", "value", "f2"});
+                SchemaChange.dropColumn(new String[] {"v", "element", mapValueMarker, "f2"});
         SchemaChange updateColumnType =
                 SchemaChange.updateColumnType(
-                        new String[] {"v", "element", "value", "f1"}, DataTypes.BIGINT(), false);
+                        new String[] {"v", "element", mapValueMarker, "f1"},
+                        DataTypes.BIGINT(),
+                        false);
         manager.commitChanges(addColumn, dropColumn, updateColumnType);
 
         innerType =
