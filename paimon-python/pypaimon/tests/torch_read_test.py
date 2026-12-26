@@ -1306,6 +1306,28 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(sorted_user_ids, expected_user_ids)
         self.assertEqual(sorted_behaviors, expected_behaviors)
 
+    def test_torch_streaming_drop_last_per_worker(self):
+        table = self._create_shuffle_append_table(
+            'default.torch_drop_last', total_rows=10, partition_keys=['dt'])
+        builder = table.new_read_builder().with_projection(['user_id'])
+        # Give one worker two 3-row splits and the other two 2-row splits.
+        splits = sorted(builder.new_scan().plan().splits(), key=lambda s: s.row_count, reverse=True)
+        read = builder.new_read()
+        stream = read.to_torch(splits, streaming=True)
+        map_style = read.to_torch(splits, streaming=False)
+
+        def batch_sizes(dataset, num_workers, drop_last):
+            loader = DataLoader(
+                dataset, batch_size=8, num_workers=num_workers, drop_last=drop_last,
+                multiprocessing_context='spawn' if num_workers else None,
+            )
+            return sorted(len(batch['user_id']) for batch in loader)
+
+        self.assertEqual(batch_sizes(stream, 2, drop_last=False), [4, 6])
+        self.assertEqual(batch_sizes(stream, 2, drop_last=True), [])
+        self.assertEqual(batch_sizes(stream, 0, drop_last=True), [8])
+        self.assertEqual(batch_sizes(map_style, 2, drop_last=True), [8])
+
     def test_torch_streaming_pyarrow_batches(self):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema, partition_keys=['user_id']

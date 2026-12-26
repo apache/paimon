@@ -218,6 +218,37 @@ A rank may receive fewer rows because splits have different sizes; `join()`
 keeps DDP collectives aligned while preserving every row without duplication.
 A limit that may truncate the input is rejected when multiple ranks are active.
 
+### Incomplete batches with multiple workers
+
+With `streaming=True` and the default `batch_format="row"`, each worker
+batches the rows from its own splits. PyTorch applies
+[`drop_last=True`](https://docs.pytorch.org/docs/stable/data.html#loading-batched-and-non-batched-data)
+to each worker's incomplete batch. A training loop can receive **zero batches**
+even when the total row count exceeds the batch size.
+
+For example, suppose two workers read 6 and 4 rows after filtering.
+With `batch_size=8`, neither worker can form a full batch.
+
+| Dataset | `num_workers` | Batch sizes with `drop_last=False` | Batch sizes with `drop_last=True` |
+| --- | --- | --- | --- |
+| Streaming | 2 | 6 and 4 | No batches |
+| Streaming | 0 | 8 and 2 | 8 |
+| Map-style | 2 | 8 and 2 | 8 |
+
+Before training, check batch sizes with the same splits and worker count.
+For a dataset that includes `user_id`, run this inside the guarded entry point.
+
+```python
+loader = DataLoader(dataset, batch_size=8, num_workers=2, drop_last=False,
+                    multiprocessing_context="spawn")
+for batch in loader:
+    print(len(batch["user_id"]))
+```
+
+Keep `drop_last=False` to retain all rows. If training requires full batches,
+reduce the batch size or worker count, or use `streaming=False` so the
+DataLoader groups indices into batches before assigning them to workers.
+
 ### Batch Streaming
 
 For batch-oriented training, make the streaming dataset yield batches directly:
