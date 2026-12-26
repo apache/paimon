@@ -465,8 +465,8 @@ public abstract class FormatReadWriteTest {
         // Write data
         Path filePath = new Path(parent, UUID.randomUUID().toString());
         FormatWriterFactory writerFactory = jsonFormat.createWriterFactory(rowType);
-        try (FormatWriter writer =
-                writerFactory.create(fileIO.newOutputStream(filePath, false), compression())) {
+        try (PositionOutputStream out = fileIO.newOutputStream(filePath, false);
+                FormatWriter writer = writerFactory.create(out, compression())) {
             for (InternalRow row : testData) {
                 writer.addElement(row);
             }

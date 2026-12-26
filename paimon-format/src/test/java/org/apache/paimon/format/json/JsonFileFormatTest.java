@@ -21,10 +21,12 @@ package org.apache.paimon.format.json;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FileFormatFactory;
@@ -42,15 +44,21 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -74,6 +82,86 @@ public class JsonFileFormatTest extends FormatReadWriteTest {
     @Override
     public String compression() {
         return HadoopCompressionType.NONE.value();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "0, 2024-01-01T00:00:00Z",
+        "3, 2024-01-01T00:00:00.120Z",
+        "6, 2024-01-01T00:00:00.123456Z",
+        "9, 2024-01-01T00:00:00.123456789Z",
+        "0, 9999-12-31T23:59:59Z",
+        "0, 0001-01-01T00:00:00Z",
+        "9, +10000-01-01T14:58:59.999999999Z",
+        "9, -0001-12-31T09:01:00.000000000Z"
+    })
+    void testTimestampLtzAcrossTimeZones(int precision, String utc) throws IOException {
+        RowType type = RowType.of(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(precision));
+        Timestamp value = Timestamp.fromInstant(Instant.parse(utc));
+        List<String> zones = Arrays.asList("Asia/Shanghai", "America/New_York", "UTC");
+        TimeZone original = TimeZone.getDefault();
+        try {
+            for (String writerZone : zones) {
+                TimeZone.setDefault(TimeZone.getTimeZone(writerZone));
+                String json = writeToJson(new Options(), type, GenericRow.of(value), "ltz").trim();
+                for (String readerZone : zones) {
+                    TimeZone.setDefault(TimeZone.getTimeZone(readerZone));
+                    assertThat(readRawJson(type, json).get(0).getTimestamp(0, precision))
+                            .as("written in %s, read in %s", writerZone, readerZone)
+                            .isEqualTo(value);
+                }
+                assertThat(json).isEqualTo("{\"f0\":\"" + utc + "\"}");
+            }
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    void testNestedTimestampLtz() throws IOException {
+        DataType ltz = DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(9);
+        RowType type =
+                RowType.of(DataTypes.ARRAY(ltz), DataTypes.ROW(ltz), DataTypes.MAP(ltz, ltz));
+        Timestamp value = Timestamp.fromInstant(Instant.parse("2024-01-01T00:00:00.123456789Z"));
+        GenericRow row =
+                GenericRow.of(
+                        new GenericArray(new Timestamp[] {value}),
+                        GenericRow.of(value),
+                        new GenericMap(Collections.singletonMap(value, value)));
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+            String json = writeToJson(new Options(), type, row, "nested_ltz").trim();
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            InternalRow result = readRawJson(type, json).get(0);
+            assertThat(result.getArray(0).getTimestamp(0, 9)).isEqualTo(value);
+            assertThat(result.getRow(1, 1).getTimestamp(0, 9)).isEqualTo(value);
+            assertThat(result.getMap(2).keyArray().getTimestamp(0, 9)).isEqualTo(value);
+            assertThat(result.getMap(2).valueArray().getTimestamp(0, 9)).isEqualTo(value);
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    void testLegacyTimestampLtzAndPlainTimestamp() throws IOException {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+            String json = "{\"f0\":\"2024-01-01 08:00:00.000\"}";
+            RowType ltz = RowType.of(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3));
+            assertThat(readRawJson(ltz, json).get(0).getTimestamp(0, 3))
+                    .isEqualTo(Timestamp.fromInstant(Instant.parse("2024-01-01T00:00:00Z")));
+
+            RowType plain = RowType.of(DataTypes.TIMESTAMP(3));
+            Timestamp value = Timestamp.fromLocalDateTime(LocalDateTime.of(2024, 1, 1, 8, 0));
+            assertThat(writeToJson(new Options(), plain, GenericRow.of(value), "plain").trim())
+                    .isEqualTo(json);
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            assertThat(readRawJson(plain, json).get(0).getTimestamp(0, 3)).isEqualTo(value);
+        } finally {
+            TimeZone.setDefault(original);
+        }
     }
 
     @Test
