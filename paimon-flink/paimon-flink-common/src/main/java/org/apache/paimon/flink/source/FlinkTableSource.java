@@ -53,6 +53,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.PrimitiveIterator;
@@ -254,7 +255,7 @@ public abstract class FlinkTableSource
                         table.newReadBuilder()
                                 .dropStats()
                                 .withFilter(predicate)
-                                .withPartitionFilter(partitionPredicate)
+                                .withPartitionFilter(scanPartitionPredicate())
                                 .newScan()
                                 .listPartitionEntries();
                 long totalSize = 0;
@@ -272,7 +273,7 @@ public abstract class FlinkTableSource
                         table.newReadBuilder()
                                 .dropStats()
                                 .withFilter(predicate)
-                                .withPartitionFilter(partitionPredicate)
+                                .withPartitionFilter(scanPartitionPredicate())
                                 .withProjection(new int[0])
                                 .newScan()
                                 .plan()
@@ -283,6 +284,19 @@ public abstract class FlinkTableSource
                                 sumRowCounts(splits.stream().mapToLong(Split::rowCount)));
             }
         }
+    }
+
+    @Nullable
+    protected PartitionPredicate scanPartitionPredicate() {
+        if (partitionPredicate == null || predicate == null) {
+            return partitionPredicate;
+        }
+
+        // withPartitionFilter replaces the partition filter derived from withFilter.
+        return PartitionPredicate.splitPartitionPredicate(
+                        predicate, table.rowType(), table.partitionKeys())
+                .map(p -> PartitionPredicate.and(Arrays.asList(partitionPredicate, p)))
+                .orElse(partitionPredicate);
     }
 
     /**
