@@ -280,6 +280,14 @@ class FileIO(ABC):
             else:
                 coalescible.append((index, path, offset, length))
 
+        if session is not None and session.auto_oss and min(parallelism, lane_limit) > 1:
+            from pypaimon.common.options.config import FileIOOptions
+            if (not self.properties.contains(FileIOOptions.READ_COALESCE_MAX_BLOCK)
+                    and len(coalescible) > 1 and sum(item[3] for item in coalescible) <= max_span):
+                # Keep small adjacent batches parallel. The coalescer never
+                # splits an individual payload, even when it exceeds this cap.
+                max_span = min(max_span, 1 << 20)
+
         spans = _coalesce_ranges(coalescible, max_gap, max_span)
         tasks_by_path = {}
         for span in spans:
