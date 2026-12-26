@@ -1,0 +1,160 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.flink.action.cdc;
+
+import org.apache.paimon.types.DataField;
+
+import javax.annotation.Nullable;
+
+import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Resolves the computed columns of a database synchronization against the fields of each source
+ * table. The fields of a table are known only when a record of that table arrives, so the computed
+ * columns are built from the fields carried by the record instead of the fields given to the
+ * action.
+ *
+ * <p>The result is cached per table and rebuilt when the fields or their types change, because a
+ * computed column may depend on a source field and its type. A referenced field which is absent
+ * from the record that discovers a table is reported as an error; records arriving later may omit
+ * the field, in which case the column evaluates to null.
+ */
+public class ComputedColumnResolver implements Serializable {
+
+    private static final long serialVersionUID = 1L;
+
+    private final List<String> computedColumnArgs;
+    private final CdcMetadataConverter[] metadataConverters;
+    private final boolean caseSensitive;
+    private transient Map<String, List<ComputedColumn>> columnsByTable;
+    private transient Map<String, List<DataField>> fieldsByTable;
+
+    public ComputedColumnResolver(
+            List<String> computedColumnArgs,
+            CdcMetadataConverter[] metadataConverters,
+            boolean caseSensitive) {
+        this.computedColumnArgs = new ArrayList<>(computedColumnArgs);
+        this.metadataConverters =
+                metadataConverters == null ? new CdcMetadataConverter[0] : metadataConverters;
+        this.caseSensitive = caseSensitive;
+    }
+
+    /**
+     * Returns the computed columns resolved against the fields of a record, which are the fields of
+     * the table the record belongs to.
+     */
+    public List<ComputedColumn> resolve(@Nullable String tableName, List<DataField> fields) {
+        if (computedColumnArgs.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        String table = tableName == null ? "" : tableName;
+        List<ComputedColumn> resolved = columns().get(table);
+        if (resolved != null && sameFields(fields().get(table), fields)) {
+            return resolved;
+        }
+
+        List<ComputedColumn> columns =
+                ComputedColumnUtils.buildComputedColumns(
+                        computedColumnArgs, fields, metadataConverters, caseSensitive, true);
+        if (!allResolved(columns)) {
+            if (resolved != null) {
+                // A later record of the table may carry fewer fields than the record which
+                // discovered it. The types resolved from that record stay valid.
+                return resolved;
+            }
+            throw unresolvedReference(table, fields, columns);
+        }
+
+        columns().put(table, columns);
+        fields().put(table, fields);
+        return columns;
+    }
+
+    private IllegalArgumentException unresolvedReference(
+            String tableName, List<DataField> fields, List<ComputedColumn> columns) {
+        ComputedColumn unresolved = null;
+        for (ComputedColumn column : columns) {
+            if (!column.isResolved()) {
+                unresolved = column;
+                break;
+            }
+        }
+        List<String> availableFields = new ArrayList<>();
+        for (DataField field : fields) {
+            availableFields.add(field.name());
+        }
+        for (CdcMetadataConverter converter : metadataConverters) {
+            availableFields.add(converter.columnName());
+        }
+        return new IllegalArgumentException(
+                String.format(
+                        "Computed column '%s' of table '%s' references '%s', which is neither a "
+                                + "source field of the table, nor a metadata column, nor a computed "
+                                + "column that can be resolved. Fields of the record are: %s.",
+                        unresolved.columnName(),
+                        tableName,
+                        unresolved.fieldReference(),
+                        availableFields));
+    }
+
+    private static boolean allResolved(List<ComputedColumn> columns) {
+        for (ComputedColumn column : columns) {
+            if (!column.isResolved()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The field names and types decide whether the cached columns are still valid. */
+    private static boolean sameFields(@Nullable List<DataField> cached, List<DataField> fields) {
+        if (cached == null || cached.size() != fields.size()) {
+            return false;
+        }
+        for (int i = 0; i < cached.size(); i++) {
+            DataField cachedField = cached.get(i);
+            DataField field = fields.get(i);
+            if (!cachedField.name().equals(field.name())
+                    || !cachedField.type().equals(field.type())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private Map<String, List<ComputedColumn>> columns() {
+        if (columnsByTable == null) {
+            columnsByTable = new HashMap<>();
+        }
+        return columnsByTable;
+    }
+
+    private Map<String, List<DataField>> fields() {
+        if (fieldsByTable == null) {
+            fieldsByTable = new HashMap<>();
+        }
+        return fieldsByTable;
+    }
+}

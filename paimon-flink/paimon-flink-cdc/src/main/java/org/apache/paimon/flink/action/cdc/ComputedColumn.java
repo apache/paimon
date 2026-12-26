@@ -40,14 +40,39 @@ public class ComputedColumn implements Serializable {
     private static final long serialVersionUID = 1L;
 
     private final String columnName;
-    private final Expression expression;
+    @Nullable private final Expression expression;
+    @Nullable private final String declaredFieldReference;
     private final boolean caseSensitive;
     private boolean metadataReferencesDisallowed;
 
     public ComputedColumn(String columnName, Expression expression, boolean caseSensitive) {
+        this(columnName, expression, null, caseSensitive);
+    }
+
+    private ComputedColumn(
+            String columnName,
+            @Nullable Expression expression,
+            @Nullable String declaredFieldReference,
+            boolean caseSensitive) {
         this.columnName = columnName;
         this.expression = expression;
+        this.declaredFieldReference = declaredFieldReference;
         this.caseSensitive = caseSensitive;
+    }
+
+    /**
+     * Creates a column whose expression is built later, when the fields of a source table are
+     * known. Database synchronization learns those fields only when a record of the table arrives,
+     * so a reference to a source field cannot be checked while the action is built.
+     */
+    public static ComputedColumn unresolved(
+            String columnName, @Nullable String fieldReference, boolean caseSensitive) {
+        return new ComputedColumn(columnName, null, fieldReference, caseSensitive);
+    }
+
+    /** Whether the expression has been built from the fields of a source table. */
+    public boolean isResolved() {
+        return expression != null;
     }
 
     public String columnName() {
@@ -55,17 +80,25 @@ public class ComputedColumn implements Serializable {
     }
 
     public DataType columnType() {
+        checkArgument(
+                expression != null,
+                "Computed column '%s' is not resolved. Its expression needs the fields of a source table.",
+                columnName);
         return expression.outputType();
     }
 
     @Nullable
     public String fieldReference() {
-        return expression.fieldReference();
+        return expression != null ? expression.fieldReference() : declaredFieldReference;
     }
 
     /** Compute column's value from given argument. Return null if input is null. */
     @Nullable
     public String eval(@Nullable String input) {
+        checkArgument(
+                expression != null,
+                "Computed column '%s' is not resolved. Its expression needs the fields of a source table.",
+                columnName);
         if (fieldReference() != null && input == null) {
             return null;
         }

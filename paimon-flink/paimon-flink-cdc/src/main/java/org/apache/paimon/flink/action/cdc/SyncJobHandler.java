@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink.action.cdc;
 
+import org.apache.paimon.flink.action.cdc.format.AbstractRecordParser;
 import org.apache.paimon.flink.action.cdc.format.DataFormat;
 import org.apache.paimon.flink.action.cdc.kafka.KafkaActionUtils;
 import org.apache.paimon.flink.action.cdc.mongodb.MongoDBRecordParser;
@@ -37,6 +38,8 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.pulsar.common.config.PulsarOptions;
 import org.apache.flink.connector.pulsar.source.PulsarSourceOptions;
 import org.apache.flink.streaming.connectors.kafka.table.KafkaConnectorOptions;
+
+import javax.annotation.Nullable;
 
 import java.util.List;
 import java.util.Map;
@@ -193,6 +196,23 @@ public class SyncJobHandler {
                 throw new UnsupportedOperationException(
                         "Cannot get source from source type" + sourceType);
         }
+    }
+
+    /**
+     * Creates the record parser and lets it resolve the computed columns against the fields of each
+     * table's record. Only record-driven sources expose a table's fields together with its records.
+     */
+    public FlatMapFunction<CdcSourceRecord, RichCdcMultiplexRecord> provideRecordParser(
+            List<ComputedColumn> computedColumns,
+            TypeMapping typeMapping,
+            CdcMetadataConverter[] metadataConverters,
+            @Nullable ComputedColumnResolver computedColumnResolver) {
+        FlatMapFunction<CdcSourceRecord, RichCdcMultiplexRecord> parser =
+                provideRecordParser(computedColumns, typeMapping, metadataConverters);
+        if (computedColumnResolver != null && parser instanceof AbstractRecordParser) {
+            ((AbstractRecordParser) parser).withComputedColumnResolver(computedColumnResolver);
+        }
+        return parser;
     }
 
     public FlatMapFunction<CdcSourceRecord, RichCdcMultiplexRecord> provideRecordParser(

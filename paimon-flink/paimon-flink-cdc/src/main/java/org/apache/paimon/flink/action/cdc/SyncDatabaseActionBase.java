@@ -41,7 +41,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.COMBINED;
 import static org.apache.paimon.flink.action.cdc.ComputedColumnUtils.buildComputedColumns;
@@ -190,9 +192,9 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
 
     /**
      * Builds the computed columns from metadata columns and computed columns defined earlier. No
-     * source table is known yet, so physical fields cannot be referenced. Record-driven sources
-     * such as Kafka expose a table's physical fields only when a record arrives, so a referenced
-     * field that is absent from a record evaluates to null.
+     * source table is known yet, so a physical field can only be referenced when the records of the
+     * synchronized tables carry their fields, in which case the record parser resolves the
+     * reference per table. Elsewhere such a reference is rejected here.
      */
     protected void resolveComputedColumns() {
         this.computedColumns =
@@ -200,7 +202,25 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
                         computedColumnArgs,
                         Collections.emptyList(),
                         metadataConverters,
-                        caseSensitive);
+                        caseSensitive,
+                        supportsDeferredComputedColumns());
+    }
+
+    /**
+     * Whether the record parsers of this action resolve computed columns that reference a source
+     * field. Only record-driven sources whose records carry the fields of their table can do so;
+     * sources with unreliable record schemas must keep rejecting such references while the action
+     * is built.
+     */
+    protected boolean supportsDeferredComputedColumns() {
+        return false;
+    }
+
+    @Nullable
+    private ComputedColumnResolver computedColumnResolver() {
+        return supportsDeferredComputedColumns()
+                ? new ComputedColumnResolver(computedColumnArgs, metadataConverters, caseSensitive)
+                : null;
     }
 
     @Override
@@ -208,7 +228,7 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
         // Resolve here again: callers may configure the action and ask for the parser directly.
         resolveComputedColumns();
         return syncJobHandler.provideRecordParser(
-                this.computedColumns, typeMapping, metadataConverters);
+                this.computedColumns, typeMapping, metadataConverters, computedColumnResolver());
     }
 
     public SyncDatabaseActionBase withPartitionKeyMultiple(
@@ -286,11 +306,21 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
         List<String> suffixList = new ArrayList<>(dbSuffix.values());
         suffixList.add(tableSuffix);
 
+        // The type of a computed column is decided by the destination table when the fields of the
+        // source table are only known from its records.
+        Set<String> computedColumnNames =
+                supportsDeferredComputedColumns()
+                        ? computedColumns.stream()
+                                .map(ComputedColumn::columnName)
+                                .collect(Collectors.toSet())
+                        : Collections.emptySet();
+
         new FlinkCdcSyncDatabaseSinkBuilder<RichCdcMultiplexRecord>()
                 .withInput(input)
                 .withParserFactory(parserFactory)
                 .withCatalogLoader(catalogLoader())
                 .withTypeMapping(typeMapping)
+                .withComputedColumns(computedColumnNames)
                 .withDatabase(database)
                 .withTables(tables)
                 .withMode(mode)

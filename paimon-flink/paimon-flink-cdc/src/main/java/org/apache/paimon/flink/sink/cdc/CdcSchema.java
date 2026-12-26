@@ -189,6 +189,11 @@ public class CdcSchema implements Serializable {
             return field == null ? null : field.type();
         }
 
+        /** Returns the declared fields, in declaration order. */
+        public List<DataField> dataFields() {
+            return new ArrayList<>(columns.values());
+        }
+
         /** Returns an instance of an unresolved {@link CdcSchema}. */
         public CdcSchema build() {
             List<DataField> fields = new ArrayList<>(columns.values());
