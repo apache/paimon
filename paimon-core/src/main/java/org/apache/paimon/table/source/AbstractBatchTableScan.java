@@ -65,6 +65,7 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     private TopN topN;
 
     @Nullable private String readProtectionTagName;
+    @Nullable private String startReadProtectionTag;
 
     protected AbstractBatchTableScan(
             TableSchema schema,
@@ -150,6 +151,12 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         StartingScanner scanner = startingScanner();
 
         StartingScanner.Result result;
+        // A DE comparison can discard whole candidate splits, even with no user filter.
+        if (options().dataEvolutionEnabled() && scanner instanceof IncrementalDiffStartingScanner) {
+            result = scanner.scan(snapshotReader);
+            return postProcessPlan(DataFilePlan.fromResult(result));
+        }
+
         Optional<StartingScanner.Result> pushed = applyPushDownLimit();
         if (pushed.isPresent()) {
             result = pushed.get();
@@ -163,6 +170,29 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
         }
 
         return postProcessPlan(DataFilePlan.fromResult(result));
+    }
+
+    @Override
+    protected void protectDiffSnapshots(Plan plan) {
+        if (!(startingScanner instanceof IncrementalDiffStartingScanner)
+                || !options().dataEvolutionEnabled()
+                || !(plan instanceof SnapshotReader.Plan)) {
+            return;
+        }
+        Duration retention = options().scanPlanAutoTagTimeRetained();
+        if (retention != null) {
+            IncrementalDiffStartingScanner diff = (IncrementalDiffStartingScanner) startingScanner;
+            SnapshotManager sm = snapshotReader.snapshotManager();
+            BatchReadTagCreator creator =
+                    new BatchReadTagCreator(
+                            new TagManager(sm.fileIO(), sm.tablePath(), sm.branch()),
+                            sm,
+                            retention);
+            readProtectionTagName = creator.createReadTag(diff.end());
+            if (plan.splits().stream().anyMatch(RowDiffSplit.class::isInstance)) {
+                startReadProtectionTag = creator.createReadTag(diff.start());
+            }
+        }
     }
 
     @Nullable
@@ -312,6 +342,18 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
     @Nullable
     public String readProtectionTagName() {
         return readProtectionTagName;
+    }
+
+    @Override
+    public List<String> readProtectionTagNames() {
+        List<String> tags = new ArrayList<>(2);
+        if (readProtectionTagName != null) {
+            tags.add(readProtectionTagName);
+        }
+        if (startReadProtectionTag != null) {
+            tags.add(startReadProtectionTag);
+        }
+        return tags;
     }
 
     protected final void maybeCreateReadProtectionTag(long snapshotId) {

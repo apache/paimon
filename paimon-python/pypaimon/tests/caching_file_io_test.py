@@ -579,6 +579,33 @@ class CachingFileIOTest(unittest.TestCase):
                     delegate.get_file_size.assert_not_called()
                     self.assertEqual(value.decode(), file_io.read_file_utf8("snapshot-2"))
 
+    def test_concurrent_fills_keep_one_copy_of_a_disk_block(self):
+        path = 'manifest-abc'
+        data = b'x' * 64
+        delegate = self._make_delegate({path: data})
+        cache = LocalDiskCacheManager(self.cache_dir, max_size_bytes=len(data), block_size=len(data))
+        file_io = CachingFileIO(delegate, cache)
+
+        def read():
+            with file_io.new_input_stream(path) as stream:
+                return stream.read()
+
+        # Both readers miss the same block before either temporary file is published.
+        barrier = threading.Barrier(2, timeout=10)
+        rename = os.rename
+
+        def publish(src, dst):
+            barrier.wait()
+            rename(src, dst)
+
+        with patch('os.rename', side_effect=publish), ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(read) for _ in range(2)]
+            self.assertEqual([f.result() for f in futures], [data, data])
+
+        delegate.new_input_stream.reset_mock()
+        self.assertEqual(data, read())
+        delegate.new_input_stream.assert_not_called()
+
     def test_manifest_file_is_cached(self):
         data = b"manifest data"
         delegate = self._make_delegate({"manifest-abc": data})

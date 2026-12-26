@@ -1,0 +1,128 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""On-demand, position-aligned reads for a simple Data Evolution layout."""
+from concurrent.futures import ThreadPoolExecutor
+
+from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
+from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.read.split import DataSplit
+from pypaimon.read.table_read import TableRead
+from pypaimon.schema.data_types import AtomicType
+from pypaimon.table.row.blob import Blob
+from pypaimon.table.special_fields import SpecialFields
+
+
+def _aligned_files(read, splits, name):
+    # A single aligned file at the current schema version needs no column
+    # reconciliation. Leave masks, deletions, overlays and renames to the planner.
+    files = []
+    for split in splits:
+        if type(split) is not IndexedSplit:
+            return None
+        raw = split.data_split()
+        if type(raw) is not DataSplit or len(raw.files) != 2 or any(raw.data_deletion_files or []):
+            return None
+        data, blob = raw.files
+        if data.file_name.endswith('.blob'):
+            data, blob = blob, data
+        if (not data.file_name.endswith('.parquet') or not blob.file_name.endswith('.blob')
+                or data.schema_id != read.table.table_schema.id or data.schema_id != blob.schema_id
+                or blob.write_cols != [name] or not data.write_cols or name in data.write_cols
+                or data.first_row_id is None or data.first_row_id != blob.first_row_id
+                or data.row_count != blob.row_count):
+            return None
+        files.append((blob, split.row_ranges()))
+    return files
+
+
+def _references(table, name, file, ranges):
+    ids = [i for r in ranges for i in range(r.from_, r.to + 1)]
+    reader = FormatBlobReader(
+        table.file_io, file.physical_path(), [name], table.fields, None, blob_as_descriptor=True,
+        file_size=file.file_size, index_cache=table.catalog_environment.blob_index_cache())
+    try:
+        values = reader.read_values_at([i - file.first_row_id for i in ids])
+        return [(i, None if v is Blob.PLACE_HOLDER else v) for i, v in zip(ids, values)]
+    finally:
+        reader.close()
+
+
+def _payloads(read, files, name, parallelism, session):
+    from pypaimon.common.file_io import FileIO
+
+    table = read.table
+    budget = read._MAX_TOTAL_BLOB_WORKERS
+    workers = min(budget, len(files), read._resolve_parallelism(None, len(files)))
+
+    def fetch(refs, limit):
+        ids, blobs = zip(*refs)
+        fetch_blobs = table.file_io.read_blobs_concurrent
+        if getattr(fetch_blobs, '__func__', None) is FileIO.read_blobs_concurrent:
+            values = fetch_blobs(blobs, limit, _session=session)
+        else:
+            values = fetch_blobs(blobs, limit)
+        return dict(zip(ids, values))
+
+    def one_file(pair):
+        return fetch(_references(table, name, *pair), read._cap_blob_parallelism(workers, parallelism))
+
+    if workers == 1:
+        return {k: v for pair in files for k, v in one_file(pair).items()}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        if parallelism < budget:
+            return {k: v for part in pool.map(one_file, files) for k, v in part.items()}
+        # With a full batch budget, let FileIO balance all ranges, including
+        # skewed files. It enforces both the per-file cap and the global bound.
+        parts = pool.map(lambda pair: _references(table, name, *pair), files)
+        return fetch([ref for part in parts for ref in part], budget)
+
+
+def try_read_blob_batch(dataset, splits, row_ids, name):
+    """Return ordered rows or None when the general merge path is required."""
+    read = dataset.table_read
+    parallelism = dataset._blob_parallelism
+    options = read.table.options
+    fields = read.read_type
+    if (read.output_projection is not None
+            or any(not isinstance(f.type, AtomicType) for f in fields)
+            or read.predicate is not None or read.limit is not None
+            or options.blob_as_descriptor() or options.blob_descriptor_fields()
+            or options.blob_view_fields() or options.video_frame_fields()
+            or len({f.name for f in fields}) != len(fields)):
+        return None
+    files = _aligned_files(read, splits, name)
+    if not files:
+        return None
+    scalar = [field for field in fields if field.name != name]
+    key = SpecialFields.ROW_ID.name
+    if all(field.name != key for field in scalar):
+        scalar.append(SpecialFields.ROW_ID)
+    id_read = TableRead(read.table, None, scalar)
+    # Keep the Python scalar reader responsible for partition values, types
+    # and physical row IDs. Neither side needs the other's result to start.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(id_read.to_arrow, splits, blob_parallelism=parallelism)
+        payloads = _payloads(read, files, name, parallelism or 1, dataset._range_session())
+        records = pending.result().to_pylist()
+
+    by_id = {row[key]: row for row in records}
+    missing = {i for i in row_ids if i not in by_id or i not in payloads}
+    if missing:
+        raise RuntimeError("Paimon rows disappeared while reading TorchDataset: %s" % sorted(missing))
+    return [{f.name: payloads[i] if f.name == name else by_id[i][f.name] for f in fields}
+            for i in row_ids]

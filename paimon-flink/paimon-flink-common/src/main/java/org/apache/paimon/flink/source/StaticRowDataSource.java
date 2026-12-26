@@ -109,13 +109,16 @@ public class StaticRowDataSource
     }
 
     private List<StaticRowsSplit> splitRows(List<InternalRow> rows, int numSplits) {
-        StaticRowsIterator[] iterators = new StaticRowsIterator(rows, 0).split(numSplits);
+        StaticRowsIterator[] iterators =
+                new StaticRowsIterator(rows, paimonRowType, 0).split(numSplits);
         List<StaticRowsSplit> splits = new ArrayList<>(iterators.length);
 
         int splitId = 1;
         for (StaticRowsIterator iterator : iterators) {
             if (iterator.hasNext()) {
-                splits.add(new StaticRowsSplit(String.valueOf(splitId++), iterator.rows, 0));
+                splits.add(
+                        new StaticRowsSplit(
+                                String.valueOf(splitId++), iterator.rows, paimonRowType, 0));
             }
         }
         return splits;
@@ -126,11 +129,14 @@ public class StaticRowDataSource
             implements IteratorSourceSplit<RowData, StaticRowsIterator> {
         private final String splitId;
         private final List<InternalRow> rows;
+        private final RowType rowType;
         private final int nextIndex;
 
-        public StaticRowsSplit(String splitId, List<InternalRow> rows, int nextIndex) {
+        public StaticRowsSplit(
+                String splitId, List<InternalRow> rows, RowType rowType, int nextIndex) {
             this.splitId = splitId;
             this.rows = new ArrayList<>(rows);
+            this.rowType = rowType;
             this.nextIndex = nextIndex;
         }
 
@@ -141,13 +147,13 @@ public class StaticRowDataSource
 
         @Override
         public StaticRowsIterator getIterator() {
-            return new StaticRowsIterator(rows, nextIndex);
+            return new StaticRowsIterator(rows, rowType, nextIndex);
         }
 
         @Override
         public IteratorSourceSplit<RowData, StaticRowsIterator> getUpdatedSplitForIterator(
                 StaticRowsIterator iterator) {
-            return new StaticRowsSplit(splitId, rows, iterator.nextIndex());
+            return new StaticRowsSplit(splitId, rows, rowType, iterator.nextIndex());
         }
     }
 
@@ -157,10 +163,12 @@ public class StaticRowDataSource
         private static final long serialVersionUID = 1L;
 
         private final List<InternalRow> rows;
+        private final RowType rowType;
         private int nextIndex;
 
-        StaticRowsIterator(List<InternalRow> rows, int nextIndex) {
+        StaticRowsIterator(List<InternalRow> rows, RowType rowType, int nextIndex) {
             this.rows = rows;
+            this.rowType = rowType;
             this.nextIndex = nextIndex;
         }
 
@@ -178,7 +186,7 @@ public class StaticRowDataSource
             if (!hasNext()) {
                 throw new NoSuchElementException();
             }
-            return new FlinkRowData(rows.get(nextIndex++));
+            return new FlinkRowData(rows.get(nextIndex++), rowType);
         }
 
         @Override
@@ -201,7 +209,9 @@ public class StaticRowDataSource
             for (int i = 0; i < numPartitions; i++) {
                 int splitSize = baseSize + (i < numWithExtra ? 1 : 0);
                 int end = start + splitSize;
-                iterators[i] = new StaticRowsIterator(new ArrayList<>(rows.subList(start, end)), 0);
+                iterators[i] =
+                        new StaticRowsIterator(
+                                new ArrayList<>(rows.subList(start, end)), rowType, 0);
                 start = end;
             }
             return iterators;
@@ -218,9 +228,11 @@ public class StaticRowDataSource
 
         private static final int CURRENT_VERSION = 1;
 
+        private final RowType rowType;
         private final InternalRowSerializer rowSerializer;
 
         private SplitSerializer(RowType rowType) {
+            this.rowType = rowType;
             this.rowSerializer = new InternalRowSerializer(rowType);
         }
 
@@ -256,7 +268,7 @@ public class StaticRowDataSource
             for (int i = 0; i < numRows; i++) {
                 rows.add(rowSerializer.deserialize(in));
             }
-            return new StaticRowsSplit(splitId, rows, nextIndex);
+            return new StaticRowsSplit(splitId, rows, rowType, nextIndex);
         }
     }
 

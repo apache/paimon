@@ -15,11 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
 import tempfile
 import unittest
+
+import pytest
 
 import pyarrow as pa
 
@@ -133,6 +135,7 @@ class CommitCallbackTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
+    @pytest.mark.usefixtures('python_catalog')
     def test_callback_invoked_after_lost_commit_response(self):
         table = self._create_table(
             'test_callback_response_loss',
@@ -179,6 +182,7 @@ class CommitCallbackTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
+    @pytest.mark.usefixtures('python_catalog')
     def test_empty_overwrite_callback_after_lost_commit_response(self):
         table = self._create_table('test_empty_overwrite_response_loss')
         builder = table.new_batch_write_builder()

@@ -30,10 +30,104 @@ env:
 
 
 jobs:
+  rust-backend:
+    name: Build pypaimon-rust 0.6.0rc2 with native bindings
+    runs-on: ubuntu-latest
+    container: rust:1.98.0-bookworm
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: apache/paimon-rust
+          ref: 4d3cabb89e9c1a2c67ead080b6ba1c1e708d5c6b  # v0.6.0-rc2
+          persist-credentials: false
+      - name: Build an ABI3 wheel for the Python matrix
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3-venv python3-dev cmake clang pkg-config libssl-dev libclang-dev
+          python3 -m venv /tmp/packaging
+          source /tmp/packaging/bin/activate
+          python -m pip install 'maturin>=1.9.4,<2'
+          # Apply the upstream fixes to 0.6.0 RC2 until the release includes them.
+          patches=(
+            fa2238f1e31436480225d0a16cedee3594fb6432  # paimon-rust #1800
+            062c1658e358a16a376ab5bfeadc0b146bf4fb43  # paimon-rust #1802
+            6257448887f12ae7f62c9808cd34f656cd7a2a36  # paimon-rust #1775
+            5c3e92d0b89a55d9a5edbe4ad9d626c858d7bc2f  # paimon-rust #1806
+            ac52e7edf38060b11ced47f69e273073db4493e2  # paimon-rust #1809
+            00f026f0711f171c09e429679c72d43fcca3be9f  # paimon-rust #1810
+            d388db6e84b05d1e3c449950a89c1b0ce433ec8f  # paimon-rust #1811
+            9736de78bd3b9311861b9dec0f332877ae1c2b11  # paimon-rust #1812
+            c4ec0d9ea1d85060485953375f7937ec253cbf5b  # paimon-rust #1813
+            e2023e9e6ddba3a764e5d6bcb47f2e4b74c8e144  # paimon-rust #1816
+            54c41b548f168b87747bf06238cd44fd512b7b85  # paimon-rust #1817
+            e802523f5f38d92f811102243f62d275cb74b613  # paimon-rust #1818
+            3b361d8299bc7fe0e6b6beeaec7668b918ff6115  # paimon-rust #1504
+            6f24be313365a1eb9bcbcc91bde952ab2fbdc7ac  # paimon-rust #1798
+            6f166df53c8f8f6ef164707eb7844b50afdda725  # paimon-rust #1801
+            e9d4cf8463b8c46803ee1fe04f28d3d54683aebe  # paimon-rust #1819
+            cbda2cb813621289a3c513b76626a5cc5fbf4468  # paimon-rust #1820
+            7b510559d97a733878d958c45a10ca6e299253a9  # paimon-rust #1821
+            f21b343f17ba6adaba38b118cc700fea38a70d2f  # paimon-rust #1794
+            92e2072cd236c5f128d064b1e97d7da109621913  # paimon-rust #1822
+            bee4b05d418ee24833158bb1a5f5e1e720974f4a  # paimon-rust #1824
+            872e018ad32a9fa5e55aefe44402596e2a9a055f  # paimon-rust #1825
+            b1b8f759d3c798c2828660d12139f9bddf96542e  # paimon-rust #1826
+            d91c6871ecde892746508a5044b39c782eefe070  # paimon-rust #1827
+            4fe931864ad81fda2cd307cac70d314381b6e192  # paimon-rust #1829
+            924540cce9f0468dcb6eab00ee25a3103ecc2bf8  # paimon-rust #1830
+            fb3116ecbf8d7c7b231e360c83f480bf897b6a05  # paimon-rust #1831
+            f6a5a1a11f6e5420c900c38c3b4816d1118ec7d4  # paimon-rust #1832
+            2769406f45f2177253b0a0850f2a885295c65562  # paimon-rust #1833
+            35bb29074b9e9d906d611c719dcb5d45d4d1a146  # paimon-rust #1836
+            64b5667423e1a42e2feb45eb283442e9b0b646d1  # paimon-rust #1834
+            43beeeba9fc36d8cb1fa978e10900d61d10f2406  # paimon-rust #1835
+            d8ccdbf6e45028a56ea7ba68dd15f0e41c15b5aa  # paimon-rust #1837
+            c021c6230bf252f14d7d457f2e4c4179a27d1cfd  # paimon-rust #1838
+            d8b76b5d8613e23c2a33796398154d1e9b778411  # paimon-rust #1839
+            b2b67dc5f983f7b5ebaef1ee19716c09f78e85e9  # paimon-rust #1842
+            cb058e8b34064ead592e7bcc5117c5a2d6480f94  # paimon-rust #1843
+            d34e1fa5800b5ab29c32eab5692385ebc89a34a4  # paimon-rust #1844
+            e7838cf1d2d640b89de438aa03b412c8cf4d7d39  # paimon-rust #1762
+            33ac7c4f09a9631336193424af64f15cd355e020  # paimon-rust #1845
+            09f07b9a637bbd80fd1f30890081afc2f302b22d  # paimon-rust #1846
+            97ce495be51cdb026a4720922f50b5b9cecfb943  # paimon-rust #1848
+            ae2218667ae50336bfc75a3fe8ad0d3c5b72d2d7  # paimon-rust #1850
+            73526eab9537737b2abbfcc12b0b0be0abbffcbd  # paimon-rust #1851
+            4c48b9242445beeb99a280df871c8299b6fae075  # paimon-rust #1849
+            f3390fe758f5cdb3088d9688d083a1042ae9d0c6  # paimon-rust #1855
+            d10c0a5356d5109bde2b20c38c7f47870023b64b  # paimon-rust #1857
+            64992b7d4bb30acfb6d96d81907eee534e334657  # paimon-rust #1858
+            176ef761b77c633749c5912122efcf37739ed31d  # paimon-rust #1859
+            02c096e83a514ec337b5ae652fa6525fe858d5ca  # paimon-rust #1861
+            ea05d042ddde17821558c62eb49e899dcac203fe  # paimon-rust #1862
+            dcba1513ebfbd2584b4ca78ab623825c8a37bca4  # paimon-rust #1863
+          )
+          # The container runs as a different user from the checkout owner.
+          git config --global --add safe.directory "$PWD"
+          git fetch --no-tags --depth=2 origin "${patches[@]}"
+          git cherry-pick --no-commit "${patches[@]}"
+          python scripts/python_release_version.py --tag v0.6.0-rc2 --pyproject bindings/python/pyproject.toml
+          maturin build --locked --strip --compatibility linux -m bindings/python/Cargo.toml -i python --out wheels
+          sha256sum wheels/*.whl
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-backend
+          path: wheels/*.whl
+          retention-days: 3
+          if-no-files-found: error
+
   interoperability:
+    needs: rust-backend
     name: ${{ (matrix.python-version == '3.6.15' || matrix.python-version == '3.7') && 'Legacy Python' || 'Java/Python interoperability' }} / Python ${{ matrix.python-version }}
     env:
       PYPAIMON_TEST_EXECUTION: ${{ (matrix.python-version == '3.6.15' || matrix.python-version == '3.7') && 'python' || 'native' }}
+      LEGACY_PYTHON: ${{ matrix.python-version == '3.6.15' || matrix.python-version == '3.7' }}
       PYTEST_ADDOPTS: '--durations=20'
       DAFT_RUNNER: 'native'
     timeout-minutes: 90
@@ -47,12 +141,29 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+      - &download-backend
+        if: env.LEGACY_PYTHON != 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: rust-backend
+          path: ${{ runner.temp }}/rust-backend
+      - &select-backend
+        name: Select the RC2 wheel for Python 3.10+
+        if: env.LEGACY_PYTHON != 'true'
+        shell: bash
+        run: |
+          wheel=( "$RUNNER_TEMP"/rust-backend/*.whl )
+          sha256sum "${wheel[0]}"
+          echo "pypaimon-rust @ file://${wheel[0]} ; python_version >= '3.10'" > "$RUNNER_TEMP/paimon-constraints.txt"
+          echo "PIP_CONSTRAINT=$RUNNER_TEMP/paimon-constraints.txt" >> "$GITHUB_ENV"
+          echo "UV_CONSTRAINT=$RUNNER_TEMP/paimon-constraints.txt" >> "$GITHUB_ENV"
+          echo "RUST_MIN_STACK=16777216" >> "$GITHUB_ENV"
 
       - name: Set up JDK ${{ env.JDK_VERSION }}
         uses: actions/setup-java@v5
         with:
           java-version: ${{ env.JDK_VERSION }}
-          distribution: 'temurin'
+          distribution: 'zulu'
 
       - name: Cache Maven dependencies
         uses: actions/cache@v5
@@ -163,7 +274,7 @@ jobs:
               from packaging.version import Version
               import pypaimon_rust.datafusion
 
-              assert Version(version('pypaimon-rust')) >= Version('0.5.0')
+              assert Version(version('pypaimon-rust')) == Version('0.6.0rc2')
               print('pypaimon-rust', version('pypaimon-rust'))
           else:
               assert importlib.util.find_spec('pypaimon_rust') is None
@@ -191,9 +302,12 @@ jobs:
 
   pytest-shard:
     name: ${{ matrix.execution == 'native' && 'Native' || 'Python Execution' }} / Python ${{ matrix.python-version }} / shard ${{ matrix.shard }}
-    needs: pytest-matrix
+    needs: [pytest-matrix, rust-backend]
     runs-on: ubuntu-latest
-    container: "python:${{ matrix.python-version }}-slim"
+    container:
+      image: "python:${{ matrix.python-version }}-slim"
+      # Ray tests request up to 1 GiB for the object store. Keep it in /dev/shm.
+      options: --shm-size=2g
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -201,10 +315,12 @@ jobs:
         include: ${{ fromJSON(needs.pytest-matrix.outputs.matrix) }}
     env:
       PYPAIMON_TEST_EXECUTION: ${{ matrix.execution }}
-      PYTEST_ADDOPTS: ${{ matrix.execution == 'python' && '-m "not native_plan" --durations=20' || '--durations=20' }}
+      PYTEST_ADDOPTS: --durations=20
       DAFT_RUNNER: 'native'
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - name: Install system dependencies
         run: |
           apt-get update && apt-get install -y --no-install-recommends \
@@ -244,6 +360,7 @@ jobs:
           python3 paimon-python/dev/ci_shards.py pytest-shards
 
   s3-delete-compatibility:
+    needs: rust-backend
     name: Compatibility / PyArrow ${{ matrix.pyarrow }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -253,6 +370,8 @@ jobs:
         pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0']
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -271,11 +390,14 @@ jobs:
             pypaimon/tests/table_update_arrow_compatibility_test.py
 
   native-timezones:
+    needs: rust-backend
     name: Native temporal casts
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
@@ -286,21 +408,19 @@ jobs:
       - name: Verify native temporal casts in non-UTC system zones
         shell: bash
         env:
-          PYPAIMON_TEST_NATIVE_PLAN: '1'
-          PYPAIMON_TEST_NATIVE_READ: '1'
-          PYPAIMON_TEST_NATIVE_WRITE: '1'
-          PYPAIMON_TEST_NATIVE_COMMIT: '1'
+          PYPAIMON_TEST_EXECUTION: native
         run: |
           for zone in Asia/Shanghai America/New_York; do
             TZ="$zone" python -m pytest -q \
-              paimon-python/pypaimon/tests/native_cast_completion_test.py \
-              paimon-python/pypaimon/tests/native_temporal_zone_cast_test.py \
-              paimon-python/pypaimon/tests/native_schema_cast_test.py \
-              paimon-python/pypaimon/tests/native_partition_metadata_test.py \
+              paimon-python/pypaimon/tests/read/authorization_cast_test.py \
+              paimon-python/pypaimon/tests/read/temporal_zone_cast_test.py \
+              paimon-python/pypaimon/tests/read/schema_cast_test.py \
+              paimon-python/pypaimon/tests/catalog/partition_metadata_test.py \
               -k 'TIMESTAMP or temporal'
           done
 
   lerobot-compatibility:
+    needs: rust-backend
     name: LeRobot ${{ matrix.lerobot }} / Python ${{ matrix.python }} / TorchCodec ${{ matrix.torchcodec }}
     timeout-minutes: 40
     runs-on: ubuntu-24.04
@@ -330,6 +450,8 @@ jobs:
             torchcodec: "0.3.0"
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
@@ -408,6 +530,10 @@ jobs:
           git fetch --depth=1 origin "$previous_revision"
           mkdir -p "$previous_package"
           git archive "$previous_revision" pypaimon | tar -x -C "$previous_package"
+          # Roll back the archived client with its original Arrow read contract.
+          # Only the previous writer subprocess imports from this directory.
+          PIP_CONSTRAINT= "$RUNNER_TEMP/lerobot-061/bin/python" -m pip install \
+            --no-deps --target "$previous_package" 'pypaimon-rust==0.5.0'
           PYTHONPATH="$PWD" python pypaimon/tests/lerobot_writer_upgrade_test.py --check-previous-writer \
             "$RUNNER_TEMP/lerobot-07-tables" "$previous_package" "$RUNNER_TEMP/lerobot-061/bin/python"
       - name: Test LeRobot import, export, training reads and writer
@@ -423,7 +549,7 @@ jobs:
             pypaimon/tests/lerobot_merge_test.py \
             pypaimon/tests/lerobot_text_fields_test.py \
             pypaimon/tests/lerobot_video_timestamps_test.py \
-            pypaimon/tests/lerobot_native_reader_test.py \
+            pypaimon/tests/lerobot_frame_lookup_test.py \
             pypaimon/tests/lerobot_official_reader_test.py \
             pypaimon/tests/multimodal_lerobot_writer_test.py
 
@@ -448,11 +574,14 @@ jobs:
           PYTEST_REPORT
 
   video-minimum:
+    needs: rust-backend
     name: Video / PyAV 14.2
     timeout-minutes: 15
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
       - uses: actions/setup-python@v6
         with:
           python-version: "3.10"
@@ -467,6 +596,7 @@ jobs:
         run: python -m pytest -q pypaimon/tests/video_remux_test.py
 
   torch:
+    needs: rust-backend
     name: PyTorch / Python 3.10
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -475,6 +605,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
 
       - name: Install system dependencies
         shell: bash
@@ -509,6 +641,7 @@ jobs:
 
   # Check core installation across Python versions, then basic Ray compatibility on 3.10.
   compatibility:
+    needs: rust-backend
     name: Package and Ray compatibility
     timeout-minutes: 60
     # setup-python provides Python 3.9 builds for Ubuntu 24.04, not 26.04.
@@ -516,6 +649,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+      - *download-backend
+      - *select-backend
 
       - name: Install system dependencies
         run: |

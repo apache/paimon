@@ -28,9 +28,10 @@ from pypaimon import Schema as PaimonSchema
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.catalog.catalog_exception import (
     TableAlreadyExistException,
-    TableNotExistException,
     TagNotExistException,
 )
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.common.native_support import is_native_catalog_error
 from pypaimon.common.identifier import Identifier
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
 from pypaimon.multimodal.lerobot.loader import _nonnegative_integer, _validate_video_timestamp_range
@@ -224,7 +225,7 @@ def _managed_table_options(frames_identifier):
 
 
 def _companion_table_identifiers(frames_table):
-    options = frames_table.table_schema.options
+    options = frames_table.options()
     identifiers = {}
     for name, key in _COMPANION_OPTION_KEYS.items():
         value = options.get(key)
@@ -267,18 +268,10 @@ def _prepare_metadata_tables(connection, schemas):
     return tables
 
 
-def _metadata_write_tables(tables):
-    # Resolve each companion's own location, including on existing REST tables.
-    # OSS may resolve to Jindo, which cannot create data directories or write
-    # commit manifests through the native backend.
-    return {
-        name: table.copy({
-            "write.native.enabled": "false",
-            "commit.native.enabled": "false",
-        })
-        if str(table.table_path).startswith("oss://") else table
-        for name, table in tables.items()
-    }
+def _initial_import_table(table):
+    # The initial tags and BTree commits require exactly one APPEND per component.
+    # Keep automatic compaction out of this commit without changing table defaults.
+    return table.copy({"write-only": "true"})
 
 
 def _commit_metadata(
@@ -294,7 +287,7 @@ def _commit_metadata(
     component_snapshots = [
         (tables["episodes"].identifier, episodes_snapshot_id),
     ]
-    snapshot_id = _append_arrow(tables["datasets"], metadata["datasets_table"])
+    snapshot_id = _append_arrow(_initial_import_table(tables["datasets"]), metadata["datasets_table"])
     _require_initial_snapshot("datasets", snapshot_id)
     component_snapshots.append((tables["datasets"].identifier, snapshot_id))
     frames_table = connection.catalog.get_table(frames_identifier)
@@ -311,13 +304,13 @@ def _commit_metadata(
 
 
 def _build_initial_btree(table, column, data_snapshot_id):
-    latest = table.snapshot_manager().get_latest_snapshot()
+    latest = table.latest_snapshot()
     if latest is None or latest.id != data_snapshot_id:
         raise RuntimeError(
             "LeRobot initial import detected concurrent writes to %s before "
             "building its %s BTree." % (table.identifier, column))
     added = table.create_global_index(column, index_type="btree")
-    latest = table.snapshot_manager().get_latest_snapshot()
+    latest = table.latest_snapshot()
     if added <= 0 or latest is None or latest.id != data_snapshot_id + 1:
         raise RuntimeError(
             "LeRobot initial import could not publish an isolated "
@@ -336,9 +329,8 @@ def create_lerobot_tag(connection, table_name, tag_name):
     """
     _validate_tag_name(tag_name)
     frames_identifier = connection._identifier(table_name)
-    try:
-        frames = connection.catalog.get_table(frames_identifier)
-    except TableNotExistException:
+    frames = get_table_if_exists(connection.catalog, frames_identifier)
+    if frames is None:
         frames = connection.catalog.get_table(
             _companion_identifier(frames_identifier, "_frames"))
     identifiers = _companion_table_identifiers(frames)
@@ -346,7 +338,7 @@ def create_lerobot_tag(connection, table_name, tag_name):
     snapshots = {}
     for name, identifier in identifiers.items():
         table = connection.catalog.get_table(identifier)
-        snapshot = table.snapshot_manager().get_latest_snapshot()
+        snapshot = table.latest_snapshot()
         if snapshot is None:
             raise ValueError("LeRobot component %s has no snapshot." % name)
         snapshots[name] = snapshot.id
@@ -483,8 +475,12 @@ def _tag_snapshot_id(catalog, identifier, tag_name):
         snapshot = response.snapshot
     except TagNotExistException:
         return None
+    except ValueError as error:
+        if is_native_catalog_error(error, 404, 'TAG'):
+            return None
+        raise
     except NotImplementedError:
-        snapshot = catalog.get_table(identifier).tag_manager().get(tag_name)
+        snapshot = catalog.get_table(identifier).get_tag(tag_name)
     return None if snapshot is None else snapshot.id
 
 

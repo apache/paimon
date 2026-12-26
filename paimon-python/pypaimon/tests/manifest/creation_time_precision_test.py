@@ -25,14 +25,14 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.data.timestamp import Timestamp
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.table.row.generic_row import GenericRow
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.mark.parametrize('prefix_filter', [False, True], ids=['generic', 'filtered-block'])

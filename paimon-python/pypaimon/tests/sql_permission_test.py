@@ -37,10 +37,11 @@ from pypaimon.management.resource_type import ResourceType
 from pypaimon.management.row_filter import RowFilter
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.schema_change import SchemaChange
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 
-pytestmark = [pytest.mark.native_plan, pytest.mark.skipif(
+pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')]
 
 TOKEN = 'test-token'
@@ -164,7 +165,9 @@ def test_column_grants_restrict_both_readers(clients):
     allowed = [{'id': row['id'], 'region': row['region']} for row in ROWS]
     assert _python_rows(catalog, ('id', 'region')) == allowed
     assert _sql_rows(context, ('id', 'region')) == allowed
-    with pytest.raises(TableNoPermissionException):
+    from pypaimon.catalog.rust_catalog import RustCatalog
+    error = ValueError if isinstance(catalog, RustCatalog) else TableNoPermissionException
+    with pytest.raises(error, match='(?i)permission'):
         _python_rows(catalog)
     with pytest.raises(Exception, match='(?i)permission'):
         _sql_rows(context)
@@ -199,7 +202,7 @@ def test_sql_and_pypaimon_manage_the_same_policies(clients):
         ('ROW_FILTER', None, EU_ONLY, None),
     ]
 
-    with pytest.raises(PolicyAlreadyExistException):
+    with raises_catalog_error(catalog, PolicyAlreadyExistException, 409):
         policies.create_policy(DataPolicy.row_filter(ORDERS, RowFilter(EU_ONLY), ANALYST))
     with pytest.raises(Exception, match='already exists'):
         context.sql("CALL sys.create_policy(database => 'default', table => 'orders', "

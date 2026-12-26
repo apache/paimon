@@ -123,6 +123,11 @@ public class PartitionsTable implements ReadonlyTable {
     }
 
     @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(storeTable, PARTITIONS);
+    }
+
+    @Override
     public RowType rowType() {
         return TABLE_TYPE;
     }

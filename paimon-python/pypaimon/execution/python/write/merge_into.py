@@ -35,7 +35,7 @@ from pypaimon.write.merge_transform import (
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.backend_dispatch import create_python_write
+from pypaimon.write.table_write import create_python_write
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.merge_inputs import (
     _PrepareCtx,

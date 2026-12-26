@@ -110,8 +110,8 @@ public class MultiTablesCompactorSourceBuilderITCase extends AbstractTestBase
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.WRITE_ONLY.key(), "true");
         if (!defaultOptions) {
-            // change options to test whether CompactorSourceBuilder work normally
-            options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2");
+            options.put(
+                    CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.LATEST_DELTA.toString());
         }
         options.put("bucket", "1");
         long monitorInterval = 1000;
@@ -200,8 +200,6 @@ public class MultiTablesCompactorSourceBuilderITCase extends AbstractTestBase
     public void testStreamingRead(boolean defaultOptions) throws Exception {
         Map<String, String> options = new HashMap<>();
         if (!defaultOptions) {
-            // change options to test whether CompactorSourceBuilder work normally
-            options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2");
             options.put(
                     CoreOptions.CHANGELOG_PRODUCER.key(),
                     CoreOptions.ChangelogProducer.NONE.toString());
@@ -371,8 +369,6 @@ public class MultiTablesCompactorSourceBuilderITCase extends AbstractTestBase
     public void testIncludeAndExcludeTableRead(boolean defaultOptions) throws Exception {
         Map<String, String> options = new HashMap<>();
         if (!defaultOptions) {
-            // change options to test whether CompactorSourceBuilder work normally
-            options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2");
             options.put(
                     CoreOptions.CHANGELOG_PRODUCER.key(),
                     CoreOptions.ChangelogProducer.NONE.toString());
@@ -499,8 +495,8 @@ public class MultiTablesCompactorSourceBuilderITCase extends AbstractTestBase
         Map<String, String> options = new HashMap<>();
         options.put(CoreOptions.WRITE_ONLY.key(), "true");
         if (!defaultOptions) {
-            // change options to test whether CompactorSourceBuilder work normally
-            options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), "2");
+            options.put(
+                    CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.LATEST_DELTA.toString());
         }
         options.put("bucket", "1");
         long monitorInterval = 1000;

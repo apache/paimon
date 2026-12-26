@@ -24,6 +24,7 @@ import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DataTypeRoot;
 
 import org.apache.flink.table.catalog.exceptions.CatalogException;
@@ -93,6 +94,17 @@ public class TableStatsUtil {
         if (colStat instanceof CatalogColumnStatisticsDataString) {
             CatalogColumnStatisticsDataString stringColStat =
                     (CatalogColumnStatisticsDataString) colStat;
+            if (DataTypeChecks.isDecimal256(field.type())) {
+                // Only cardinality and null counts apply to the stored decimal.
+                return ColStats.newColStats(
+                        field.id(),
+                        stringColStat.getNdv(),
+                        null,
+                        null,
+                        stringColStat.getNullCount(),
+                        null,
+                        null);
+            }
             if (typeRoot.equals(DataTypeRoot.CHAR) || typeRoot.equals(DataTypeRoot.VARCHAR)) {
                 return ColStats.newColStats(
                         field.id(),

@@ -17,23 +17,19 @@
 """Lossless metadata adaptation for Core file scans."""
 
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
-from pypaimon.write.commit_message_serializer import deserialize_commit_message
+from pypaimon.execution.native.file_metadata import data_file
+from pypaimon.table.row.generic_row import GenericRowDeserializer
+
+
+def manifest_entry(table, entry):
+    partition = GenericRowDeserializer.from_bytes(entry.partition, table.partition_keys_fields)
+    file = data_file(entry.file, table.trimmed_primary_keys_fields)
+    if not file.external_path:
+        file.file_path = canonical_data_file_path(table, partition.values, entry.bucket, file.file_name)
+    return ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file)
 
 
 def from_native_file_plan(table, plan):
-    entries = []
-    for entry in plan.files():
-        # Reuse the existing v14 file-metadata bridge, including historical
-        # stats, external paths, BLOB descriptors and row-tracking metadata.
-        message = deserialize_commit_message(
-            entry._to_commit_message().serialize(), table.partition_keys_fields,
-            table.trimmed_primary_keys_fields)
-        file = message.new_files[0]
-        file.file_path = (file.physical_path() if file.external_path else canonical_data_file_path(
-            table, message.partition, entry.bucket, file.file_name))
-        entries.append(ManifestEntry(
-            entry.kind, GenericRow(list(message.partition), table.partition_keys_fields),
-            entry.bucket, entry.total_buckets, file))
+    entries = [manifest_entry(table, entry) for entry in plan.files()]
     return entries, plan.snapshot_id()

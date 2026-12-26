@@ -21,8 +21,6 @@ from copy import copy
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 import uuid
 
-import pyarrow as pa
-
 from pypaimon.table.special_fields import SpecialFields
 
 if TYPE_CHECKING:
@@ -58,39 +56,40 @@ def read_search_result(query, result, concurrency, remote_args, override_num_blo
             lookup._projection.append(row_id)
         builder = lookup._configured_read_builder()
         reader = builder.new_read()
-        row_ids = result.results()
-        empty_result = row_ids.is_empty()
-        if empty_result or query._metadata_only_result():
-            table = reader._output_arrow_schema().empty_table()
-            if not empty_result:
-                table = pa.Table.from_arrays([pa.array(list(row_ids), type=pa.int64())], schema=table.schema)
-            dataset = ray.data.from_arrow(query._finish_search_result(table, result, added_row_id))
+        if query._table.options.native_enabled():
+            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
+            selection = to_native_scored_result(result)
+            empty_result = len(selection) == 0
         else:
-            splits = builder.new_scan().with_global_index_result(result).plan().splits()
+            selection = result
+            empty_result = result.is_empty()
+        if query._metadata_only_result():
+            dataset = ray.data.from_arrow(query._read_global_index_result(selection))
+        elif empty_result:
+            empty = reader._output_arrow_schema().empty_table()
+            dataset = ray.data.from_arrow(query._finish_search_result(empty, selection, added_row_id))
+        else:
+            splits = builder.new_scan().with_global_index_result(selection).plan().splits()
             dataset = _read_lookup_splits(
                 reader, splits, concurrency, remote_args, override_num_blocks)
 
             # Only compact candidate metadata crosses the driver. Payloads remain in
             # worker blocks, including during score attachment and global ordering.
-            rank_column = "_paimon_search_rank_" + uuid.uuid4().hex
             finish = copy(query)
             finish._sort_by_score = False
-            sort_by_score = query._sort_by_score
-            score_getter = result.score_getter() if sort_by_score else None
+            if query._sort_by_score and not query._score_column:
+                finish._score_column = "_paimon_search_rank_" + uuid.uuid4().hex
 
             def finish_batch(batch):
-                output = finish._finish_search_result(batch, result, False)
-                if score_getter is not None:
-                    output = output.append_column(rank_column, pa.array(
-                        [-score_getter(value) for value in batch[row_id].to_pylist()], type=pa.float64()))
-                return output
+                return finish._finish_search_result(batch, result, False)
 
-            empty = reader._output_arrow_schema().empty_table()
             dataset = dataset.map_batches(finish_batch, batch_format="pyarrow")
-            empty = finish_batch(empty)
-            if sort_by_score:
-                dataset = dataset.sort([rank_column, row_id]).drop_columns([rank_column])
-                empty = empty.drop_columns([rank_column])
+            empty = finish_batch(reader._output_arrow_schema().empty_table())
+            if query._sort_by_score:
+                dataset = dataset.sort([finish._score_column, row_id], descending=[True, False])
+                if not query._score_column:
+                    dataset = dataset.drop_columns([finish._score_column])
+                    empty = empty.drop_columns([finish._score_column])
             if added_row_id:
                 dataset = dataset.drop_columns([row_id])
                 empty = empty.drop_columns([row_id])
@@ -102,7 +101,7 @@ def read_search_result(query, result, concurrency, remote_args, override_num_blo
             # changing the process-wide DataContext or unrelated Datasets.
             dataset.context.execution_options.preserve_order = True
 
-    setattr(dataset, "_paimon_blob_file_io", lookup._table.file_io)
+    setattr(dataset, "_paimon_blob_table", lookup._table)
     setattr(dataset, "_paimon_blob_columns", query._readable_blob_columns())
     maps, arrays = query._nested_blob_columns()
     setattr(dataset, "_paimon_map_blob_columns", maps)

@@ -66,7 +66,8 @@ class RESTTokenFileIO(FileIO):
     _SHORT_TOKEN_STATS = {"count": 0, "next_log": 0.0}
 
     def __init__(self, identifier: Identifier, path: str,
-                 catalog_options: Optional[Union[dict, Options]] = None):
+                 catalog_options: Optional[Union[dict, Options]] = None, *, catalog_loader=None):
+        self.catalog_loader = catalog_loader
         self.identifier = identifier
         self.path = path
         if catalog_options is None:
@@ -89,6 +90,7 @@ class RESTTokenFileIO(FileIO):
         state = self.__dict__.copy()
         # Remove non-serializable objects
         state.pop('api_instance', None)
+        state.pop('_identity_provider', None)
         state.pop('_uri_reader_factory_cache', None)
         state.pop('_file_io_scope', None)
         state.pop('_token_lock', None)
@@ -323,9 +325,15 @@ class RESTTokenFileIO(FileIO):
         For Bear Token auth: returns the bearer token string.
         For unknown auth: returns 'anonymous'.
         """
-        if self.api_instance is None:
-            self.api_instance = RESTApi(self.properties, False)
-        auth_provider = self.api_instance.rest_auth_function.auth_provider
+        if self.api_instance is not None:
+            auth_provider = self.api_instance.rest_auth_function.auth_provider
+        else:
+            # Computing a cache key must not install a Python transport. The
+            # catalog can still supply the token on a cache miss.
+            from pypaimon.api.auth import AuthProviderFactory
+            if not hasattr(self, '_identity_provider'):
+                self._identity_provider = AuthProviderFactory.create_auth_provider(self.properties)
+            auth_provider = self._identity_provider
         if isinstance(auth_provider, DLFAuthProvider):
             return auth_provider.get_token().access_key_id or 'anonymous'
         if isinstance(auth_provider, BearTokenAuthProvider):
@@ -407,9 +415,6 @@ class RESTTokenFileIO(FileIO):
 
     def refresh_token(self):
         self.log.info(f"begin refresh data token for identifier [{self.identifier}]")
-        if self.api_instance is None:
-            self.api_instance = RESTApi(self.properties, False)
-
         table_identifier = self.identifier
         if self.identifier.is_system_table():
             # Strip the system-table suffix; preserve the branch so the token
@@ -420,7 +425,13 @@ class RESTTokenFileIO(FileIO):
                 branch=self.identifier.get_branch_name(),
             )
 
-        response = self.api_instance.load_table_token(table_identifier)
+        api = self.api_instance
+        loader = getattr(self, 'catalog_loader', None)
+        if api is None and loader is not None:
+            api = loader
+        if api is None:
+            self.api_instance = api = RESTApi(self.properties, False)
+        response = api.load_table_token(table_identifier)
         self.log.info(
             f"end refresh data token for identifier [{self.identifier}] expiresAtMillis [{response.expires_at_millis}]"
         )

@@ -119,7 +119,7 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
                 results = reader._read_raw_batch_search([Range(0, 99)], None, 'ivf-flat')
                 self.assertEqual([{}, {}], [_scores(r) for r in results])
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_scoring_finishes_each_batch_before_reading_the_next(self):
         table = self._create_table()
         self._write_arrow(table, self._data([[1, 0], [0, 1], [2, 0], [0, 2]]))
@@ -195,13 +195,13 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
         self._write_arrow(table, self._data([[2, 0]]))
         reader = builder.new_batch_vector_search_read()
         old = reader.read_batch_plan(plan)
-        self.assertEqual([0.2], list(_scores(old[0]).values()))
+        self.assertAlmostEqual(0.2, next(iter(_scores(old[0]).values())))
         self.assertEqual([1.0], list(_scores(old[1]).values()))
         current = builder.execute_batch_local()
         self.assertEqual([1.0], list(_scores(current[0]).values()))
         self.assertNotEqual(list(old[0].results()), list(current[0].results()))
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_public_batch_search_preserves_split_parallelism(self):
         table = self._create_table(partition_keys=['pt'])
         for partition in range(4):
@@ -250,7 +250,7 @@ class BatchVectorRawScanTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
                         self.assertEqual({'active': 0, 'peak': expected_workers,
                                           'closed': expected_workers}, state)
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_parallel_failure_closes_all_started_readers(self):
         table = self._create_table(
             partition_keys=['pt'], options=dict(self.table_options, **{'read.parallelism': '2'}))

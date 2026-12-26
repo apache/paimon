@@ -30,6 +30,8 @@ import unittest
 from typing import Iterator, List, Optional, Tuple
 from unittest import mock
 
+import pytest
+
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
@@ -86,6 +88,10 @@ def boost_query(positive, negative, negative_boost):
 # ----------------------------- table stubs ---------------------------------
 
 
+# These fixtures use Python index readers and synthetic table metadata.
+pytestmark = pytest.mark.python_only
+
+
 class _StubSchema:
     def __init__(self):
         self.options = {}
@@ -96,6 +102,7 @@ class _StubTable:
 
     def __init__(self, fields, entries, partition_fields=None):
         self.fields = fields
+        self.primary_keys: List[str] = []
         self.partition_keys_fields = partition_fields or []
         self.partition_keys: List[str] = [
             f.name for f in self.partition_keys_fields]
@@ -527,6 +534,28 @@ class GlobalIndexLiveRowFilterTest(unittest.TestCase):
 class VectorReaderFactoryTest(unittest.TestCase):
     """Vector reader factory compatibility."""
 
+    def test_empty_row_id_filter_skips_vector_index_load(self):
+        from pypaimon.execution.native.read.vindex_reader import NativeVindexVectorGlobalIndexReader
+        from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
+            LuminaVectorGlobalIndexReader,
+        )
+        from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
+            PythonVindexVectorGlobalIndexReader,
+        )
+        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+        from pypaimon.globalindex.vindex_reader import VindexVectorGlobalIndexReader
+
+        args = (mock.Mock(), "/indexes", [GlobalIndexIOMeta("vec.index", 1)])
+        batch = BatchVectorSearch([[1., 0.], [0., 1.]], 1, "embedding", include_row_ids=RoaringBitmap64())
+        for reader in (VindexVectorGlobalIndexReader(*args),
+                       PythonVindexVectorGlobalIndexReader(*args),
+                       NativeVindexVectorGlobalIndexReader(*args, None, mock.Mock()),
+                       LuminaVectorGlobalIndexReader(*args)):
+            with self.subTest(reader=type(reader).__name__), reader, mock.patch.object(
+                    reader, "_ensure_loaded", side_effect=AssertionError("Unexpected index load")):
+                self.assertIsNone(reader.visit_vector_search(batch.for_index(0)).result())
+                self.assertEqual([None, None], reader.visit_batch_vector_search(batch).result())
+
     def test_lumina_reader_accepts_new_and_legacy_identifiers(self):
         from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
             LUMINA_IDENTIFIERS,
@@ -585,7 +614,7 @@ class LuminaOptionsTest(unittest.TestCase):
         self.assertEqual("128", merged["hnsw.ef_search"])
 
 
-class NativeFullTextIndexOptionsTest(unittest.TestCase):
+class FullTextIndexOptionsTest(unittest.TestCase):
     """Native full-text option metadata."""
 
     def test_empty_metadata_uses_empty_options(self):
@@ -1418,18 +1447,12 @@ class VectorSearchFilterTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
 
-        class _Options:
-            options = Options({"ivf.refine_factor": "2"})
-
-            def vector_index_search_mode(self_inner):
-                return CoreOptions(self_inner.options).vector_index_search_mode()
-
         entry = _entry(None, field_id=1, index_type="ivf-pq",
                        file_name="vec.index", row_range_start=0,
                        row_range_end=9)
         table = _StubTable(fields=[self.id_field, self.embedding_field],
                            entries=[entry])
-        table.options = _Options()
+        table.options = CoreOptions(Options({"ivf.refine_factor": "2"}))
         _patch_snapshot(self, [entry])
         _install_raw_vector_read_builder(
             table, "embedding", {i: [float(i)] for i in range(10)})
@@ -1493,7 +1516,7 @@ class VectorSearchFilterTest(unittest.TestCase):
 
         class _FakeLazyReader:
             def __init__(self_inner, key_serializer, file_io, index_path,
-                         io_metas, executor=None, fallback_scan_max_size=None):
+                         io_metas, executor=None, fallback_scan_max_size=None, total_row_count=None):
                 captured_io_metas.append(list(io_metas))
 
             def close(self_inner):
@@ -2006,7 +2029,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2070,7 +2093,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             observed_types.append(index_type)
             return [_StubReader()]
 
@@ -2137,7 +2160,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2202,7 +2225,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader(io_meta.file_name) for io_meta in io_metas]
 
         with mock.patch(
@@ -2251,7 +2274,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             return [_StubReader() for _ in io_metas]
 
         with mock.patch(
@@ -2303,7 +2326,7 @@ class VectorSearchMultiShardScalarTest(unittest.TestCase):
 
         def _stub_create_inner_readers(
                 index_type, file_io, index_path, field, io_metas,
-                executor=None, options=None):
+                executor=None, options=None, total_row_count=None):
             observed_types.append(index_type)
             return [_StubReader()]
 
@@ -3164,8 +3187,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table.copy_without_time_travel.reset_mock()
         result = reader.read([split])
 
-        table.copy_without_time_travel.assert_called_once_with({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        table.copy_without_time_travel.assert_not_called()
         self.assertEqual([1], sorted(list(result.results())))
 
     def test_read_batch_does_not_reuse_snapshot_from_previous_plan(self):
@@ -3194,8 +3216,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table.copy_without_time_travel.reset_mock()
         results = reader.read_batch([split])
 
-        table.copy_without_time_travel.assert_called_once_with({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        table.copy_without_time_travel.assert_not_called()
         self.assertEqual([1], sorted(list(results[0].results())))
 
     def test_read_plan_clears_conflicting_time_travel_options(self):

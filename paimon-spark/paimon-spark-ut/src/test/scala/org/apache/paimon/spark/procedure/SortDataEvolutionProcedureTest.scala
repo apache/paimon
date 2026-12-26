@@ -141,6 +141,23 @@ class SortDataEvolutionProcedureTest extends PaimonSparkTestBase {
     }
   }
 
+  test("range sort uses numeric order for wide decimals") {
+    withTable("T") {
+      sql("""CREATE TABLE T (id INT, p STRING COMMENT '__DECIMAL_FIELD;76,38')
+            |TBLPROPERTIES ('data-evolution.enabled'='true','row-tracking.enabled'='true',
+            |'bucket'='-1','write-only'='true')""".stripMargin)
+      sql("""INSERT INTO T SELECT /*+ COALESCE(1) */ * FROM VALUES
+            |(1,'2'), (2,'10'), (3,'-1'), (4,'-1.00000000000000000000000000000000000001')
+            |AS data(id, p)""".stripMargin)
+      withSQLConf("spark.sql.shuffle.partitions" -> "2") {
+        checkAnswer(sql("CALL sys.sort_data_evolution('T', '[0,3]', 'p')"), Row(1) :: Nil)
+      }
+      assert(
+        sql("SELECT id FROM T ORDER BY _ROW_ID").collect().toList ==
+          List(Row(4), Row(3), Row(1), Row(2)))
+    }
+  }
+
   test("sort preserves disjoint global index files in the same partition") {
     withTable("T") {
       sql("""CREATE TABLE T (id INT) TBLPROPERTIES (

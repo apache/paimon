@@ -28,12 +28,16 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import Mock
 
-from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.catalog_errors import raises_catalog_error
+from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.catalog.catalog_exception import TableNotExistException
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table.rust_table import RustTable
 from pypaimon.table.system import system_table_loader
 
 
@@ -69,6 +73,7 @@ class FilesystemCatalogSystemTableDispatchTest(unittest.TestCase):
         self.temp_dir = tempfile.mkdtemp(prefix="sys_dispatch_")
         self.warehouse = os.path.join(self.temp_dir, "warehouse")
         self.catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        self.table_class = RustTable if isinstance(self.catalog, RustCatalog) else FileStoreTable
         self.catalog.create_database("db", False)
         fields = [
             DataField.from_dict({"id": 1, "name": "id", "type": "INT"}),
@@ -79,9 +84,9 @@ class FilesystemCatalogSystemTableDispatchTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def test_regular_get_table_still_returns_file_store_table(self):
+    def test_regular_table_uses_catalog_backend(self):
         table = self.catalog.get_table("db.t")
-        self.assertIsInstance(table, FileStoreTable)
+        self.assertIsInstance(table, self.table_class)
         self.assertFalse(table.identifier.is_system_table())
 
     def test_get_system_table_routes_through_loader(self):
@@ -95,7 +100,7 @@ class FilesystemCatalogSystemTableDispatchTest(unittest.TestCase):
         self.assertIsInstance(sys_table, _FakeSystemTable)
         self.assertEqual(marker, sys_table.marker)
         # The loader is passed the BASE table, not a system-table identifier.
-        self.assertIsInstance(sys_table.base_table, FileStoreTable)
+        self.assertIsInstance(sys_table.base_table, self.table_class)
         self.assertFalse(sys_table.base_table.identifier.is_system_table())
         self.assertEqual("t", sys_table.base_table.identifier.get_table_name())
 
@@ -105,7 +110,7 @@ class FilesystemCatalogSystemTableDispatchTest(unittest.TestCase):
             self.catalog.get_table("db.t$definitely_not_a_system_table")
 
     def test_system_table_request_for_missing_base_propagates_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.catalog, TableNotExistException, 404):
             self.catalog.get_table("db.does_not_exist$snapshots")
 
     def test_query_auth_rejects_physical_metadata_tables(self):
@@ -141,19 +146,13 @@ class RestCatalogSystemTableDispatchTest(unittest.TestCase):
 
         def fake_load_data_table(identifier):
             loaded_identifiers.append(identifier)
-            # The system-table loader only needs an object that quacks like
-            # a base table; the production factories will exercise the real
-            # FileStoreTable surface.
             from pypaimon.common.identifier import Identifier as _Ident
             assert isinstance(identifier, _Ident)
             assert not identifier.is_system_table(), (
                 "dispatch must strip the $-suffix before reaching "
                 "_load_data_table; got: " + identifier.get_object_name())
 
-            class _FakeBaseTable:
-                pass
-
-            base = _FakeBaseTable()
+            base = Mock(spec=Table)
             base.identifier = identifier
             base.options = CoreOptions.from_dict(options or {})
             return base

@@ -32,20 +32,19 @@ from pypaimon.write.row_id_conflict import RowIdExistenceConflict
 
 class RayRowIdConflictRewriterTest(unittest.TestCase):
 
-    def test_cross_schema_check_selects_python_before_dispatch(self):
+    def test_cross_schema_check_preserves_table_backend(self):
         table = Mock()
-        table.options.native_commit_enabled.return_value = True
+        table.options.native_enabled.return_value = True
         base = Mock(id=1, schema_id=0)
         latest = Mock(id=2, schema_id=1)
         messages = [self._message(1, 'staged')]
         with patch('pypaimon.ray.row_id_conflict_rewriter.check_row_id_conflicts') as check:
             _validate_no_logical_conflict(table, messages, latest, base)
-        table.copy.assert_called_once_with({'commit.native.enabled': 'false'})
-        check.assert_called_once_with(table.copy.return_value, messages, 2, 1)
+        check.assert_called_once_with(table, messages, 2, 1)
 
     def test_same_schema_native_check_failure_is_not_replayed(self):
         table = Mock()
-        table.options.native_commit_enabled.return_value = True
+        table.options.native_enabled.return_value = True
         base = Mock(id=1, schema_id=0)
         latest = Mock(id=2, schema_id=0)
         failure = PermissionError('native authorization failed')
@@ -70,7 +69,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
                 'data-evolution.write-cols-optimization.enabled': 'true',
             },
         )
-        table = Mock(table_schema=schema)
+        table = Mock(fields=schema.fields, schema=Mock(return_value=schema))
         file = Mock(schema_id=1, write_cols=None)
 
         self.assertEqual(
@@ -92,8 +91,8 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
                         current_type = RowType(True, [DataField(5, 'inner', current_type)])
                     historical = TableSchema(id=0, fields=[DataField(1, 'nest', old_type)])
                     current = TableSchema(id=1, fields=[DataField(1, 'renamed_nest', current_type)])
-                    table = Mock(table_schema=current)
-                    table.schema_manager.get_schema.return_value = historical
+                    table = Mock(fields=current.fields, schema=Mock(return_value=current))
+                    table.metadata_reader.return_value.schema.return_value = historical
                     file = Mock(schema_id=0, write_cols=['nest'], first_row_id=0)
                     if added_child:
                         with self.assertRaisesRegex(RuntimeError, 'cannot expand ROW field'):
@@ -121,15 +120,13 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
         builder.new_commit.side_effect = commits
         commit_table = Mock()
         schema = TableSchema(id=0, fields=[])
-        commit_table.table_schema = schema
-        commit_table.schema_manager.latest.return_value = schema
+        commit_table.schema.return_value = schema
+        commit_table.copy_with_latest_schema.return_value = commit_table
         commit_table.copy_without_time_travel.return_value = commit_table
         commit_table.new_batch_write_builder.return_value = builder
         table = Mock()
         table.copy_without_time_travel.return_value = commit_table
-        table.snapshot_manager.return_value.get_latest_snapshot.side_effect = (
-            snapshots
-        )
+        table.latest_snapshot.side_effect = snapshots
         table.options.commit_timeout.return_value = 60_000
         table.options.commit_max_retries.return_value = max_retries
         table.options.data_evolution_row_id_conflict_rewrite_max_size.return_value = 256 * 1024 * 1024

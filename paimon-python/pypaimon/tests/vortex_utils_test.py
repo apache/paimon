@@ -201,7 +201,7 @@ class VortexUtilsTest(unittest.TestCase):
         from pypaimon import CatalogFactory, Schema
         from pypaimon.execution.python.write.writer.data_writer import DataWriter
 
-        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
+        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh'), 'native.enabled': False})
         catalog.create_database('db', True)
         data = pa.table({'id': [1], 'embedding': pa.array([[1, 2]], type=pa.list_(pa.float32(), 2))})
         catalog.create_table('db.t', Schema.from_pyarrow_schema(data.schema, options={'file.format': 'vortex'}),
@@ -300,7 +300,7 @@ class VortexUtilsTest(unittest.TestCase):
     def test_table_option_selects_compact_encodings(self):
         from pypaimon import CatalogFactory, Schema
 
-        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
+        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh'), 'native.enabled': False})
         catalog.create_database('db', True)
         pa_schema = pa.schema([('id', pa.int64())])
         catalog.create_table('db.t', Schema.from_pyarrow_schema(
@@ -341,7 +341,7 @@ class VortexUtilsTest(unittest.TestCase):
         """Writes a table with ``options`` and returns the edition that the writer was given."""
         from pypaimon import CatalogFactory, Schema
 
-        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh')})
+        catalog = CatalogFactory.create({'warehouse': os.path.join(self.temp_dir, 'wh'), 'native.enabled': False})
         catalog.create_database('db', True)
         pa_schema = pa.schema([('id', pa.int64())])
         catalog.create_table('db.t', Schema.from_pyarrow_schema(

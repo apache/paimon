@@ -2000,7 +2000,12 @@ trait MergeIntoAppendTableTest extends PaimonSparkTestBase with PaimonAppendTabl
               sql(
                 s"CALL sys.compact(table => '$target', order_strategy => 'order', order_by => 'id')")
             } catch {
-              case a: Throwable => assert(a.getMessage.contains("Conflicts during commits"))
+              case a: Throwable =>
+                // Sort compact commits with commit.last-safe-snapshot, so a concurrent merge
+                // makes it fail in strict mode.
+                assert(
+                  a.getMessage.contains("Conflicts during commits") || a.getMessage.contains(
+                    "commit.strict-mode.enabled is true"))
             }
             checkAnswer(sql(s"SELECT count(*) FROM $target"), Seq(Row(1)))
           }

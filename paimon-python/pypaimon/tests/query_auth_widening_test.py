@@ -105,7 +105,7 @@ class TestWidenedReadsDoNotCrash(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.catalog = CatalogFactory.create(
-            {'warehouse': os.path.join(cls.tempdir, 'wh')})
+            {'native.enabled': False, 'warehouse': os.path.join(cls.tempdir, 'wh')})
         cls.catalog.create_database('db', True)
 
         cls.flat_schema = pa.schema([

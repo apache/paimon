@@ -36,6 +36,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+import pytest
 
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -99,6 +100,8 @@ from pypaimon.multimodal.lerobot.source import (
     _validate_info_paths,
 )
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.video_frame_index_utils import FrameIndex
 
 try:
@@ -110,6 +113,14 @@ try:
     import av
 except ImportError:
     av = None
+
+
+def _padding_key(feature):
+    try:
+        from lerobot.utils.constants import PAD_TIME
+    except ImportError:
+        return feature + "_is_pad"
+    return PAD_TIME + "." + feature
 
 
 class _ManualDatasetReader(pmm.PaimonDatasetReader):
@@ -155,12 +166,11 @@ def _replaced_contract(field, old, new):
 
 
 def _catalog_rows(connection, name):
-    try:
-        table = connection.catalog.get_table(connection._identifier(name))
-    except TableNotExistException:
+    table = get_table_if_exists(connection.catalog, connection._identifier(name))
+    if table is None:
         prefix, suffix = name.rsplit("_", 1)
         if suffix not in ("info", "stats", "tasks", "subtasks"):
-            raise
+            raise AssertionError(f"Missing table {name}")
         sources = _catalog_rows(connection, prefix + "_datasets")
         if not sources:
             return []
@@ -1574,7 +1584,7 @@ class LeRobotValidationTest(unittest.TestCase):
         torch.testing.assert_close(
             sample["action"], torch.tensor([0.0, 1.0, 2.0]))
         self.assertEqual([False, False, False],
-                         sample["action_is_pad"].tolist())
+                         sample[_padding_key("action")].tolist())
         batch = next(iter(dataset.to_dataloader(
             batch_size=2, shuffle=False, num_workers=0)))
         self.assertEqual([0, 1], batch["index"].tolist())
@@ -1794,7 +1804,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
             connection.catalog.drop_table(connection._identifier("robot_datasets"))
             with patch.object(connection.catalog, "create_tag") as create_tag:
-                with self.assertRaises(TableNotExistException):
+                with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                     connection.create_lerobot_tag("robot_frames", "incomplete")
             create_tag.assert_not_called()
 
@@ -1803,7 +1813,7 @@ class LeRobotValidationTest(unittest.TestCase):
                     "pypaimon.multimodal.lerobot.source._SourceFileIO",
                     return_value=_RemoteLeRobotFileIO(source, remote)):
                 connection.load_from_lerobot("no_stats", remote, tag_name="ready")
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("no_stats_stats")
             no_stats = connection.get_table("no_stats_frames")
             self.assertEqual(
@@ -2851,7 +2861,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "non-empty"):
                     connection.load_from_lerobot("empty_frames", source)
             import_lerobot.assert_not_called()
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("empty_frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2993,7 +3003,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "non-empty"):
                 connection.load_from_lerobot("frames", source)
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -3054,7 +3064,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 "subtask_index": [0],
             }), info)
 
-    def test_native_metadata_does_not_require_json_values(self):
+    def test_metadata_does_not_require_json_values(self):
         import pandas as pd
 
         temp_dir = Path(tempfile.mkdtemp(prefix="pypaimon_lerobot_native_"))
@@ -3146,7 +3156,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "fps must be positive"):
                 connection.load_from_lerobot("frames", source)
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -3212,6 +3222,7 @@ class LeRobotValidationTest(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    @pytest.mark.python_only
     def test_episode_aware_multi_video_import(self):
         import pandas as pd
 
@@ -3816,9 +3827,14 @@ class LeRobotValidationTest(unittest.TestCase):
                 delta_timestamps={"camera": [0.0, 0.1]},
             )
             try:
+                from pypaimon.table.rust_table import RustTable
                 transferred = []
                 file_io = table.raw_table.file_io
-                read_ranges = file_io.read_ranges_coalesced
+                if isinstance(dataset._read_table, RustTable):
+                    storage, method = dataset._read_table, "_read_blob_ranges"
+                else:
+                    storage, method = file_io, "read_ranges_coalesced"
+                read_ranges = getattr(storage, method)
                 read_file_range = file_io.read_file_range
                 selected = [descriptors[2], camera_b_descriptors[2]]
                 tracked = []
@@ -3848,8 +3864,8 @@ class LeRobotValidationTest(unittest.TestCase):
                     return read_file_range(path, offset, length)
 
                 with patch.object(
-                        file_io,
-                        "read_ranges_coalesced",
+                        storage,
+                        method,
                         side_effect=track_ranges), patch.object(
                             file_io,
                             "read_file_range",
@@ -3869,7 +3885,7 @@ class LeRobotValidationTest(unittest.TestCase):
                     atol=1e-4,
                 )
                 self.assertEqual(
-                    [False, False], middle["camera_is_pad"].tolist())
+                    [False, False], middle[_padding_key("camera")].tolist())
                 self.assertEqual(
                     1, len(dataset._video_collators[0]._decoders))
                 self.assertGreater(sum(transferred), 0)
@@ -4639,7 +4655,7 @@ class LeRobotImportTest(unittest.TestCase):
             delta_timestamps={"subtask_index": [-0.1, 0.0, 0.2]})
         samples = padded.__getitems__([2, 2])
         self.assertEqual([True, False, False],
-                         samples[0]["subtask_index_is_pad"].tolist())
+                         samples[0][_padding_key("subtask_index")].tolist())
         for sample in samples:
             self.assertEqual([0, 0, None], [
                 None if value is None else int(value)
@@ -4863,7 +4879,14 @@ class LeRobotImportTest(unittest.TestCase):
                 "pypaimon.multimodal.blob_read.fetch_blob_bodies",
                 wraps=fetch_blob_bodies) as fetch:
             last, first = dataset.__getitems__([4, 0])
-        self.assertEqual(0, len(scan_calls))
+        # Rust plans one filtered lookup for the whole batch. The Python
+        # reader reuses the file index captured when the dataset was opened.
+        if table.raw_table.options.native_enabled():
+            self.assertEqual(1, len(scan_calls))
+            self.assertIsNotNone(scan_calls[0].predicate)
+            self.assertIsNone(dataset.reader._frame_locator)
+        else:
+            self.assertEqual([], scan_calls)
         self.assertEqual(1, read.call_count)
         self.assertEqual([0, 1, 3, 4], read.call_args.args[0])
         self.assertEqual(1, fetch.call_count)
@@ -4880,9 +4903,9 @@ class LeRobotImportTest(unittest.TestCase):
             last["action"].tolist(),
         )
         self.assertEqual([False, False, True],
-                         last["action_is_pad"].tolist())
+                         last[_padding_key("action")].tolist())
         self.assertEqual([True, False, False],
-                         first["action_is_pad"].tolist())
+                         first[_padding_key("action")].tolist())
 
         restored_reader = pickle.loads(pickle.dumps(dataset.reader))
         try:
@@ -4972,16 +4995,14 @@ class LeRobotImportTest(unittest.TestCase):
         self.assertEqual(1, episode.num_episodes)
         self.assertEqual(2, int(episode[0]["index"]))
 
+    @pytest.mark.python_only
     def test_paimon_dataset_rejects_unavailable_frame_index(self):
         self.connection.load_from_lerobot(
             "missing_frame_index", self.image_source)
         # Exercise the Python locator's failures explicitly; Native lookup
         # does not open this scanner or invoke its internal hooks.
         dataset = pmm.PaimonLeRobotDataset(
-            self.connection.get_table("missing_frame_index_frames").copy({
-                "read.native.enabled": "false",
-                "scan.native-plan.enabled": "false",
-            }))
+            self.connection.get_table("missing_frame_index_frames"))
 
         with patch.object(
                 dataset._frame_locator, "_index_scanner",
@@ -5006,6 +5027,7 @@ class LeRobotImportTest(unittest.TestCase):
                     RuntimeError, "Failed to query the Paimon global index"):
                 dataset[0]
 
+    @pytest.mark.python_only
     def test_paimon_dataset_rejects_query_authorization(self):
         self.connection.load_from_lerobot(
             "authorized_frames", self.image_source)
@@ -5182,7 +5204,7 @@ class LeRobotImportTest(unittest.TestCase):
             self.connection.load_from_lerobot(
                 "stale", self.image_source)
 
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.connection.catalog, TableNotExistException, 404):
             self.connection.get_table("stale_frames")
         self.connection.catalog.get_table(stale)
 
@@ -5193,7 +5215,7 @@ class LeRobotImportTest(unittest.TestCase):
                 self.image_source,
                 options={"data-evolution.enabled": "false"},
             )
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.connection.catalog, TableNotExistException, 404):
             self.connection.catalog.get_table(
                 self.connection._identifier("invalid_options_frames"))
 

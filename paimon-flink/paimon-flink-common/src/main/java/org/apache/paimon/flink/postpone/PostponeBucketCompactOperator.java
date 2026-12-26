@@ -30,10 +30,12 @@ import org.apache.paimon.table.PostponeUtils.CompactBucket;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.FixedBucketRowKeyExtractor;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 
 import org.apache.flink.streaming.api.operators.InputSelection;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
+import org.apache.flink.streaming.runtime.tasks.StreamTask;
 
 import java.util.LinkedHashSet;
 import java.util.Set;
@@ -120,15 +122,14 @@ public class PostponeBucketCompactOperator
 
     @Override
     public void close() throws Exception {
-        try {
-            if (write != null) {
+        try (AutoCloseable closeOperator = super::close;
+                IOManagerImpl spillManager = ioManager) {
+            StreamTask<?, ?> task = getContainingTask();
+            if (task != null && (task.isFailing() || task.isCanceled())) {
+                IOUtils.closeQuietly(write);
+            } else if (write != null) {
                 write.close();
             }
-        } finally {
-            if (ioManager != null) {
-                ioManager.close();
-            }
-            super.close();
         }
     }
 }

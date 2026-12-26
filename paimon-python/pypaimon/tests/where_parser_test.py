@@ -137,6 +137,12 @@ class WhereParserCastLiteralTest(unittest.TestCase):
         self.assertFalse(_cast_literal('false', 'BOOLEAN'))
         self.assertFalse(_cast_literal('0', 'BOOLEAN'))
 
+    def test_cast_binary(self):
+        for type_name in ('BLOB', 'BINARY(3)', 'VARBINARY(32)'):
+            self.assertEqual('汉'.encode('utf-8'), _cast_literal('汉', type_name))
+            self.assertEqual(b'', _cast_literal('', type_name))
+            self.assertIsNone(_cast_literal(None, type_name))
+
     def test_cast_string(self):
         self.assertEqual(_cast_literal('hello', 'STRING'), 'hello')
         self.assertEqual(_cast_literal('hello', 'VARCHAR(100)'), 'hello')
@@ -251,6 +257,22 @@ class WhereParserParseTest(unittest.TestCase):
         self.assertEqual(predicate.method, 'in')
         self.assertEqual(predicate.field, 'city')
         self.assertEqual(predicate.literals, ['Beijing', 'Shanghai'])
+
+    def test_in_string_list_with_doubled_quote(self):
+        predicate = parse_where_clause("city IN ('it''s', 'Shanghai')", self.fields)
+        self.assertEqual(predicate.method, 'in')
+        self.assertEqual(predicate.literals, ["it's", 'Shanghai'])
+
+    def test_null_literals(self):
+        for clause, expected in [
+            ("name IN ('NULL', NULL, \"null\")", ['NULL', None, 'null']),
+            ("id NOT IN (1, nUlL)", [1, None]),
+            ("active = NULL", [None]),
+            ("age BETWEEN NULL AND 5", [None, 5]),
+            ("name LIKE NULL", [None]),
+        ]:
+            with self.subTest(clause=clause):
+                self.assertEqual(parse_where_clause(clause, self.fields).literals, expected)
 
     def test_not_in(self):
         predicate = parse_where_clause("id NOT IN (4, 5)", self.fields)
@@ -621,6 +643,16 @@ class ReadBuilderStringFilterTest(unittest.TestCase):
         self.assertEqual(self._scan_ids("age BETWEEN 10 AND 40"), [1, 2])
         self.assertEqual(self._scan_ids("city LIKE 'Bei%'"), [1, 3])
         self.assertEqual(self._scan_ids("name IS NULL"), [3])
+
+    def test_in_with_null_literal(self):
+        self.assertEqual(self._scan_ids("name NOT IN ('Alice', NULL)"), [])
+        self.assertEqual(self._scan_ids("name NOT IN ('Alice', 'NULL')"), [2, 4])
+        self.assertEqual(self._scan_ids("age IN (15, nULl)", projection=['id']), [2])
+
+    def test_not_between_with_null_bound(self):
+        self.assertEqual(self._scan_ids("id NOT BETWEEN NULL AND 3"), [4])
+        self.assertEqual(self._scan_ids("id NOT BETWEEN 2 AND NULL"), [1])
+        self.assertEqual(self._scan_ids("id NOT BETWEEN NULL AND NULL"), [])
 
     def test_not_like_null_pattern(self):
         self.assertEqual(self._scan_ids("name NOT LIKE nUlL"), [])

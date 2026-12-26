@@ -77,18 +77,21 @@ class _FakeSchema:
         self.fields = fields
 
 
-class _FakeSchemaManager:
+class _FakeMetadataReader:
     def __init__(self, fields, error=None):
         self._fields = fields
         self._error = error
 
-    def latest(self):
+    def latest_schema(self):
         if self._error is not None:
             raise self._error
         return _FakeSchema(self._fields)
 
 
 class _FakeOptions:
+    def native_enabled(self):
+        return False
+
     def blob_descriptor_fields(self):
         return set()
 
@@ -106,12 +109,16 @@ class _FakeTable:
     def __init__(self, fields, latest_fields=None, latest_error=None):
         self.fields = fields
         self.options = _FakeOptions()
-        self.schema_manager = _FakeSchemaManager(
+        self._metadata = _FakeMetadataReader(
             fields if latest_fields is None else latest_fields, latest_error)
+
+    def metadata_reader(self):
+        return self._metadata
 
 
 def _make_scan(auth_result, read_type, table):
     scan = TableScan.__new__(TableScan)
+    scan._execution = None
     scan.predicate = None
     scan.partition_predicate = None
     scan._query_auth_fn = lambda select: auth_result
@@ -124,7 +131,9 @@ def _make_scan(auth_result, read_type, table):
 
 
 def _make_read(table, read_type, nested_name_paths=None):
+    from pypaimon.execution.python.read.table_read import PythonTableRead
     read = TableRead.__new__(TableRead)
+    read._reader_type = PythonTableRead
     read.table = table
     read.read_type = read_type
     read.predicate = None
@@ -414,7 +423,7 @@ class TestScanValidationWiring(unittest.TestCase):
         fields = [_string_field(0, "id"), _string_field(1, "mail")]
         scan = _make_scan(auth, fields, _FakeTable(fields))
         with self.assertRaises(ValueError) as ctx:
-            scan._TableScan__auth_query()
+            scan._authorize()
         self.assertIn("email", str(ctx.exception))
 
     def test_scan_rejects_mask_reading_a_masked_column(self):
@@ -429,7 +438,7 @@ class TestScanValidationWiring(unittest.TestCase):
         ]
         scan = _make_scan(auth, fields, _FakeTable(fields))
         with self.assertRaises(ValueError) as ctx:
-            scan._TableScan__auth_query()
+            scan._authorize()
         self.assertIn("raw value", str(ctx.exception))
 
     def test_scan_rejects_mask_stale_against_latest_schema_only(self):
@@ -439,7 +448,7 @@ class TestScanValidationWiring(unittest.TestCase):
         scan = _make_scan(
             auth, read_fields, _FakeTable(read_fields, latest_fields=latest_fields))
         with self.assertRaises(ValueError) as ctx:
-            scan._TableScan__auth_query()
+            scan._authorize()
         self.assertIn("email", str(ctx.exception))
 
     def test_scan_rejects_rule_column_renamed_in_read_schema(self):
@@ -449,7 +458,7 @@ class TestScanValidationWiring(unittest.TestCase):
         scan = _make_scan(
             auth, read_fields, _FakeTable(read_fields, latest_fields=latest_fields))
         with self.assertRaises(ValueError) as ctx:
-            scan._TableScan__auth_query()
+            scan._authorize()
         self.assertIn("renamed since", str(ctx.exception))
 
     def test_scan_allows_valid_rules(self):
@@ -460,12 +469,12 @@ class TestScanValidationWiring(unittest.TestCase):
             _string_field(2, "dept"),
         ]
         scan = _make_scan(auth, fields, _FakeTable(fields))
-        self.assertIs(scan._TableScan__auth_query(), auth)
+        self.assertIs(scan._authorize(), auth)
 
     def test_scan_without_rules_skips_validation(self):
         fields = [_string_field(0, "id")]
         scan = _make_scan(TableQueryAuthResult(None, None), fields, _FakeTable(fields))
-        self.assertIsNone(scan._TableScan__auth_query())
+        self.assertIsNone(scan._authorize())
 
     def test_scan_propagates_a_latest_schema_read_failure(self):
         auth = TableQueryAuthResult(None, {"email": _null_mask()})
@@ -473,7 +482,7 @@ class TestScanValidationWiring(unittest.TestCase):
         table = _FakeTable(fields, latest_error=RuntimeError("no schema"))
         scan = _make_scan(auth, fields, table)
         with self.assertRaises(RuntimeError):
-            scan._TableScan__auth_query()
+            scan._authorize()
 
 
 class TestReadValidationWiring(unittest.TestCase):
@@ -790,20 +799,20 @@ class _CountingCatalog:
         return SimpleNamespace(fields=self._fields)
 
 
-def _exploding_schema_manager():
+def _exploding_metadata_reader():
     def boom():
         raise AssertionError("the schema directory must not be listed")
-    return SimpleNamespace(latest=boom)
+    return SimpleNamespace(latest_schema=boom)
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
 
     def _table(self, cached, latest):
         return SimpleNamespace(
             fields=cached, options=CoreOptions(Options({})),
             is_primary_key_table=False,
-            schema_manager=_exploding_schema_manager(),
+            metadata_reader=_exploding_metadata_reader,
             catalog_environment=_CountingCatalog(latest))
 
     def test_a_catalog_backed_table_never_lists_the_schema_directory(self):
@@ -855,7 +864,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
             read.to_arrow([QueryAuthSplit(object(), auth)], parallelism=1)
         self.assertEqual(table.catalog_environment.get_table_calls, 3)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_a_read_without_rules_never_asks_the_catalog(self):
         fields = [_string_field(0, "id"), _string_field(1, "email")]
         table = self._table(fields, fields)
@@ -873,14 +882,15 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
         pickle.dumps(read._auth_schema)
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class TestReaderAppliesTheRules(unittest.TestCase):
 
     def _read(self, fields, data, latest=None, projected=None):
         latest_schema = SimpleNamespace(fields=fields if latest is None else latest)
+        metadata = SimpleNamespace(latest_schema=lambda: latest_schema)
         table = SimpleNamespace(
             fields=fields, options=CoreOptions(Options({})), is_primary_key_table=False,
-            schema_manager=SimpleNamespace(latest=lambda: latest_schema))
+            metadata_reader=lambda: metadata)
         read = TableRead(table, None, fields if projected is None else projected)
 
         def storage(split, **kwargs):
@@ -951,7 +961,7 @@ class TestReaderAppliesTheRules(unittest.TestCase):
 
         def boom():
             raise RuntimeError("no schema")
-        read.table.schema_manager.latest = boom
+        read.table.metadata_reader().latest_schema = boom
         auth = TableQueryAuthResult(None, {"email": _null_mask()})
         with self.assertRaises(RuntimeError):
             self._rows(read, auth)

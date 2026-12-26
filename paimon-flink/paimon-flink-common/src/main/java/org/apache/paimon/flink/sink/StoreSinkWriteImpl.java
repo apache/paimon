@@ -226,11 +226,11 @@ public class StoreSinkWriteImpl implements StoreSinkWrite {
 
     @Override
     public void close() throws Exception {
-        if (write != null) {
-            write.close();
+        try (IOManagerImpl ioManager = paimonIOManager) {
+            if (write != null) {
+                write.close();
+            }
         }
-
-        paimonIOManager.close();
     }
 
     @Override

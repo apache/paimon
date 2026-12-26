@@ -41,50 +41,52 @@ Keep this boundary when adding or moving code:
 
 ```text
 pypaimon/
+  catalog/                      Public factory, shared catalog contracts and models
   common/
     arrow_predicate.py          Standalone Arrow predicate and transform helpers
     external_path_provider.py   Shared external file placement strategies
   read/                         Public read/scan APIs, Arrow output and explain
-    read_dispatch.py            Read/scan selection across the two backends
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
-    backend_dispatch.py         Preparation, backend selection and commit coordination
-    write_dispatch.py           Writer coordination and safe pre-write switching
-    update_dispatch.py          Update/upsert/delete/MERGE coordination
     input_adapter.py            Pandas transport and distributed input conversion
     merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
     merge_transform.py          Shared Arrow assignments and callable inputs
     ray_datasink.py              Ray worker writes and coordinator commits
   globalindex/                  Public index contracts and backend coordination
-    index_dispatch.py           Index selection and Vindex resource ownership
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata, definitions and input routing
+  manifest/                     Reader contracts, manifest entries and schemas
   table/source/
-    search_dispatch.py          Search selection and transported-plan coordination
-  table/system/                 SystemSplit metadata and common Arrow output
+  table/system/                 System table schemas, SystemSplit and Arrow output
   ray/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     python/
+      catalog/                  Filesystem and REST catalog implementations
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
+      manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners/readers and merge execution
-        search/                 Vector/text/hybrid search and Python factories
+        search/                 Vector/text/hybrid search, hit selection and batch lookup
+        system/                 System table materialization, filtering and projection
+        temporal.py             As-of, interpolation and window matching
         blob_view_lookup.py     Upstream Blob descriptor planning, loading and resolution
         interval_partition.py   Primary-key sorted-run grouping
         map_shared_shredding.py Physical MAP decoding and selected-column pruning
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
-      write/                    File writers, committers and update execution
+      write/                    Row-kind filtering, file writers, commits and updates
       globalindex/              Index file codecs, readers, writers and build algorithms
       index/                    Primary-key index source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
+      catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
       table.py                  Rust table/configuration bridge
-      read/                     Rust scan/read/search and system metadata adapters
+      manifest.py               Rust manifest readers
+      read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
 
@@ -95,10 +97,23 @@ they do not inherit either backend. Documented public method signatures, default
 paths and supported subclass/instance hooks remain stable. Shared input/result
 contracts include schemas, predicates, plans, splits and commit messages.
 
+The factory selects the built-in filesystem or REST catalog before importing
+its concrete implementation. Both backends share filesystem paths, system
+table routing, REST response conversion and error mapping. Each backend owns
+its table construction, partition operations and external schema resolution.
+Explicit imports of the existing catalog classes remain available. JDBC and
+custom catalog registrations keep their own constructors.
+
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK
-just because it is installed. Planning, reading, writing and committing retain
-independent options; shared plans and commit messages connect those stages.
+just because it is installed. The factory selects the table implementation once
+using `native.enabled`. The table and its copies retain that choice across
+planning, reading, writing and committing. When a native factory declines an
+operation, the adapter raises `NotImplementedError` with the option for selecting
+Python. Setup and execution failures propagate to the caller. A captured
+row-ID plan and its
+table must use the same backend, as must the source and target of a table
+MERGE. Shared plans and commit messages keep their public representations.
 The public `TableScan.file_scanner`, `AsyncStreamingTableScan` and
 `StreamTableScan` are backend-neutral facades, including direct construction.
 Accessing file configuration does not construct a Python scanner. File plans
@@ -110,9 +125,8 @@ Direct `TableUpdateByRowId`, `TableDeleteByRowId` and `ShardTableUpdator`
 construction also selects one execution backend before loading target files.
 Direct `TableWrite`, batch/stream writers and postpone fixed-bucket writers
 use the same selection boundary as builders while retaining their public class
-and subclass hooks. Writer resources and update executors are created in
-`write/backend_dispatch.py`; the public classes only delegate to the selected
-implementation. Python-only nested writers use explicit Python factories.
+and subclass hooks. Native builders return a single adapter around the Rust writer. Direct
+construction preserves the public batch hooks on that same adapter. Python-only nested writers use explicit Python factories.
 An operation that selected Python keeps its nested update/delete writers and
 writer-owned metadata restoration in Python, including MERGE actions and
 dynamic-bucket HASH validation. A committer that selected Python retains it
@@ -124,18 +138,18 @@ consumed by the explicitly selected Python workers without per-worker rescans.
 Python Blob View and search readers keep their internal source reads and scans
 in Python, including captured snapshot views. Public table copies only share
 resource containers; backend caches are allocated by the backend that uses them.
-Hybrid queries that select Python keep their default route planning, child
-execution and rank fusion in Python. Explicit subclass and instance hooks retain
-their original owners; standalone public route and rank calls still select their
-own backend. This also applies when hooks call `super()` or saved public methods;
-the query and its route workers retain Python selection until each call exits.
-Scan selection, including LeRobot's indexed-read preference, belongs
-to `read_dispatch`; public scans do not mirror private Native capability methods.
+Hybrid queries use the table's backend for route planning, child execution and
+rank fusion. Custom Python hooks require a Python table.
+Each scan, reader, writer and committer selects its implementation once from
+the table's execution mode. The public builders share this behavior with
+direct construction.
+LeRobot uses the same scan interface for indexed reads. A standalone Vindex
+reader uses native.enabled and requires the selected engine to be available.
 Each scan retains its selected executor until its configuration changes. The
 Python executor owns its private file scanner and applies public file-level
 configuration. Installing, replacing or removing scanner execution hooks
-invalidates that executor; explicit instance and subclass hooks select Python
-before any Native capability probe and run after authorization.
+invalidates that executor. Explicit instance and subclass hooks require a
+Python table and run after authorization.
 The Python executor also compares captured requests before reusing its scanner,
 so in-place changes to range containers refresh planning without selecting a
 different backend or retaining an earlier authorization scope.
@@ -207,8 +221,11 @@ Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.
 Local and Native MERGE use shared `write` helpers without importing the public
 Ray package. Public Ray helper entry points delegate to those same helpers.
-System-table output applies common Arrow filtering/projection to `SystemSplit`
-results from either metadata provider without creating a Python file reader.
+Native system-table scans return one lightweight `SystemSplit`. The reader
+passes the predicate, projection and limit to Rust when it reads the metadata.
+Python system-table scans keep the materialized Arrow table in the split.
+The Python reader applies predicates before projection and limit. Both paths
+use the public system table schemas and output adapters.
 
 Search readers accept an optional `SearchTaskExecutor` when executing a complete
 plan. `SearchTask` and its dependency/context transport contract stay in
@@ -271,7 +288,7 @@ helpers directly; TableRead does not mirror private Native methods.
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.
 The public batch facade exposes only `prepare_commit()`, with a one-time guard;
 the public stream facade requires `prepare_commit(identifier)`. These signatures
-also apply to Native facades, including after an explicit switch to Python.
+also apply to Native facades.
 Invalid call arguments fail before either executor prepares files.
 Public stream write, update and commit entry points normalize integer-like
 commit identifiers to Java `long` / Rust `i64` before execution starts.
@@ -324,11 +341,11 @@ change planning concurrency, so it is not enabled by ordinary `plan()` calls.
 
 ## Failure and resource boundaries
 
-Only preparation can select a fallback backend. Reads fail without replaying
-through another backend after iteration begins. A writer cannot switch after
-accepting a mutation. Update, MERGE and commit publication calls execute outside
-preparation fallback handlers, because an exception may follow a successful
-write or publication. Preserve prepared files when an outcome is uncertain;
+The catalog or path factory selects the table implementation. The native
+adapter requires a `RustTable`. An unsupported capability can be identified
+before execution. A failed native plan, reader setup, write or commit must
+propagate its error. Never retry the operation through another implementation.
+Preserve prepared files when an outcome is uncertain. An
 explicit `TableCommit.abort` remains for known abandoned, uncommitted files.
 
 Close retained readers on completion, cancellation and failures. Cleanup errors

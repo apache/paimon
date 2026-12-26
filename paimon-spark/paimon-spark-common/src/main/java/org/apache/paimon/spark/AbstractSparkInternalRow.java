@@ -170,7 +170,7 @@ public abstract class AbstractSparkInternalRow extends SparkInternalRow {
 
     @Override
     public UTF8String getUTF8String(int ordinal) {
-        return fromPaimon(row.getString(ordinal));
+        return DataConverter.getUTF8String(row, ordinal, rowType.getTypeAt(ordinal));
     }
 
     @Override

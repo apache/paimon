@@ -305,16 +305,23 @@ public class DataEvolutionBatchScan implements DataTableScan {
         return this;
     }
 
+    /** Unwrap a batch scan or its data evolution wrapper to an {@link AbstractBatchTableScan}. */
+    @Nullable
+    public static AbstractBatchTableScan unwrapBatchScan(TableScan scan) {
+        if (scan instanceof DataEvolutionBatchScan) {
+            scan = ((DataEvolutionBatchScan) scan).batchScan;
+        }
+        return scan instanceof AbstractBatchTableScan ? (AbstractBatchTableScan) scan : null;
+    }
+
     /** Pin a batch scan or its data evolution wrapper to an already resolved snapshot. */
     public static void pinStartingSnapshot(TableScan scan, @Nullable Snapshot snapshot) {
         if (snapshot == null) {
             return;
         }
-        if (scan instanceof DataEvolutionBatchScan) {
-            scan = ((DataEvolutionBatchScan) scan).batchScan;
-        }
-        if (scan instanceof AbstractBatchTableScan) {
-            ((AbstractBatchTableScan) scan).withStartingSnapshot(snapshot);
+        AbstractBatchTableScan batchScan = unwrapBatchScan(scan);
+        if (batchScan != null) {
+            batchScan.withStartingSnapshot(snapshot);
         }
     }
 
@@ -586,6 +593,11 @@ public class DataEvolutionBatchScan implements DataTableScan {
     @Nullable
     public String readProtectionTagName() {
         return batchScan.readProtectionTagName();
+    }
+
+    @Override
+    public List<String> readProtectionTagNames() {
+        return batchScan.readProtectionTagNames();
     }
 
     private static boolean supportsIndexQuery(CoreOptions options) {

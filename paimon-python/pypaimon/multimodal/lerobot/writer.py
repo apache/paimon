@@ -28,10 +28,7 @@ import numpy as np
 import pyarrow as pa
 from packaging.version import Version
 
-from pypaimon.catalog.catalog_exception import (
-    DatabaseNotExistException,
-    TableNotExistException,
-)
+from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
@@ -44,7 +41,6 @@ from pypaimon.multimodal.lerobot.metadata import (
     _EMPTY_EPISODES_SCHEMA,
     _companion_table_identifiers,
     _managed_table_options,
-    _metadata_write_tables,
     _json_value,
     _overwrite_arrow,
     _plan_metadata_tables,
@@ -319,10 +315,9 @@ class PaimonLeRobotWriter:
                 % sorted(reserved_options))
         create_options.update(_managed_table_options(
             connection._identifier(table_name)))
-        try:
-            self._table = connection.get_table(table_name)
-            created = False
-        except (DatabaseNotExistException, TableNotExistException):
+        self._table = get_table_if_exists(connection, table_name)
+        created = self._table is None
+        if created:
             if "subtask_index" in self.features \
                     and requested_subtasks is None:
                 raise ValueError(
@@ -333,7 +328,6 @@ class PaimonLeRobotWriter:
                 schema=self._source_schema,
                 options=create_options,
             )
-            created = True
         self._target_schema = _target_schema(self._table.raw_table)
         _validate_lerobot_schema(
             self._source_schema, self._target_schema, table_name)
@@ -344,9 +338,9 @@ class PaimonLeRobotWriter:
             0,
             "LeRobot",
         )
-        self._metadata_tables = _metadata_write_tables(
+        self._metadata_tables = (
             _prepare_metadata_tables(
-                connection, _plan_metadata_tables(metadata, self._table.raw_table.table_schema))
+                connection, _plan_metadata_tables(metadata, self._table.raw_table.schema()))
             if created else self._open_metadata_tables(
                 connection, self._table.raw_table, metadata)
         )
@@ -415,10 +409,9 @@ class PaimonLeRobotWriter:
         return tables
 
     def _load_existing_state(self):
-        snapshot = self._table.raw_table.snapshot_manager() \
-            .get_latest_snapshot()
+        snapshot = self._table.raw_table.latest_snapshot()
         if snapshot is None:
-            if any(table.snapshot_manager().get_latest_snapshot() is not None
+            if any(table.latest_snapshot() is not None
                    for table in self._metadata_tables.values()):
                 raise ValueError(
                     "Existing LeRobot table group state is inconsistent.")
@@ -437,7 +430,7 @@ class PaimonLeRobotWriter:
 
     def _state_from_companion_tables(self):
         datasets = self._metadata_tables["datasets"]
-        snapshot = datasets.snapshot_manager().get_latest_snapshot()
+        snapshot = datasets.latest_snapshot()
         if snapshot is None:
             raise ValueError("Existing LeRobot Dataset metadata is invalid.")
         # Read the aggregate and its convention from the same committed snapshot.
@@ -807,8 +800,7 @@ class PaimonLeRobotWriter:
                 # leave the published group unchanged and resumable.
                 self._table.catalog.alter_table(datasets.identifier, [SchemaChange.add_column(
                     _WRITER_FORMAT_COLUMN, AtomicType("INT"), comment=_WRITER_FORMAT_DESCRIPTION)])
-                datasets = _metadata_write_tables({
-                    "datasets": self._table.catalog.get_table(datasets.identifier)})["datasets"]
+                datasets = self._table.catalog.get_table(datasets.identifier)
                 self._metadata_tables["datasets"] = datasets
             dataset_schema = _target_schema(datasets)
             if _WRITER_FORMAT_COLUMN in dataset_schema.names:

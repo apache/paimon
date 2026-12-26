@@ -18,8 +18,8 @@
 import os
 from typing import List, Set, Tuple
 
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.read.plan import Plan
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
@@ -36,7 +36,7 @@ class IncrementalDiffScanner:
     """
 
     def __init__(self, table):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.manifest_list_manager = ManifestListManager(table)

@@ -21,6 +21,7 @@ package org.apache.paimon.table.source;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
@@ -29,18 +30,29 @@ import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArraysOverlap;
+import org.apache.paimon.predicate.Between;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.EndsWith;
 import org.apache.paimon.predicate.GeometryIntersectsTransform;
+import org.apache.paimon.predicate.GreaterOrEqual;
+import org.apache.paimon.predicate.IsNotNull;
 import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.LessOrEqual;
 import org.apache.paimon.predicate.Like;
+import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -57,6 +69,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 import static org.apache.paimon.predicate.PredicateVisitor.collectFieldIds;
 
@@ -82,6 +95,234 @@ class FilteredRowIdReader {
         this.planSnapshot = planSnapshot;
         this.partitionFilter = partitionFilter;
         this.filter = filter;
+    }
+
+    /** Recover confirmed rows from an OR without treating unverified candidates as hits. */
+    static RoaringNavigableMap64 exactOrMatches(
+            DataEvolutionGlobalIndexScanner scanner,
+            RowType rowType,
+            Predicate filter,
+            Set<IndexFileMeta> indexFiles,
+            RoaringNavigableMap64 eligibleRows,
+            DataEvolutionIndexSchema schema) {
+        if (!containsOr(filter)) {
+            return new RoaringNavigableMap64();
+        }
+        // ES can return a whole shard for unsupported predicates. Leave those branches
+        // to the normal post-filter instead of treating candidates as confirmed matches.
+        Set<Integer> esFields = new HashSet<>();
+        for (IndexFileMeta file : indexFiles) {
+            if ("es-index".equals(file.indexType())
+                    && file.globalIndexMeta().getIndexedFieldIds().size() == 1
+                    && schema.isCompatible(file)) {
+                esFields.add(file.globalIndexMeta().indexFieldId());
+            }
+        }
+        Function<Predicate, RoaringNavigableMap64> lookup =
+                term -> {
+                    if (!esFields.isEmpty()
+                            && !Collections.disjoint(esFields, collectFieldIds(rowType, term))) {
+                        return new RoaringNavigableMap64();
+                    }
+                    return scanner.scanWithCoverage(term, eligibleRows)
+                            .filter(e -> isExact(rowType, term, e, indexFiles, schema))
+                            .map(e -> e.result().results())
+                            .orElseGet(RoaringNavigableMap64::new);
+                };
+
+        // A matching array predicate proves non-nullness for its own rows anywhere in
+        // the filter. Resolve guards before combining branches so their order is irrelevant.
+        Map<Predicate, RoaringNavigableMap64> cache = new HashMap<>();
+        Map<String, Set<LeafPredicate>> arrays = new HashMap<>();
+        collectArrayPredicates(filter, arrays);
+        for (Set<LeafPredicate> leaves : arrays.values()) {
+            if (leaves.stream().noneMatch(leaf -> leaf.function() instanceof IsNotNull)) {
+                continue;
+            }
+            RoaringNavigableMap64 nonNullRows = new RoaringNavigableMap64();
+            for (LeafPredicate leaf : leaves) {
+                nonNullRows.or(cache.computeIfAbsent(leaf, lookup));
+                if (leaf.function() instanceof IsNotNull) {
+                    cache.put(leaf, nonNullRows);
+                }
+            }
+        }
+        RoaringNavigableMap64 matches =
+                exactMatches(
+                        filter,
+                        term -> {
+                            RoaringNavigableMap64 cached = cache.get(term);
+                            return cached == null ? lookup.apply(term) : cached;
+                        });
+        matches.and(eligibleRows);
+        return matches;
+    }
+
+    private static void collectArrayPredicates(
+            Predicate predicate, Map<String, Set<LeafPredicate>> arrays) {
+        if (predicate instanceof CompoundPredicate) {
+            for (Predicate child : ((CompoundPredicate) predicate).children()) {
+                collectArrayPredicates(child, arrays);
+            }
+        } else if (predicate instanceof LeafPredicate) {
+            LeafPredicate leaf = (LeafPredicate) predicate;
+            LeafFunction function = leaf.function();
+            if (leaf.transform().outputType() instanceof ArrayType
+                    && (function instanceof IsNotNull
+                            || function instanceof ArrayContains
+                            || function instanceof ArrayContainsAll
+                            || function instanceof ArraysOverlap)) {
+                leaf.fieldRefOptional()
+                        .ifPresent(
+                                ref ->
+                                        arrays.computeIfAbsent(ref.name(), k -> new HashSet<>())
+                                                .add(leaf));
+            }
+        }
+    }
+
+    private static boolean containsOr(Predicate predicate) {
+        if (!(predicate instanceof CompoundPredicate)) {
+            return false;
+        }
+        CompoundPredicate compound = (CompoundPredicate) predicate;
+        return compound.function() instanceof Or
+                || compound.children().stream().anyMatch(FilteredRowIdReader::containsOr);
+    }
+
+    private static RoaringNavigableMap64 exactMatches(
+            Predicate predicate, Function<Predicate, RoaringNavigableMap64> lookup) {
+        if (!(predicate instanceof CompoundPredicate)) {
+            return lookup.apply(predicate);
+        }
+        CompoundPredicate compound = (CompoundPredicate) predicate;
+        boolean union = compound.function() instanceof Or;
+        List<Predicate> children =
+                union ? PredicateBuilder.splitOr(predicate) : PredicateBuilder.splitAnd(predicate);
+        Map<Predicate, RoaringNavigableMap64> bounds = new HashMap<>();
+        if (!union) {
+            // Keep range bounds and composite keys together, but consume array guards
+            // separately so their proven rows also apply inside nested conjunctions.
+            List<Predicate> terms = new ArrayList<>();
+            List<Predicate> branches = new ArrayList<>();
+            for (Predicate child : children) {
+                boolean guard =
+                        child instanceof LeafPredicate
+                                && ((LeafPredicate) child).function() instanceof IsNotNull
+                                && ((LeafPredicate) child).transform().outputType()
+                                        instanceof ArrayType;
+                if (guard || child instanceof CompoundPredicate) {
+                    branches.add(child);
+                } else if (child instanceof LeafPredicate
+                        && ((LeafPredicate) child).function() instanceof Between) {
+                    // withFilter can fold the two outer bounds before we pair them with OR arms.
+                    LeafPredicate between = (LeafPredicate) child;
+                    terms.add(
+                            LeafPredicate.of(
+                                    between.transform(),
+                                    GreaterOrEqual.INSTANCE,
+                                    between.literals().subList(0, 1)));
+                    terms.add(
+                            LeafPredicate.of(
+                                    between.transform(),
+                                    LessOrEqual.INSTANCE,
+                                    between.literals().subList(1, 2)));
+                } else {
+                    terms.add(child);
+                }
+            }
+            if (branches.isEmpty()) {
+                return lookup.apply(predicate);
+            }
+            lookup = pairRangeBounds(terms, branches, lookup, bounds);
+            terms.removeAll(bounds.keySet());
+            children = branches;
+            if (!terms.isEmpty()) {
+                children.add(0, PredicateBuilder.and(terms));
+            }
+        }
+        RoaringNavigableMap64 result = new RoaringNavigableMap64();
+        for (int i = 0; i < children.size(); i++) {
+            // Keep expanded IN lists in one scan, including the evaluator's equality fallback.
+            LeafPredicate in =
+                    union
+                            ? GlobalIndexEvaluator.sameColumnIn(compound.function(), children, i)
+                            : null;
+            RoaringNavigableMap64 rows;
+            if (in != null) {
+                int end = i + in.literals().size();
+                rows = lookup.apply(PredicateBuilder.or(children.subList(i, end)));
+                i = end - 1;
+            } else {
+                rows = exactMatches(children.get(i), lookup);
+            }
+            if (union || i == 0) {
+                result.or(rows);
+            } else {
+                result.and(rows);
+            }
+            if (!union && result.isEmpty()) {
+                return result;
+            }
+        }
+        // Only probe a one-sided range if another arm matched rows outside its known hits.
+        for (Map.Entry<Predicate, RoaringNavigableMap64> entry : bounds.entrySet()) {
+            RoaringNavigableMap64 confirmed = entry.getValue();
+            if (confirmed.getLongCardinality() < result.getLongCardinality()
+                    || !RoaringNavigableMap64.and(result, confirmed).equals(result)) {
+                result.and(RoaringNavigableMap64.or(confirmed, lookup.apply(entry.getKey())));
+            }
+        }
+        return result;
+    }
+
+    // Each bounded scan proves both leaves. Share its rows across sibling ORs, keeping
+    // closed outer ranges together and checking other outer bounds after the intersection.
+    private static Function<Predicate, RoaringNavigableMap64> pairRangeBounds(
+            List<Predicate> terms,
+            List<Predicate> branches,
+            Function<Predicate, RoaringNavigableMap64> lookup,
+            Map<Predicate, RoaringNavigableMap64> bounds) {
+        if (terms.stream().noneMatch(GlobalIndexEvaluator::isRangeBound)) {
+            return lookup;
+        }
+        Set<Predicate> arms = new HashSet<>();
+        for (Predicate branch : branches) {
+            if (branch instanceof CompoundPredicate) {
+                PredicateBuilder.splitOr(branch).stream()
+                        .filter(GlobalIndexEvaluator::isRangeBound)
+                        .forEach(arms::add);
+            }
+        }
+        Map<Predicate, RoaringNavigableMap64> paired = new HashMap<>();
+        for (Predicate term : terms) {
+            if (!GlobalIndexEvaluator.isRangeBound(term)) {
+                continue;
+            }
+            boolean closed = terms.stream().anyMatch(other -> complementaryBounds(term, other));
+            for (Predicate arm : arms) {
+                if (complementaryBounds(term, arm)) {
+                    RoaringNavigableMap64 rows = lookup.apply(PredicateBuilder.and(term, arm));
+                    paired.merge(arm, rows, (a, b) -> RoaringNavigableMap64.or(a, b));
+                    if (!closed) {
+                        bounds.merge(term, rows, (a, b) -> RoaringNavigableMap64.or(a, b));
+                    }
+                }
+            }
+        }
+        return leaf -> {
+            RoaringNavigableMap64 known = paired.get(leaf);
+            return known == null ? lookup.apply(leaf) : known;
+        };
+    }
+
+    private static boolean complementaryBounds(Predicate bound, Predicate other) {
+        return GlobalIndexEvaluator.isRangeBound(other)
+                && ((LeafPredicate) bound)
+                        .fieldRefOptional()
+                        .equals(((LeafPredicate) other).fieldRefOptional())
+                && GlobalIndexEvaluator.isLowerBound((LeafPredicate) bound)
+                        != GlobalIndexEvaluator.isLowerBound((LeafPredicate) other);
     }
 
     /**
@@ -263,15 +504,6 @@ class FilteredRowIdReader {
         if (planSnapshot == null) {
             return table;
         }
-        Map<String, String> pinOptions = new HashMap<>();
-        pinOptions.put(
-                CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
-        pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(planSnapshot.id()));
-        pinOptions.put(CoreOptions.SCAN_VERSION.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TAG_NAME.key(), null);
-        pinOptions.put(CoreOptions.SCAN_WATERMARK.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
-        return table.copyWithoutTimeTravel(pinOptions);
+        return table.copyWithoutTimeTravel(TimeTravelUtil.snapshotOptions(planSnapshot.id()));
     }
 }

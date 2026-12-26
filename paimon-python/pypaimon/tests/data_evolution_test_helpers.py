@@ -43,6 +43,16 @@ import uuid
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
+
+
+def python_compaction_table(table):
+    """Use the Python commit hook to publish a synthetic COMPACT snapshot."""
+    if not is_rust_table(table):
+        return table
+    options = table.catalog_environment.catalog_context().options.to_map()
+    catalog = CatalogFactory.create({**options, 'native.enabled': False})
+    return catalog.get_table(table.identifier)
 
 
 # ======================================================================
@@ -143,6 +153,7 @@ class DataEvolutionTestBase:
         ('city', pa.string()),
     ])
 
+    catalog_options = {}
     table_options = {
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
@@ -156,7 +167,7 @@ class DataEvolutionTestBase:
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.warehouse = os.path.join(cls.tempdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse})
+        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse, **cls.catalog_options})
         cls.catalog.create_database('default', True)
 
     @classmethod

@@ -177,11 +177,15 @@ public class SortedIndexTopoBuilder {
             ScanResult<DataSplit> scanResult = optionalScanResult.get();
             List<DataSplit> splits = splitByContiguousRowRange(scanResult.entries());
             if (splits.isEmpty()) {
+                createDeleteStream(env, scanResult.deletedIndexEntries())
+                        .ifPresent(allStreams::add);
                 continue;
             }
             Map<BinaryRow, Map<Range, List<Split>>> partitionRangeSplits =
                     groupSplitsByRange(scanResult.rowRangeIndex(), splits);
             if (partitionRangeSplits.isEmpty()) {
+                createDeleteStream(env, scanResult.deletedIndexEntries())
+                        .ifPresent(allStreams::add);
                 continue;
             }
 
@@ -211,6 +215,8 @@ public class SortedIndexTopoBuilder {
                                 indexWriter,
                                 scanResult.scanSnapshotId());
                 if (!written.isPresent()) {
+                    createDeleteStream(env, scanResult.deletedIndexEntries())
+                            .ifPresent(allStreams::add);
                     continue;
                 }
                 commitMessages = written.get();
@@ -258,7 +264,9 @@ public class SortedIndexTopoBuilder {
                 }
 
                 if (buildTasks.isEmpty()) {
-                    return Optional.empty();
+                    createDeleteStream(env, scanResult.deletedIndexEntries())
+                            .ifPresent(allStreams::add);
+                    continue;
                 }
 
                 commitMessages =
@@ -282,17 +290,10 @@ public class SortedIndexTopoBuilder {
                                 maxParallelism);
             }
 
-            List<IndexManifestEntry> deletedIndexEntries = scanResult.deletedIndexEntries();
-            if (!deletedIndexEntries.isEmpty()) {
-                DataStream<Committable> deletes =
-                        StreamExecutionEnvironmentUtils.fromData(
-                                        env,
-                                        new CommittableTypeInfo(),
-                                        createDeleteCommittables(deletedIndexEntries)
-                                                .toArray(new Committable[0]))
-                                .name("Index Delete Source")
-                                .setParallelism(1);
-                commitMessages = commitMessages.union(deletes);
+            Optional<DataStream<Committable>> deletes =
+                    createDeleteStream(env, scanResult.deletedIndexEntries());
+            if (deletes.isPresent()) {
+                commitMessages = commitMessages.union(deletes.get());
             }
 
             allStreams.add(commitMessages);
@@ -304,6 +305,21 @@ public class SortedIndexTopoBuilder {
         DataStream<Committable>[] rest =
                 allStreams.subList(1, allStreams.size()).toArray(new DataStream[0]);
         return Optional.of(allStreams.get(0).union(rest));
+    }
+
+    private static Optional<DataStream<Committable>> createDeleteStream(
+            StreamExecutionEnvironment env, List<IndexManifestEntry> deletedIndexEntries) {
+        if (deletedIndexEntries.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(
+                StreamExecutionEnvironmentUtils.fromData(
+                                env,
+                                new CommittableTypeInfo(),
+                                createDeleteCommittables(deletedIndexEntries)
+                                        .toArray(new Committable[0]))
+                        .name("Index Delete Source")
+                        .setParallelism(1));
     }
 
     private static List<Committable> createDeleteCommittables(
@@ -459,7 +475,7 @@ public class SortedIndexTopoBuilder {
 
         DataStream<RowData> rowData =
                 input.map(
-                                row -> (RowData) new FlinkRowData(row),
+                                row -> new FlinkRowData(row, readType),
                                 org.apache.flink.table.runtime.typeutils.InternalTypeInfo.of(
                                         LogicalTypeConversion.toLogicalType(readType)))
                         .setParallelism(parallelism);

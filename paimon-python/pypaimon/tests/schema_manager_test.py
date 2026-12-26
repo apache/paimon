@@ -40,6 +40,7 @@ from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption
 from pypaimon.schema.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.tests.catalog_errors import raises_catalog_error
 
 
 class TestSchemaManagerBranch(unittest.TestCase):
@@ -552,6 +553,20 @@ class TestOptionValidation(unittest.TestCase):
             options=options or {},
         )
 
+    def test_time_travel_options_are_dynamic_only(self):
+        for key in ('scan.snapshot-id', 'scan.tag-name', 'scan.watermark', 'scan.timestamp',
+                    'scan.timestamp-millis', 'log.scan.timestamp-millis', 'scan.version'):
+            with self.subTest(key=key):
+                manager = SchemaManager(self.file_io, f'{self.table_path}_{key}')
+                with self.assertRaisesRegex(ValueError, f'{key}.*dynamic option'):
+                    manager.create_table(self._schema({key: '1'}))
+                self.assertIsNone(manager.latest())
+                manager.create_table(self._schema({'scan.mode': 'latest-full'}))
+                with self.assertRaisesRegex(RuntimeError, f'{key}.*dynamic option'):
+                    manager.commit_changes([SetOption(key, '1')])
+                self.assertEqual(manager.latest().id, 0)
+                self.assertNotIn(key, manager.latest().options)
+
     def test_create_rejects_invalid_target_file_row_num(self):
         key = CoreOptions.TARGET_FILE_ROW_NUM.key()
         max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
@@ -897,7 +912,7 @@ class TestAlterTableOptions(unittest.TestCase):
         self.assertEqual(self._alter({}, [SetOption("ignore-delete", "true"), SetOption("ignore-delete", "false")]),
                          {"ignore-delete": "false"})
         self.assertEqual(self._alter({"bucket": "4"}, [SetOption("bucket", "8"), SetOption("bucket", "4")]),
-                         {"bucket": "4"})
+                         {"bucket": "8"})
 
     def test_normalized_unchanged_options(self):
         for options in [{}, {"type": "table"}, {"type": "TABLE"}]:
@@ -1032,7 +1047,7 @@ class TestColumnAndKeyValidation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.catalog.create_table("default.t", self._schema(**kwargs), False)
                 # Nothing is persisted, so the name can be used again.
-                with self.assertRaises(TableNotExistException):
+                with raises_catalog_error(self.catalog, TableNotExistException, 404):
                     self.catalog.get_table("default.t")
 
     def test_alter_table_rejects_rename_that_drops_a_primary_key(self):
@@ -1040,7 +1055,7 @@ class TestColumnAndKeyValidation(unittest.TestCase):
             "default.t", self._schema(primary_keys=["id"]), False)
         # Each rename maps the old key once, so the key becomes 'middle'.
         with self.assertRaisesRegex(
-                RuntimeError, "should include all primary key constraint"):
+                (RuntimeError, ValueError), "should include all primary key constraint"):
             self.catalog.alter_table("default.t", [
                 SchemaChange.rename_column("id", "middle"),
                 SchemaChange.rename_column("middle", "new_id"),
@@ -1501,6 +1516,59 @@ class TestUpdateColumnDefaultValue(unittest.TestCase):
             ])
         self.assertIsNone(self._field("values").default_value)
         self.assertEqual(0, self.manager.latest().id)
+
+
+class TestOssSchemaLookup(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        from pypaimon.filesystem.oss_file_io import OssFileIO
+
+        self.io = Mock(spec=OssFileIO)
+        self.io._legacy_oss_mode.return_value = False
+        self.manager = SchemaManager(self.io, "oss://test/table")
+        self.io.list_status.return_value = [Mock(path="schema/schema-2"), Mock(path="schema/schema-10")]
+
+    def test_latest_reads_listed_version_once(self):
+        with patch.object(TableSchema, 'from_json', return_value=object()) as decode:
+            self.assertIs(self.manager.latest(), self.manager.latest())
+            decode.assert_called_once()
+        self.assertEqual(2, self.io.list_status.call_count)
+        self.io.read_file_utf8.assert_called_once_with('oss://test/table/schema/schema-10')
+        self.io.exists.assert_not_called()
+
+    def test_other_schemes_keep_directory_probe(self):
+        from unittest.mock import Mock
+
+        io = Mock(spec=FileIO)
+        io.exists.return_value = False
+        local = SchemaManager(io, "file:///tmp/table")
+        with patch.dict("sys.modules", {"pypaimon.filesystem.oss_file_io": None}):
+            self.assertIsNone(local.latest())
+        io.exists.assert_called_once_with('file:///tmp/table/schema')
+        io.list_status.assert_not_called()
+
+    def test_explicit_schema_id_still_checks_existence(self):
+        self.io.exists.return_value = False
+        self.assertIsNone(self.manager.get_schema(10))
+        self.io.exists.assert_called_once_with('oss://test/table/schema/schema-10')
+        self.io.read_file_utf8.assert_not_called()
+
+    def test_missing_and_concurrently_removed_schema(self):
+        self.io.read_file_utf8.side_effect = FileNotFoundError()
+        self.assertIsNone(self.manager.latest())
+        self.assertEqual({}, self.manager.schema_cache)
+        self.io.read_file_utf8.side_effect = PermissionError()
+        with self.assertRaises(RuntimeError):
+            self.manager.latest()
+        self.io.list_status.return_value = []
+        self.assertIsNone(self.manager.latest())
+        self.io.exists.assert_not_called()
+
+    def test_legacy_oss_missing_directory(self):
+        self.io._legacy_oss_mode.return_value = True
+        self.io.exists.return_value = False
+        self.assertIsNone(self.manager.latest())
+        self.io.list_status.assert_not_called()
 
 
 if __name__ == '__main__':

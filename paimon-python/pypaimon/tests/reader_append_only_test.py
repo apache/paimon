@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
 import sys
@@ -79,7 +79,7 @@ class AoReaderTest(unittest.TestCase):
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(actual, self.expected)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_target_file_row_num_fails_fast(self):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema, partition_keys=['dt'],
@@ -112,18 +112,27 @@ class AoReaderTest(unittest.TestCase):
         actual = self._read_test_table(read_builder).sort_by('user_id')
         self.assertEqual(actual, self.expected)
 
+    @pytest.mark.usefixtures("python_catalog")
+    def test_avro_reader_with_resolving_file_io(self):
+        from pypaimon.table.file_store_table import FileStoreTable
+
+        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'file.format': 'avro'})
+        name = 'default.resolved_avro'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        self._write_test_table(table)
+
+        resolved = FileStoreTable.from_path(table.table_path, {'resolving-file-io.enabled': 'true'})
+        read_builder = resolved.new_read_builder()
+        self.assertEqual(self._read_test_table(read_builder).sort_by('user_id'), self.expected)
+
     @parameterized.expand(['row', 'avro', 'parquet', 'orc', 'vortex', 'mosaic'])
-    @pytest.mark.python_plan
-    @pytest.mark.python_read
-    @pytest.mark.python_write
-    @pytest.mark.python_commit
+    @pytest.mark.usefixtures("python_catalog")
     def test_zero_column_projection(self, file_format):
         if file_format in ('vortex', 'mosaic'):
             pytest.importorskip(file_format)
         schema = Schema.from_pyarrow_schema(self.pa_schema, options={
             'bucket': '-1', 'file.format': file_format,
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         })
         identifier = 'default.zero_columns_' + file_format
         self.catalog.create_table(identifier, schema, False)
@@ -422,8 +431,9 @@ class AoReaderTest(unittest.TestCase):
 
     def test_commit_retry_filter(self):
         schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
-        self.catalog.create_table('default.test_commit_retry_filter', schema, False)
-        table = self.catalog.get_table('default.test_commit_retry_filter')
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        catalog.create_table('default.test_commit_retry_filter', schema, False)
+        table = catalog.get_table('default.test_commit_retry_filter')
         write_builder = table.new_batch_write_builder()
 
         table_write = write_builder.new_write()
@@ -688,7 +698,8 @@ class AoReaderTest(unittest.TestCase):
         self.assertEqual(expected, actual)
 
     def test_incremental_read_multi_snapshots(self):
-        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
+        # Snapshot numbers in this test count appends, excluding automatic compactions.
+        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'], options={'write-only': 'true'})
         self.catalog.create_table('default.test_incremental_100', schema, False)
         table = self.catalog.get_table('default.test_incremental_100')
 
@@ -839,9 +850,9 @@ class AoReaderTest(unittest.TestCase):
 
             print(f"✓ Iteration {test_iteration + 1}/{iter_num} completed successfully")
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_is_in_with_partitions(self):
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         from io import BytesIO
         import fastavro
 
@@ -939,7 +950,7 @@ class AoReaderTest(unittest.TestCase):
         self.assertFalse(pb.equal('pt', 'x').test(row_null))
         self.assertTrue(pb.equal('pt', 'x').test(row_x))
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_early_partition_filter_isnull_scan(self):
         # Black-box: drive the early manifest partition filter through an actual
         # scan (not just Predicate.test), over a null + non-null partition mix.

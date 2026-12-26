@@ -30,12 +30,13 @@ from pypaimon.read.table_scan import TableScan
 from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type, reader_adapter
 from pypaimon.read.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType
+from pypaimon.table import source
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.projection import MapKey, Projection, is_row_type
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 ProjectionPath = Sequence[Union[int, MapKey]]
 
@@ -145,11 +146,11 @@ class _ReadPredicateBuilder(PredicateBuilder):
         return super()._get_field_index(field)
 
 
-class ReadBuilder:
-    """Implementation of ReadBuilder for native Python reading."""
+class ReadBuilder(source.ReadBuilder):
+    """Read builder for Paimon tables."""
 
-    def __init__(self, table):
-        self.table: "FileStoreTable" = table
+    def __init__(self, table: "Table"):
+        self.table = table
         self._predicate: Optional[Predicate] = None
         self._read_type: Optional[List[DataField]] = None
         self._output_projection: Optional[OutputProjection] = None
@@ -167,12 +168,19 @@ class ReadBuilder:
         self._predicate = _normalize_filter(predicate, self.table.fields)
         return self
 
-    def with_partition_filter(self, partition_filter: Optional[Predicate]) -> 'ReadBuilder':
+    def with_partition_filter(self, partition_filter: Optional[Union[Predicate, dict]]) -> 'ReadBuilder':
         """Replace scan-only partition selection; None restores derived pruning.
 
         As with Java's PartitionPredicate, only partition fields are allowed.
         Ordinary row predicates remain independent and are checked by the reader.
         """
+        if isinstance(partition_filter, dict):
+            from pypaimon.table.table_factory import is_rust_table
+            if is_rust_table(self.table):
+                from pypaimon_rust import TableType
+                if self.table.table_type is TableType.FORMAT_TABLE:
+                    self._partition_filter = dict(partition_filter) or None
+                    return self
         if partition_filter is not None and (
                 not self.table.partition_keys
                 or not predicate_matches_physical_names(partition_filter)
@@ -194,21 +202,28 @@ class ReadBuilder:
         """
         if isinstance(projection, dict):
             name_paths, variants, outputs = self._parse_expression_projection(projection)
-            output = OutputProjection(outputs, True)
-        else:
-            fields = self._table_read_fields()
-            indexes = self._resolve_projection_paths(projection) if projection else []
-            if projection is None:
-                return self.with_read_type(self.table.fields)
-            name_paths = Projection.of(indexes).to_name_paths(fields)
-            output_indexes = (indexes if any(len(path) > 1 for path in indexes)
-                              else [path[0] for path in indexes])
-            flat_fields = Projection.of(output_indexes).project(fields)
-            output = OutputProjection([(field.name, path) for field, path in zip(flat_fields, name_paths)])
-            variants = None
-        read_type = project_read_type(self._table_read_fields(), name_paths)
-        self.with_read_type(with_variant_extractions(read_type, variants))
-        self._output_projection = output
+            read_type = project_read_type(self._table_read_fields(), name_paths)
+            self.with_read_type(with_variant_extractions(read_type, variants))
+            self._output_projection = OutputProjection(outputs, True)
+            return self
+        if projection is None:
+            return self.with_read_type(self.table.fields)
+        return self._with_projection_columns(self._resolve_projection_columns(projection))
+
+    def _resolve_projection_columns(self, projection):
+        """Resolve list selectors to ordered (output name, source path) pairs."""
+        fields = self._table_read_fields()
+        indexes = self._resolve_projection_paths(projection) if projection else []
+        name_paths = Projection.of(indexes).to_name_paths(fields)
+        output_indexes = (indexes if any(len(path) > 1 for path in indexes)
+                          else [path[0] for path in indexes])
+        flat_fields = Projection.of(output_indexes).project(fields)
+        return [(field.name, path) for field, path in zip(flat_fields, name_paths)]
+
+    def _with_projection_columns(self, columns):
+        paths = [path for _, path in columns]
+        self.with_read_type(project_read_type(self._table_read_fields(), paths))
+        self._output_projection = OutputProjection(columns)
         return self
 
     def with_read_type(self, read_type: List[DataField]) -> 'ReadBuilder':
@@ -301,6 +316,9 @@ class ReadBuilder:
         and flat list-projection outputs are applied separately by TableRead.
         """
         return self._read_type if self._read_type is not None else self.table.fields
+
+    def output_projection(self) -> Optional[OutputProjection]:
+        return self._output_projection
 
     def _output_fields(self):
         return output_fields(self.read_type(), self._output_projection)

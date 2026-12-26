@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from importlib import import_module
 import io
 import sys
 import tempfile
@@ -217,14 +216,11 @@ class VindexInputTest(unittest.TestCase):
             native.close.side_effect = error
         module = mock.Mock()
         module.VectorIndexReader.side_effect = open_reader
-        # Restore only the mock SDK entry. Keep either backend imported by the
-        # reader cached so subsequent tests can patch the same module.
-        native_reader = import_module('pypaimon.execution.native.read.vindex_reader')
         with MonkeyPatch.context() as monkeypatch:
             monkeypatch.setitem(sys.modules, "paimon_vindex", module)
-            monkeypatch.setattr(native_reader, '_native_reader_type', lambda: None)
             reader = VindexVectorGlobalIndexReader(
-                io_, "s3://bucket", [GlobalIndexIOMeta(file_name="index", file_size=2)])
+                io_, "s3://bucket", [GlobalIndexIOMeta(file_name="index", file_size=2)],
+                options={"native.enabled": False})
             if phase in ("constructor", "initialize"):
                 with self.assertRaises(error_type) as raised:
                     reader._ensure_loaded()

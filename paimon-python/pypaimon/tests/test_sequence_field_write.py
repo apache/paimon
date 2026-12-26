@@ -27,15 +27,15 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 
 
-pytestmark = pytest.mark.python_write
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
 def make_table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    catalog.create_database('default', True)
-
     def create(options=None, sequence_type=None, partitioned=False):
+        catalog = CatalogFactory.create({
+            'warehouse': str(tmp_path)})
+        catalog.create_database('default', True)
         arrow_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
             ('seq', sequence_type if sequence_type is not None else pa.int64()),
@@ -179,7 +179,6 @@ def test_typed_sequence_fields(make_table, type_, high, low):
 def test_floating_sequence_order(make_table, type_, order, grouping, streaming):
     table, schema = make_table({
         'sequence.field.sort-order': order,
-        'write.native.enabled': 'true', 'read.native.enabled': 'true',
     }, sequence_type=type_)
     # Pairs are in Java Float/Double.compare order, with null always first.
     pairs = [
@@ -217,7 +216,8 @@ def test_dynamic_bucket_sequence_rejected_before_index_creation(
     from pathlib import Path
     from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
 
-    table, _ = make_table({'bucket': '-1', 'sequence.field': sequence}, sequence_type=type_)
+    table, _ = make_table({'bucket': '-1'}, sequence_type=type_)
+    table = table.copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
     writer_class = StreamTableWrite if streaming else BatchTableWrite

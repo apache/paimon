@@ -15,17 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Dict, Iterable, Optional
+from typing import Dict, Iterable, List, Optional
 
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema as PaimonSchema
 from pypaimon.catalog.catalog import Catalog
-from pypaimon.catalog.catalog_exception import (
-    DatabaseNotExistException,
-    TableAlreadyExistException,
-    TableNotExistException,
-)
+from pypaimon.catalog.catalog_exception import TableAlreadyExistException
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.common.native_support import is_native_catalog_error
 from pypaimon.multimodal.table import MultimodalTable, _to_arrow_table
 
 _DEFAULT_OPTIONS = {
@@ -68,22 +66,19 @@ class MultimodalConnection:
             ignore_if_exists: bool = False):
         """Create a multimodal table and optionally add initial data."""
         identifier = self._identifier(name)
-        already_exists = _table_exists(self.catalog, identifier)
-        if already_exists and ignore_if_exists:
-            try:
-                return self.get_table(name)
-            except (DatabaseNotExistException, TableNotExistException):
-                pass
+        if ignore_if_exists:
+            existing = get_table_if_exists(self, name)
+            if existing is not None:
+                return existing
         try:
             paimon_schema = _to_paimon_schema(
                 schema, data, options, partitioned)
             _validate_multimodal_schema(paimon_schema, identifier)
         except ValueError:
             if ignore_if_exists:
-                try:
-                    return self.get_table(name)
-                except (DatabaseNotExistException, TableNotExistException):
-                    pass
+                existing = get_table_if_exists(self, name)
+                if existing is not None:
+                    return existing
             raise
 
         self._create_database_for(identifier)
@@ -94,6 +89,9 @@ class MultimodalConnection:
             created = True
         except TableAlreadyExistException:
             if not ignore_if_exists:
+                raise
+        except ValueError as error:
+            if not ignore_if_exists or not is_native_catalog_error(error, 409, 'TABLE'):
                 raise
 
         table = self.get_table(name)
@@ -206,6 +204,35 @@ class MultimodalConnection:
             dry_run=dry_run,
         )
 
+    def scan_lerobot_episodes(
+            self,
+            table_name: str,
+            *,
+            dataset_id: Optional[str] = None,
+            dataset_name: Optional[str] = None,
+            dataset_index: Optional[int] = None,
+            episodes: Optional[List[int]] = None,
+            video_columns: Optional[List[str]] = None,
+            tag_name: Optional[str] = None,
+            snapshot_ids: Optional[Dict[str, int]] = None):
+        """Scan one source in a LeRobot table group, returning one row per Episode.
+
+        Use the group prefix passed to load_from_lerobot. Select a source by
+        ID, unique name or zero-based index in dataset ID order. The selector
+        is optional for a single source. Episode indices are source-local.
+
+        Call select() to project Episode metadata, then to_arrow() or
+        to_arrow_batch_reader(). Requested video columns are
+        appended as unsigned clip descriptors. No media is decoded or staged.
+        The first execution pins the three snapshots for this scan.
+        """
+        from pypaimon.multimodal.lerobot.episode_scan import LeRobotEpisodeScan
+
+        return LeRobotEpisodeScan(
+            self.catalog, self._identifier(table_name), dataset_id=dataset_id,
+            dataset_name=dataset_name, dataset_index=dataset_index, episodes=episodes,
+            video_columns=video_columns, tag_name=tag_name, snapshot_ids=snapshot_ids)
+
     def export_to_lerobot(
             self,
             table_name: str,
@@ -300,15 +327,11 @@ def _resolve_catalog(options):
 
 
 def _table_exists(catalog, identifier: str) -> bool:
-    try:
-        catalog.get_table(identifier)
-        return True
-    except (DatabaseNotExistException, TableNotExistException):
-        return False
+    return get_table_if_exists(catalog, identifier) is not None
 
 
 def _validate_multimodal_table(table, identifier: str):
-    _validate_multimodal_schema(table.table_schema, identifier)
+    _validate_multimodal_schema(table.schema(), identifier)
 
 
 def _validate_multimodal_schema(table_schema, identifier: str):

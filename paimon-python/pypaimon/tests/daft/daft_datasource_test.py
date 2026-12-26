@@ -57,7 +57,7 @@ class _SchemaManager:
     def __init__(self, schemas: list[_TableSchema]):
         self._schemas = {schema.id: schema for schema in schemas}
 
-    def get_schema(self, schema_id: int) -> _TableSchema:
+    def schema(self, schema_id: int) -> _TableSchema:
         return self._schemas[schema_id]
 
 
@@ -65,6 +65,12 @@ class _SchemaManager:
 class _TableWithSchemas:
     table_schema: _TableSchema
     schema_manager: _SchemaManager
+
+    def schema(self):
+        return self.table_schema
+
+    def metadata_reader(self):
+        return self.schema_manager
 
 
 def _build_uri(warehouse_scheme: str, file_path: str) -> str:
@@ -162,7 +168,7 @@ class DataFilePathTest(unittest.TestCase):
         ),
     ],
 )
-def test_native_read_fields_allow_name_aligned_evolution(
+def test_read_fields_allow_name_aligned_evolution(
     file_fields,
     current_fields,
 ):
@@ -184,7 +190,7 @@ def test_native_read_fields_allow_name_aligned_evolution(
         ),
     ],
 )
-def test_native_read_fields_reject_field_id_mapping(file_field, current_field):
+def test_read_fields_reject_field_id_mapping(file_field, current_field):
     assert not _native_read_fields_compatible([file_field], [current_field])
 
 
@@ -235,7 +241,7 @@ def test_native_read_fields_reject_field_id_mapping(file_field, current_field):
         ),
     ],
 )
-def test_native_read_atomic_type_compatibility(file_type, current_type, expected):
+def test_read_atomic_type_compatibility(file_type, current_type, expected):
     assert _native_read_types_compatible(file_type, current_type) is expected
 
 
@@ -264,11 +270,11 @@ def test_native_read_atomic_type_compatibility(file_type, current_type, expected
         ),
     ],
 )
-def test_native_read_types_allow_recursive_promotion(file_type, current_type):
+def test_read_types_allow_recursive_promotion(file_type, current_type):
     assert _native_read_types_compatible(file_type, current_type)
 
 
-def test_native_read_types_allow_nested_name_aligned_evolution():
+def test_read_types_allow_nested_name_aligned_evolution():
     file_fields = [
         DataField(1, "first", AtomicType("INT")),
         DataField(2, "second", AtomicType("STRING")),
@@ -319,7 +325,7 @@ def _map_value(data_type):
         ),
     ],
 )
-def test_native_read_types_reject_nested_field_id_mapping(
+def test_read_types_reject_nested_field_id_mapping(
     wrap,
     file_child,
     current_child,
@@ -330,7 +336,7 @@ def test_native_read_types_reject_nested_field_id_mapping(
     assert not _native_read_types_compatible(file_type, current_type)
 
 
-def test_native_read_types_reject_vector_length_change():
+def test_read_types_reject_vector_length_change():
     assert not _native_read_types_compatible(
         VectorType(True, AtomicType("INT"), 3),
         VectorType(True, AtomicType("INT"), 4),
@@ -364,7 +370,7 @@ def _row_value(data_type):
         ),
     ],
 )
-def test_native_read_types_reject_semantic_mismatch_recursively(
+def test_read_types_reject_semantic_mismatch_recursively(
     wrap,
     file_type,
     current_type,

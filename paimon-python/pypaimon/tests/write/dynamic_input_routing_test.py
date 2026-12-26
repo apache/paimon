@@ -18,13 +18,13 @@
 """Distributed dynamic routing keeps Native errors and Arrow batches intact."""
 
 import pickle
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.write.input_routing import (
@@ -33,7 +33,7 @@ from pypaimon.execution.native.write.input_routing import (
 from pypaimon.execution.python.write.input_routing import (
     PythonDynamicBucketAssigner, PythonDynamicBucketAssignerRouter,
 )
-from pypaimon.write.backend_dispatch import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
+from pypaimon.write.input_adapter import create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router
 
 
 @pytest.mark.parametrize('row_count', [0, 3])
@@ -106,14 +106,13 @@ def _uncombined_table(batch):
     return data
 
 
-def _table(tmp_path, native=True):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('p', pa.string()), ('value', pa.string())]),
         primary_keys=['id', 'p'], partition_keys=['p'], options={
-            'bucket': '-1', 'write.native.enabled': str(native).lower(),
-            'dynamic-bucket.target-row-num': '1',
+            'bucket': '-1', 'dynamic-bucket.target-row-num': '1',
         }), False)
     return catalog.get_table('default.t')
 
@@ -121,12 +120,14 @@ def _table(tmp_path, native=True):
 @pytest.fixture
 def sdk(monkeypatch):
     module = SimpleNamespace(DynamicBucketAssignerRouter=Mock(), DynamicBucketAssigner=Mock())
-    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', module)
+    import pypaimon_rust.datafusion as sdk
+    monkeypatch.setattr(sdk, 'DynamicBucketAssignerRouter', module.DynamicBucketAssignerRouter)
+    monkeypatch.setattr(sdk, 'DynamicBucketAssigner', module.DynamicBucketAssigner)
     return module
 
 
 def test_python_dynamic_router_and_assigner_share_arrow_contract(tmp_path):
-    table = _table(tmp_path, False)
+    table = python_table(_table(tmp_path))
     batch = pa.table({'p': ['west', 'west', 'east'], 'id': [1, 2, 1]})
     router = create_dynamic_bucket_assigner_router(table, 1, 1)
     assert isinstance(router, PythonDynamicBucketAssignerRouter)
@@ -146,21 +147,20 @@ def test_python_dynamic_router_and_assigner_share_arrow_contract(tmp_path):
     (pa.array([1, 2], type=pa.int64()), TypeError),
 ])
 def test_python_dynamic_hash_transport_rejects_invalid_arrays(tmp_path, hashes, error):
-    assigner = create_dynamic_bucket_assigner(_table(tmp_path, False), 1, 1, 0, base_snapshot_id=0)
+    assigner = create_dynamic_bucket_assigner(python_table(_table(tmp_path)), 1, 1, 0, base_snapshot_id=0)
     with pytest.raises(error):
         assigner.assign(pa.table({'id': [1, 2], 'p': ['west', 'west']}), hashes)
 
 
-def test_native_dynamic_router_pickle_rebuilds_without_python_hashing(tmp_path, sdk):
+def test_dynamic_router_pickle_rebuilds_without_python_hashing(tmp_path, sdk):
     table = _table(tmp_path)
     native_table = Mock()
     batch = pa.record_batch([[1, 2], ['west', 'west']], names=['id', 'p'])
     expected = pa.record_batch([pa.array([0, 1], type=pa.int32()), pa.array([42, -3], type=pa.int32())],
                                names=['assigner', 'key_hash'])
     sdk.DynamicBucketAssignerRouter.return_value.route.side_effect = [expected.slice(0, 1), expected.slice(1)]
-    with patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
-                  return_value=native_table), \
+    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+               return_value=native_table), \
             patch('pypaimon.execution.python.write.input_routing.DynamicBucketInputRouter.__init__',
                   side_effect=AssertionError('Python hashing')):
         router = create_dynamic_bucket_assigner_router(table, 2, 2)
@@ -175,7 +175,7 @@ def test_native_dynamic_router_pickle_rebuilds_without_python_hashing(tmp_path, 
         batch.slice(0, 1).to_pydict(), batch.slice(1).to_pydict()]
 
 
-def test_native_dynamic_routing_preserves_all_batches_and_sdk_output_schema(tmp_path, sdk):
+def test_dynamic_routing_preserves_all_batches_and_sdk_output_schema(tmp_path, sdk):
     router = NativeDynamicBucketAssignerRouter(_table(tmp_path), 2, 2)
     router._router = sdk.DynamicBucketAssignerRouter.return_value
     schema = pa.schema([
@@ -192,7 +192,7 @@ def test_native_dynamic_routing_preserves_all_batches_and_sdk_output_schema(tmp_
 
 
 @pytest.mark.parametrize('precomputed', [False, True])
-def test_native_assignment_keeps_state_and_slices_hashes_across_input_batches(tmp_path, precomputed):
+def test_assignment_keeps_state_and_slices_hashes_across_input_batches(tmp_path, precomputed):
     assigner = NativeDynamicBucketAssigner(_table(tmp_path), 1, 1, 0)
     core = assigner._assigner = Mock()
     core.assign.side_effect = [pa.array([0], type=pa.int32()), pa.array([1, 0], type=pa.int32())]
@@ -217,7 +217,7 @@ def test_native_assignment_keeps_state_and_slices_hashes_across_input_batches(tm
     (pa.array([1, 2, 3], type=pa.int64()), TypeError),
     ([1, 2, 3], TypeError),
 ])
-def test_native_assignment_validates_all_hashes_before_accepting_any_input(tmp_path, hashes, error):
+def test_assignment_validates_all_hashes_before_accepting_any_input(tmp_path, hashes, error):
     assigner = NativeDynamicBucketAssigner(_table(tmp_path), 1, 1, 0)
     core = assigner._assigner = Mock()
     data = _uncombined_table(pa.record_batch([[1, 2, 3]], names=['id']))
@@ -227,7 +227,7 @@ def test_native_assignment_validates_all_hashes_before_accepting_any_input(tmp_p
 
 
 @pytest.mark.parametrize('operation', ['route', 'assign'])
-def test_native_dynamic_later_batch_errors_are_terminal(tmp_path, sdk, operation):
+def test_dynamic_later_batch_errors_are_terminal(tmp_path, sdk, operation):
     if operation == 'route':
         execution = NativeDynamicBucketAssignerRouter(_table(tmp_path), 1, 1)
         core = execution._router = sdk.DynamicBucketAssignerRouter.return_value
@@ -251,7 +251,7 @@ def test_native_dynamic_later_batch_errors_are_terminal(tmp_path, sdk, operation
 
 @pytest.mark.parametrize('overwrite', [False, True])
 @pytest.mark.parametrize('base_snapshot_id', [None, 0, 7])
-def test_native_assignment_uses_dedicated_constructor_and_precomputed_arrow_hashes(
+def test_assignment_uses_dedicated_constructor_and_precomputed_arrow_hashes(
         tmp_path, sdk, overwrite, base_snapshot_id):
     table = _table(tmp_path)
     native_table = Mock()
@@ -260,9 +260,8 @@ def test_native_assignment_uses_dedicated_constructor_and_precomputed_arrow_hash
     core.assign.return_value = pa.array([1, 0], type=pa.int32())
     batch = pa.record_batch([[2, 1], ['west', 'west']], names=['id', 'p'])
     hashes = pa.chunked_array([pa.array([42], type=pa.int32()), pa.array([-3], type=pa.int32())])
-    with patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
-                  return_value=native_table), \
+    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+               return_value=native_table), \
             patch.object(table, 'new_batch_write_builder', side_effect=AssertionError('Python write builder')), \
             patch('pypaimon.execution.python.write.dynamic_bucket.DynamicBucketAssigner.__init__',
                   side_effect=AssertionError('Python index restoration')):
@@ -279,7 +278,7 @@ def test_native_assignment_uses_dedicated_constructor_and_precomputed_arrow_hash
 
 @pytest.mark.parametrize('operation', ['route', 'assign'])
 @pytest.mark.parametrize('phase', ['prepare', 'execute'])
-def test_native_dynamic_errors_never_replay_python(tmp_path, sdk, operation, phase):
+def test_dynamic_errors_never_replay_python(tmp_path, sdk, operation, phase):
     table = _table(tmp_path)
     failure = TableNoPermissionException(table.identifier)
     native_table = Mock()
@@ -293,9 +292,8 @@ def test_native_dynamic_errors_never_replay_python(tmp_path, sdk, operation, pha
             sdk.DynamicBucketAssigner.side_effect = failure
     else:
         getattr(core, operation).side_effect = failure
-    with patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
-                  return_value=native_table), \
+    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+               return_value=native_table), \
             patch('pypaimon.execution.python.write.input_routing.PythonDynamicBucketAssignerRouter.__init__',
                   side_effect=AssertionError('Python replay')), \
             patch('pypaimon.execution.python.write.input_routing.PythonDynamicBucketAssigner.__init__',
@@ -308,10 +306,16 @@ def test_native_dynamic_errors_never_replay_python(tmp_path, sdk, operation, pha
 
 
 @pytest.mark.parametrize('operation', ['route', 'assign'])
-def test_missing_native_environment_selects_python_before_input(tmp_path, operation):
+def test_missing_native_environment_requires_explicit_python(tmp_path, operation):
     table = _table(tmp_path)
-    with patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=False):
-        execution = (create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
-                     create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0))
+
+    def create(table):
+        return (create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
+                create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0))
+
+    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table', return_value=None):
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            create(table)
+        execution = create(python_table(table))
     expected_type = PythonDynamicBucketAssignerRouter if operation == 'route' else PythonDynamicBucketAssigner
     assert isinstance(execution, expected_type)

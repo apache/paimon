@@ -23,7 +23,6 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
-from pypaimon.execution.python.write.table_update import ShardTableUpdator
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray import compute_columns as ray_compute
 from pypaimon.read.table_scan import TableScan
@@ -49,7 +48,8 @@ def ray_cluster():
 @pytest.fixture
 def frames(tmp_path, request):
     connection = pmm.connect(options={"warehouse": str(tmp_path / "warehouse")})
-    options = {"file.format": "parquet", "deletion-vectors.enabled": "true"}
+    # Snapshot counts here cover user commits only.
+    options = {"file.format": "parquet", "deletion-vectors.enabled": "true", "write-only": "true"}
     dedicated_vector = getattr(request, "param", False)
     if dedicated_vector:
         options["vector.file.format"] = "parquet"
@@ -72,7 +72,11 @@ def frames(tmp_path, request):
 def _prepare_without_replanning(context, splits):
     from pypaimon.ray.compute_columns import _prepare_shard
 
-    with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")):
+    other = ("pypaimon.write.table_update.create_python_shard_updator"
+             if context[0].options.native_enabled()
+             else "pypaimon.execution.native.write.native_update.create_native_shard_updator")
+    with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
+            patch(other, side_effect=AssertionError("worker switched backends")):
         return _prepare_shard(context, splits)
 
 
@@ -191,7 +195,7 @@ def vector_frames(tmp_path, request):
     return table
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("vector_frames", [False], indirect=True)
 def test_vector_update_keeps_one_file_per_group(vector_frames, ray_cluster):
     table = vector_frames
@@ -215,7 +219,7 @@ def test_vector_update_keeps_one_file_per_group(vector_frames, ray_cluster):
     assert sorted((file.first_row_id, file.row_count) for file in new_files) == [(0, 6), (6, 6)]
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("vector_frames", [True], indirect=True)
 @pytest.mark.parametrize("columns", [["id"], ["embedding"], ["id", "embedding"]])
 def test_recompute_with_vector_files_inside_normal_ranges(vector_frames, ray_cluster, columns):
@@ -349,7 +353,11 @@ def test_worker_write_failure_preserves_phase_and_cause(frames, ray_cluster, mon
     def prepare_with_failing_writer(context, splits):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        with patch.object(ShardTableUpdator, "_flush_group", side_effect=OSError("shard write failed")):
+        if context[0].options.native_enabled():
+            from pypaimon.execution.native.write.native_update import NativeShardTableUpdator as Updater
+        else:
+            from pypaimon.execution.python.write.table_update import ShardTableUpdator as Updater
+        with patch.object(Updater, "update_by_arrow_batch", side_effect=OSError("shard write failed")):
             return _prepare_shard(context, splits)
 
     monkeypatch.setattr(ray_compute, "_prepare_shard", prepare_with_failing_writer)

@@ -102,7 +102,7 @@ def append_only_table(local_paimon_catalog):
             pa.field("dt", pa.string()),
         ]),
         partition_keys=["dt"],
-        options={"bucket": "1", "file.format": "parquet"},
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
     )
     catalog.create_table("test_db.append_table", schema, ignore_if_exists=False)
     return catalog.get_table("test_db.append_table"), tmp_path
@@ -116,7 +116,7 @@ def append_only_table_no_partition(local_paimon_catalog):
             pa.field("id", pa.int64()),
             pa.field("name", pa.string()),
         ]),
-        options={"bucket": "1", "file.format": "parquet"},
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
     )
     catalog.create_table("test_db.append_no_part", schema, ignore_if_exists=False)
     return catalog.get_table("test_db.append_no_part"), tmp_path
@@ -359,7 +359,7 @@ def test_write_paimon_aborts_data_files_after_later_micropartition_fails(local_p
             pa.field("name", pa.string()),
         ]),
         options={
-            "bucket": "1",
+            "bucket": "1", "bucket-key": "id",
             "file.format": "parquet",
             "target-file-size": "1kb",
         },
@@ -403,7 +403,7 @@ def test_write_paimon_pk_table(pk_table):
     assert result.column("id").to_pylist() == [1, 2, 3]
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize('grouped', [False, True])
 def test_dedicated_close_failure_preserves_prepared_files(local_paimon_catalog, grouped):
     from unittest.mock import patch
@@ -413,8 +413,7 @@ def test_dedicated_close_failure_preserves_prepared_files(local_paimon_catalog, 
     catalog, _ = local_paimon_catalog
     arrow_schema = pa.schema([('id', pa.int32()), ('payload', pa.large_binary())])
     catalog.create_table('test_db.close_failure', pypaimon.Schema.from_pyarrow_schema(
-        arrow_schema, options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-                               'write.native.enabled': 'false'}), False)
+        arrow_schema, options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
     table = catalog.get_table('test_db.close_failure')
     data = pa.table({'id': [1, 2, 3], 'payload': [b'a', b'b', b'c']}, schema=arrow_schema)
     original_close = DedicatedFormatWriter._close_current_writers

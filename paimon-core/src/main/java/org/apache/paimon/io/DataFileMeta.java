@@ -395,6 +395,8 @@ public interface DataFileMeta {
 
     DataFileMeta newFirstRowId(@Nullable Long newFirstRowId);
 
+    DataFileMeta assignDeleteRowCount(long deleteRowCount);
+
     default List<Path> collectFiles(DataFilePathFactory pathFactory) {
         List<Path> paths = new ArrayList<>();
         paths.add(pathFactory.toPath(this));

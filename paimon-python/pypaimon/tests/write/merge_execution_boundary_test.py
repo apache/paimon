@@ -27,8 +27,7 @@ from pypaimon.execution.python.write.merge_transform import _build_insert_transf
 from pypaimon.write.merge_transform import build_delete_schema, build_update_schema
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.mark.parametrize('module', [
@@ -98,8 +97,6 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
     catalog.create_table('default.actions', Schema.from_pyarrow_schema(schema, options={
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.actions')
     builder = table.new_batch_write_builder()
@@ -111,15 +108,12 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
         writer.close()
         commit.close()
 
-    # Native may be unavailable for the whole MERGE request. Its chosen Python
-    # executor must not attempt another Native selection for individual actions.
-    table = table.copy({'write.native.enabled': 'true'})
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     commit = builder.new_commit()
     source = pa.table({'id': [1, 3], 'value': [11, 30]}, schema=schema)
     matched = WhenMatched.update({'value': SourceColumnRef('value')}) if action == 'update' else WhenMatched.delete()
-    with patch('pypaimon.write.backend_dispatch.prepare_native_merge_into', return_value=None) as select, \
-            patch('pypaimon.write.backend_dispatch.prepare_native_write_operation',
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into') as select, \
+            patch('pypaimon.write.table_update.prepare_native',
                   side_effect=AssertionError('Python MERGE tried to select Native update')) as select_update, \
             patch('pypaimon.execution.native.write.native_update.create_native_row_id_delete',
                   side_effect=AssertionError('Python MERGE tried to select Native delete')) as select_delete, \
@@ -136,7 +130,7 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
                 commit.commit(messages)
         finally:
             commit.close()
-        select.assert_called_once()
+        select.assert_not_called()
         select_update.assert_not_called()
         select_delete.assert_not_called()
         select_insert.assert_not_called()

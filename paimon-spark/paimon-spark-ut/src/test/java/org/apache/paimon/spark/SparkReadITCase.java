@@ -30,6 +30,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.WideDecimalTestData;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.DataField;
@@ -47,6 +48,7 @@ import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -70,6 +72,29 @@ public class SparkReadITCase extends SparkReadTestBase {
         innerTestSimpleType(spark.table("t1"));
 
         innerTestNestedType(spark.table("t2"));
+    }
+
+    @Test
+    public void testReadWideDecimalAsString() throws Exception {
+        try (Catalog catalog = CatalogFactory.createCatalog(CatalogContext.create(warehousePath))) {
+            WideDecimalTestData.createTable(catalog, Identifier.create("default", "wide_decimal"));
+        }
+
+        List<Row> results =
+                spark.sql(
+                                "SELECT items[0], attrs['k'].tiny, price, amount FROM wide_decimal "
+                                        + "WHERE amount < '2'")
+                        .collectAsList();
+        assertThat(results).hasSize(1);
+        Row result = results.get(0);
+        assertThat(result.getString(0)).isEqualTo("10");
+        assertThat(result.getString(1)).isEqualTo(WideDecimalTestData.TINY);
+        assertThat(result.getDecimal(2)).isEqualTo(new BigDecimal("12.30"));
+        assertThat(result.getString(3)).isEqualTo(WideDecimalTestData.AMOUNT);
+        assertThat(spark.sql("SELECT amount FROM wide_decimal WHERE id = 3").first().isNullAt(0))
+                .isTrue();
+        Row top = spark.sql("SELECT id FROM wide_decimal ORDER BY amount DESC LIMIT 1").first();
+        assertThat(top.getInt(0)).isEqualTo(2);
     }
 
     @Test

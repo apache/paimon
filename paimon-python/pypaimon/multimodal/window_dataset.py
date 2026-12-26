@@ -45,7 +45,7 @@ from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.schema.data_types import (
     is_array_blob_type, is_blob_file_type, is_map_blob_type,
 )
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
@@ -355,17 +355,17 @@ class ContiguousWindowDataset(Dataset):
 
     def _state_identity(self):
         if self._checkpoint_identity is None:
-            snapshot = (TimeTravelUtil.resolve_snapshot(self._table)
+            snapshot = (self._table.resolve_snapshot()
                         if self.snapshot_id is not None else None)
             masks = sorted(set(
                 tuple(sorted((split.auth_result.column_masking or {}).items()))
                 for split in self._splits if isinstance(split, QueryAuthSplit)))
             metadata = (
-                self._table.table_path, self._table.current_branch(),
+                self._table.location(), self._table.identifier.get_branch_name_or_default(),
                 self.snapshot_id,
                 (snapshot.uuid, snapshot.base_manifest_list, snapshot.delta_manifest_list)
                 if snapshot is not None else None,
-                self._table.table_schema.id,
+                self._table.schema().id,
                 self.group_key, self.order_key, self._group_keys,
                 self.columns, tuple((name, self.frame_offsets[name]) for name in self.columns),
                 self.window_size, self.stride, self.boundary,
@@ -610,9 +610,6 @@ class ContiguousWindowDataset(Dataset):
         key = tuple(columns)
         plan = self._plans.get(key)
         if plan is None:
-            tag_name = self._table.options.scan_tag_name()
-            if tag_name is not None and self.snapshot_id is not None:
-                _require_tag_snapshot(self._table, tag_name, self.snapshot_id)
             plan = _PinnedRowIdPlan(
                 self._table,
                 columns,
@@ -711,7 +708,7 @@ class _PinnedRowIdPlan:
             return arrow.to_pylist()
 
         bodies = fetch_blob_bodies(
-            self._table.file_io,
+            self._table,
             arrow.select(self._body_blob_columns).to_pydict(),
             self._body_blob_columns,
             self._blob_parallelism,
@@ -848,14 +845,12 @@ def _pin_table(table, snapshot_id):
     """
     if snapshot_id is None:
         return table
-    captured = getattr(table, "_read_snapshot", None)
+    captured = table.resolve_snapshot() if table.is_snapshot_pinned() else None
     if captured is not None and captured.id == snapshot_id:
         # Search already captured the complete read view. Replacing it with
         # a raw ID would lose tag-retained metadata after snapshot expiration.
         return table
     tag_name = table.options.scan_tag_name()
-    if tag_name is not None:
-        _require_tag_snapshot(table, tag_name, snapshot_id)
     scan_keys = set(SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
     scan_keys.add(CoreOptions.SCAN_MODE.key())
     if tag_name is not None:
@@ -869,19 +864,6 @@ def _pin_table(table, snapshot_id):
     if not options:
         return table
     return table.copy(options)
-
-
-def _require_tag_snapshot(table, tag_name, snapshot_id):
-    tag = table.tag_manager().get(tag_name)
-    if tag is None:
-        raise RuntimeError(
-            "Tag %r used to build the window index no longer exists." % tag_name)
-    resolved = tag.trim_to_snapshot().id
-    if resolved != snapshot_id:
-        raise RuntimeError(
-            "Tag %r now resolves to snapshot %s, but the window index was "
-            "built from snapshot %s; the pinned snapshot moved."
-            % (tag_name, resolved, snapshot_id))
 
 
 def _open_default_video_decoder(stream, backend=None):

@@ -41,8 +41,8 @@ def _bucketing(table):
     # Resolved bucket keys (a PK table without an explicit bucket-key buckets by its
     # trimmed primary key) plus the bucket function: same key co-locates only under both.
     return (table.options.bucket(),
-            list(table.table_schema.bucket_keys),
-            table.table_schema.options.get("bucket-function.type", "default"))
+            list(table.schema().bucket_keys),
+            table.options().get("bucket-function.type", "default"))
 
 
 def _get_table(table_id, catalog_options, schema_id=None):
@@ -57,7 +57,7 @@ def _plan_splits_by_bucket(table_id, catalog_options, projection, expected_total
     (not a possibly-newer one loaded earlier by the caller).
     """
     table = _get_table(table_id, catalog_options)  # fresh, latest schema
-    schema_id = table.table_schema.id
+    schema_id = table.schema().id
     # Pin the guard and the split plan to one snapshot, else a commit between the two
     # manifest reads could slip stale-bucket files past the guard.
     if pin_latest_snapshot(table) is None:

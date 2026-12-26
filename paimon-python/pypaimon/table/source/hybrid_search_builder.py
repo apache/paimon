@@ -17,6 +17,7 @@
 
 """Builder to build hybrid search."""
 
+from pypaimon.common.native_support import require_native, unsupported_native
 import ctypes
 import math
 from abc import ABC, abstractmethod
@@ -231,15 +232,25 @@ class HybridSearchBuilder(ABC):
         pass
 
     def execute_local(self) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self)
+        return self._execute()
 
     def execute(self, executor=None) -> ScoredGlobalIndexResult:
         """Execute complete routes with an optional search-task scheduler."""
         if executor is None:
             return self.execute_local()
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self, executor)
+        return self._execute(executor)
+
+    def _execute(self, executor=None):
+        table = getattr(self, "_table", None)
+        if table is not None and table.options.native_enabled():
+            if not _standard_hybrid_builder(self):
+                unsupported_native('custom hybrid search hooks')
+            from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_search
+            result = (try_native_hybrid_search(self) if executor is None else
+                      try_native_hybrid_search(self, executor=executor))
+            return require_native(result, 'this hybrid search')
+        from pypaimon.execution.python.read.search.hybrid_search import execute
+        return execute(self, executor)
 
 
 class HybridSearchBuilderImpl(HybridSearchBuilder):
@@ -252,16 +263,6 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         self._ranker = RRF_RANKER
         self._filter = None
         self._partition_filter = None
-
-    def execute_local(self) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self)
-
-    def execute(self, executor=None) -> ScoredGlobalIndexResult:
-        if executor is None:
-            return self.execute_local()
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self, executor)
 
     def with_limit(self, limit: int) -> 'HybridSearchBuilder':
         self._limit = limit
@@ -298,8 +299,13 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         return self
 
     def route_builders(self) -> List[HybridSearchRouteBuilder]:
-        from pypaimon.table.source.search_dispatch import hybrid_route_builders
-        return hybrid_route_builders(self)
+        from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
+        reject_search_under_query_auth(self._table)
+        if self._table is not None and self._table.options.native_enabled():
+            from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_routes
+            return require_native(try_native_hybrid_routes(self), 'these hybrid search routes')
+        from pypaimon.execution.python.read.search.hybrid_search import route_builders
+        return route_builders(self)
 
     def to_route_result(
             self, route_builder: HybridSearchRouteBuilder,
@@ -317,8 +323,12 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         return HybridSearchRouteResult(route_builder.route, scored)
 
     def rank(self, route_results: List[HybridSearchRouteResult]) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import rank_hybrid_results
-        return rank_hybrid_results(self, route_results)
+        self._validate_search()
+        if self._table is not None and self._table.options.native_enabled():
+            from pypaimon.execution.native.read.native_hybrid_search import rank_hybrid_results as rank
+        else:
+            from pypaimon.execution.python.read.search.hybrid_search import rank
+        return rank(self, route_results)
 
     def _validate_search(self):
         if not self._routes:
@@ -403,3 +413,10 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
                 [cls._rebuild_leaf_indices_by_name(c, name_to_idx)
                  for c in (predicate.literals or [])])
         return predicate.new_index(name_to_idx[predicate.field])
+
+
+def _standard_hybrid_builder(builder):
+    # Instance and subclass hooks own their execution protocol. Native cannot
+    # replace them, and copying their owner would change observable side effects.
+    return type(builder) is HybridSearchBuilderImpl and not any(name in vars(builder) for name in (
+        'route_builders', 'to_route_result', 'rank', '_new_vector_search_builder', '_new_full_text_search_builder'))

@@ -17,51 +17,16 @@
 
 """Python file scanner construction for the public TableScan."""
 
-import re
-
-from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer, IncrementalBetweenScanMode, StartupMode
+from pypaimon.common.options.core_options import ChangelogProducer, IncrementalBetweenScanMode, StartupMode
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.auth_support import prune_scanner_by_auth
 from pypaimon.read.query_auth_split import wrap_plan_with_auth
 from pypaimon.read.auth_support import authorization_columns
 from pypaimon.read.push_down_utils import predicate_field_names
-from pypaimon.read.scan_config import validate_scan_options
+from pypaimon.read.scan_config import resolve_incremental_snapshot_range
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
 from pypaimon.utils.range import Range
-
-
-def _resolve_incremental_snapshot_range(table):
-    """Resolve Python scan boundaries only after selecting this backend."""
-    window = validate_scan_options(table)
-    if table.options.options.contains(CoreOptions.INCREMENTAL_BETWEEN):
-        return _resolve_incremental_ids(table)
-    if window is None:
-        return None
-    start_timestamp, end_timestamp = window
-    snapshot_manager = table.snapshot_manager()
-    latest_snapshot = snapshot_manager.get_latest_snapshot()
-    earliest_snapshot = snapshot_manager.try_get_earliest_snapshot() if latest_snapshot is not None else None
-    if earliest_snapshot is None or latest_snapshot is None:
-        return None
-    if start_timestamp > end_timestamp:
-        raise ValueError(
-            "Ending timestamp %s should be >= starting timestamp %s."
-            % (end_timestamp, start_timestamp))
-    if (start_timestamp == end_timestamp or start_timestamp > latest_snapshot.time_millis
-            or end_timestamp < earliest_snapshot.time_millis):
-        return None
-
-    starting_snapshot = snapshot_manager.earlier_or_equal_time_mills(start_timestamp)
-    earliest_snapshot = snapshot_manager.try_get_earliest_snapshot()
-    if starting_snapshot is None or (earliest_snapshot and earliest_snapshot.time_millis > start_timestamp):
-        start_id = earliest_snapshot.id - 1 if earliest_snapshot else -1
-    else:
-        start_id = starting_snapshot.id
-    end_snapshot = snapshot_manager.earlier_or_equal_time_mills(end_timestamp)
-    latest_snapshot = snapshot_manager.get_latest_snapshot()
-    end_id = end_snapshot.id if end_snapshot else (latest_snapshot.id if latest_snapshot else -1)
-    return start_id, end_id
 
 
 def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
@@ -74,50 +39,6 @@ def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
     from pypaimon.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
     return resolve_creation_timestamp_snapshot(
         table.snapshot_manager(), creation_time_millis)
-
-
-def _resolve_incremental_ids(table):
-    start, end = table.options.incremental_between()
-    tag_manager = table.tag_manager()
-    start_tag, end_tag = tag_manager.get(start), tag_manager.get(end)
-    if start_tag is not None and end_tag is not None:
-        start_id, end_id = start_tag.id, end_tag.id
-        if not table.options.incremental_between_tag_to_snapshot():
-            if end_id < start_id:
-                raise ValueError(
-                    "Tag end %s with snapshot id %s should be >= tag start %s with snapshot id %s"
-                    % (end, end_id, start, start_id))
-            if start_id == end_id:
-                return None
-            raise NotImplementedError(
-                "Incremental diff between tags is not supported in pypaimon. "
-                "Set incremental-between-tag-to-snapshot=true to scan snapshot deltas or changelogs.")
-        if table.options.incremental_between_scan_mode() == IncrementalBetweenScanMode.DIFF:
-            raise NotImplementedError("Unsupported incremental scan mode DIFF")
-    else:
-        try:
-            if any(re.fullmatch(r'[+-]?[0-9]+', value) is None for value in (start, end)):
-                raise ValueError()
-            start_id, end_id = int(start), int(end)
-            if not all(-(1 << 63) <= value < (1 << 63) for value in (start_id, end_id)):
-                raise ValueError()
-        except ValueError:
-            raise ValueError(
-                "Didn't find two tags for start '%s' and end '%s', and they are not two snapshot Ids. "
-                "Please set two tags or two snapshot Ids." % (start, end))
-        if end_id < start_id:
-            raise ValueError("Ending snapshotId should >= starting snapshotId %s. [%s]" % (end_id, start_id))
-        if table.snapshot_manager().get_latest_snapshot() is None or start_id == end_id:
-            return None
-
-    snapshot_manager = table.snapshot_manager()
-    latest_id = snapshot_manager.get_latest_snapshot().id
-    earliest_id = snapshot_manager.try_get_earliest_snapshot(latest_id).id
-    if start_id < earliest_id - 1 or end_id > latest_id:
-        raise ValueError(
-            "The specified scan snapshotId range [%s, %s] is out of available snapshotId range [%s, %s]."
-            % (start_id, end_id, earliest_id, latest_id))
-    return start_id, end_id
 
 
 class PythonTableScan:
@@ -141,8 +62,33 @@ class PythonTableScan:
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
         has_incremental = startup_mode == StartupMode.INCREMENTAL
 
+        if startup_mode == StartupMode.LATEST_DELTA:
+            # Java's IncrementalDeltaStartingScanner does not search backwards
+            # for an APPEND snapshot: a latest COMPACT or OVERWRITE commit is
+            # an empty delta.
+            latest_snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
+            if latest_snapshot is None or latest_snapshot.commit_kind != "APPEND":
+                return FileScanner(
+                    scan.table,
+                    lambda: ([], latest_snapshot),
+                    partition_predicate=scan.partition_predicate,
+                )
+
+            def latest_delta_manifests():
+                return manifest_list_manager.read_delta(latest_snapshot), latest_snapshot
+
+            return FileScanner(
+                scan.table,
+                latest_delta_manifests,
+                scan.predicate,
+                scan.limit,
+                partition_predicate=scan.partition_predicate,
+                skip_level0=False,
+                is_streaming=True,
+            )
+
         if has_incremental:
-            snapshot_range = _resolve_incremental_snapshot_range(scan.table)
+            snapshot_range = resolve_incremental_snapshot_range(scan.table)
             if snapshot_range is None:
                 return FileScanner(
                     scan.table,
@@ -209,7 +155,7 @@ class PythonTableScan:
                 )
 
             def latest_manifests_with_creation_filter():
-                snapshot = snapshot_manager.get_latest_snapshot()
+                snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
                 return manifest_list_manager.read_all(snapshot), snapshot
 
             return FileScanner(
@@ -225,7 +171,7 @@ class PythonTableScan:
         if has_time_travel:
             def time_travel_manifest_scanner():
                 snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
-                if snapshot is None:
+                if snapshot is None and not scan.table.is_snapshot_pinned():
                     raise ValueError(
                         "Could not resolve time travel snapshot from scan options."
                     )
@@ -310,7 +256,7 @@ class PythonTableScan:
 
     @staticmethod
     def _file_scanner_hook(configuration, name):
-        from pypaimon.read.read_dispatch import file_scanner_hook
+        from pypaimon.read.file_scanner import file_scanner_hook
         hook = getattr(configuration, name)
 
         def call():
@@ -326,7 +272,7 @@ class PythonTableScan:
         return scanner
 
     def _run_file_scan(self, method, auth_result, *, base=False, all_files=False):
-        from pypaimon.read.read_dispatch import file_scanner_execution
+        from pypaimon.read.file_scanner import file_scanner_execution
         scan = self._scan
         scanner = self._scanner(auth_result)
         configuration = scan._file_scanner
@@ -350,7 +296,7 @@ class PythonTableScan:
             request = scan._scan_request() if captured_configuration else None
             scope = auth_scope(request)
             if scope != authorized_scope:
-                auth_result = scan._TableScan__auth_query(all_columns=unrestricted)
+                auth_result = scan._authorize(all_columns=unrestricted)
                 authorized_scope = scope
                 if unrestricted and auth_result is not None:
                     raise TableNoPermissionException(scan.table.identifier)
@@ -383,11 +329,22 @@ class PythonTableScan:
             return wrap_plan_with_auth(auth_result, plan), stats
         return result
 
-    def plan(self, auth_result=None):
-        return self._run_file_scan('scan', auth_result)
+    def plan(self, *, base=False):
+        return self._run_file_scan('scan', self._scan._authorize(), base=base)
 
     def plan_all(self):
+        if self._scan._authorize(all_columns=True) is not None:
+            raise TableNoPermissionException(self._scan.table.identifier)
         return self._run_file_scan('scan', None, all_files=True)
 
-    def scan_with_stats(self, auth_result=None):
-        return self._run_file_scan('scan_with_stats', auth_result)
+    def scan_with_stats(self, *, base=False):
+        return self._run_file_scan('scan_with_stats', self._scan._authorize(), base=base)
+
+    def scan_files(self, scanner, *, base=False):
+        if self._scan._authorize(all_columns=True) is not None:
+            raise TableNoPermissionException(self._scan.table.identifier)
+        entries = self._run_file_scan('plan_files', None, base=base)
+        source = self._file_scanner()
+        scanner._scanned_snapshot = source._scanned_snapshot
+        scanner._scanned_snapshot_id = source._scanned_snapshot_id
+        return entries

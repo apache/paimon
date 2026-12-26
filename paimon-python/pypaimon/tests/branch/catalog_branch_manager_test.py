@@ -69,42 +69,14 @@ class TestCatalogBranchManager(unittest.TestCase):
         # Reset for next test
         self.catalog.list_branches.return_value = []
 
-    def test_create_branch_already_exists(self):
-        """Test creating branch when it already exists."""
-        self.catalog.list_branches.return_value = ["existing-branch"]
-        self.catalog.create_branch.side_effect = BranchAlreadyExistException("existing-branch")
-
-        with self.assertRaises(ValueError) as cm:
-            self.branch_manager.create_branch("existing-branch")
-
-        self.assertIn("already exists", str(cm.exception))
-
-    def test_create_branch_with_branch_not_exist_exception(self):
-        """Test creating branch when catalog raises BranchNotExistException."""
-        self.catalog.create_branch.side_effect = BranchNotExistException("test-branch")
-
-        with self.assertRaises(ValueError) as cm:
-            self.branch_manager.create_branch("test-branch")
-
-        self.assertIn("doesn't exist", str(cm.exception))
-
-    def test_create_branch_with_tag_not_exist_exception(self):
-        """Test creating branch when catalog raises TagNotExistException."""
-        self.catalog.create_branch.side_effect = TagNotExistException("tag-1")
-
-        with self.assertRaises(ValueError) as cm:
-            self.branch_manager.create_branch("test-branch", "tag-1")
-
-        self.assertIn("doesn't exist", str(cm.exception))
-
-    def test_create_branch_with_branch_already_exist_exception(self):
-        """Test creating branch when catalog raises BranchAlreadyExistException."""
-        self.catalog.create_branch.side_effect = BranchAlreadyExistException("test-branch")
-
-        with self.assertRaises(ValueError) as cm:
-            self.branch_manager.create_branch("test-branch")
-
-        self.assertIn("already exists", str(cm.exception))
+    def test_create_branch_propagates_catalog_errors(self):
+        for error in (BranchNotExistException("test-branch"), TagNotExistException("tag-1"),
+                      BranchAlreadyExistException("test-branch")):
+            with self.subTest(error=error):
+                self.catalog.create_branch.side_effect = error
+                with self.assertRaises(type(error)) as caught:
+                    self.branch_manager.create_branch("test-branch", "tag-1")
+                self.assertIs(caught.exception, error)
 
     def test_drop_branch(self):
         """Test dropping a branch."""
@@ -114,12 +86,11 @@ class TestCatalogBranchManager(unittest.TestCase):
 
     def test_drop_branch_not_exist(self):
         """Test dropping a non-existent branch."""
-        self.catalog.drop_branch.side_effect = BranchNotExistException("test-branch")
-
-        with self.assertRaises(ValueError) as cm:
+        error = BranchNotExistException("test-branch")
+        self.catalog.drop_branch.side_effect = error
+        with self.assertRaises(BranchNotExistException) as caught:
             self.branch_manager.drop_branch("test-branch")
-
-        self.assertIn("doesn't exist", str(cm.exception))
+        self.assertIs(caught.exception, error)
 
     def test_fast_forward(self):
         """Test fast-forward operation."""

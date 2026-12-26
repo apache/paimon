@@ -21,15 +21,15 @@ package org.apache.paimon.spark.catalyst.plans.logical
 import org.apache.paimon.CoreOptions
 import org.apache.paimon.globalindex.HybridSearchRanker
 import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, HybridSearchRoute, Predicate, VectorDistanceRange, VectorSearch}
-import org.apache.paimon.spark.{SparkTable, SparkTypeUtils, SparkV2FilterConverter}
-import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionUtils.normalizeVectorSearchFilters
+import org.apache.paimon.spark.{SparkTable, SparkTypeUtils}
+import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionUtils.{convertConditionToPaimonPredicate, normalizeVectorSearchFilters}
 import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions._
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
 import org.apache.paimon.table.{DataTable, FileStoreTable, FullTextSearchTable, HybridSearchTable, InnerTable, VectorSearchTable}
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBucketException
 
 import org.apache.spark.SPARK_VERSION
-import org.apache.spark.sql.PaimonUtils.{createDataset, normalizeExprs, toAttributes, translateFilterV2}
+import org.apache.spark.sql.PaimonUtils.{createDataset, toAttributes}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistryBase, MultiInstanceRelation}
@@ -401,18 +401,23 @@ object PaimonTableValuedFunctions {
       projectList: Seq[Expression],
       projectOutput: Seq[Attribute],
       filters: Seq[Expression]): Option[Seq[Predicate]] = {
-    val converter = SparkV2FilterConverter(innerTable.rowType())
+    val rowType = innerTable.rowType()
     val projectionByExprId = projectList
       .zip(projectOutput)
       .map { case (project, outputAttr) => outputAttr.exprId -> stripAlias(project) }
       .toMap
     try {
       val predicates = ArrayBuffer[Predicate]()
-      normalizeExprs(filters.map(rewriteSearchFilter(_, projectionByExprId)), vectorSearchOutput)
+      filters
+        .map(rewriteSearchFilter(_, projectionByExprId))
         .flatMap(splitConjunctivePredicatesForFilter)
         .foreach {
           filter =>
-            translateFilterV2(filter).flatMap(converter.convert(_)) match {
+            convertConditionToPaimonPredicate(
+              filter,
+              vectorSearchOutput,
+              rowType,
+              ignorePartialFailure = false) match {
               case Some(predicate) => predicates += predicate
               case None => return None
             }
@@ -800,8 +805,10 @@ case class VectorSearchQuery(override val args: Seq[Expression])
     }
     require(
       innerTable.isInstanceOf[FileStoreTable] &&
-        CoreOptions.fromMap(innerTable.options()).dataEvolutionEnabled(),
-      "vector_search distance bounds require a Data Evolution table."
+        (!innerTable.primaryKeys().isEmpty ||
+          CoreOptions.fromMap(innerTable.options()).dataEvolutionEnabled()),
+      "vector_search distance bounds require a Data Evolution table or a primary-key table " +
+        "with a configured vector index."
     )
     def parseBound(key: String, raw: String): Double = {
       val trimmed = raw.trim

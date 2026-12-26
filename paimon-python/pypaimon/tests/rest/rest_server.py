@@ -908,6 +908,7 @@ class RESTCatalogServer:
         # Initialize storage
         self.database_store: Dict[str, GetDatabaseResponse] = {}
         self.table_metadata_store: Dict[str, TableMetadata] = {}
+        self.table_path_overrides: Dict[str, str] = {}
         self.table_latest_snapshot_store: Dict[str, str] = {}
         self.table_partitions_store: Dict[str, List] = {}
         self.function_store: Dict[str, Dict] = {}  # key: "db.func_name", value: GetFunctionResponse-like dict
@@ -1316,6 +1317,23 @@ class RESTCatalogServer:
                 return self._branches_handle(method, data, lookup_identifier)
             else:
                 return self._mock_response(ErrorResponse(None, None, "Not Found", 404), 404)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "list-by-names"]:
+            specs = json.loads(data)["specs"]
+            partitions = [p for p in self._list_partitions(lookup_identifier, {}) if p.spec in specs]
+            return self._mock_response(ListPartitionsResponse(partitions=partitions, next_page_token=None), 200)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "list-by-filter"]:
+            # Exercise the catalog's name-pattern fallback when the optional
+            # server-side predicate API is unavailable.
+            return self._mock_response(ErrorResponse(None, None, "Not Implemented", 501), 501)
+        elif method == "POST" and path_parts[3:] == [ResourcePaths.PARTITIONS, "drop"]:
+            request = json.loads(data)
+            store = self.table_partitions_store.setdefault(lookup_identifier.get_full_name(), [])
+            specs = request["partitionSpecs"]
+            existing = [p.spec for p in store]
+            if not request["ignoreIfNotExists"] and any(spec not in existing for spec in specs):
+                return self._mock_response(ErrorResponse(None, None, "Missing partition", 404), 404)
+            store[:] = [p for p in store if p.spec not in specs]
+            return self._mock_response("{}", 200)
         elif len(path_parts) == 5 and path_parts[3] == ResourcePaths.TAGS:
             tag_name = RESTUtil.decode_string(path_parts[4])
             return self._tag_handle(method, lookup_identifier, tag_name, branch_part)
@@ -2814,7 +2832,7 @@ class RESTCatalogServer:
             id=str(table_metadata.uuid),
             database=identifier.get_database_name(),
             name=identifier.get_object_name(),
-            path=path,
+            path=self.table_path_overrides.get(identifier.get_full_name(), path),
             is_external=table_metadata.is_external,
             schema_id=table_metadata.schema.id,
             schema=schema,

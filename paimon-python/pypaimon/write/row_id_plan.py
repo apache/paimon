@@ -22,6 +22,7 @@ Ray transports Python metadata; file grouping belongs to the selected backend.
 Workers reuse complete logical groups and the original snapshot.
 """
 
+from pypaimon.common.native_support import require_native
 from dataclasses import dataclass, field, replace
 
 import pyarrow as pa
@@ -83,7 +84,6 @@ class CapturedRowIdPlan:
 
     def _executor(self):
         if self._execution is None:
-            from pypaimon.write.backend_dispatch import create_row_id_plan_execution
             object.__setattr__(self, '_execution', create_row_id_plan_execution(self.table, self.plan))
         return self._execution
 
@@ -125,14 +125,47 @@ def _mutation_routing_split(split):
 
 def capture_row_id_plan(table, plan=None):
     """Resolve one read view before planning, then retain it across Ray tasks."""
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-    snapshot = TimeTravelUtil.resolve_snapshot(table)
+    snapshot = table.resolve_snapshot()
     if plan is not None and (snapshot.id if snapshot is not None else None) != plan.snapshot_id:
         raise ValueError('Row-ID plan does not belong to the captured snapshot')
-    table = table._copy_with_snapshot(snapshot)
+    table = table.copy_with_snapshot(snapshot)
     if plan is None:
         plan = table.new_read_builder().new_scan().plan_all()
     plan = replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
-    from pypaimon.write.backend_dispatch import create_row_id_plan_execution
     execution = create_row_id_plan_execution(table, plan)
     return CapturedRowIdPlan(table, plan, execution.groups, execution)
+
+
+def create_row_id_plan_execution(table, plan):
+    """Select pure routing once; execution errors never replay another backend."""
+    if table.options.native_enabled():
+        from pypaimon.execution.native.write.row_id_plan import create_native_row_id_plan, NativeRowIdPlan
+        native = create_native_row_id_plan(table, plan)
+        return NativeRowIdPlan(table, plan, native=require_native(native, 'row ID planning'))
+    from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
+    return PythonRowIdPlan(plan)
+
+
+def _validate_captured_row_id_plan(table, captured):
+    from pypaimon.table.table_factory import is_rust_table
+    if is_rust_table(table) != is_rust_table(captured.table):
+        raise ValueError('Captured row-ID plan and table must use the same execution backend')
+    if (table.location() != captured.table.location()
+            or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
+            or table.schema().id != captured.table.schema().id
+            or table.fields != captured.table.fields):
+        raise ValueError('Captured row-ID plan belongs to a different table, branch or schema')
+
+
+def native_row_id_update_selected(worker):
+    execution = vars(worker).get('_execution', worker)
+    return getattr(execution, '_is_native', False) is True
+
+
+def validate_row_id_update_rows(worker, captured_plan, first_row_id, row_ids):
+    """Validate liveness in the selected executor before positional rewriting."""
+    if native_row_id_update_selected(worker):
+        # Core validates the captured anchor's DV before staging any output.
+        return
+    from pypaimon.execution.python.write.row_id_plan import validate_live_row_ids
+    validate_live_row_ids(worker.table, captured_plan, first_row_id, row_ids)

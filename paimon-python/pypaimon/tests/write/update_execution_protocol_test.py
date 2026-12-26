@@ -31,8 +31,7 @@ from pypaimon.write.table_update import BatchTableUpdate
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -42,8 +41,7 @@ def table(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.data', Schema.from_pyarrow_schema(schema, options={
         'bucket': '-1', 'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+        'deletion-vectors.enabled': 'true',
     }), False)
     table = catalog.get_table('default.data')
     builder = table.new_batch_write_builder()
@@ -159,9 +157,7 @@ catalog = CatalogFactory.create({'warehouse': warehouse})
 catalog.create_database('default', True)
 catalog.create_table('default.data', Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int32()), ('value', pa.int32())]), options={
-        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true', 'deletion-vectors.enabled': 'true',
-        'write.native.enabled': 'true', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}), False)
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true', 'deletion-vectors.enabled': 'true'}), False)
 table = catalog.get_table('default.data')
 update = table.new_batch_write_builder().new_update().with_update_type(['value'])
 data = pa.table({'id': [1], 'value': [10]})
@@ -181,7 +177,8 @@ method, args = {
 backend_method = {'predicate': 'update', 'delete-predicate': 'delete',
                   'upsert-arrow': 'upsert', 'upsert-rows': 'upsert'}.get(operation, method)
 backend = SimpleNamespace(**{backend_method: execute})
-with patch('pypaimon.write.update_dispatch.prepare_native_write_operation', return_value=backend):
+with patch('pypaimon.write.table_update.prepare_native', return_value=backend), \
+        patch('pypaimon.common.native_support.prepare_native', return_value=backend):
     try:
         result = getattr(update, method)(*args)
     except OSError as caught:

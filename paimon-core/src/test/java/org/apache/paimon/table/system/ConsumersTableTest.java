@@ -36,6 +36,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 
@@ -136,6 +137,39 @@ public class ConsumersTableTest extends TableTestBase {
         assertThat(result).isEmpty();
     }
 
+    @Test
+    public void testExecuteFilter() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(ConsumersTable.TABLE_TYPE);
+        Predicate filter =
+                builder.contains(builder.indexOf("consumer_id"), BinaryString.fromString("ZZZ"));
+
+        assertThat(readWithFilter(consumersTable, filter, true)).isEmpty();
+        assertThat(readWithFilter(consumersTable, null, true))
+                .containsExactlyInAnyOrderElementsOf(getExpectedResult());
+    }
+
+    @Test
+    public void testExecuteFilterWithConsumerId() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(ConsumersTable.TABLE_TYPE);
+        Predicate filter =
+                PredicateBuilder.and(
+                        consumerIdEqual("id1"),
+                        builder.equal(builder.indexOf("next_snapshot_id"), 6L));
+
+        assertThat(readWithFilter(consumersTable, filter, true)).isEmpty();
+    }
+
+    @Test
+    public void testExecuteFilterBeforeProjection() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(ConsumersTable.TABLE_TYPE);
+        Predicate filter =
+                builder.contains(builder.indexOf("consumer_id"), BinaryString.fromString("2"));
+        int nextSnapshotId = builder.indexOf("next_snapshot_id");
+
+        assertThat(readWithFilter(consumersTable, filter, true, nextSnapshotId))
+                .containsExactly(GenericRow.of(6L));
+    }
+
     private List<InternalRow> getExpectedResult() throws IOException {
         Map<String, Long> consumers = manager.consumers();
         return consumers.entrySet().stream()
@@ -152,10 +186,22 @@ public class ConsumersTableTest extends TableTestBase {
     }
 
     private List<InternalRow> readWithFilter(Table table, Predicate predicate) throws Exception {
+        return readWithFilter(table, predicate, false);
+    }
+
+    private List<InternalRow> readWithFilter(
+            Table table, Predicate predicate, boolean executeFilter, int... projection)
+            throws Exception {
         ReadBuilder readBuilder = table.newReadBuilder().withFilter(predicate);
-        RecordReader<InternalRow> reader =
-                readBuilder.newRead().createReader(readBuilder.newScan().plan());
-        InternalRowSerializer serializer = new InternalRowSerializer(table.rowType());
+        if (projection.length > 0) {
+            readBuilder.withProjection(projection);
+        }
+        TableRead read = readBuilder.newRead();
+        if (executeFilter) {
+            read = read.executeFilter();
+        }
+        RecordReader<InternalRow> reader = read.createReader(readBuilder.newScan().plan());
+        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
         List<InternalRow> rows = new ArrayList<>();
         reader.forEachRemaining(row -> rows.add(serializer.copy(row)));
         return rows;

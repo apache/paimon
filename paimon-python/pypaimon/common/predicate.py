@@ -165,6 +165,11 @@ class Predicate:
         tester = self._constant_tester()
         return tester.test_by_value(None, self.literals) if tester is not None else None
 
+    def has_null_literal(self) -> bool:
+        """Check fixed-arity comparisons only. IN and NOT IN have separate null rules."""
+        tester = self.testers.get(self.method)
+        return bool(tester and tester.literal_arity and _null_literal(self.literals, tester.literal_arity))
+
     def _compound_children(self) -> List['Predicate']:
         if self.literals is None:
             raise ValueError("Compound predicate requires a child list.")
@@ -305,8 +310,7 @@ class Predicate:
                 lambda left, right: left | right,
             )
 
-        tester = Predicate.testers.get(self.method)
-        if tester is not None and tester.literal_arity and _null_literal(self.literals, tester.literal_arity):
+        if self.has_null_literal():
             # Arrow would keep `x < a OR x > NULL` for x < a, but a null literal matches no row
             field = pyarrow_dataset.field(self.field)
             return field.is_valid() & field.is_null()
@@ -683,6 +687,8 @@ class NotIn(Tester):
         # Any null literal makes SQL NOT IN unknown for every non-matching row.
         if any(literal is None for literal in literals):
             return val.is_valid() & val.is_null()
+        if not literals:
+            return val.is_valid()
         return (~val.isin(literals)) & val.is_valid()
 
 

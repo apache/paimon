@@ -26,6 +26,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -197,7 +198,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         for file_meta in all_files:
             self.assertEqual([], self._row_sidecar_files(file_meta))
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_row_sidecar_serves_sparse_row_id_read(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -443,7 +444,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             {'k': [10, 20], 'v': ['new1', 'new2']}, schema=pa_schema)
         self.assertEqual(actual, expect)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_parquet_append_new_rows(self):
         """Append new rows (new first_row_id) with column subsets, merge-read all."""
         pa_schema = pa.schema([
@@ -540,7 +541,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         self.assertEqual(actual.column('id').to_pylist(), [1, 2, 3])
         self.assertEqual(actual.column('payload').to_pylist(), blobs)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_blob_abort_preserves_prepared_files_until_committer_aborts(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -910,7 +911,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
     # Vector (vortex) file format for embedding columns
     # ------------------------------------------------------------------
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_abort_preserves_prepared_files_until_committer_aborts(self):
         pa_schema = pa.schema([
             ('id', pa.int64()),
@@ -959,7 +960,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                 f"Expected abort to delete {file_meta.file_name}",
             )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_close_failure_preserves_prepared_files(self):
         from unittest.mock import patch
 
@@ -1414,6 +1415,18 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         commit(data.select(['id']))
         commit(data.select(['embedding', 'image']), first_row_id=1)
 
+        from pypaimon.execution.native.runtime import native_runtime_available
+        from pypaimon.read.split import DataSplit
+
+        native = table.options.native_enabled() and native_runtime_available()
+
+        def read_splits(reader, splits):
+            if not native:
+                return reader.new_read().to_arrow(splits)
+            with patch('pypaimon.execution.python.read.table_read.PythonTableRead',
+                       side_effect=AssertionError('unexpected Python column merge')):
+                return reader.new_read().to_arrow(splits)
+
         def check(window, expected):
             if partitioned:
                 expected['pt'] = ['x'] * len(expected['_ROW_ID'])
@@ -1421,8 +1434,26 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             for columns in [list(expected), list(expected)[:2]] + [[col] for col in expected]:
                 with self.subTest(window=window, columns=columns):
                     rb = delta.new_read_builder().with_projection(columns)
-                    actual = rb.new_read().to_arrow(rb.new_scan().plan().splits())
+                    splits = rb.new_scan().plan().splits()
+                    actual = read_splits(rb, splits)
                     self.assertEqual(actual.to_pydict(), {col: expected[col] for col in columns})
+
+        # A transported batch split has neither incremental options nor a
+        # streaming flag. The dedicated files still define the row-ID range.
+        if native:
+            delta = table.copy({'incremental-between': '2,3'})
+            source, = delta.new_read_builder().new_scan().plan().splits()
+            for fields in (['embedding'], ['image'], ['embedding', 'image']):
+                files = [f for f in source.files if set(f.write_cols).intersection(fields)]
+                split = DataSplit(files, source.partition, source.bucket, snapshot_id=source.snapshot_id,
+                                  bucket_path=source.bucket_path, total_buckets=source.total_buckets)
+                read = table.new_read_builder().with_projection(['_ROW_ID', '_SEQUENCE_NUMBER', 'id'] + fields)
+                result = read_splits(read, [split]).to_pydict()
+                self.assertEqual(result['_ROW_ID'], [1, 2])
+                self.assertEqual(result['_SEQUENCE_NUMBER'], [3, 3])
+                self.assertEqual(result['id'], [None, None])
+                for field in fields:
+                    self.assertEqual(result[field], data[field].to_pylist())
 
         check('2,3', {'_ROW_ID': [1, 2], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b']})
         commit(data.select(['embedding']).slice(0, 1), first_row_id=0)
@@ -1431,7 +1462,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         check('3,5', {'_ROW_ID': [0, 2], 'embedding': [[1., 2.], None], 'v2': [None, [7., 8.]]})
         for window, count in [({}, 3), ({'incremental-between': '3,5'}, 2)]:
             with self.subTest(empty_projection=window):
-                rb = table.copy({'read.native.enabled': 'false', **window}).new_read_builder().with_projection([])
+                rb = table.copy(window).new_read_builder().with_projection([])
                 self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (count, 0))
         rb = table.copy({'incremental-between': '3,5'}).new_read_builder().with_projection(['_ROW_ID', 'embedding'])
         splits = rb.new_scan().with_row_ranges([Range(2, 2)]).plan().splits()
@@ -1455,7 +1486,9 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         check('7,8', {'_ROW_ID': [1, 2], 'image': [b'a', b'b'], 'image2': [b'c', b'd']})
 
         if not partitioned:
-            check('2,5', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [4, 3, 5]})
+            # Row 2 gets its sequence from the BLOB at snapshot 3. The newer
+            # v2 file only supplies the vector column in this window.
+            check('2,5', {'_ROW_ID': [0, 1, 2], '_SEQUENCE_NUMBER': [4, 3, 3]})
             check('3,5', {'_ROW_ID': [0, 2], '_SEQUENCE_NUMBER': [4, 5]})
             check('5,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6]})
             check('4,6', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [6, 6], 'v2': [None, [7., 8.]]})
@@ -1467,6 +1500,20 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                            'embedding': [None, [1., 2.], [3., 4.]], 'image': [None, b'a', b'b']})
             check('9,11', {'_ROW_ID': [1, 2, 3, 4], 'id': [None, None, 10, 11],
                            'image': [b'a', b'b', None, None]})
+            # The first BLOB supplies tracking even when only the newer field is projected.
+            commit(data.select(['image']), first_row_id=1)
+            commit(data.select(['image2']), first_row_id=1)
+            check('11,13', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [12, 12], 'image2': [b'c', b'd']})
+            delta = table.copy({'incremental-between': '11,13'})
+            rb = delta.new_read_builder().with_projection(['image2']).with_filter(pb.equal('_SEQUENCE_NUMBER', 12))
+            self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).to_pydict(),
+                             {'image2': [b'c', b'd']})
+            commit(data.select(['embedding']), first_row_id=1)
+            commit(data.select(['v2']), first_row_id=1)
+            check('13,15', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [14, 14], 'v2': [[5., 6.], [7., 8.]]})
+            commit(data.select(['embedding', 'v2']), first_row_id=1)
+            commit(data.select(['v2']), first_row_id=1)
+            check('15,17', {'_ROW_ID': [1, 2], '_SEQUENCE_NUMBER': [17, 17], 'v2': [[5., 6.], [7., 8.]]})
         else:
             commit(data.select(['image']).slice(0, 1), first_row_id=1)
             commit(data.select(['image']).slice(1, 1), first_row_id=1)

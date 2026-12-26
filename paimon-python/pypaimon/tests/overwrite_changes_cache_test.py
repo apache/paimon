@@ -38,7 +38,7 @@ import pandas as pd
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 from pypaimon.execution.python.write.commit.overwrite_changes_provider import OverwriteChangesProvider
 
 
@@ -47,7 +47,7 @@ class OverwriteChangesCacheTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp(prefix="ow_cache_")
         self.warehouse = os.path.join(self.temp_dir, 'wh')
-        self.catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        self.catalog = CatalogFactory.create({"native.enabled": False, "warehouse": self.warehouse})
         self.catalog.create_database("test_db", True)
 
         pa_schema = pa.schema([('f0', pa.int32()), ('f1', pa.string())])

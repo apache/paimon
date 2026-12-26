@@ -52,14 +52,14 @@ jobs:
         with:
           java-version: ${{ matrix.java }}
           distribution: temurin
-      - name: Retry JDK setup once
+      - name: Set up Zulu JDK if Temurin is unavailable
         if: ${{ steps.setup_java.outcome == 'failure' }}
         uses: actions/setup-java@v5
         with:
           java-version: ${{ matrix.java }}
-          distribution: temurin
+          distribution: zulu
       - name: Cache Maven dependencies
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: ~/.m2/repository
           key: ci-maven-${{ runner.os }}-${{ runner.arch }}-${{ matrix.suite }}-jdk${{ matrix.java }}-scala${{ matrix.scala }}-${{ hashFiles('**/pom.xml') }}
@@ -71,6 +71,13 @@ jobs:
           CI_SCALA: ${{ matrix.scala }}
           CI_JAVA: ${{ matrix.java }}
         run: bash tools/ci/run-java-tests.sh "$CI_SUITE" "$CI_SCALA" "$CI_JAVA"
+      # Only pushes save the cache; PR runs would fill the repository's cache quota.
+      - name: Save Maven dependencies
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.m2/repository
+          key: ci-maven-${{ runner.os }}-${{ runner.arch }}-${{ matrix.suite }}-jdk${{ matrix.java }}-scala${{ matrix.scala }}-${{ hashFiles('**/pom.xml') }}
       - name: Test released table interoperability
         if: matrix.suite == 'core' && matrix.java == 8
         run: bash tools/compatibility/run-table-compatibility.sh

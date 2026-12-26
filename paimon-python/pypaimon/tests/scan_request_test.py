@@ -17,7 +17,6 @@
 
 """Shared requests keep Native planning independent of Python execution."""
 
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -28,7 +27,7 @@ from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.read.plan import Plan
-from pypaimon.read.scan_request import ScanRequest
+from pypaimon.read.scan_request import ScanRequest, apply_push_down_limit
 from pypaimon.read.table_scan import TableScan
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
@@ -87,19 +86,20 @@ def test_request_recaptures_external_configuration_and_authorization_changes():
     assert len(before.read_type) == 1 and len(after.read_type) == 2
 
 
-def test_native_prepare_observes_the_latest_public_scanner_configuration():
+def test_prepare_observes_the_latest_public_scanner_configuration():
     scan = _scan()
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         assert NativeTableScan(scan).plan().snapshot_id == 7
-        assert native.call_args[1]['row_ranges'] == [(1, 3)]
+        assert native.call_args[0][1].row_ranges == ((1, 3),)
         scan.file_scanner._row_ranges = []
         scan.file_scanner.idx_of_this_subtask, scan.file_scanner.number_of_para_subtasks = 1, 3
         assert NativeTableScan(scan).plan().snapshot_id == 7
-        assert native.call_args[1]['row_ranges'] == []
-        assert native.call_args[1]['row_position_shard'] == (1, 3)
+        assert native.call_args[0][1].row_ranges == ()
+        request = native.call_args[0][1]
+        assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
 
 
-def test_native_planner_and_metadata_limit_only_consume_a_shared_request():
+def test_planner_receives_limit_with_shard_and_keeps_the_result():
     class Scan:
         table = SimpleNamespace(options=CoreOptions(Options({})))
 
@@ -110,27 +110,29 @@ def test_native_planner_and_metadata_limit_only_consume_a_shared_request():
         def _scan_request(self):
             return ScanRequest(limit=2, read_limit=2, idx_of_this_subtask=0, number_of_para_subtasks=2)
 
-    splits = [_Split(2), _Split(8)]
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan(splits, 7)) as native:
+    result = Plan([_Split(2), _Split(8)], 7)
+    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=result) as native:
         plan = NativeTableScan(Scan()).plan()
-    assert plan.splits() == splits[:1]
-    assert plan.snapshot_id == 7 and plan._stats_limit == 2
-    assert native.call_args[1]['limit'] is None
-    assert native.call_args[1]['row_position_shard'] == (0, 2)
+    assert plan is result
+    assert native.call_args[0][1].read_limit == 2
+    request = native.call_args[0][1]
+    assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (0, 2)
 
 
 def test_metadata_limit_uses_merged_counts_and_keeps_unknown_counts():
-    request = ScanRequest(limit=3, deletion_vectors_enabled=True)
+    options = dict(limit=3, deletion_vectors_enabled=True, data_evolution=False,
+                   non_partition_filter=False, auth_has_non_partition_filter=False,
+                   explicit_partition_filter=False, predicate=None)
     splits = [_Split(2), _Split(2), _Split(8)]
-    assert request.apply_push_down_limit(splits) == splits[:2]
+    assert apply_push_down_limit(splits, **options) == splits[:2]
     unknown = [splits[0], _Split(None), splits[2]]
-    assert request.apply_push_down_limit(unknown) is unknown
+    assert apply_push_down_limit(unknown, **options) is unknown
 
 
 @pytest.mark.parametrize('changes', [
     {'data_evolution': True, 'deletion_vectors_enabled': True},
     {'auth_has_non_partition_filter': True},
-    {'predicate': Predicate('equal', 0, 'payload', [1])},
+    {'non_partition_filter': True, 'predicate': Predicate('equal', 0, 'payload', [1])},
     {'explicit_partition_filter': True, 'predicate': Predicate('equal', 0, 'pt', [1])},
 ])
 def test_metadata_limit_waits_for_row_filters_and_deletion_vectors(changes):
@@ -138,9 +140,12 @@ def test_metadata_limit_waits_for_row_filters_and_deletion_vectors(changes):
         def merged_row_count(self):
             raise AssertionError('Unsafe metadata LIMIT inspected row counts')
 
-    request = replace(ScanRequest(limit=1, partition_keys=('pt',)), **changes)
+    options = dict(limit=1, deletion_vectors_enabled=False, data_evolution=False,
+                   non_partition_filter=False, auth_has_non_partition_filter=False,
+                   explicit_partition_filter=False, predicate=None)
+    options.update(changes)
     splits = [UnreadSplit()]
-    assert request.apply_push_down_limit(splits) is splits
+    assert apply_push_down_limit(splits, **options) is splits
 
 
 def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():

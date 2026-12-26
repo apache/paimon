@@ -18,33 +18,25 @@
 """Translate ordinary snapshot-and-split plans to and from Rust Core."""
 
 from copy import copy, deepcopy
-import json
+from functools import cached_property, partial
 
+from pypaimon.common.native_support import require_native
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
-from pypaimon.execution.native.table import _options_to_native, _partition_fields
+from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
+from pypaimon.execution.native.read.split_adapter import from_native_split
+from pypaimon.read import split_serializer
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
     PrimaryKeyFullTextScanPlan, PrimaryKeyFullTextSearchSplit,
     PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit,
 )
+from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult, PrimaryKeySearchPosition
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
 from pypaimon.utils.range import Range
-from pypaimon.write.commit_message_serializer import _index_from_row, _index_row
-
-
-def _native_prefilter_options(table, options):
-    """Mirror the explicit prefilter mode for native runtimes with only the legacy key."""
-    native_options = _options_to_native(options)
-    key = CoreOptions.SCALAR_INDEX_PREFILTER_SEARCH_MODE.key()
-    mode = native_options.get(key, table.options.options.to_map().get(key))
-    if mode is not None:
-        native_options[CoreOptions.SCALAR_INDEX_SEARCH_MODE.key()] = mode
-    return native_options
+from pypaimon.execution.native.file_metadata import index_file
+from pypaimon.write.commit_message_serializer import _index_row
 
 
 def _range(value):
@@ -52,7 +44,7 @@ def _range(value):
 
 
 def _files(values):
-    return [_index_from_row(bytes(value._serialize())) for value in values]
+    return [index_file(value) for value in values]
 
 
 def _split_from_native(table, split, full_text):
@@ -63,8 +55,7 @@ def _split_from_native(table, split, full_text):
     native_index = sdk.IndexFullTextSearchSplit if full_text else sdk.IndexVectorSearchSplit
     native_raw = sdk.RawFullTextSearchSplit if full_text else sdk.RawVectorSearchSplit
     if isinstance(split, native_pk):
-        data_split = deserialize_split_v1(bytes(split.data_split().serialize()), _partition_fields(table),
-                                          table.trimmed_primary_keys_fields)
+        data_split = from_native_split(table, split.data_split())
         ranges = {name: tuple(_range(value) for value in values)
                   for name, values in split.row_ranges_by_file().items()}
         cls = PrimaryKeyFullTextSearchSplit if full_text else PrimaryKeyVectorSearchSplit
@@ -85,81 +76,24 @@ def _split_from_native(table, split, full_text):
 def _plan_from_native(table, native, full_text, primary_key):
     captured = native.snapshot()
     snapshot = None if captured is None else JSON.from_json(captured._to_json(), Snapshot)
-    splits = [_split_from_native(table, split, full_text) for split in native.splits()]
     if primary_key:
         cls = PrimaryKeyFullTextScanPlan if full_text else PrimaryKeyVectorScanPlan
-        return cls(0 if snapshot is None else snapshot.id, splits, snapshot)
-    if full_text:
-        return FullTextScanPlan(splits, snapshot)
-    # Preserve the candidate filtering chosen by the native planner when a
-    # local reader consumes the captured plan or receives only its splits.
-    for split in splits:
-        split._native_vector_layout = True
-    raw_splits = [split for split in splits if isinstance(split, RawVectorSearchSplit)]
-    if (raw_splits and hasattr(native, '_from_json')
-            and any(file.global_index_meta is not None and file.global_index_meta.has_centroid_bitmap_fields()
-                    for split in splits if isinstance(split, IndexVectorSearchSplit)
-                    for file in split.vector_index_files)):
-        # The SDK pickle codec also carries the ranges planned solely for scalar prefiltering.
-        # Keep those ranges with each split so both reader entry points preserve their purpose.
-        _, (state,) = native.__reduce__()
-        ranges = [Range(value['from'], value['to']) for value in json.loads(state).get('scalar_prefilter_ranges', ())]
-        for split in raw_splits:
-            split._scalar_prefilter_ranges = Range.and_(split.row_ranges, ranges)
-    return VectorSearchScanPlan(splits, snapshot)
+        plan = cls(0 if snapshot is None else snapshot.id, [], snapshot)
+    else:
+        plan = (FullTextScanPlan if full_text else VectorSearchScanPlan)([], snapshot)
+    plan._native_plan = native
+    plan._splits = partial(_public_splits, table, native, full_text)
+    return plan
 
 
-def _pk_vector_sources_for_native(split):
-    """Downgrade pruned-source ANN payloads to uncovered files on older native runtimes."""
-    if not split.payloads:
-        return split.payloads, list(split.uncovered_data_files)
-    from pypaimon.execution.native.runtime import native_pk_vector_pruned_sources_supported
-    if native_pk_vector_pruned_sources_supported():
-        return split.payloads, list(split.uncovered_data_files)
-
-    from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
-
-    sources_by_level = {}
-    for data_file in split.data_split.files:
-        # FileSource.COMPACT = 1; keep native translation free of Python execution imports.
-        if data_file.file_source == 1 and data_file.level > 0:
-            sources_by_level.setdefault(data_file.level, []).append(
-                (data_file.file_name, data_file.row_count))
-    for sources in sources_by_level.values():
-        sources.sort(key=lambda source: source[0])
-
-    kept_payloads = []
-    kept_covered = set()
-    pruned_files = []
-    for payload in split.payloads:
-        try:
-            source_meta = PrimaryKeyIndexSourceMeta.from_index_file(payload)
-        except (ValueError, OverflowError, TypeError, AttributeError):
-            kept_payloads.append(payload)
-            continue
-        desired = sources_by_level.get(source_meta.data_level)
-        if not desired:
-            kept_payloads.append(payload)
-            continue
-        sources = [(source.file_name, source.row_count) for source in source_meta.source_files]
-        is_ordered = all(sources[i - 1][0] < sources[i][0] for i in range(1, len(sources)))
-        if is_ordered and len(sources) > len(desired) and set(desired).issubset(sources):
-            pruned_files.extend(name for name, _ in desired)
-            continue
-        kept_payloads.append(payload)
-        if sources == desired:
-            kept_covered.update(name for name, _ in desired)
-
-    if not pruned_files:
-        return split.payloads, list(split.uncovered_data_files)
-
-    uncovered = list(split.uncovered_data_files)
-    seen = set(uncovered) | kept_covered
-    for name in pruned_files:
-        if name not in seen:
-            seen.add(name)
-            uncovered.append(name)
-    return tuple(kept_payloads), uncovered
+def _public_splits(table, native, full_text):
+    splits = [_split_from_native(table, split, full_text) for split in native.splits()]
+    if not full_text:
+        ranges = [_range(pair) for pair in native.scalar_prefilter_ranges()]
+        for split in splits:
+            if isinstance(split, RawVectorSearchSplit):
+                split._scalar_prefilter_ranges = Range.and_(split.row_ranges, ranges)
+    return splits
 
 
 def _split_to_native(split, full_text, snapshot=None):
@@ -184,12 +118,8 @@ def _split_to_native(split, full_text, snapshot=None):
         if data_split.snapshot_id is None and snapshot is not None:
             data_split = copy(data_split)
             data_split.snapshot_id = snapshot.id
-        payloads, uncovered = (
-            (split.payloads, list(split.uncovered_data_files))
-            if full_text else _pk_vector_sources_for_native(split)
-        )
-        return cls(sdk.Split.deserialize(serialize_split_v1(data_split)), files(payloads),
-                   uncovered,
+        return cls(sdk.Split.deserialize(split_serializer.serialize_split_v1(data_split)), files(split.payloads),
+                   list(split.uncovered_data_files),
                    {name: ranges(values) for name, values in split.row_ranges_by_file.items()})
     if isinstance(split, IndexFullTextSearchSplit):
         return sdk.IndexFullTextSearchSplit(split.column_name, split.row_range_start, split.row_range_end,
@@ -205,17 +135,15 @@ def _split_to_native(split, full_text, snapshot=None):
 def _plan_to_native(plan, full_text):
     from pypaimon_rust import datafusion as sdk
 
+    if getattr(plan, '_native_plan', None) is not None:
+        return plan._native_plan
     captured = plan.snapshot()
     snapshot = None if captured is None else sdk.Snapshot._from_json(JSON.to_json(captured))
-    cls = sdk.FullTextScanPlan if full_text else sdk.VectorScanPlan
-    native = cls([_split_to_native(split, full_text, captured) for split in plan.splits()], snapshot)
-    ranges = _scalar_prefilter_ranges(plan.splits()) if not full_text else []
-    if ranges:
-        restore, (state,) = native.__reduce__()
-        state = json.loads(state)
-        state['scalar_prefilter_ranges'] = [{'from': r.from_, 'to': r.to} for r in ranges]
-        return restore(json.dumps(state))
-    return native
+    splits = [_split_to_native(split, full_text, captured) for split in plan.splits()]
+    if full_text:
+        return sdk.FullTextScanPlan(splits, snapshot)
+    ranges = [(r.from_, r.to) for r in _scalar_prefilter_ranges(plan.splits())]
+    return sdk.VectorScanPlan(splits, snapshot, scalar_prefilter_ranges=ranges)
 
 
 def _scalar_prefilter_ranges(splits):
@@ -243,15 +171,78 @@ def _capture_builder(builder):
     return captured
 
 
+class NativeScoredResult(DictBasedScoredIndexResult):
+    def __init__(self, native):
+        self._native_result = native
+        self._bitmap = None
+
+    @cached_property
+    def _id_to_scores(self):
+        return self._native_result.row_ids()
+
+    def results(self):
+        result = super().results()
+        # Exposing the mutable bitmap transfers ownership to the Python caller.
+        self._native_result = None
+        return result
+
+    def __getstate__(self):
+        return dict(_native_result=None, _id_to_scores=self._id_to_scores, _bitmap=self._bitmap)
+
+
+def to_native_scored_result(result, *, default_score=None):
+    """Reuse live hits or reconstruct the current selection after mutation or transport."""
+    from pypaimon_rust import GlobalIndexResult
+
+    if isinstance(result, GlobalIndexResult):
+        return result
+    if isinstance(result, NativeScoredResult) and result._bitmap is None:
+        # A transported result already contains the full score map. Reuse the
+        # restored handle until results() exposes a mutable selection.
+        if result._native_result is None:
+            result._native_result = GlobalIndexResult.from_scored_row_ids(result._id_to_scores)
+        return result._native_result
+
+    rows = result.results()
+    scores = {}
+    if not rows.is_empty():
+        get_score = result.score_getter()
+        for row_id in rows:
+            score = get_score(row_id)
+            if score is None:
+                if default_score is None:
+                    raise ValueError("Missing score for a selected search row.")
+                score = default_score
+            scores[row_id] = score
+    return GlobalIndexResult.from_scored_row_ids(scores)
+
+
+def to_native_index_result(result):
+    """Adapt the public scan selection once, retaining physical PK splits."""
+    from pypaimon_rust import GlobalIndexResult, Split
+
+    if isinstance(result, GlobalIndexResult):
+        return result
+    if isinstance(result, GlobalIndexSplitResult):
+        if type(result) is PrimaryKeyScoredResult and result._native_result is not None:
+            # An uncommitted table uses snapshot 0 in Java and None in Rust.
+            if result._native_result.snapshot_id() is not None:
+                return result._native_result
+        splits = [Split.deserialize(split_serializer.serialize_split_v1(split)) for split in result.splits]
+        return GlobalIndexResult.from_splits(result.snapshot_id, splits)
+    if isinstance(result, ScoredGlobalIndexResult):
+        return to_native_scored_result(result)
+    return GlobalIndexResult.from_row_ranges([
+        (item.from_, item.to) for item in result.results().to_range_list()])
+
+
 def _result(table, value, primary_key):
     if not primary_key:
-        return DictBasedScoredIndexResult(value.row_ids())
+        return NativeScoredResult(value)
     result = PrimaryKeyScoredResult.__new__(PrimaryKeyScoredResult)
     result._snapshot_id = value.snapshot_id() or 0
     result._positions = tuple(PrimaryKeySearchPosition(*position) for position in value.positions())
-    result._splits = tuple(deserialize_split_v1(
-        split, _partition_fields(table), table.trimmed_primary_keys_fields)
-        for split in value.splits())
+    result._splits = tuple(from_native_split(table, split) for split in value.data_splits())
     result._native_result = value
     return result
 
@@ -271,9 +262,6 @@ class NativeSearchScan:
         state = self.__dict__.copy()
         state['_scan'] = None
         return state
-
-    def available(self):
-        return self._scan is not None or self._builder is not None
 
     def scan(self):
         if self._scan is None:
@@ -309,7 +297,7 @@ class NativeSearchRead:
     def _plan(self, plan):
         if (self._primary_key and isinstance(plan, (PrimaryKeyVectorScanPlan, PrimaryKeyFullTextScanPlan))
                 and plan.snapshot() is None and plan.snapshot_id):
-            snapshot = self._table.snapshot_manager().get_snapshot_by_id(plan.snapshot_id)
+            snapshot = self._table.metadata_reader().snapshot(plan.snapshot_id)
             if snapshot is None:
                 raise ValueError('Captured search snapshot %s is unavailable' % plan.snapshot_id)
             plan = copy(plan)
@@ -346,18 +334,11 @@ class NativeSearchRead:
             finally:
                 callback.cancel()
                 callback.raise_if_failed()
-        return [_result(self._table, result, False)
-                for result in results]
+        return [_result(self._table, result, self._primary_key) for result in results]
 
     def _validate_task_execution(self):
         if self._primary_key or not self._table.options.data_evolution_enabled():
             raise ValueError('Distributed search supports only data-evolution tables')
-
-    def read(self, splits):
-        return self.read_plan(self._split_plan(splits))
-
-    def read_batch(self, splits):
-        return self.read_batch_plan(self._split_plan(splits))
 
     def _split_plan(self, splits):
         from pypaimon.snapshot.time_travel_util import TimeTravelUtil
@@ -366,6 +347,16 @@ class NativeSearchRead:
             cls = PrimaryKeyFullTextScanPlan if self._full_text else PrimaryKeyVectorScanPlan
             return cls(0 if snapshot is None else snapshot.id, splits, snapshot)
         return (FullTextScanPlan if self._full_text else VectorSearchScanPlan)(splits, snapshot)
+
+
+class _SingleSearchRead(NativeSearchRead):
+    def read(self, splits):
+        return self.read_plan(self._split_plan(splits))
+
+
+class _BatchSearchRead(NativeSearchRead):
+    def read_batch(self, splits):
+        return self.read_batch_plan(self._split_plan(splits))
 
 
 def _builder_to_native(builder, full_text, batch=False, scan=False):
@@ -378,9 +369,7 @@ def _builder_to_native(builder, full_text, batch=False, scan=False):
         if native is not None and not scan:
             queries = builder._query_vectors if batch else builder._query_vector
             _set_native_query(native, builder, queries, batch)
-    if native is None:
-        raise RuntimeError('Native search runtime is unavailable for the captured reader configuration')
-    return native
+    return require_native(native, 'the captured search configuration')
 
 
 def native_vector_scan(builder, batch=False):
@@ -399,7 +388,8 @@ def native_vector_read(builder, batch=False):
     queries = builder._query_vectors if batch else builder._query_vector
     _set_native_query(native, builder, queries, batch)
     reader = native.new_batch_vector_search_read() if batch else native.new_vector_search_read()
-    return NativeSearchRead(
+    reader_type = _BatchSearchRead if batch else _SingleSearchRead
+    return reader_type(
         builder._table, reader, builder._is_primary_key_vector_search(), False,
         _capture_builder(builder), batch)
 
@@ -415,6 +405,6 @@ def native_full_text_scan(builder):
 def native_full_text_read(builder):
     from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
     native = _native_full_text_builder(builder)
-    return None if native is None else NativeSearchRead(
+    return None if native is None else _SingleSearchRead(
         builder._table, native.new_full_text_read(),
         builder._primary_key_full_text_definition() is not None, True, _capture_builder(builder))

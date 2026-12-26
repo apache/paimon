@@ -21,7 +21,7 @@ The first attempt full-scans the changed partitions; later retries reuse that
 base and read only the incremental changes since (read_incremental_changes).
 """
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 import os
 import shutil
 import tempfile
@@ -40,7 +40,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp(prefix="ow_conflict_")
         self.warehouse = os.path.join(self.temp_dir, 'wh')
-        self.catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        self.catalog = CatalogFactory.create({"native.enabled": False, "warehouse": self.warehouse})
         self.catalog.create_database("test_db", True)
 
         pa_schema = pa.schema([('f0', pa.int32()), ('f1', pa.string())])
@@ -89,7 +89,7 @@ class OverwriteCommitConflictTest(unittest.TestCase):
         w.close()
         tc.close()
 
-    @pytest.mark.python_commit
+    @pytest.mark.python_only
     def test_repeated_file_delete_reports_partition_and_bucket(self):
         builder = self.table.new_batch_write_builder()
         writer, commit = builder.new_write(), builder.new_commit()

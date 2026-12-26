@@ -19,7 +19,6 @@
 
 import pyarrow as pa
 
-from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import create_native_write_table
 
 
@@ -36,8 +35,6 @@ def input_batches(data):
 
 
 def create_native_input_router(table, bucket_plan=None):
-    if not native_runtime_available():
-        return None
     native_table = create_native_write_table(table)
     if native_table is None:
         return None
@@ -78,8 +75,6 @@ class NativeInputRouter:
 
 
 def create_native_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
-    if not native_runtime_available():
-        return None
     native_table = create_native_write_table(table)
     if native_table is None:
         return None
@@ -123,8 +118,6 @@ class NativeDynamicBucketAssignerRouter:
 
 def create_native_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
                                           ignore_existing=False, base_snapshot_id=None):
-    if not native_runtime_available():
-        return None
     native_table = create_native_write_table(table)
     if native_table is None:
         return None

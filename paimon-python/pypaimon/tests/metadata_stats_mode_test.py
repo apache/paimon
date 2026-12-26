@@ -25,21 +25,20 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.table_update_by_row_id import _RowIdUpdateFileWriter
 from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 
-pytestmark = pytest.mark.python_write
+pytestmark = pytest.mark.python_only
 
 
 def _write(tmp_path, data, options, primary_keys=None, write_columns=None, fields=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('db', False)
     name = 'db.stats'
-    options = {'file.format': 'parquet', 'write.native.enabled': 'false',
-               'commit.native.enabled': 'false', **options}
+    options = {'file.format': 'parquet', **options}
     if fields is None:
         schema = Schema.from_pyarrow_schema(data.schema, primary_keys=primary_keys or [], options=options)
     else:
@@ -98,7 +97,7 @@ def test_manifest_list_floating_partition_bounds(tmp_path, typ, values, expected
     schema = pa.schema([('id', pa.int32()), ('p', typ), ('seq', pa.int32())])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, partition_keys=['p', 'seq'],
-        options={'bucket': '-1', 'write.native.enabled': 'false', 'commit.native.enabled': 'false'}), False)
+        options={'bucket': '-1'}), False)
     table = catalog.get_table('db.t')
     builder = table.new_batch_write_builder()
     messages = []
@@ -299,9 +298,7 @@ def test_composite_file_stats_follow_write_column_order(tmp_path):
         int(pa.__version__.split('.')[0]) < 14, reason='Parquet ns storage requires PyArrow >= 14')),
 ])
 def test_manifest_stats_do_not_block_valid_arrow_temporal_values(tmp_path, data_type, value):
-    table = _write(tmp_path, pa.table({'v': pa.array([value, None], type=data_type)}), {
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-    })
+    table = _write(tmp_path, pa.table({'v': pa.array([value, None], type=data_type)}), {})
     file, = _files(table)
     assert _bounds(file.value_stats) == ([None], [None])
     assert file.value_stats.null_counts == [1]
@@ -340,7 +337,7 @@ def test_row_file_stats_do_not_prune_written_submicrosecond_timestamps(tmp_path,
     data = pa.table({
         'v': pa.array([timestamp_ns + 999, None], type=pa.timestamp('ns')),
     })
-    options = {'file.format': 'row', 'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}
+    options = {'file.format': 'row'}
     fields = None
     if dedicated_vector:
         data = data.append_column('embedding', pa.array([[1.0] * 4, [2.0] * 4], type=pa.list_(pa.float32(), 4)))

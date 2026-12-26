@@ -34,10 +34,6 @@ class GlobalIndexFamilyParityTest(BatchModeMixin, DataEvolutionTestBase, unittes
         'global-index.enabled': 'true',
         'bucket': '-1',
         'file.format': 'parquet',
-        'scan.native-plan.enabled': 'false',
-        'read.native.enabled': 'false',
-        'write.native.enabled': 'false',
-        'commit.native.enabled': 'false',
     }
 
     def _append(self, table, ids, names):

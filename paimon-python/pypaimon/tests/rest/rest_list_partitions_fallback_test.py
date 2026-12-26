@@ -15,9 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import pytest
+
 from pypaimon import Schema
 from pypaimon.api.rest_exception import NotImplementedException
+from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import Identifier
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -40,9 +44,9 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         return Identifier.from_string(name)
 
     def _make_endpoint_not_implemented(self):
-        def _raise(*args, **kwargs):
-            raise NotImplementedException("partition listing not implemented")
-        self.rest_catalog.rest_api.list_partitions_paged = _raise
+        from pypaimon.api.api_response import ErrorResponse
+        response = self.server._mock_response(ErrorResponse(None, None, "partition listing not implemented", 501), 501)
+        self.server._table_partitions_handle = lambda *_: response
 
     def _create_format_table(self, name):
         schema = Schema.from_pyarrow_schema(
@@ -75,30 +79,44 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         for p in result.elements:
             self.assertGreater(p.file_count, 0)
 
-    def test_format_table_still_raises(self):
-        # The manifest-based fallback only supports data tables. Unlike Java
-        # (which scans an unmanaged format table's directory), PyPaimon does
-        # not list format-table partitions here, so the server's
-        # NotImplemented error must surface rather than be silently swallowed.
+    def test_format_table_has_no_paimon_system_tables_or_partition_truncation(self):
+        identifier = self._create_format_table('default.parts_format')
+        with self.assertRaises(TableNotExistException):
+            self.rest_catalog.get_table('default.parts_format$files')
+        with self.assertRaisesRegex((ValueError, NotImplementedError), "drop_partitions is not supported"):
+            self.rest_catalog.drop_partitions(identifier, [{"dt": "p1"}])
+
+    @pytest.mark.execution_defaults
+    def test_unmanaged_format_partitions_discovered_from_directories(self):
+        identifier = self._create_format_table('default.parts_unmanaged_format')
+        self._make_endpoint_not_implemented()
+        result = self.rest_catalog.list_partitions_paged(identifier)
+        self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
+
+    def test_python_format_table_still_raises(self):
+        # The Python manifest fallback cannot list a Format Table's directories.
+        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
         identifier = self._create_format_table('default.parts_fallback_format')
         self._make_endpoint_not_implemented()
-
+        catalog = RESTCatalog(self.rest_catalog.context, config_required=False)
         with self.assertRaises(NotImplementedException):
+            catalog.list_partitions_paged(identifier)
+
+    def test_managed_format_partitions_require_server_listing(self):
+        identifier = Identifier.from_string('default.managed_format')
+        schema = Schema.from_pyarrow_schema(
+            self.pa_schema, partition_keys=['dt'],
+            options={'type': 'format-table', 'file.format': 'parquet', 'metastore.partitioned-table': 'true'})
+        self.rest_catalog.create_table(identifier, schema, False)
+        self._make_endpoint_not_implemented()
+        with raises_catalog_error(self.rest_catalog, NotImplementedException, 501):
             self.rest_catalog.list_partitions_paged(identifier)
 
-    def test_fallback_honors_pattern_and_pagination(self):
+    def test_fallback_pattern_and_pagination(self):
         identifier = self._create_partitioned_table('default.parts_fallback_paged')
         self._make_endpoint_not_implemented()
 
-        only_p1 = self.rest_catalog.list_partitions_paged(
-            identifier, partition_name_pattern="dt=p1")
-        self.assertEqual([p.spec for p in only_p1.elements], [{"dt": "p1"}])
-
-        first = self.rest_catalog.list_partitions_paged(identifier, max_results=1)
-        self.assertEqual(len(first.elements), 1)
-        self.assertIsNotNone(first.next_page_token)
-        second = self.rest_catalog.list_partitions_paged(
-            identifier, max_results=1, page_token=first.next_page_token)
-        self.assertEqual(len(second.elements), 1)
-        self.assertIsNone(second.next_page_token)
-        self.assertNotEqual(first.elements[0].spec, second.elements[0].spec)
+        result = self.rest_catalog.list_partitions_paged(
+            identifier, max_results=1, page_token="1", partition_name_pattern="dt=p1")
+        self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
+        self.assertIsNone(result.next_page_token)

@@ -30,65 +30,41 @@ See [Procedures](../procedures) for Flink version requirements, argument convent
 
 ## remove_orphan_files
 
-To remove the orphan data files and metadata files. Arguments:
+Remove unreferenced data and metadata files. The procedure returns two values in order:
+the file count and the total size in bytes. Use `dry_run => true` to preview these totals
+without deleting files. The result does not list individual paths.
 
-- `table`: the target table identifier. Cannot be empty, you can use database_name.* to clean whole database.
+**Arguments**
 
-- `olderThan`: to avoid deleting newly written files, this procedure only deletes orphan files older than 1 day by default. This argument can modify the interval.
+- `table`: a table identifier such as `default.T`, or `default.*` for all tables in the database.
+- `older_than`: an absolute timestamp in the JVM default time zone. It must be in the past.
+  Only files modified before this cutoff are candidates. The default is one day before the
+  procedure starts. Choose a cutoff that excludes files writers may still be committing.
+- `dry_run`: preview the cleanup when `true`. The default is `false`, which deletes orphan files.
+- `parallelism`: sets the Flink job's default parallelism in `distributed` mode or overrides
+  `file-operation.thread-num` in `local` mode.
+- `mode`: `distributed` (default) or `local`.
 
-- `dryRun`: when true, view only orphan files, don't actually remove files. Default is false.
-
-- `parallelism`: The maximum number of concurrent deleting files. By default is the number of processors available to the Java virtual machine.
-
-- `mode`: The mode of remove orphan clean procedure (local or distributed) . By default is distributed.
-
-**Syntax**
-
-```sql
--- Use named argument
-CALL [catalog.]sys.remove_orphan_files(
-    `table` => 'identifier',
-    older_than => 'olderThan',
-    dry_run => 'dryRun',
-    mode => 'mode'
-);
-
--- Use indexed argument
-CALL [catalog.]sys.remove_orphan_files('identifier');
-
-CALL [catalog.]sys.remove_orphan_files('identifier', 'olderThan');
-
-CALL [catalog.]sys.remove_orphan_files('identifier', 'olderThan', 'dryRun');
-
-CALL [catalog.]sys.remove_orphan_files('identifier', 'olderThan', 'dryRun','parallelism');
-
-CALL [catalog.]sys.remove_orphan_files('identifier', 'olderThan', 'dryRun','parallelism','mode');
-```
-
-**Example**
+**Examples**
 
 ```sql
-CALL sys.remove_orphan_files(`table` => 'default.T', older_than => '2023-10-31 12:00:00');
+-- Flink 1.19+: preview a table with the default cutoff.
+CALL sys.remove_orphan_files(`table` => 'default.T', dry_run => true);
 
-CALL sys.remove_orphan_files(`table` => 'default.*', older_than => '2023-10-31 12:00:00');
-
-CALL sys.remove_orphan_files(`table` => 'default.T', older_than => '2023-10-31 12:00:00', dry_run => true);
-
+-- Preview all tables in a database using an explicit cutoff.
 CALL sys.remove_orphan_files(
-    `table` => 'default.T',
+    `table` => 'default.*',
     older_than => '2023-10-31 12:00:00',
-    dry_run => false,
-    parallelism => 5
-);
-
-CALL sys.remove_orphan_files(
-    `table` => 'default.T',
-    older_than => '2023-10-31 12:00:00',
-    dry_run => false,
+    dry_run => true,
     parallelism => 5,
     mode => 'local'
 );
+
+-- Flink 1.18: pass the same arguments in order.
+CALL sys.remove_orphan_files('default.*', '2023-10-31 12:00:00', true, 5, 'local');
 ```
+
+After reviewing the totals, set `dry_run` to `false` to run the cleanup with the same cutoff.
 
 This procedure does not delete primary-key `.managed.blob` packs. Use [`remove_orphan_blobs`](#remove_orphan_blobs).
 

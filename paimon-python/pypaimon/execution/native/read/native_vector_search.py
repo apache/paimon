@@ -17,50 +17,10 @@
 
 """Local vector search through the Rust core Scan -> Plan -> Read path."""
 
-from importlib import import_module
-
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
-from pypaimon.globalindex.vindex_options import is_multi_vector_type
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.execution.native.table import (_catalog_metastore, _filesystem_vector_table_supported, _native_table)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
-from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.read.native_search_plan import _native_prefilter_options, _result
-
-
-def _has_vector_layout_api():
-    sdk = import_module('pypaimon_rust.datafusion')
-    # Check optional exports without invoking module-level attribute resolution.
-    return hasattr(vars(sdk).get('VectorSearchBuilder'), 'with_multi_vector')
-
-
-def _filesystem_vector_search_supported(table):
-    return (_filesystem_vector_table_supported(table) and table.options.data_evolution_enabled()
-            and native_runtime_available() and _has_vector_layout_api())
-
-
-def _multi_vector_requested(builder):
-    return (getattr(builder, '_multi_vector', None) is not None
-            or is_multi_vector_type(getattr(builder._vector_column, 'type', None)))
-
-
-def _filesystem_vector_search_view(table, partition_filter):
-    """Capture the search snapshot and its index entries in the selected partitions."""
-    from pypaimon.index.index_file_handler import IndexFileHandler
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-
-    snapshot = TimeTravelUtil.resolve_snapshot(table)
-    view = table if hasattr(table, '_read_snapshot') else table._copy_with_snapshot(snapshot)
-    if snapshot is None or snapshot.index_manifest is None:
-        return view, []
-    predicate = None if partition_filter is None else lambda entry: partition_filter.test(entry.partition)
-    return view, IndexFileHandler(view).scan(snapshot, predicate)
-
-
-def _has_centroid_indexes(entries, fields):
-    field_ids = {field.id for field in fields}
-    return any(meta is not None and meta.index_field_id in field_ids and meta.is_centroid_index()
-               for meta in (entry.index_file.global_index_meta for entry in entries))
+from pypaimon.table.table_factory import is_rust_table
+from pypaimon.execution.native.table import _native_table, _options_to_native
+from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
+from pypaimon.execution.native.read.native_search_plan import _result
 
 
 def _native_vector_builder(builder, batch=False):
@@ -70,26 +30,15 @@ def _native_vector_builder(builder, batch=False):
     belong to Rust core. Python only translates options and typed predicates.
     """
     table = builder._table
-    reject_search_under_query_auth(table)
-    native_enabled = getattr(getattr(table, 'options', None), 'native_read_enabled', None)
-    if not callable(native_enabled) or not native_enabled():
-        return None
-    loader = getattr(getattr(table, 'catalog_environment', None), 'catalog_loader', None)
-    catalog = _catalog_metastore(loader)
-    if catalog != 'rest' and not _filesystem_vector_search_supported(table):
-        return None
-    # Python's batch reader currently supports only global row-ID results.
-    if batch and builder._is_primary_key_vector_search():
-        return None
-    if catalog == 'rest' and (not native_runtime_available()
-                              or (_multi_vector_requested(builder) and not _has_vector_layout_api())):
+    if not is_rust_table(table):
         return None
     native_table = _native_table(table)
     native = (native_table.new_batch_vector_search_builder() if batch else
               native_table.new_vector_search_builder())
+    native = _with_snapshot(table, native, search=builder)
     if builder._vector_column is not None:
         native.with_vector_column(builder._vector_column.name)
-    native.with_limit(builder._limit).with_options(_native_prefilter_options(table, builder._options))
+    native.with_limit(builder._limit).with_options(_options_to_native(builder._options))
     try:
         if builder._filter is not None:
             native.with_filter(_predicate_to_native(builder._filter))
@@ -119,6 +68,7 @@ def try_native_vector_search(builder, queries, batch=False):
     # against a potentially newer snapshot.
     _set_native_query(native, builder, queries, batch)
     result = native.execute()
+    primary_key = builder._is_primary_key_vector_search()
     if batch:
-        return [DictBasedScoredIndexResult(item.row_ids()) for item in result]
-    return _result(table, result, builder._is_primary_key_vector_search())
+        return [_result(table, item, primary_key) for item in result]
+    return _result(table, result, primary_key)

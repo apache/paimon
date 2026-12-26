@@ -21,7 +21,7 @@ from unittest.mock import Mock
 
 from parameterized import parameterized
 
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.commit_utils import python_commit
 from pypaimon.execution.python.write.table_commit import PythonTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_message import CommitMessage
@@ -42,10 +42,9 @@ class TestTableCommit(unittest.TestCase):
         from pypaimon import CatalogFactory, Schema
 
         with TemporaryDirectory(prefix='paimon-uncertain-commit-') as warehouse:
-            catalog = CatalogFactory.create({'warehouse': warehouse})
+            catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': warehouse})
             catalog.create_database('default', True)
-            options = {'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-                       'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}
+            options = {}
             primary_keys = []
             if mode != 'append':
                 primary_keys = ['id']
@@ -146,13 +145,13 @@ class TestTableCommit(unittest.TestCase):
         commit = cls.__new__(cls)
         commit.table = Mock()
         commit.table.identifier = 'default.test_table'
-        commit.table.options.native_commit_enabled.return_value = False
+        commit.table.options.native_enabled.return_value = False
         commit.commit_user = 'test_user'
         commit.overwrite_partition = overwrite_partition
-        commit._python_commit = PythonTableCommit(Mock(), overwrite_partition)
+        commit._execution = PythonTableCommit(Mock(), overwrite_partition)
         commit._batch_committed = False
         commit._commit_callbacks = []
-        commit._native_commit = None
+        commit._native = False
         return commit, python_commit(commit).file_store_commit
 
     # -- Overwrite mode: should always call overwrite(), even with empty messages --

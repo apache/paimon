@@ -178,3 +178,17 @@ def _resolve_spec_array(
             batch.num_rows, type=out_type
         )
     raise TypeError(f"unexpected spec value type: {type(val).__name__}")
+
+
+def create_merge_batch_transform(operation, *args, native_enabled=False, **kwargs):
+    """Select the joined-batch executor before a Ray task consumes input."""
+    if native_enabled:
+        from pypaimon.execution.native.write import merge_transform
+    else:
+        from pypaimon.execution.python.write import merge_transform
+    builders = {
+        'update': merge_transform._build_matched_transform,
+        'delete': merge_transform._build_matched_delete_transform,
+        'insert': merge_transform._build_insert_transform,
+    }
+    return builders[operation](*args, **kwargs)

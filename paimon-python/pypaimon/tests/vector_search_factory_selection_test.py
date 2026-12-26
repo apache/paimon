@@ -26,6 +26,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
     BatchVectorSearchReadImpl, DataEvolutionVectorRead,
 )
 from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
+from pypaimon.multimodal.query import BatchVectorQuery, VectorQuery
 
 
 ARROW_SCHEMA = pa.schema([
@@ -37,15 +38,14 @@ ARROW_SCHEMA = pa.schema([
 @pytest.fixture(params=[False, True], ids=["data-evolution", "primary-key"])
 def table(tmp_path, request):
     options = {
-        "file.format": "parquet", "read.native.enabled": "false", "write.native.enabled": "false",
-        "scan.native-plan.enabled": "false", "vector-index.search-mode": "full",
+        "file.format": "parquet", "vector-index.search-mode": "full",
     }
     if request.param:
-        options.update({"bucket": "2", "pk-vector.index.columns": "embedding",
+        options.update({"bucket": "2", "deletion-vectors.enabled": "true", "pk-vector.index.columns": "embedding",
                         "fields.embedding.pk-vector.index.type": "ivf-flat"})
     else:
         options.update({"row-tracking.enabled": "true", "data-evolution.enabled": "true"})
-    catalog = CatalogFactory.create({"warehouse": str(tmp_path)})
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "false"})
     catalog.create_database("default", True)
     catalog.create_table("default.vectors", Schema.from_pyarrow_schema(
         ARROW_SCHEMA, partition_keys=["pt"], primary_keys=["id", "pt"] if request.param else [],
@@ -59,6 +59,17 @@ def _builders(table, column="embedding"):
     batch = (table.new_batch_vector_search_builder().with_vector_column(column)
              .with_query_vectors([[1., 0.], [0., 1.]]).with_limit(2))
     return single, batch
+
+
+@pytest.mark.parametrize("query_type", [VectorQuery, BatchVectorQuery])
+def test_latest_delta_data_evolution_vector_search_is_rejected(table, query_type):
+    if table.is_primary_key_table:
+        pytest.skip("The guard matches Java's Data Evolution vector search check")
+    latest_delta = table.copy({"scan.mode": "latest-delta"})
+    query = (query_type(latest_delta, [1., 0.], None) if query_type is VectorQuery
+             else query_type(latest_delta, [[1., 0.]], None))
+    with pytest.raises(ValueError, match="latest-delta"):
+        query.to_arrow()
 
 
 @pytest.mark.parametrize("column", ["embedding", "other"])

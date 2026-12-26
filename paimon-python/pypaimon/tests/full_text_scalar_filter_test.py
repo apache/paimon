@@ -27,10 +27,20 @@ from pypaimon.execution.python.read.search.global_index_row_filter import matchi
 
 @pytest.fixture
 def docs(tmp_path):
+    return _create_docs(tmp_path)
+
+
+@pytest.fixture
+def python_docs(tmp_path):
+    # Tests that intercept the Python reader must construct a Python catalog.
+    return _create_docs(tmp_path, **{"native.enabled": False})
+
+
+def _create_docs(tmp_path, **options):
     pytest.importorskip("paimon_ftindex")
     schema = pa.schema([("id", pa.int64()), ("text", pa.string()), ("label", pa.string()),
                         ("pt", pa.string()), ("embedding", pa.list_(pa.float32(), 2))])
-    table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    table = pm.connect(options={"warehouse": str(tmp_path), **options}).create_table(
         "docs", schema=schema, partitioned=["pt"], options={
             "file.format": "parquet", "vector.file.format": "parquet", "read.batch-size": "1",
             "deletion-vectors.enabled": "true",
@@ -74,9 +84,8 @@ def test_full_text_data_filters_precede_top_k_and_preserve_scores(docs, kind, ra
         append_rows(docs)
     expected = scores(builder(docs).execute_local())
     actual = scores(builder(docs, "label LIKE '%target%'", limit=1).execute_local())
-    # Java requires LIKE/contains refinement for either scalar index family.
-    # Raw rows are evaluated from the data independently of this option.
-    candidates = [] if kind is not None and not refine else [2]
+    # Bitmap resolves contains exactly. Only BTree candidates require refinement.
+    candidates = [] if kind == "btree" and not refine else [2]
     if raw:
         candidates.append(4)
     best = max(candidates, key=lambda row_id: (expected[row_id], -row_id)) if candidates else None
@@ -108,7 +117,8 @@ def test_partition_and_data_predicates_keep_boolean_semantics(docs, predicate, e
     assert sorted(row["id"] for row in actual) == expected
 
 
-def test_partition_only_filter_keeps_existing_path(docs):
+def test_partition_only_filter_keeps_existing_path(python_docs):
+    docs = python_docs
     with patch("pypaimon.execution.python.read.search.global_index_row_filter.matching_rows",
                side_effect=AssertionError("partition-only data read")):
         assert len(docs.search("paimon", column="text", pre_filter="pt = 'a'").limit(10).to_list()) == 3
@@ -144,7 +154,8 @@ def test_non_partitioned_table_filters_before_top_k(tmp_path):
         {"id": 1}]
 
 
-def test_empty_matches_skip_native_search(docs):
+def test_empty_matches_skip_native_search(python_docs):
+    docs = python_docs
     with patch.object(DataEvolutionFullTextRead, "_eval", side_effect=AssertionError("empty search")):
         assert docs.search("paimon", column="text", pre_filter="id < 0").limit(1).to_list() == []
 
@@ -160,7 +171,8 @@ def test_filters_use_historical_snapshot_and_deletions(docs, selector):
     assert docs.search("paimon", column="text", pre_filter="label = 'target'").limit(1).to_list() == []
 
 
-def test_commit_during_filter_read_keeps_execution_snapshot(docs):
+def test_commit_during_filter_read_keeps_execution_snapshot(python_docs):
+    docs = python_docs
     search = docs.search("paimon", column="text", pre_filter="label = 'target'").select(["id"]).limit(1)
 
     def verify(table, predicate, candidates, partition_filter=None, snapshot=None):
@@ -180,7 +192,8 @@ def test_hybrid_applies_data_filter_to_both_routes(docs):
     assert search.to_list() == [{"id": 2}]
 
 
-def test_data_filter_does_not_project_vectors_or_text(docs):
+def test_data_filter_does_not_project_vectors_or_text(python_docs):
+    docs = python_docs
     from pypaimon.read.table_read import TableRead
     original = TableRead._new_arrow_batch_reader
     projections = []
@@ -195,7 +208,8 @@ def test_data_filter_does_not_project_vectors_or_text(docs):
     assert all("embedding" not in fields and "text" not in fields for fields in projections)
 
 
-def test_primary_key_row_filter_is_explicitly_unsupported(docs):
+def test_primary_key_row_filter_is_explicitly_unsupported(python_docs):
+    docs = python_docs
     docs.raw_table = docs.raw_table.copy({"data-evolution.enabled": "false"})
     with pytest.raises(NotImplementedError, match="data-evolution"):
         builder(docs, "id = 2").new_full_text_read()

@@ -22,9 +22,13 @@ This module provides the FileSystemCatalogLoader class which implements the Cata
 interface to create and load FileSystemCatalog instances.
 """
 
+from typing import TYPE_CHECKING
+
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_loader import CatalogLoader
-from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+
+if TYPE_CHECKING:
+    from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
 
 
 class FileSystemCatalogLoader(CatalogLoader):
@@ -54,7 +58,7 @@ class FileSystemCatalogLoader(CatalogLoader):
         """
         return self._context
 
-    def load(self) -> FileSystemCatalog:
+    def load(self) -> "FileSystemCatalog":
         """
         Load and return a new FileSystemCatalog instance.
 
@@ -64,4 +68,5 @@ class FileSystemCatalogLoader(CatalogLoader):
         Returns:
             A new FileSystemCatalog instance
         """
+        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
         return FileSystemCatalog(self._context.options, self._context)

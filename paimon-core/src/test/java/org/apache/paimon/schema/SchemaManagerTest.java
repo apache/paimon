@@ -170,6 +170,38 @@ public class SchemaManagerTest {
                 .hasMessageContaining("Sequence field: 'f4' can not be found in table schema.");
     }
 
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "scan.snapshot-id",
+                "scan.tag-name",
+                "scan.watermark",
+                "scan.timestamp",
+                "scan.timestamp-millis",
+                "log.scan.timestamp-millis",
+                "scan.version"
+            })
+    public void testTimeTravelOptionsAreDynamicOnly(String key) throws Exception {
+        SchemaManager manager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        Schema invalid = Schema.newBuilder().column("id", DataTypes.INT()).option(key, "1").build();
+        assertThatThrownBy(() -> manager.createTable(invalid))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key)
+                .hasMessageContaining("dynamic option");
+        assertThat(manager.latest()).isEmpty();
+
+        TableSchema original = manager.createTable(schema);
+        assertThatThrownBy(() -> manager.commit(TableSchema.create(1, invalid)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key);
+        assertThatThrownBy(() -> manager.commitChanges(SchemaChange.setOption(key, "1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(key)
+                .hasMessageContaining("dynamic option");
+        assertThat(manager.latest()).contains(original);
+    }
+
     @Test
     public void testUpdateOptions() throws Exception {
         retryArtificialException(() -> manager.createTable(this.schema));
@@ -1910,6 +1942,39 @@ public class SchemaManagerTest {
                         SchemaChange.Move.after("f6", "nonexistent"));
         assertThatCode(() -> manager.commitChanges(invalidMoveColumn))
                 .hasMessageContaining("Column nonexistent does not exist");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"true", "false"})
+    public void testRenameColumnKeepsMapKeyTimeOptions(String overwriteOnEqualTs) throws Exception {
+        RowType valueType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "events", DataTypes.INT()),
+                        DataTypes.FIELD(1, "value", DataTypes.INT()));
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("events", DataTypes.MAP(DataTypes.INT(), valueType))
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.events.aggregate-function", "merge_map_with_keytime")
+                        .option("fields.events.ts-field", "events")
+                        .option("fields.events.overwrite-on-equal-ts", overwriteOnEqualTs)
+                        .build();
+        SchemaManager manager =
+                new FileSystemSchemaManager(LocalFileIO.create(), new Path(tempDir.toString()));
+        manager.createTable(schema);
+
+        TableSchema renamed = manager.commitChanges(SchemaChange.renameColumn("events", "history"));
+
+        assertThat(renamed.options())
+                .containsEntry("fields.history.aggregate-function", "merge_map_with_keytime")
+                .containsEntry("fields.history.ts-field", "events")
+                .containsEntry("fields.history.overwrite-on-equal-ts", overwriteOnEqualTs)
+                .doesNotContainKeys(
+                        "fields.events.aggregate-function",
+                        "fields.events.ts-field",
+                        "fields.events.overwrite-on-equal-ts");
     }
 
     @Test

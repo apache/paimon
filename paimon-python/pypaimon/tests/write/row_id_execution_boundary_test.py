@@ -35,7 +35,8 @@ def test_direct_row_id_update_caches_executor_and_delegates_messages():
     table, execution = Mock(), Mock()
     data = pa.table({'_ROW_ID': [0], 'value': [10]})
     messages = execution.update_columns.return_value
-    with patch('pypaimon.write.backend_dispatch.create_row_id_update_execution', return_value=execution) as prepare, \
+    with patch('pypaimon.write.table_update_by_row_id.create_row_id_update_execution',
+               return_value=execution) as prepare, \
             patch.object(PythonTableUpdateByRowId, 'initialize', side_effect=AssertionError('Python initialized')):
         update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)
         assert update.update_columns(data, ['value']) is messages
@@ -51,7 +52,7 @@ def test_direct_row_id_update_caches_executor_and_delegates_messages():
 def test_direct_row_id_execution_error_never_initializes_python():
     execution = Mock()
     execution.update_columns.side_effect = RuntimeError('already staged')
-    with patch('pypaimon.write.backend_dispatch.create_row_id_update_execution', return_value=execution), \
+    with patch('pypaimon.write.table_update_by_row_id.create_row_id_update_execution', return_value=execution), \
             patch.object(PythonTableUpdateByRowId, 'initialize', side_effect=AssertionError('Python fallback')):
         update = TableUpdateByRowId(Mock(), 'user', BATCH_COMMIT_IDENTIFIER)
         with pytest.raises(RuntimeError, match='already staged'):
@@ -60,7 +61,7 @@ def test_direct_row_id_execution_error_never_initializes_python():
 
 def test_direct_delete_caches_executor_and_preserves_execution_error():
     execution = Mock()
-    with patch('pypaimon.write.backend_dispatch.create_row_id_delete_execution', return_value=execution) as prepare, \
+    with patch('pypaimon.write.table_delete.create_row_id_delete_execution', return_value=execution) as prepare, \
             patch.object(PythonTableDeleteByRowId, 'initialize', side_effect=AssertionError('Python initialized')):
         table = Mock()
         delete = TableDeleteByRowId(table)
@@ -75,7 +76,7 @@ def test_direct_delete_caches_executor_and_preserves_execution_error():
 
 def test_selected_python_row_id_coordinator_reuses_captured_index():
     info = RowIdFileIndex(snapshot_id=7, first_row_ids=[100])
-    with patch('pypaimon.write.backend_dispatch.create_row_id_update_execution',
+    with patch('pypaimon.write.table_update_by_row_id.create_row_id_update_execution',
                side_effect=AssertionError('backend selected again')), \
             patch.object(RowIdFileIndex, 'from_table', side_effect=AssertionError('snapshot replanned')):
         update = TableUpdateByRowId._from_python(Mock(), 'user', BATCH_COMMIT_IDENTIFIER, info)
@@ -90,7 +91,7 @@ def test_selected_python_row_id_coordinator_reuses_captured_index():
 def test_selected_python_delete_coordinator_keeps_anchor_snapshot():
     table = Mock()
     anchors = [Mock()]
-    with patch('pypaimon.write.backend_dispatch.create_row_id_delete_execution',
+    with patch('pypaimon.write.table_delete.create_row_id_delete_execution',
                side_effect=AssertionError('backend selected again')), \
             patch.object(PythonTableDeleteByRowId, '_scan_anchor_ranges', return_value=(7, anchors)) as scan:
         delete = TableDeleteByRowId._from_python(table)
@@ -101,17 +102,18 @@ def test_selected_python_delete_coordinator_keeps_anchor_snapshot():
         assert isinstance(delete._execution, PythonTableDeleteByRowId)
 
 
-def test_builder_row_id_fallback_prepares_native_only_once():
+def test_builder_row_id_rejects_unsupported_native_update():
     from pypaimon.write.table_update import BatchTableUpdate
 
     table = Mock()
-    index = RowIdFileIndex(snapshot_id=7, first_row_ids=[])
     with patch('pypaimon.write.update_validation._authorize_update'), \
-            patch('pypaimon.write.backend_dispatch.prepare_native_write_operation', return_value=None) as prepare, \
-            patch.object(RowIdFileIndex, 'from_table', return_value=index):
-        update = BatchTableUpdate(table, 'user').new_update_by_row_id()
-    prepare.assert_called_once_with('update_by_row_id', table, 'user', BATCH_COMMIT_IDENTIFIER)
-    assert update._snapshot_files_info().snapshot_id == 7
+            patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
+                  return_value=None) as prepare, \
+            patch.object(RowIdFileIndex, 'from_table') as python_index:
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            BatchTableUpdate(table, 'user').new_update_by_row_id()
+    prepare.assert_called_once()
+    python_index.assert_not_called()
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete'])
@@ -144,7 +146,7 @@ class Execution:
 
 native_update.create_native_update_by_row_id = lambda *args: Execution()
 native_update.create_native_row_id_delete = lambda *args: Execution()
-table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True), identifier=object(),
+table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True), identifier=object(),
                         catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
 if sys.argv[1] == 'update':
     update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)

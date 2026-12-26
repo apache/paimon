@@ -29,11 +29,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
-from pypaimon.table.system.files_table import FilesTable, _metadata_file_path, _render_partition, _row_values
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.table.system.files_table import FilesTable, _metadata_file_path
+from pypaimon.execution.python.read.system.files import _render_partition, _row_values
 
 
 def _read(table):
@@ -333,12 +334,12 @@ def test_ltz_partition_strings_preserve_submicrosecond_fraction(value, monkeypat
 ])
 @pytest.mark.parametrize('data_directory', [None, 'data'])
 def test_metadata_file_paths_keep_logical_scheme_and_escaped_partition(root, expected, data_directory):
-    factory = FileStorePathFactory(
-        root=root, partition_keys=['pt'], default_part_value='__DEFAULT_PARTITION__',
-        format_identifier='parquet', data_file_prefix='data-', changelog_file_prefix='changelog-',
-        legacy_partition_name=False, file_suffix_include_compression=False, file_compression='zstd',
-        data_file_path_directory=data_directory, partition_types=[AtomicType('STRING')])
-    table = SimpleNamespace(table_path=root, path_factory=lambda: factory)
+    from pypaimon.table.metadata_reader import TableMetadataReader
+    options = {'data-file.path-directory': data_directory} if data_directory else {}
+    metadata = TableMetadataReader(SimpleNamespace(
+        location=lambda: root, table_path=root, options=CoreOptions.from_dict(options),
+        partition_keys=['pt'], partition_keys_fields=[DataField(0, 'pt', AtomicType('STRING'))]))
+    table = SimpleNamespace(metadata_reader=lambda: metadata)
     entry = SimpleNamespace(file=SimpleNamespace(external_path=None, file_name='data.parquet'),
                             partition=GenericRow(['a/b'], [DataField(0, 'pt', AtomicType('STRING'))]), bucket=0)
     assert _metadata_file_path(table, entry) == (

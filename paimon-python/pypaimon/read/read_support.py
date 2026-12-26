@@ -193,21 +193,11 @@ def close_read_source(source, primary_error=None):
             raise
 
 
-def _batches_to_arrow(batches, schema, allow_type_cast: bool = False):
-    """Materialize batches and close their source, preserving read failures."""
+def _batches_to_arrow(batches, schema):
+    """Both readers yield aligned batches. Retain the schema for empty streams."""
     failure = None
     try:
-        collected = [
-            _try_to_pad_batch_by_schema(
-                batch, schema, allow_type_cast=allow_type_cast)
-            for batch in batches
-            if batch.num_rows > 0
-        ]
-        if not collected:
-            return pyarrow.Table.from_arrays(
-                [pyarrow.array([], type=field.type) for field in schema],
-                schema=schema)
-        return pyarrow.Table.from_batches(collected)
+        return pyarrow.Table.from_batches(batches, schema=schema)
     except BaseException as error:
         failure = error
         raise
@@ -287,7 +277,7 @@ def _deferred_blob_limit_may_prune(self, splits: List[Split]) -> bool:
 def _requires_batch_iterator_cleanup(self, splits: List[Split], effective: int) -> bool:
     # A serial Core stream owns resources too. PyArrow's reader does not
     # close the Python iterator supplied to from_batches on an early close.
-    return (self.table.options.native_read_enabled()
+    return (self.table.options.native_enabled()
             or self._should_run_parallel(splits, effective)
             or self._deferred_blob_limit_may_prune(splits))
 

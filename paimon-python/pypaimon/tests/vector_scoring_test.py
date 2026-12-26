@@ -224,6 +224,7 @@ class VectorScoringTest(unittest.TestCase):
 
 
 @pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.python_only
 def test_query_conversion_is_shared_across_scoring_blocks(tmp_path: Path, batch: bool) -> None:
     conversions = []
 
@@ -242,7 +243,7 @@ def test_query_conversion_is_shared_across_scoring_blocks(tmp_path: Path, batch:
         .create_table(
             "vectors",
             data=data,
-            options={"vector.file.format": "parquet", "read.native.enabled": "false"},
+            options={"vector.file.format": "parquet"},
         )
         .raw_table
     )

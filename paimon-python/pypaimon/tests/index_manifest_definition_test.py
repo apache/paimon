@@ -17,6 +17,7 @@
 
 import os
 import shutil
+import struct
 import tempfile
 import unittest
 
@@ -29,7 +30,7 @@ from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
 from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.table.row.generic_row import GenericRow
 
 
@@ -128,6 +129,34 @@ class IndexManifestDefinitionTest(unittest.TestCase):
         previous = self.manifest.write([old])
         current = self.manifest.combine_changes(previous, [new], [])
         self._assert_entries(current, [old, new])
+
+    def test_disjoint_centroid_ranges_require_compatible_scalar_fields(self):
+        def group(name, row_id, types):
+            def entry(role, number, payload):
+                file = self._entry('%s-%s-%s' % (name, role, number), (self.a, *types), row_id, row_id, 'ivf-flat')
+                size = int(role != b'R')
+                file.index_file.row_count = size
+                meta = file.index_file.global_index_meta
+                meta.index_meta = struct.pack('>8sBciqq', b'PAIMCENT', 1, role, number, 0, size) + payload
+                meta.source_meta = DataEvolutionIndexSourceMeta(1, 0).serialize()
+                return file
+
+            entries = [entry(b'R', 1, b'l2'), entry(b'S', 0, struct.pack('>i', 1))]
+            return entries + [entry(role, field, b'{}') for field, role in types.items()]
+
+        bitmap = group('bitmap', 0, {self.b: b'B'})
+        previous = self.manifest.write(bitmap)
+        text = group('text', 2, {self.b: b'T'})
+        mixed = group('mixed', 2, {self.b: b'B', self.c: b'T'})
+        for conflict in (mixed, text):
+            with self.assertRaisesRegex(RuntimeError, 'Conflicting centroid scalar fields'):
+                self.manifest.combine_changes(previous, conflict, [])
+            with self.assertRaisesRegex(RuntimeError, 'Conflicting centroid scalar fields'):
+                self.manifest.combine_changes(None, bitmap + conflict, [])
+        rebuilt = group('rebuilt', 0, {self.b: b'T'})
+        deletes = [IndexManifestEntry(1, e.partition, e.bucket, e.index_file) for e in bitmap]
+        current = self.manifest.combine_changes(previous, rebuilt + text, deletes)
+        self._assert_entries(current, rebuilt + text)
 
     def test_delete_before_replacement(self):
         old = self._entry('old', (self.a, self.b))

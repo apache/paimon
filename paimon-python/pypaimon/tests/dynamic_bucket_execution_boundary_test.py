@@ -26,19 +26,16 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 
 
-def test_native_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_path):
+def test_bucket_execution_does_not_load_python_routing_or_hash_restoration(tmp_path):
     warehouse = str(tmp_path / 'warehouse')
     catalog = CatalogFactory.create({'warehouse': warehouse})
     catalog.create_database('default', True)
     catalog.create_table('default.records', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64()), ('value', pa.string()), ('p', pa.string())]),
         primary_keys=['id', 'p'], partition_keys=['p'], options={
-            'bucket': '-1', 'dynamic-bucket.target-row-num': '1', 'write.native.enabled': 'true',
+            'bucket': '-1', 'dynamic-bucket.target-row-num': '1',
         }), False)
-    table = catalog.get_table('default.records').copy({
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-    })
+    table = catalog.get_table('default.records')
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
@@ -63,7 +60,7 @@ class BlockPythonExecution(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockPythonExecution())
 from pypaimon import CatalogFactory
 from pypaimon.index import dynamic_bucket as shared
-from pypaimon.write.backend_dispatch import (
+from pypaimon.write.input_adapter import (
     create_dynamic_bucket_assigner, create_dynamic_bucket_assigner_router,
 )
 
@@ -95,7 +92,6 @@ sdk.DynamicBucketAssigner.return_value.restore_snapshot_id = snapshot.id
 sdk.DynamicBucketAssigner.return_value.assign.return_value = buckets
 native_table = Mock()
 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-        patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=True), \
         patch('pypaimon.execution.native.write.input_routing.create_native_write_table', return_value=native_table):
     router = create_dynamic_bucket_assigner_router(table, 1, 1)
     assert router.route(rows).equals(routing)

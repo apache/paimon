@@ -15,146 +15,60 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Tag commands for the Paimon CLI.
-
-Adds the top-level ``tag {create,list,get,delete,rename,replace}``
-subcommands (alongside ``table`` / ``db`` / ``catalog``). All operations go
-through the Catalog layer so they get typed exceptions and work for both
-filesystem and REST catalogs.
-"""
+"""Tag commands for the Paimon CLI."""
 
 import json
 import sys
 
-from pypaimon.catalog.catalog_exception import (TableNotExistException,
-                                                TagAlreadyExistException,
-                                                TagNotExistException)
+from pypaimon.cli.cli_table import _open_table_catalog
 from pypaimon.common.json_util import JSON
-
-
-def _open_catalog(args):
-    """Load config, build the catalog and validate the ``database.table`` id.
-
-    Returns ``(catalog, identifier)``. On any failure, prints to stderr and
-    exits with a non-zero status (matching the other table commands).
-    """
-    from pypaimon.cli.cli import create_catalog, load_catalog_config
-    from pypaimon.cli.cli_table import _parse_table_identifier
-
-    identifier = _parse_table_identifier(args.table)
-    try:
-        catalog = create_catalog(load_catalog_config(args.config))
-    except Exception as e:
-        print("Error: {}".format(e), file=sys.stderr)
-        sys.exit(1)
-    return catalog, identifier
 
 
 def cmd_tag_create(args):
     """Execute ``tag create``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        catalog.create_tag(
-            identifier,
-            args.tag_name,
-            snapshot_id=args.snapshot_id,
-            time_retained=args.time_retained,
-            ignore_if_exists=args.ignore_if_exists,
-        )
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except TagAlreadyExistException:
-        print("Error: Tag '{}' already exists.".format(args.tag_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to create tag: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    catalog.create_tag(
+        identifier,
+        args.tag_name,
+        snapshot_id=args.snapshot_id,
+        time_retained=args.time_retained,
+        ignore_if_exists=args.ignore_if_exists,
+    )
     print("Tag '{}' created on table '{}'.".format(args.tag_name, identifier))
 
 
 def cmd_tag_delete(args):
     """Execute ``tag delete``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        catalog.delete_tag(identifier, args.tag_name)
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except TagNotExistException:
-        print("Error: Tag '{}' does not exist.".format(args.tag_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to delete tag: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    catalog.delete_tag(identifier, args.tag_name)
     print("Tag '{}' deleted from table '{}'.".format(args.tag_name, identifier))
 
 
 def cmd_tag_rename(args):
     """Execute ``tag rename``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        catalog.rename_tag(identifier, args.tag_name, args.target_tag_name)
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except TagNotExistException:
-        print("Error: Tag '{}' does not exist.".format(args.tag_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except TagAlreadyExistException:
-        print("Error: Tag '{}' already exists.".format(args.target_tag_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to rename tag: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    catalog.rename_tag(identifier, args.tag_name, args.target_tag_name)
     print("Tag '{}' renamed to '{}' on table '{}'.".format(
         args.tag_name, args.target_tag_name, identifier))
 
 
 def cmd_tag_replace(args):
     """Execute ``tag replace``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        catalog.replace_tag(
-            identifier,
-            args.tag_name,
-            snapshot_id=args.snapshot_id,
-            time_retained=args.time_retained,
-        )
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except TagNotExistException:
-        print("Error: Tag '{}' does not exist.".format(args.tag_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to replace tag: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    catalog.replace_tag(
+        identifier,
+        args.tag_name,
+        snapshot_id=args.snapshot_id,
+        time_retained=args.time_retained,
+    )
     print("Tag '{}' replaced on table '{}'.".format(args.tag_name, identifier))
 
 
 def cmd_tag_list(args):
     """Execute ``tag list``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        paged = catalog.list_tags_paged(identifier, tag_name_prefix=args.prefix)
-        tags = paged.elements
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to list tags: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    paged = catalog.list_tags_paged(identifier, tag_name_prefix=args.prefix)
+    tags = paged.elements
 
     # The CLI does not expose paging; warn (rather than silently truncate) if
     # the catalog returned a partial page.
@@ -173,20 +87,8 @@ def cmd_tag_list(args):
 
 def cmd_tag_get(args):
     """Execute ``tag get``."""
-    catalog, identifier = _open_catalog(args)
-    try:
-        response = catalog.get_tag(identifier, args.tag_name)
-    except TableNotExistException:
-        print("Error: Table '{}' does not exist.".format(identifier),
-              file=sys.stderr)
-        sys.exit(1)
-    except TagNotExistException:
-        print("Error: Tag '{}' does not exist.".format(args.tag_name),
-              file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print("Error: Failed to get tag: {}".format(e), file=sys.stderr)
-        sys.exit(1)
+    catalog, identifier = _open_table_catalog(args)
+    response = catalog.get_tag(identifier, args.tag_name)
 
     if args.format == 'json':
         print(JSON.to_json(response, indent=2))

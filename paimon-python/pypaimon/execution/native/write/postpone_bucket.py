@@ -19,7 +19,6 @@
 
 import pyarrow as pa
 
-from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.input_routing import input_batches
 from pypaimon.execution.native.write.native_commit import create_native_write_table
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -27,8 +26,6 @@ from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
 def create_native_postpone_bucket_planner(table, known_num_buckets=None):
-    if not native_runtime_available():
-        return None
     native_table = create_native_write_table(table)
     if native_table is None:
         return None
