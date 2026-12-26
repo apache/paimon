@@ -2084,6 +2084,34 @@ public class SchemaManagerTest {
     }
 
     @Test
+    public void testRejectMapKeyTypeChange() throws Exception {
+        SchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
+        TableSchema original =
+                manager.createTable(
+                        Schema.newBuilder()
+                                .column("m", DataTypes.MAP(DataTypes.INT(), DataTypes.INT()))
+                                .build());
+
+        assertThatThrownBy(
+                        () ->
+                                manager.commitChanges(
+                                        SchemaChange.updateColumnType(
+                                                new String[] {"m", "key"},
+                                                DataTypes.BIGINT(),
+                                                false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("m.key");
+        assertThat(manager.latest().get().id()).isEqualTo(original.id());
+
+        TableSchema updated =
+                manager.commitChanges(
+                        SchemaChange.updateColumnType(
+                                new String[] {"m", "value"}, DataTypes.BIGINT(), false));
+        assertThat(updated.fields().get(0).type())
+                .isEqualTo(DataTypes.MAP(DataTypes.INT(), DataTypes.BIGINT()));
+    }
+
+    @Test
     public void testUpdateRowTypeInArrayAndMap() throws Exception {
         RowType innerType =
                 RowType.of(
