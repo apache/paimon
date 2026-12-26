@@ -43,6 +43,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.spark.sql.types.DataTypes.BinaryType;
@@ -59,6 +60,9 @@ import static org.apache.spark.sql.types.DataTypes.createArrayType;
 
 /** Utils of catalog. */
 public class CatalogUtils {
+
+    private static final Pattern COMPLEX_DEFAULT_VALUE_PATTERN =
+            Pattern.compile("^\\s*(ARRAY|MAP|STRUCT)\\s*\\(", Pattern.CASE_INSENSITIVE);
 
     public static void checkNamespace(String[] namespace, String catalogName) {
         checkArgument(
@@ -279,6 +283,48 @@ public class CatalogUtils {
     public static SchemaChange toUpdateColumnDefaultValue(TableChange tableChange) {
         TableChange.UpdateColumnDefaultValue update =
                 (TableChange.UpdateColumnDefaultValue) tableChange;
-        return SchemaChange.updateColumnDefaultValue(update.fieldNames(), update.newDefaultValue());
+        return SchemaChange.updateColumnDefaultValue(
+                update.fieldNames(), normalizeDefaultValue(update.newDefaultValue()));
+    }
+
+    /**
+     * Lowercases the SQL {@code NULL} keywords of a complex default value such as {@code ARRAY(1,
+     * NULL)}. Spark keeps a default as it was written, but the stored complex literal treats only
+     * an unquoted lowercase {@code null} as SQL NULL. Quoted strings and identifiers are kept as
+     * they are.
+     */
+    public static String normalizeDefaultValue(String defaultValue) {
+        if (defaultValue == null || !COMPLEX_DEFAULT_VALUE_PATTERN.matcher(defaultValue).find()) {
+            return defaultValue;
+        }
+        StringBuilder result = new StringBuilder(defaultValue.length());
+        int i = 0;
+        while (i < defaultValue.length()) {
+            char c = defaultValue.charAt(i);
+            if (c == '\'' || c == '"' || c == '`') {
+                // copy the quoted string or identifier verbatim, including its quotes
+                int end = i + 1;
+                while (end < defaultValue.length() && defaultValue.charAt(end) != c) {
+                    end += defaultValue.charAt(end) == '\\' && c != '`' ? 2 : 1;
+                }
+                end = Math.min(end + 1, defaultValue.length());
+                result.append(defaultValue, i, end);
+                i = end;
+            } else if (Character.isLetterOrDigit(c) || c == '_') {
+                int end = i + 1;
+                while (end < defaultValue.length()
+                        && (Character.isLetterOrDigit(defaultValue.charAt(end))
+                                || defaultValue.charAt(end) == '_')) {
+                    end++;
+                }
+                String word = defaultValue.substring(i, end);
+                result.append("NULL".equalsIgnoreCase(word) ? "null" : word);
+                i = end;
+            } else {
+                result.append(c);
+                i++;
+            }
+        }
+        return result.toString();
     }
 }
