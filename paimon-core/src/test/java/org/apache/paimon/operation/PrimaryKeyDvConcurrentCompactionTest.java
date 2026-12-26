@@ -755,6 +755,8 @@ class PrimaryKeyDvConcurrentCompactionTest {
                         .toPath(file);
         assertThat(table.fileIO().exists(path)).isTrue();
 
+        // The background compaction may still be reading the file that abort deletes.
+        write.getWriterWrapper(message.partition(), message.bucket()).writer.sync();
         newCommit("writer").abort(messages, 1);
         assertThat(table.fileIO().exists(path)).isFalse();
     }
