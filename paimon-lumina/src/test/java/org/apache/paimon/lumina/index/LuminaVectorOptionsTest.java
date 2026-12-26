@@ -19,6 +19,8 @@
 package org.apache.paimon.lumina.index;
 
 import org.apache.paimon.options.Options;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.FloatType;
 
 import org.junit.jupiter.api.Test;
 
@@ -175,6 +177,48 @@ public class LuminaVectorOptionsTest {
                 new LuminaVectorIndexOptions(Options.fromMap(oversizedPqM));
         assertThat(oversizedOptions.toLuminaOptions()).containsEntry("encoding.pq.m", "128");
         assertThat(oversizedOptions.toBuildOptions(128)).containsEntry("encoding.pq.m", "128");
+    }
+
+    @Test
+    public void testPqWithCosineRejectedOnlyAtBuild() {
+        Map<String, String> cosineOnly = new HashMap<>();
+        cosineOnly.put("lumina.index.dimension", "32");
+        cosineOnly.put("lumina.distance.metric", "cosine");
+
+        // The read path resolves the table options alone, where encoding defaults to pq while
+        // the index may have been built with another encoding, so it must not reject them.
+        LuminaVectorIndexOptions options =
+                new LuminaVectorIndexOptions(Options.fromMap(cosineOnly));
+        assertThatCode(options::toLuminaOptions).doesNotThrowAnyException();
+        assertThatCode(
+                        () ->
+                                new LuminaVectorGlobalIndexer(
+                                        new ArrayType(new FloatType()),
+                                        Options.fromMap(cosineOnly)))
+                .doesNotThrowAnyException();
+
+        // The build rejects the default (pq) encoding with cosine.
+        assertThatThrownBy(() -> options.toBuildOptions(32))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("PQ encoding with cosine metric");
+
+        Map<String, String> explicitPq = new HashMap<>(cosineOnly);
+        explicitPq.put("lumina.encoding.type", "pq");
+        LuminaVectorIndexOptions pqOptions =
+                new LuminaVectorIndexOptions(Options.fromMap(explicitPq));
+        assertThatThrownBy(() -> pqOptions.toBuildOptions(32))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("PQ encoding with cosine metric");
+
+        // The encodings the message recommends build fine.
+        for (String encoding : new String[] {"sq8", "rawf32"}) {
+            Map<String, String> supported = new HashMap<>(cosineOnly);
+            supported.put("lumina.encoding.type", encoding);
+            LuminaVectorIndexOptions supportedOptions =
+                    new LuminaVectorIndexOptions(Options.fromMap(supported));
+            assertThat(supportedOptions.toBuildOptions(32))
+                    .containsEntry("encoding.type", encoding);
+        }
     }
 
     /** Builds the native lumina meta map (what gets serialized into the index file) for a field. */
