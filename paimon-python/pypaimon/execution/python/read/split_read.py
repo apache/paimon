@@ -127,12 +127,12 @@ def format_identifier(file_name):
 class _PreloadedDeletionVectorSplit(DataSplit):
     """A temporary single-file split for in-process reads only.
 
-    The predicate reader reuses the deletion vector the planner loaded to
-    track physical row positions, avoiding a second read of the vector file.
+    Reuse the deletion vector loaded to track physical row positions when
+    filtering the corresponding data rows.
     """
 
-    def __init__(self, data_file, partition, bucket, deletion_file, deletion_vector):
-        super().__init__([data_file], partition, bucket, True, [deletion_file])
+    def __init__(self, data_file, partition, bucket, deletion_file, deletion_vector, raw_convertible=True):
+        super().__init__([data_file], partition, bucket, raw_convertible, [deletion_file])
         self.deletion_vector = deletion_vector
 
 
