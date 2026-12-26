@@ -256,6 +256,7 @@ class TorchDataset(Dataset):
             raise ValueError("blob_parallelism must be a positive int or None")
         self._blob_parallelism = blob_parallelism
         self._io_session = None
+        self._scalar_cache = None
         self.table_read = table_read
         self.splits = splits
         self._data = None
@@ -297,6 +298,7 @@ class TorchDataset(Dataset):
             session = getattr(self, '_io_session', None)
             if session is None or session.pid != pid:
                 session = range_read_session.RangeReadSession(TableRead._MAX_TOTAL_BLOB_WORKERS)
+                self._scalar_cache = None
                 self._io_session = session
             return session
 
@@ -304,13 +306,14 @@ class TorchDataset(Dataset):
         # Keep pickle's (dict, slots) layout for subclasses, including inherited
         # and name-mangled slots. object.__getstate__ requires Python 3.11.
         from copyreg import _slotnames
-        state = dict(self.__dict__, _io_session=None)
+        state = dict(self.__dict__, _io_session=None, _scalar_cache=None)
         slots = {name: getattr(self, name) for name in _slotnames(type(self))
-                 if name != '_io_session' and hasattr(self, name)}
+                 if name not in ('_io_session', '_scalar_cache') and hasattr(self, name)}
         return (state, slots) if slots else state
 
     def close(self):
-        """Release reusable range readers after the last batch in this process."""
+        """Release range readers and projected columns after the last batch in this process."""
+        self._scalar_cache = None
         session = getattr(self, '_io_session', None)
         if session is not None:
             self._io_session = None

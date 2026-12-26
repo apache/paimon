@@ -92,6 +92,56 @@ def _payloads(read, files, name, parallelism, session):
         return fetch([ref for part in parts for ref in part], budget)
 
 
+def _scalar_rows(dataset, read, splits, files, key):
+    from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
+
+    if len(read.read_type) > 8 or any(f.type.type not in ('INT', 'BIGINT') for f in read.read_type):
+        return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
+
+    # The range session has already reset inherited state after a fork.
+    # Concurrent first requests must share a single cache and byte budget.
+    if dataset._scalar_cache is None:
+        from pypaimon.common import range_read_session
+        from pypaimon.execution.python.read.reader.format_pyarrow_reader import _FileFormatDatasetCache
+
+        size = 8 * 1024 * 1024
+        # Never widen a restricted split to read an entire file.
+        whole_files = all(type(s) is DataSplit and all(f.row_count <= 8192 for f in s.files)
+                          for s in dataset.splits)
+        with range_read_session.SESSION_INIT_LOCK:
+            if dataset._scalar_cache is None:
+                dataset._scalar_cache = (_FileFormatDatasetCache(size) if whole_files
+                                         else _ParquetRowGroupCacheRequest(size))
+
+    cache = dataset._scalar_cache
+    if isinstance(cache, _ParquetRowGroupCacheRequest):
+        read._parquet_row_group_cache = cache
+        return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
+
+    def gather(item):
+        split, (file, ranges) = item
+        start = file.first_row_id
+
+        def load():
+            table = read.to_arrow([split.data_split()], parallelism=1,
+                                  blob_parallelism=dataset._blob_parallelism)
+            if table[key].to_pylist() != list(range(start, start + file.row_count)):
+                raise RuntimeError("Unexpected scalar file row order")
+            return table
+
+        table = cache.get_or_load(
+            (start, file.file_name), load,
+            lambda t: t.get_total_buffer_size() if hasattr(t, 'get_total_buffer_size') else t.nbytes)
+        positions = [i - start for r in ranges for i in range(r.from_, r.to + 1)]
+        return table.take(positions).to_pylist()
+
+    jobs = zip(splits, files)
+    if len(splits) == 1:
+        return gather(next(jobs))
+    with ThreadPoolExecutor(max_workers=read._resolve_parallelism(None, len(splits))) as pool:
+        return [row for group in pool.map(gather, jobs) for row in group]
+
+
 def try_read_blob_batch(dataset, splits, row_ids, name):
     """Return ordered rows or None when the general merge path is required."""
     read = dataset.table_read
@@ -115,10 +165,11 @@ def try_read_blob_batch(dataset, splits, row_ids, name):
     id_read = TableRead(read.table, None, scalar)
     # Keep the Python scalar reader responsible for partition values, types
     # and physical row IDs. Neither side needs the other's result to start.
+    session = dataset._range_session()
     with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = executor.submit(id_read.to_arrow, splits, blob_parallelism=parallelism)
-        payloads = _payloads(read, files, name, parallelism or 1, dataset._range_session())
-        records = pending.result().to_pylist()
+        pending = executor.submit(_scalar_rows, dataset, id_read, splits, files, key)
+        payloads = _payloads(read, files, name, parallelism or 1, session)
+        records = pending.result()
 
     by_id = {row[key]: row for row in records}
     missing = {i for i in row_ids if i not in by_id or i not in payloads}

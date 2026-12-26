@@ -100,6 +100,15 @@ Set it to `0` to disable stream reuse while keeping the range workers.
 Each Dataset keeps its own streams and never waits for an idle slot.
 Idle streams are drained before a fork where Python supports fork hooks.
 
+For these aligned batches, each Dataset can retain up to 8 MiB of
+projected integer buffers per process. With at most eight INT or BIGINT
+columns (including the row ID) and unrestricted files of at most 8,192
+rows each, the first access reads the selected file's projected integers.
+Subsequent requests gather only the requested positions. Larger files
+and restricted splits use row-group caching for the same projection.
+The budget covers retained buffers, excluding in-flight reads and outputs.
+This cache holds no image bytes. Calling `close()` releases it.
+
 ### Named nested projections
 
 Map-style datasets support named ROW fields and literal MAP-key projections,
