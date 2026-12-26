@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexRefreshPlanner;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
@@ -34,6 +35,7 @@ import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.Range;
@@ -135,6 +137,21 @@ public class SortedGlobalIndexScanner implements Serializable {
     }
 
     public Optional<ScanResult<DataSplit>> incrementalScan() {
+        return scanForBuild(null, 0);
+    }
+
+    public Optional<ScanResult<DataSplit>> compactionScan(
+            LazyField<SortedGlobalIndexWriter> writer, long rowsPerShard) {
+        // Sorted builds read IndexedSplits, which require Data Evolution.
+        if (GlobalIndexCompaction.shouldSkip(indexType, new Options(table.options(), options))
+                || !table.coreOptions().dataEvolutionEnabled()) {
+            return Optional.empty();
+        }
+        return scanForBuild(writer, rowsPerShard);
+    }
+
+    private Optional<ScanResult<DataSplit>> scanForBuild(
+            @Nullable LazyField<SortedGlobalIndexWriter> compactWriter, long rowsPerShard) {
         SnapshotReader snapshotReader = table.newSnapshotReader();
         if (partitionPredicate != null) {
             snapshotReader = snapshotReader.withPartitionFilter(partitionPredicate);
@@ -146,11 +163,25 @@ public class SortedGlobalIndexScanner implements Serializable {
         if (snapshot == null) {
             return Optional.empty();
         }
-        snapshotReader = withManifestEntryFilter(snapshotReader.withSnapshot(snapshot));
+        SnapshotReader reader = withManifestEntryFilter(snapshotReader.withSnapshot(snapshot));
 
         Preconditions.checkArgument(indexFields != null, "indexFields must be set before scan.");
         List<IndexManifestEntry> currentIndexes =
                 currentIndexEntries(table, snapshot, indexType, indexFields, partitionPredicate);
+        if (compactWriter != null) {
+            List<IndexManifestEntry> selected =
+                    GlobalIndexCompaction.sortedIndexesToCompact(
+                            currentIndexes,
+                            indexType,
+                            indexFields.get(0),
+                            compactWriter,
+                            rowsPerShard);
+            return GlobalIndexCompaction.scan(
+                    snapshot.id(),
+                    selected,
+                    ranges -> reader.withRowRangeIndex(ranges).read().dataSplits(),
+                    splits -> splits.stream().flatMap(split -> split.dataFiles().stream()));
+        }
         Set<IndexManifestEntry> deletedIndexEntries =
                 indexesWithIncompatibleSchema(table, currentIndexes);
         if (detectDataFileChange()) {
@@ -164,7 +195,7 @@ public class SortedGlobalIndexScanner implements Serializable {
         if (rangesToBuild.isEmpty()) {
             return Optional.empty();
         }
-        List<DataSplit> splits = snapshotReader.withRowRanges(rangesToBuild).read().dataSplits();
+        List<DataSplit> splits = reader.withRowRanges(rangesToBuild).read().dataSplits();
         RowRangeIndex buildRanges = RowRangeIndex.create(rangesToBuild);
         // Skip empty gaps only when there are no existing index entries to replace.
         if (deletedIndexEntries.isEmpty()

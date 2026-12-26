@@ -21,6 +21,7 @@ package org.apache.paimon.flink.procedure;
 import org.apache.paimon.flink.globalindex.GenericIndexTopoBuilder;
 import org.apache.paimon.flink.globalindex.SortedIndexTopoBuilder;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
@@ -49,6 +50,16 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 public class CreateGlobalIndexProcedure extends ProcedureBase {
 
     public static final String IDENTIFIER = "create_global_index";
+
+    private final boolean compact;
+
+    public CreateGlobalIndexProcedure() {
+        this(false);
+    }
+
+    protected CreateGlobalIndexProcedure(boolean compact) {
+        this.compact = compact;
+    }
 
     static Options createUserOptions(FileStoreTable table, String optionString) {
         return createUserOptions(table.options(), optionString);
@@ -88,7 +99,7 @@ public class CreateGlobalIndexProcedure extends ProcedureBase {
         // Validate table configuration
         checkArgument(
                 table.coreOptions().rowTrackingEnabled(),
-                "Table '%s' must enable 'row-tracking.enabled=true' before creating global index.",
+                "Global indexes require 'row-tracking.enabled=true' on table '%s'.",
                 tableId);
 
         RowType rowType = table.rowType();
@@ -117,6 +128,9 @@ public class CreateGlobalIndexProcedure extends ProcedureBase {
         Options userOptions = createUserOptions(table, options);
 
         indexType = indexType.toLowerCase(Locale.ROOT).trim();
+        if (compact && GlobalIndexCompaction.shouldSkip(indexType, userOptions)) {
+            return new String[] {"Skipped compaction for " + indexType + " index"};
+        }
         List<DataField> indexFields =
                 indexColumns.stream().map(rowType::getField).collect(Collectors.toList());
         GlobalIndexBuilderUtils.validateIndexFields(indexType, indexFields, userOptions);
@@ -128,12 +142,8 @@ public class CreateGlobalIndexProcedure extends ProcedureBase {
                         Collections.singletonList(indexColumns),
                         indexType,
                         partitionPredicate,
-                        userOptions);
-                return new String[] {
-                    displayIndexType(indexType)
-                            + " global index created successfully for table: "
-                            + table.name()
-                };
+                        userOptions,
+                        compact);
             } else {
                 GenericIndexTopoBuilder.buildIndexAndExecute(
                         procedureContext.getExecutionEnvironment(),
@@ -142,18 +152,21 @@ public class CreateGlobalIndexProcedure extends ProcedureBase {
                         indexColumns.subList(1, indexColumns.size()),
                         indexType,
                         partitionPredicate,
-                        userOptions);
+                        userOptions,
+                        compact);
             }
         } catch (Exception e) {
             throw new RuntimeException(
                     String.format(
-                            "Failed to create %s index for columns '%s' on table '%s'.",
-                            indexType, indexColumns, table.name()),
+                            "Failed to %s %s index for columns '%s' on table '%s'.",
+                            compact ? "compact" : "create", indexType, indexColumns, table.name()),
                     e);
         }
         return new String[] {
             displayIndexType(indexType)
-                    + " global index created successfully for table: "
+                    + " global index "
+                    + (compact ? "compacted" : "created")
+                    + " successfully for table: "
                     + table.name()
         };
     }

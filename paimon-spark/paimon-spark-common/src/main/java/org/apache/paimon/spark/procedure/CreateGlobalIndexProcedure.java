@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.procedure;
 
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.options.Options;
@@ -89,13 +90,21 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
                         new StructField("result", DataTypes.BooleanType, true, Metadata.empty())
                     });
 
+    private final boolean compact;
+
     protected CreateGlobalIndexProcedure(TableCatalog tableCatalog) {
+        this(tableCatalog, false);
+    }
+
+    protected CreateGlobalIndexProcedure(TableCatalog tableCatalog, boolean compact) {
         super(tableCatalog);
+        this.compact = compact;
     }
 
     @Override
     public ProcedureParameter[] parameters() {
-        return PARAMETERS;
+        // extra_fields is specific to creating centroid vector indexes.
+        return compact ? Arrays.copyOf(PARAMETERS, PARAMETERS.length - 1) : PARAMETERS;
     }
 
     @Override
@@ -164,8 +173,12 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
         String extraFieldsJson =
                 args.numFields() <= 5 || args.isNullAt(5) ? null : args.getString(5);
 
+        String operation = compact ? "compact" : "create";
         LOG.info(
-                "Starting to build index for table {} with partitions: {}", tableIdent, partitions);
+                "Starting to {} index for table {} with partitions: {}",
+                operation,
+                tableIdent,
+                partitions);
 
         return modifySparkTable(
                 tableIdent,
@@ -179,11 +192,11 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
                         org.apache.paimon.table.Table t = sparkTable.getTable();
                         checkArgument(
                                 t instanceof FileStoreTable,
-                                "Only FileStoreTable supports global index creation.");
+                                "Only FileStoreTable supports global indexes.");
                         FileStoreTable table = (FileStoreTable) t;
                         checkArgument(
                                 table.coreOptions().rowTrackingEnabled(),
-                                "Table '%s' must enable 'row-tracking.enabled=true' before creating global index.",
+                                "Global indexes require 'row-tracking.enabled=true' on table '%s'.",
                                 tableIdent);
 
                         RowType rowType = table.rowType();
@@ -215,13 +228,17 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
                                         .map(rowType::getField)
                                         .collect(Collectors.toList());
                         Options userOptions = createUserOptions(table, optionString);
+                        if (compact && GlobalIndexCompaction.shouldSkip(indexType, userOptions)) {
+                            return new InternalRow[] {newInternalRow(true)};
+                        }
                         GlobalIndexBuilderUtils.validateIndexFields(
                                 indexType, indexFields, userOptions);
                         GlobalIndexTopologyBuilder topoBuilder =
                                 GlobalIndexTopologyBuilderUtils.createTopoBuilder(
                                         indexType,
                                         GlobalIndexer.resolveOptions(
-                                                indexType, indexFields, userOptions));
+                                                indexType, indexFields, userOptions),
+                                        compact);
                         Map<DataField, String> centroidFields = Collections.emptyMap();
                         if (extraFieldsJson != null) {
                             checkArgument(
@@ -258,12 +275,18 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
                                                         centroidFields,
                                                         userOptions);
 
-                        try (TableCommitImpl commit =
-                                table.newCommit(
-                                        "global-index-"
-                                                + indexType
-                                                + "-create-"
-                                                + UUID.randomUUID())) {
+                        String commitUser;
+                        if (compact) {
+                            if (indexResults.isEmpty()) {
+                                return new InternalRow[] {newInternalRow(true)};
+                            }
+                            commitUser = GlobalIndexCompaction.createCommitUser(userOptions);
+                            indexResults.replaceAll(GlobalIndexCompaction::toCompactMessage);
+                        } else {
+                            commitUser =
+                                    "global-index-" + indexType + "-create-" + UUID.randomUUID();
+                        }
+                        try (TableCommitImpl commit = table.newCommit(commitUser)) {
                             commit.commit(indexResults);
                         }
 
@@ -271,8 +294,8 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
                     } catch (Exception e) {
                         throw new RuntimeException(
                                 String.format(
-                                        "Failed to create %s index for columns '%s' on table '%s'.",
-                                        indexType, indexColumns, tableIdent),
+                                        "Failed to %s %s index for columns '%s' on table '%s'.",
+                                        operation, indexType, indexColumns, tableIdent),
                                 e);
                     }
                 });

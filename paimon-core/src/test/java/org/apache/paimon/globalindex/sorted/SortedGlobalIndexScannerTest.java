@@ -56,6 +56,7 @@ import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
@@ -74,6 +75,7 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test class for {@link SortedGlobalIndexScanner}. */
 public class SortedGlobalIndexScannerTest extends TableTestBase {
@@ -218,6 +220,23 @@ public class SortedGlobalIndexScannerTest extends TableTestBase {
 
         assertThat(scanResult.scanSnapshotId()).isEqualTo(expectedSnapshotId);
         assertThat(scanResult.deletedIndexEntries()).isEmpty();
+    }
+
+    @Test
+    public void testCompactionRejectsHistoricalTable() throws Exception {
+        write();
+        FileStoreTable table = getTableDefault();
+        FileStoreTable historical =
+                table.copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        SortedGlobalIndexScanner scanner =
+                new SortedGlobalIndexScanner(historical, "btree", new Options())
+                        .withSnapshot(table.snapshotManager().latestSnapshot())
+                        .withIndexFields(Collections.singletonList("f0"));
+        LazyField<SortedGlobalIndexWriter> writer =
+                new LazyField<>(() -> new SortedGlobalIndexWriter(historical, "btree"));
+        assertThatThrownBy(() -> scanner.compactionScan(writer, 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("does not support time travel");
     }
 
     @Test

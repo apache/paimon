@@ -21,6 +21,7 @@ package org.apache.paimon.globalindex.generic;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexRefreshPlanner;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -94,12 +95,7 @@ public class GenericGlobalIndexScanner implements Serializable {
      * @return scan result containing manifest entries to build index from
      */
     public Optional<ScanResult<ManifestEntry>> scan() {
-        checkArgument(
-                table.coreOptions().bucket() == -1,
-                "Generic global index only supports unaware-bucket tables (bucket = -1), "
-                        + "but table '%s' has bucket = %d.",
-                table.name(),
-                table.coreOptions().bucket());
+        validateBucket();
         Snapshot scanSnapshot = table.snapshotManager().latestSnapshot();
         if (scanSnapshot == null) {
             return Optional.empty();
@@ -125,6 +121,48 @@ public class GenericGlobalIndexScanner implements Serializable {
                         RowRangeIndex.create(Collections.singletonList(dataRange)),
                         entries,
                         Collections.emptyList()));
+    }
+
+    private void validateBucket() {
+        checkArgument(
+                table.coreOptions().bucket() == -1,
+                "Generic global index only supports unaware-bucket tables (bucket = -1), "
+                        + "but table '%s' has bucket = %d.",
+                table.name(),
+                table.coreOptions().bucket());
+    }
+
+    public Optional<ScanResult<ManifestEntry>> compactionScan() {
+        validateBucket();
+        checkArgument(
+                indexType != null && !indexFields.isEmpty(),
+                "Index must be set before compaction scan.");
+        Options mergedOptions = new Options(table.options(), options.toMap());
+        if (GlobalIndexCompaction.shouldSkip(indexType, mergedOptions)) {
+            return Optional.empty();
+        }
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        if (snapshot == null) {
+            return Optional.empty();
+        }
+        List<IndexManifestEntry> indexes =
+                currentIndexEntries(table, snapshot, indexType, indexFields, partitionPredicate);
+        List<IndexManifestEntry> selected =
+                GlobalIndexCompaction.genericIndexesToCompact(
+                        table, indexType, indexFields.get(0).name(), mergedOptions, indexes);
+        return GlobalIndexCompaction.scan(
+                snapshot.id(),
+                selected,
+                ranges ->
+                        table.store()
+                                .newScan()
+                                .withSnapshot(snapshot)
+                                .withPartitionFilter(partitionPredicate)
+                                .withRowRangeIndex(ranges)
+                                .dropStats()
+                                .plan()
+                                .files(),
+                entries -> entries.stream().map(ManifestEntry::file));
     }
 
     public Optional<ScanResult<ManifestEntry>> incrementalScan() {
