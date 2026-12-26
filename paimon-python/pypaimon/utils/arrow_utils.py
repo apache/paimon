@@ -104,7 +104,7 @@ def _prepare_array(array):
         offsets = pc.cumulative_sum_checked(pa.concat_arrays([pa.array([0], type=sizes.type), sizes]))
         values = _prepare_array(array.flatten())
         factory = pa.LargeListArray if pa.types.is_large_list_view(dtype) else pa.ListArray
-        return factory.from_arrays(offsets, values, mask=array.is_null())
+        return factory.from_arrays(offsets, values, mask=array.is_null() if array.null_count else None)
 
     if pa.types.is_struct(dtype):
         fields = [array.field(i) for i in range(dtype.num_fields)]
@@ -112,7 +112,8 @@ def _prepare_array(array):
         if all(a is b for a, b in zip(fields, children)):
             return array
         return pa.StructArray.from_arrays(children, fields=[
-            field.with_type(child.type) for field, child in zip(dtype, children)], mask=array.is_null())
+            field.with_type(child.type) for field, child in zip(dtype, children)],
+            mask=array.is_null() if array.null_count else None)
 
     if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
         values = array.values

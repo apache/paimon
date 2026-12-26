@@ -98,7 +98,10 @@ def test_cast_nested_map_after_take(chunked):
 
 @pytest.mark.skipif(int(pa.__version__.split('.')[0]) < 16, reason="Requires nested MAP cast support")
 @pytest.mark.parametrize("chunked", [False, True])
-@pytest.mark.parametrize("layout", ["plain", "dictionary", "list_view", "large_list_view"])
+@pytest.mark.parametrize("layout", [
+    "plain", "dictionary", "list_view", "large_list_view",
+    "struct_key", "list_view_key", "large_list_view_key",
+])
 def test_merge_insert_callback_casts_map_after_take(tmp_path, layout, chunked):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': 'false'})
     catalog.create_database('db', True)
@@ -108,12 +111,21 @@ def test_merge_insert_callback_casts_map_after_take(tmp_path, layout, chunked):
         keys = keys.dictionary_encode()
     items = pa.array([['value', None], None], type=pa.list_(pa.large_string()))
     maps = pa.MapArray.from_arrays([0, 1, 2], keys, items).take([0, 0, 1])
-    if layout in ('list_view', 'large_list_view'):
+    if layout == 'struct_key':
+        if int(pa.__version__.split('.')[0]) < 20:
+            pytest.skip("Older PyArrow can abort casting even bitmap-free STRUCT keys")
+        maps = pa.StructArray.from_arrays([maps], names=['inner'])
+        target = pa.struct([('inner', target)])
+    elif 'list_view' in layout:
         if int(pa.__version__.split('.')[0]) < 24:
             pytest.skip("ListView to List casts require newer PyArrow")
-        view = pa.ListViewArray if layout == 'list_view' else pa.LargeListViewArray
-        maps = view.from_arrays([1, 0, 1], [2, 2, 1], maps, mask=pa.array([False, False, True]))
+        view = pa.ListViewArray if layout.startswith('list_view') else pa.LargeListViewArray
+        mask = None if layout.endswith('_key') else pa.array([False, False, True])
+        maps = view.from_arrays([1, 0, 1], [2, 2, 1], maps, mask=mask)
         target = pa.list_(target)
+    if layout.endswith('_key'):
+        maps = pa.MapArray.from_arrays([0, 1, 2, 3], maps, pa.array([1, 2, 3]))
+        target = pa.map_(target, pa.int64())
     expected = maps.to_pylist()
     schema = pa.schema([('id', pa.int64()), ('m', target)])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options={
