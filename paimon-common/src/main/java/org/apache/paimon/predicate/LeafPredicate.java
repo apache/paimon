@@ -54,7 +54,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
-import static org.apache.paimon.utils.InternalRowUtils.get;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Leaf node of a {@link Predicate} tree. Compares a field in the row with literals. */
@@ -206,16 +205,21 @@ public class LeafPredicate implements Predicate {
     @Override
     public boolean test(
             long rowCount, InternalRow minValues, InternalRow maxValues, InternalArray nullCounts) {
-        Optional<FieldRef> fieldRefOptional = fieldRefOptional();
-        if (!fieldRefOptional.isPresent()) {
+        FieldRef fieldRef;
+        if (transform instanceof FieldTransform) {
+            fieldRef = ((FieldTransform) transform).fieldRef();
+        } else if (transform instanceof YearTransform) {
+            // YEAR never decreases as its field grows and keeps nulls, so every row of the file
+            // falls into [YEAR(min), YEAR(max)] and the null count is the one of the field
+            fieldRef = ((YearTransform) transform).fieldRef();
+        } else {
             return !(function instanceof AlwaysFalse);
         }
-        FieldRef fieldRef = fieldRefOptional.get();
         int index = fieldRef.index();
-        DataType type = fieldRef.type();
+        DataType type = transform.outputType();
 
-        Object min = get(minValues, index, type);
-        Object max = get(maxValues, index, type);
+        Object min = transform.transform(minValues);
+        Object max = transform.transform(maxValues);
         Long nullCount =
                 nullCounts.size() == 0 || nullCounts.isNullAt(index)
                         ? null
