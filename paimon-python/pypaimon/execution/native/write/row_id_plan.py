@@ -19,6 +19,9 @@
 """Typed split transport for Core's captured row-ID plans."""
 
 
+from functools import cached_property
+
+
 def _with_bucket_path(table, split):
     from copy import copy
     from pypaimon.globalindex.indexed_split import IndexedSplit
@@ -71,7 +74,12 @@ class NativeRowIdPlan:
         self.table = table
         self.plan = plan
         self._native = native
-        self.groups = groups if groups is not None else python_groups(table, self._ensure_native())
+        if groups is not None:
+            self.groups = groups
+
+    @cached_property
+    def groups(self):
+        return python_groups(self.table, self._ensure_native())
 
     def _ensure_native(self):
         if self._native is None:

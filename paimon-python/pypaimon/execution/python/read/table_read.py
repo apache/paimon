@@ -46,7 +46,7 @@ from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.write.row_id_conflict import resolve_write_fields
-from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, is_map_blob_type
+from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, is_blob_file_field, is_map_blob_type
 from pypaimon.table.row.offset_row import OffsetRow
 
 from pypaimon.read.constants import ROW_KIND_COLUMN, _DEFAULT_PREDICATE
@@ -92,6 +92,10 @@ class _RemainingRows:
 
 class PythonTableRead:
     """Read splits through Python readers with the facade's live configuration."""
+
+    @staticmethod
+    def requires_batch_iterator_cleanup(read, splits, effective):
+        return (effective >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits)
 
     def __init__(self, read):
         from pypaimon.read.variant_read_type import has_variant_extractions
@@ -859,7 +863,7 @@ class PythonTableRead:
         _check_split_schema(read, splits)
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))
-        if read._should_run_parallel(splits, effective):
+        if _should_run_parallel(read, splits, effective):
             return self._to_arrow_parallel(splits, schema, effective, blob_parallelism)
 
         batches = self._arrow_batch_generator(splits, schema, blob_parallelism)
@@ -878,7 +882,7 @@ class PythonTableRead:
         _check_split_schema(read, splits)
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))
-        if read._should_run_parallel(splits, effective):
+        if _should_run_parallel(read, splits, effective):
             blob_parallelism = read._cap_blob_parallelism(
                 min(effective, len(splits)), blob_parallelism)
         return self._arrow_batch_generator(
@@ -890,6 +894,40 @@ def _widened_numeric_type(old, new):
         old, new = old.element, new.element
     return (isinstance(old, AtomicType) and isinstance(new, AtomicType)
             and (old.type, new.type) in {('INT', 'BIGINT'), ('FLOAT', 'DOUBLE')})
+
+
+def _should_run_parallel(read, splits, effective):
+    return effective >= 2 and len(splits) >= 2 and not _deferred_blob_limit_may_prune(read, splits)
+
+
+def _deferred_blob_limit_may_prune(read, splits):
+    if read.limit is None or not (read._deferred_blob_fields or _resolved_blob_fields(read)):
+        return False
+    remaining = read.limit
+    for split in splits:
+        count = split.merged_row_count()
+        if count is None or count > remaining:
+            return True
+        remaining -= count
+    return False
+
+
+def _resolved_blob_fields(read) -> set:
+    """Projected BLOB fields materialized before emitting a batch."""
+    options = read.table.options
+    if options.blob_as_descriptor():
+        return set()
+    if read.table.is_primary_key_table:
+        return {field.name for field in read._scan_read_type if is_blob_file_field(field)}
+    inline_fields = (
+        options.blob_descriptor_fields()
+        | options.blob_view_fields()
+    )
+    read_names = {
+        field.name
+        for field in getattr(read, '_scan_read_type', read._adapter_read_type)
+    }
+    return inline_fields & read_names
 
 
 def _check_split_schema(self, splits):

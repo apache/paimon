@@ -129,6 +129,11 @@ def test_unchanged_plan_retains_native_splits(table):
         assert len(captured.groups) == 1
         assert native_plan(captured.table, captured.plan).snapshot_id() == 1
 
+    split = captured.plan.splits()[0]
+    split.total_buckets = 17
+    restored = native_plan(captured.table, captured.plan).splits()[0]
+    assert restored.total_buckets() == 17
+
 
 @pytest.mark.execution_defaults
 def test_captured_plan_does_not_construct_python_index(table):
@@ -144,8 +149,9 @@ def test_captured_plan_does_not_construct_python_index(table):
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_splits',
                   side_effect=AssertionError('Python index loaded')):
         captured = capture_row_id_plan(table, plan)
-    core_groups.assert_called_once_with(captured.table, native_plan)
-    assert captured.first_row_id_index[0][1] == split.files
+        core_groups.assert_not_called()
+        assert captured.first_row_id_index[0][1] == split.files
+        core_groups.assert_called_once_with(captured.table, native_plan)
     assert captured.for_split(split).plan.splits() == [split]
     assert pickle.loads(pickle.dumps(captured)).snapshot_id == plan.snapshot_id
 
@@ -233,7 +239,9 @@ def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
             patch('pypaimon.execution.native.write.row_id_plan.python_groups',
                   return_value=[(0, 1, original)]) as core_groups:
         captured = capture_row_id_plan(table, indexed)
-    core_groups.assert_called_once_with(captured.table, native)
+        core_groups.assert_not_called()
+        assert captured.groups == [(0, 1, original)]
+        core_groups.assert_called_once_with(captured.table, native)
     assert captured.plan.splits() == [original]
     # Normalization does not mutate the read plan used to refine the predicate.
     assert indexed.splits()[0].row_ranges() == [Range(1, 1)]
@@ -257,6 +265,7 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
             patch('pypaimon.execution.native.write.row_id_plan.python_groups',
                   return_value=[(0, 1, QueryAuthSplit(original, grant))]) as native_groups:
         captured = capture_row_id_plan(table, indexed)
+        group = captured.groups[0][2]
     assert prepare.call_count == int(isinstance(table, RustTable))
     routed = (prepare.call_args[0][1] if isinstance(table, RustTable) else captured.plan).splits()[0]
     assert isinstance(routed, QueryAuthSplit)
@@ -267,7 +276,6 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     assert isinstance(complete, QueryAuthSplit)
     assert complete.auth_result is grant
     assert complete.split is original
-    group = captured.groups[0][2]
     assert isinstance(group, QueryAuthSplit)
     assert group.auth_result is grant
     # A same-name caller split cannot replace the captured grant or snapshot.

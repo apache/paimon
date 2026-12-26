@@ -351,35 +351,6 @@ class TableRead(source.TableRead):
         from pypaimon.read.read_support import _cap_blob_parallelism
         return _cap_blob_parallelism(cls, workers, blob_parallelism)
 
-    def _should_run_parallel(
-            self,
-            splits: List[Split],
-            effective: int,
-    ) -> bool:
-        """Decide whether to take the parallel read path.
-
-        ``effective == 1`` falls back to the serial path (no thread pool
-        overhead, no behavior change). A single split is never
-        parallelized since there is nothing to fan out across.
-        """
-        from pypaimon.read.read_support import _should_run_parallel
-        return _should_run_parallel(self, splits, effective)
-
-    def _deferred_blob_limit_may_prune(self, splits: List[Split]) -> bool:
-        from pypaimon.read.read_support import _deferred_blob_limit_may_prune
-        return _deferred_blob_limit_may_prune(self, splits)
-
-    def _requires_batch_iterator_cleanup(self, splits: List[Split], effective: int) -> bool:
-        # A serial Core stream owns resources too. PyArrow's reader does not
-        # close the Python iterator supplied to from_batches on an early close.
-        from pypaimon.read.read_support import _requires_batch_iterator_cleanup
-        return _requires_batch_iterator_cleanup(self, splits, effective)
-
-    def _limit_covers_all_splits(self, splits: List[Split]) -> bool:
-        """Return whether split metadata proves that LIMIT cannot drop rows."""
-        from pypaimon.read.read_support import _limit_covers_all_splits
-        return _limit_covers_all_splits(self, splits)
-
     def _add_row_kind_column_to_batch(
         self,
         batch: pyarrow.RecordBatch,

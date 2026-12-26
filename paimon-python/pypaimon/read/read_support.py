@@ -28,7 +28,6 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.constants import ROW_KIND_COLUMN
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import is_blob_file_field
 from pypaimon.utils.arrow_utils import zero_column_batch
 
 _RECORD_BATCH_READER_FROM_STREAM = getattr(pyarrow.ipc.RecordBatchReader, 'from_stream', None)
@@ -103,7 +102,7 @@ def to_arrow_batch_reader(
     effective = self._resolve_parallelism(parallelism, len(splits))
     reader, batch_iterator = self._new_arrow_batch_reader(
         splits, blob_parallelism, parallelism)
-    if self._requires_batch_iterator_cleanup(splits, effective):
+    if self._reader_type.requires_batch_iterator_cleanup(self, splits, effective):
         return _ClosableArrowBatchReader(reader, batch_iterator)
     return reader
 
@@ -124,7 +123,7 @@ def _to_managed_arrow_batch_reader(
     effective = self._resolve_parallelism(parallelism, len(splits))
     reader, batch_iterator = self._new_arrow_batch_reader(
         splits, blob_parallelism, parallelism)
-    if self._requires_batch_iterator_cleanup(splits, effective):
+    if self._reader_type.requires_batch_iterator_cleanup(self, splits, effective):
         return _ClosableArrowBatchReader(reader, batch_iterator)
     if (_RECORD_BATCH_READER_FROM_STREAM is not None
             and hasattr(reader, "close")):
@@ -250,50 +249,6 @@ def _cap_blob_parallelism(cls, workers: int, blob_parallelism: int) -> int:
     return max(1, cls._MAX_TOTAL_BLOB_WORKERS // workers)
 
 
-def _should_run_parallel(
-        self,
-        splits: List[Split],
-        effective: int,
-) -> bool:
-    """Decide whether to take the parallel read path.
-
-    ``effective == 1`` falls back to the serial path (no thread pool
-    overhead, no behavior change). A single split is never
-    parallelized since there is nothing to fan out across.
-    """
-    deferred_limit_may_prune = self._deferred_blob_limit_may_prune(splits)
-    return (effective >= 2 and len(splits) >= 2
-            and not deferred_limit_may_prune)
-
-
-def _deferred_blob_limit_may_prune(self, splits: List[Split]) -> bool:
-    return (self.limit is not None
-            and (self._deferred_blob_fields
-                 or _resolved_blob_fields(self))
-            and not self._limit_covers_all_splits(splits))
-
-
-def _requires_batch_iterator_cleanup(self, splits: List[Split], effective: int) -> bool:
-    # A serial Core stream owns resources too. PyArrow's reader does not
-    # close the Python iterator supplied to from_batches on an early close.
-    return (self.table.options.native_enabled()
-            or self._should_run_parallel(splits, effective)
-            or self._deferred_blob_limit_may_prune(splits))
-
-
-def _limit_covers_all_splits(self, splits: List[Split]) -> bool:
-    """Return whether split metadata proves that LIMIT cannot drop rows."""
-    total_rows = 0
-    for split in splits:
-        merged_row_count = split.merged_row_count()
-        if merged_row_count is None:
-            return False
-        total_rows += merged_row_count
-        if total_rows > self.limit:
-            return False
-    return True
-
-
 def _add_row_kind_column_to_batch(
     self,
     batch: pyarrow.RecordBatch,
@@ -354,24 +309,6 @@ def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema)
     columns_data = zip(*row_tuples)
     pydict = {name: list(column) for name, column in zip(schema.names, columns_data)}
     return pyarrow.RecordBatch.from_pydict(pydict, schema=schema)
-
-
-def _resolved_blob_fields(self) -> set:
-    """Projected BLOB fields materialized before emitting a batch."""
-    options = self.table.options
-    if options.blob_as_descriptor():
-        return set()
-    if self.table.is_primary_key_table:
-        return {field.name for field in self._scan_read_type if is_blob_file_field(field)}
-    inline_fields = (
-        options.blob_descriptor_fields()
-        | options.blob_view_fields()
-    )
-    read_names = {
-        field.name
-        for field in getattr(self, '_scan_read_type', self._adapter_read_type)
-    }
-    return inline_fields & read_names
 
 
 _MAX_ARROW_OFFSET = (1 << 31) - 1
