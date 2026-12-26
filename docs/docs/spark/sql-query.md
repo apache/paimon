@@ -201,6 +201,57 @@ To inspect row kinds, including deletes, query the [`audit_log` system table](..
 
 ## Query Optimization
 
+### Optional aggregate rules for Spark 3 and Spark 4
+
+The standard `PaimonSparkSessionExtensions` registers four rules for ordinary append
+tables. All four are off by default. Enable each one independently for subsequent
+queries in a session. For example, the following setting shares scans across scalar
+aggregates while leaving other rules unchanged.
+
+```sql
+SET `spark.paimon.aggregate.merge-ranges.enabled`=true;
+```
+
+* `spark.paimon.aggregate.merge-ranges.enabled` combines uncorrelated scalar
+  aggregates such as counts and averages for different ranges of a quantity column.
+* `spark.paimon.aggregate.merge-filtered.enabled` combines cross joins of
+  single-row aggregates over identical inputs. Common predicates stay below the aggregate.
+  Each aggregate has its own filter for the remaining predicates on a single table.
+  Join conditions must match in full. Both merge rules run after Spark substitutes
+  cached plans and require subquery reuse. Use them on tables containing only Parquet
+  or ORC data files. Changing `file.format` does not convert existing files.
+  The rules keep scans separate if projection
+  can change the rows read, full scans are forbidden on a partitioned table, or
+  branch-specific filters use partition or bucket keys. This preserves metadata-only
+  partition counts. With file-index reads enabled, a wider scan also requires the
+  original table schema and no configured file indexes. Dropping an index option
+  does not remove indexes from existing files.
+* `spark.paimon.aggregate.before-lookup.enabled` computes subtotals by fact key before
+  an inner equality join. It handles a single `COUNT(*)` in a three-table join or a compact decimal `SUM`
+  grouped by the lookup key. If a second, filtered lookup joins on a fact partition
+  key, the rule can group by both fact keys before either join. This also supports
+  sums grouped by multiple labels from the first lookup and a column from the second.
+  The rule preserves the original join order.
+  A final aggregation accounts for duplicate matches, missing keys and labels
+  shared by multiple keys.
+  Join hints and CBO join reordering take precedence. High-cardinality keys can make
+  the extra aggregation more expensive.
+* `spark.paimon.decimal.compact-arithmetic.enabled` uses unscaled integers for exact compact
+  decimal expressions in projections and aggregates. For example, an `INT` quantity times a
+  `DECIMAL(7, 2)` price fits in a signed long at scale 2. Spark restores the declared decimal type before summing.
+  The rule requires lossless casts, an exact scale and at most 18 digits in the result.
+  It also supports same-scale sums and differences. Division by a literal qualifies only
+  when an integral multiplier works for every input. From scale 2 to scale 6, division by 2
+  multiplies the unscaled value by 5000. Division by 3 keeps Spark's rounding behavior.
+
+All four rules skip streaming queries. In ANSI mode (the Spark 4 default), the
+merge and lookup rules leave the plan unchanged. Compact decimal evaluation
+requires a proof that the result is exact for every input and preserves nullability.
+Each candidate projection or aggregate must read only eligible append inputs, including
+all branches of a union below it. Inputs with per-read overrides, query authorization,
+row tracking, data evolution, deletion vectors, an explicit scan bucket or automatic
+scan protection tags are excluded.
+
 ### Repartition Oversized Scan Output
 
 This optimization is disabled by default. Enable it for the Spark session with:
