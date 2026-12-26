@@ -492,9 +492,24 @@ class JdbcCatalog(Catalog):
         source_path = self.get_table_path(source_identifier)
         target_path = self.get_table_path(target_identifier)
         renamed_path = False
-        if self.file_io.exists(source_path):
-            self.file_io.rename(source_path, target_path)
-            renamed_path = True
+        # Rename metadata only while we still own the source directory. A missing source means a
+        # concurrent rename won the race or the directory is corrupt; updating the catalog alone
+        # would point the new name at nothing.
+        if not self.file_io.exists(source_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}': "
+                f"source path '{source_path}' does not exist")
+        # FileIO.rename may merge the source into an existing destination directory, so
+        # reject an unregistered destination before moving anything.
+        if self.file_io.exists(target_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}' "
+                f"to '{target_identifier.get_full_name()}': target path already exists")
+        if not self.file_io.rename(source_path, target_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}' "
+                f"to '{target_identifier.get_full_name()}'")
+        renamed_path = True
         try:
             with self.connection.transaction():
                 self.connection.execute(
@@ -520,7 +535,15 @@ class JdbcCatalog(Catalog):
                     )
                 )
         except Exception:
-            if renamed_path and self.file_io.exists(target_path):
+            try:
+                metadata_renamed = (
+                    self._table_exists(target_identifier)
+                    and not self._table_exists(source_identifier)
+                )
+            except Exception:
+                # The outcome is unknown; do not move the directory blindly.
+                metadata_renamed = True
+            if renamed_path and not metadata_renamed and self.file_io.exists(target_path):
                 self.file_io.rename(target_path, source_path)
             raise
 

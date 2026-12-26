@@ -27,6 +27,7 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -554,21 +555,40 @@ public class JdbcUtils {
 
     public static void updateTable(
             JdbcClientPool connections, String storeKey, Identifier fromTable, Identifier toTable) {
-        int updatedRecords =
-                execute(
-                        err -> {
-                            if (isUniqueConstraintViolation(err)) {
-                                throw new RuntimeException(
-                                        String.format("Table already exists: %s", toTable));
-                            }
-                        },
-                        connections,
-                        JdbcUtils.RENAME_TABLE_SQL,
-                        toTable.getDatabaseName(),
-                        toTable.getObjectName(),
-                        storeKey,
-                        fromTable.getDatabaseName(),
-                        fromTable.getObjectName());
+        try {
+            connections.run(
+                    conn -> {
+                        updateTable(conn, storeKey, fromTable, toTable);
+                        return null;
+                    });
+        } catch (SQLException e) {
+            throw new RuntimeException(String.format("Failed to execute: %s", RENAME_TABLE_SQL), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted in SQL command", e);
+        }
+    }
+
+    public static void updateTable(
+            Connection connection, String storeKey, Identifier fromTable, Identifier toTable)
+            throws SQLException {
+        int updatedRecords;
+        try {
+            updatedRecords =
+                    execute(
+                            connection,
+                            RENAME_TABLE_SQL,
+                            toTable.getDatabaseName(),
+                            toTable.getObjectName(),
+                            storeKey,
+                            fromTable.getDatabaseName(),
+                            fromTable.getObjectName());
+        } catch (SQLException e) {
+            if (isUniqueConstraintViolation(e)) {
+                throw new RuntimeException(String.format("Table already exists: %s", toTable));
+            }
+            throw e;
+        }
 
         if (updatedRecords == 1) {
             LOG.info("Renamed table from {}, to {}", fromTable, toTable);
@@ -655,6 +675,16 @@ public class JdbcUtils {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted in SQL command", e);
+        }
+    }
+
+    public static int execute(Connection connection, String sql, String... args)
+            throws SQLException {
+        try (PreparedStatement preparedStatement = connection.prepareStatement(sql)) {
+            for (int pos = 0; pos < args.length; pos++) {
+                preparedStatement.setString(pos + 1, args[pos]);
+            }
+            return preparedStatement.executeUpdate();
         }
     }
 
