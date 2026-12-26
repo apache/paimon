@@ -34,6 +34,7 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.read_support import close_read_source
 from pypaimon.read.datasource.split_provider import SplitProvider
 from pypaimon.read.split import DataSplit, Split
+from pypaimon.utils.arrow_utils import cast_arrow
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +169,7 @@ class RayDatasource(Datasource):
                     has_data = True
                     table = pyarrow.Table.from_batches([batch])
                     if table.schema != schema:
-                        table = table.cast(schema)
+                        table = cast_arrow(table, schema)
                     yield table
 
                 if not has_data:
