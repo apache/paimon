@@ -64,6 +64,15 @@ abstract class PaimonBaseScanBuilder
     this.requiredSchema = requiredSchema
   }
 
+  // V1 has already converted UTF8String to String. A replacement character may
+  // stand for malformed bytes, so Spark must evaluate the original comparison.
+  private def mayHaveLostBytes(value: Any): Boolean = value match {
+    case text: String => text.indexOf('\uFFFD') >= 0
+    case values: Array[_] => values.exists(mayHaveLostBytes)
+    case filter: Filter with Product => filter.productIterator.exists(mayHaveLostBytes)
+    case _ => false
+  }
+
   /**
    * Pushes down filters, and returns filters that need to be evaluated after scanning. <p> Rows
    * should be returned from the data source if and only if all the filters match. That is, filters
@@ -98,6 +107,8 @@ abstract class PaimonBaseScanBuilder
         if (bucketPredicate != null) {
           bucketFilters.append(bucketPredicate)
           pushable.append(filter)
+          postScan.append(filter)
+        } else if (mayHaveLostBytes(filter)) {
           postScan.append(filter)
         } else {
           val predicate = converter.convertIgnoreFailure(filter)

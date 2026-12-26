@@ -35,6 +35,23 @@ abstract class UpdateTableTestBase extends PaimonSparkTestBase {
 
   import testImplicits._
 
+  test("Paimon Update: preserve malformed UTF-8 primary keys") {
+    withTable("bytes_pk") {
+      spark.sql("""
+                  |CREATE TABLE bytes_pk (id INT, s STRING, v INT)
+                  |TBLPROPERTIES ('primary-key' = 's', 'bucket' = '1')
+                  |""".stripMargin)
+      withSparkSQLConf("spark.paimon.write.use-v2-write" -> "true") {
+        spark.sql("INSERT INTO bytes_pk VALUES (1, CAST(X'FF78' AS STRING), 0)")
+      }
+      checkAnswer(spark.sql("SELECT hex(s) FROM bytes_pk"), Seq(Row("FF78")))
+      spark.sql("UPDATE bytes_pk SET v = v + 1 WHERE id = 1")
+      checkAnswer(spark.sql("SELECT id, hex(s), v FROM bytes_pk"), Seq(Row(1, "FF78", 1)))
+      spark.sql("UPDATE bytes_pk SET v = v + 1 WHERE s = CAST(X'FF78' AS STRING)")
+      checkAnswer(spark.sql("SELECT id, hex(s), v FROM bytes_pk"), Seq(Row(1, "FF78", 2)))
+    }
+  }
+
   test(s"Paimon Update: append-only table") {
     spark.sql(s"""
                  |CREATE TABLE T (id INT, name STRING, dt STRING)
