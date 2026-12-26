@@ -39,10 +39,24 @@ You can create a tag with given name and snapshot ID, and delete a tag with give
 table = catalog.get_table('database_name.table_name')
 table.create_tag("snapshot_2", snapshot_id=2)  # requires snapshot 2 to exist
 table.create_tag("latest_data")  # retain the latest snapshot under another name
-table.delete_tag("snapshot_2")
+table.create_tag("latest_data", ignore_if_exists=True)  # no error if tag already exists
+table.create_tag("daily_snapshot", snapshot_id=2, time_retained="1d")  # expire after retention TTL
+table.delete_tag("snapshot_2")  # returns True if deleted, False if not found
 ```
 
-If snapshot_id unset, snapshot_id defaults to the latest.
+If `snapshot_id` is unset, it defaults to the latest snapshot. Set `time_retained` (e.g., `"1d"`, `"12h"`) to store a create-time and TTL on the tag.
+
+## List Tags
+
+You can list all tag names for a table.
+
+```python
+
+table = catalog.get_table('database_name.table_name')
+tags = table.list_tags()
+for tag in tags:
+    print(tag)
+```
 
 ## Rename Tag
 
@@ -53,6 +67,19 @@ You can rename a tag to a new name.
 table = catalog.get_table('database_name.table_name')
 table.rename_tag("old_tag", "new_tag")  # rename old_tag to new_tag
 ```
+
+## Replace Tag
+
+You can update an existing tag to point to a new snapshot.
+
+```python
+
+table = catalog.get_table('database_name.table_name')
+table.replace_tag("latest_data")  # point existing tag at the latest snapshot
+table.replace_tag("daily_snapshot", snapshot_id=3, time_retained="12h")
+```
+
+If `snapshot_id` is omitted, `replace_tag` uses the latest snapshot. Setting `time_retained` records a create-time and TTL; omitting it stores a plain snapshot reference.
 
 ## Read Tag
 You can read data from a specific tag.

@@ -148,6 +148,7 @@ paimon table explain demo.people --where "id = 2"
 <span id="rename-column"></span>
 <span id="alter-column"></span>
 <span id="update-comment"></span>
+<span id="table-rollback"></span>
 
 | Task | Reference |
 | --- | --- |
@@ -179,6 +180,8 @@ paimon table explain demo.people --where "id = 2"
 <span id="tag-list"></span>
 <span id="tag-get"></span>
 <span id="tag-delete"></span>
+<span id="tag-rename"></span>
+<span id="tag-replace"></span>
 
 [Create and inspect tags](./cli-versions#tag-commands) to retain a snapshot for future reads.
 
