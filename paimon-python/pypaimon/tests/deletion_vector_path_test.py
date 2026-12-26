@@ -32,7 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType

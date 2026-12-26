@@ -23,17 +23,19 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
+from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal import source_col
 from pypaimon.common.json_util import JSON
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon import Schema as PaimonSchema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
+from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.utils.range import Range
 
 try:
@@ -1956,8 +1958,8 @@ class MultimodalTableTest(unittest.TestCase):
 
         self.assertEqual(expected.identifier, actual.identifier)
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             raced = self.conn.create_table(
                 "existing",
                 schema=_schema({
@@ -2004,8 +2006,8 @@ class MultimodalTableTest(unittest.TestCase):
             return original_get(name)
 
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             with patch.object(
                     self.conn,
                     "get_table",
@@ -2024,8 +2026,8 @@ class MultimodalTableTest(unittest.TestCase):
         winner = self.conn.create_table("winner", schema=schema)
 
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             actual = self.conn.create_table(
                 "winner",
                 data=pa.table({"id": [1, 2, 3]}),
@@ -4615,8 +4617,8 @@ class MultimodalTableTest(unittest.TestCase):
 
             def execute_batch_local(self):
                 return [
-                    GlobalIndexResult.from_range(Range(0, 0)),
-                    GlobalIndexResult.from_range(Range(2, 2)),
+                    DictBasedScoredIndexResult({0: 1.0}),
+                    DictBasedScoredIndexResult({2: 1.0}),
                 ]
 
         patcher = patch.object(type(docs.raw_table), "new_batch_vector_search_builder",

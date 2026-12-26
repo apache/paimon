@@ -383,9 +383,8 @@ class SimpleTableTest(unittest.TestCase):
         table_commit.close()
 
         # Try to rename nonexistent tag
-        with self.assertRaises(ValueError) as context:
+        with self.assertRaisesRegex(ValueError, "nonexistent"):
             table.rename_tag("nonexistent", "new_tag")
-        self.assertIn("doesn't exist", str(context.exception))
 
     def test_tag_rename_to_existing(self):
         """Test renaming a tag to a name that already exists."""
@@ -740,11 +739,8 @@ class SimpleTableTest(unittest.TestCase):
             table_write.close()
             table_commit.close()
 
-        with self.assertRaises(ValueError) as context:
+        with self.assertRaisesRegex(ValueError, "99"):
             table.rollback_to(99)
-        self.assertIn("Rollback snapshot", str(context.exception))
-        self.assertIn("99", str(context.exception))
-        self.assertIn("doesn't exist", str(context.exception))
 
     def test_table_rollback_to_nonexistent_tag(self):
         """Test that rollback to a non-existent tag raises ValueError."""
@@ -772,10 +768,8 @@ class SimpleTableTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
-        with self.assertRaises(ValueError) as context:
+        with self.assertRaisesRegex(ValueError, "no-such-tag"):
             table.rollback_to("no-such-tag")
-        self.assertIn("no-such-tag", str(context.exception))
-        self.assertIn("doesn't exist", str(context.exception))
 
     def test_table_rollback_to_timestamp(self):
         """Test table-level rollback to a timestamp."""

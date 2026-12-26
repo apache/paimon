@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Whole public Python workflows remain independent of Native execution."""
+"""Public workflows load only their selected execution backend."""
 
 from pathlib import Path
 import subprocess
@@ -75,8 +75,88 @@ assert table.drop_global_index('value', 'btree', dry_run=True) > 0
 assert table.drop_global_index('value', 'btree') > 0
 assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon_rust')) for name in sys.modules)
 """
+    _run_isolated(tmp_path, source)
+
+
+def test_metadata_and_search_load_only_the_selected_backend(tmp_path, rest_catalog):
+    from pypaimon.common.options import Options
+    from pypaimon.common.options.config import CatalogOptions
+
+    native = Options({}).get(CatalogOptions.NATIVE_ENABLED)
+    source = r"""
+import importlib.abc
+import sys
+import pyarrow as pa
+
+native = sys.argv[2] == 'true'
+blocked = ('pypaimon.execution.python',) if native else ('pypaimon.execution.native', 'pypaimon_rust')
+
+class BlockOtherBackend(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith(blocked):
+            raise AssertionError('Unexpected execution backend: ' + fullname)
+
+sys.meta_path.insert(0, BlockOtherBackend())
+import pickle
+import pypaimon.multimodal as pm
+from pypaimon import CatalogFactory, Schema, Table
+from pypaimon.table.table_factory import as_rust_table, is_rust_table
+from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
+
+db = pm.connect(options={'warehouse': sys.argv[1], 'native.enabled': sys.argv[2]})
+schema = pa.schema([('id', pa.int64()), ('pt', pa.string()), ('embedding', pa.list_(pa.float32(), 2))])
+docs = db.create_table('docs', schema=schema, partitioned=['pt'], options={
+    'file.format': 'parquet', 'vector.file.format': 'parquet', 'vector-index.search-mode': 'full'})
+docs.add(pa.table({'id': [0, 1], 'pt': ['a', 'b'], 'embedding': [[0., 1.], [1., 0.]]}, schema=schema))
+table = docs.raw_table
+assert table.options.native_enabled() == native
+if native:
+    from pypaimon.table.rust_table import RustTable as expected
+    assert expected.__module__ == 'pypaimon.execution.native.rust_table'
+else:
+    from pypaimon.table.file_store_table import FileStoreTable as expected
+    assert expected.__module__ == 'pypaimon.execution.python.file_store_table'
+for view in (table, Table.from_path(table.location(), {'native.enabled': sys.argv[2]}),
+             table.copy({}), pickle.loads(pickle.dumps(table))):
+    assert type(view) is expected
+    assert is_rust_table(view) == native
+    metadata = view.metadata_reader()
+    assert metadata.latest_schema().id == table.schema().id
+    assert metadata.snapshot(1).id == 1
+    assert metadata.path_factory().manifest_path() == table.path_factory().manifest_path()
+
+class CustomTable(expected):
+    pass
+
+custom = CustomTable(table.file_io, table.identifier, table.location(), table.schema())
+assert not is_rust_table(custom)
+assert as_rust_table(custom) is (custom if native else None)
+assert len(db.catalog.list_partitions_paged('default.docs').elements) == 2
+assert table.manifest_file_reader().read_snapshot(table.latest_snapshot())
+for name in SYSTEM_TABLES:
+    read = load(name, table).new_read_builder()
+    rows = read.new_read().to_arrow(read.new_scan().plan().splits())
+    assert rows.column_names == [field.name for field in read.read_type()]
+results = docs.search_vectors([[0., 1.], [1., 0.]]).limit(2).select(['id']).with_score().order_by_score().to_arrow()
+assert [t['id'][0].as_py() for t in results] == [0, 1]
+rest = CatalogFactory.create({
+    'metastore': 'rest', 'uri': sys.argv[3], 'warehouse': 'warehouse', 'native.enabled': sys.argv[2],
+    'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
+rest.create_table('default.registered', Schema(options={'path': table.location()}), False)
+rest = pickle.loads(pickle.dumps(rest.catalog_loader())).load()
+registered = rest.get_table('default.registered')
+assert type(registered) is expected
+assert registered.options.native_enabled() == native
+assert registered.field_names == table.field_names
+assert not any(name.startswith(blocked) for name in sys.modules)
+"""
+    _, server = rest_catalog
+    _run_isolated(tmp_path, source, str(native).lower(), server.get_url())
+
+
+def _run_isolated(tmp_path, source, *args):
     result = subprocess.run(
-        [sys.executable, '-c', textwrap.dedent(source), str(tmp_path / 'warehouse')],
+        [sys.executable, '-c', textwrap.dedent(source), str(tmp_path / 'warehouse'), *args],
         cwd=str(Path(__file__).resolve().parents[2]),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr

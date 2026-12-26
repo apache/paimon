@@ -18,6 +18,7 @@
 
 """Construction of Paimon tables from catalog metadata or a filesystem path."""
 
+import sys
 from typing import Optional, TYPE_CHECKING
 
 from pypaimon.table.table import Table
@@ -30,31 +31,42 @@ if TYPE_CHECKING:
 
 
 def from_path(table_path: str, file_io_options: Optional[dict] = None) -> Table:
-    from pypaimon.catalog.rust_catalog import native_filesystem_supported
     from pypaimon.common.options import Options
     from pypaimon.common.options.config import CatalogOptions
-    from pypaimon.table.file_store_table import FileStoreTable
 
     options = Options(file_io_options or {})
     if options.get(CatalogOptions.NATIVE_ENABLED):
         from pypaimon.common.native_support import unsupported_native
+        from pypaimon.execution.native.catalog.rust_catalog import native_filesystem_supported
         from pypaimon.execution.native.runtime import native_runtime_available
-        from pypaimon.table.rust_table import RustTable
+        from pypaimon.execution.native.rust_table import RustTable
         if not native_filesystem_supported(str(table_path)):
             unsupported_native('filesystem scheme for table path')
         if not native_runtime_available():
             unsupported_native('pypaimon-rust is unavailable')
         return RustTable.from_path(table_path, file_io_options)
+    from pypaimon.execution.python.file_store_table import FileStoreTable
     return FileStoreTable.from_path(table_path, file_io_options)
 
 
 def create_table(file_io: "FileIO", identifier: "Identifier", table_path: str,
                  schema: "TableSchema", catalog_environment: "CatalogEnvironment") -> Table:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.execution.python.file_store_table import FileStoreTable
     return FileStoreTable(file_io, identifier, table_path, schema, catalog_environment)
+
+
+def _rust_table_class():
+    # Any existing RustTable has already loaded its module. Python tables need not load it.
+    module = sys.modules.get('pypaimon.execution.native.rust_table')
+    return getattr(module, 'RustTable', None)
 
 
 def is_rust_table(table: Table) -> bool:
     """Only a built-in RustTable owns a native execution context."""
-    from pypaimon.table.rust_table import RustTable
-    return type(table) is RustTable
+    return type(table) is _rust_table_class()
+
+
+def as_rust_table(source):
+    """Keep subclass overrides when calling a table's own storage methods."""
+    cls = _rust_table_class()
+    return source if cls is not None and isinstance(source, cls) else None

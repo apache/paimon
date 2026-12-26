@@ -33,7 +33,7 @@ import pyarrow.parquet as pq
 import pyarrow.fs as pafs
 import numpy as np
 
-from pypaimon.catalog.catalog_exception import TableNotExistException
+from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.common.file_io import create_temp_path
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.filesystem.caching_file_io import CachingFileIO
@@ -94,10 +94,7 @@ def export_to_lerobot(connection, table_name, *, output_table,
     if parsed.scheme != "oss" or not parsed.netloc:
         raise ValueError("Object Table output must use OSS storage.")
     catalog = connection.catalog
-    try:
-        candidate = catalog.get_table(connection._identifier(table_name))
-    except TableNotExistException:
-        candidate = None
+    candidate = get_table_if_exists(catalog, connection._identifier(table_name))
     if candidate is not None and all(
             candidate.options().get(
                 "pypaimon.lerobot.%s-table" % name)

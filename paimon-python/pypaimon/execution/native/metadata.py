@@ -18,15 +18,52 @@
 
 """Expose the metadata managers of the current native table and branch."""
 
-from pypaimon.catalog.rust_catalog import validate_tag_retention
+from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retention
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.changelog.changelog_manager import ChangelogManager
 from pypaimon.common.json_util import JSON
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
+from pypaimon.schema.table_schema import TableSchema
+from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_manager import SnapshotManager
-from pypaimon.table.rust_table import _snapshot, _table_call
+from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.tag.tag_manager import TagManager
+
+
+def _snapshot(value):
+    return None if value is None else JSON.from_json(value._to_json(), Snapshot)
+
+
+def _schema(value):
+    return None if value is None else TableSchema.from_json(value.to_json())
+
+
+class RustTableMetadata(TableMetadataReader):
+    def snapshot_manager(self):
+        return RustSnapshotManager(self._table)
+
+    def tag_manager(self):
+        return RustTagManager(self._table)
+
+    def consumer_manager(self):
+        return RustConsumerManager(self._table)
+
+    def changelog_manager(self):
+        return RustChangelogManager(self._table)
+
+    def schema(self, schema_id):
+        return _schema(self._table._native_table().get_schema(schema_id))
+
+    def latest_schema(self):
+        return _schema(self._table._native_table().latest_schema())
+
+    def list_schemas(self, limit=None):
+        table = self._table._native_table()
+        if limit is None:
+            return [_schema(schema) for schema in table.list_schemas()]
+        schemas = (table.get_schema(i) for i in table.list_schema_ids()[:max(0, limit)])
+        return [_schema(s) for s in schemas if s is not None]
 
 
 class RustSnapshotManager(SnapshotManager):
@@ -98,13 +135,14 @@ class RustTagManager(TagManager):
 
     def create_tag(self, snapshot, tag_name, ignore_if_exists=False, time_retained=None):
         validate_tag_retention(time_retained)
-        return _table_call(self._table._native_table().create_tag, tag_name, snapshot=_native_snapshot(snapshot),
-                           ignore_if_exists=ignore_if_exists, time_retained=time_retained)
+        return self._table._native_table().create_tag(
+            tag_name, snapshot=_native_snapshot(snapshot), ignore_if_exists=ignore_if_exists,
+            time_retained=time_retained)
 
     def replace_tag(self, snapshot, tag_name, time_retained=None):
         validate_tag_retention(time_retained)
-        return _table_call(self._table._native_table().replace_tag, tag_name, snapshot=_native_snapshot(snapshot),
-                           time_retained=time_retained)
+        return self._table._native_table().replace_tag(
+            tag_name, snapshot=_native_snapshot(snapshot), time_retained=time_retained)
 
     def rename_tag(self, old_name, new_name):
         return self._table.rename_tag(old_name, new_name)

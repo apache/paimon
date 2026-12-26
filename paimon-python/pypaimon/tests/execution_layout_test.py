@@ -53,22 +53,31 @@ modules = [
     'pypaimon.write.table_update', 'pypaimon.write.input_adapter',
     'pypaimon.write.merge_condition', 'pypaimon.write.merge_transform',
     'pypaimon.globalindex.vindex_reader', 'pypaimon.globalindex.vindex_input',
-    'pypaimon.table.system.system_table_read',
+    'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
+    'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
+    'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
+    'pypaimon.catalog.filesystem_catalog_loader', 'pypaimon.catalog.rest.rest_catalog_loader',
+    'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
     'pypaimon.table.source.deletion_file', 'pypaimon.index.deletion_vector_meta',
     'pypaimon.index.index_file_meta',
     'pypaimon.index.dynamic_bucket', 'pypaimon.data.map_shared_shredding',
     'pypaimon.data.variant_shredding', 'pypaimon.data.variant_path',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_type_casts',
     'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',
-    'pypaimon.table.system.files_table', 'pypaimon.common.predicate_json_parser',
+    'pypaimon.common.predicate_json_parser',
     'pypaimon.common.transform_schema', 'pypaimon.common.arrow_predicate',
     'pypaimon.common.external_path_provider',
     'pypaimon.common.uri_reader', 'pypaimon.common.blob_index_cache',
     'pypaimon.common.delta_varint_compressor', 'pypaimon.common.file_io',
 ]
+from pypaimon.table.system.system_table_loader import SYSTEM_TABLES
+modules.extend('pypaimon.table.system.' + name + '_table' for name in SYSTEM_TABLES)
 for name in modules:
     importlib.import_module(name)
 
+from pypaimon.table.table_factory import as_rust_table, is_rust_table
+assert not is_rust_table(object())
+assert as_rust_table(object()) is None
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 factory = FileStorePathFactory(
     '/warehouse', ['p'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',

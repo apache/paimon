@@ -18,7 +18,6 @@
 import logging
 from typing import Callable, Dict, List, Optional, Union
 
-import re
 
 from pypaimon.api.api_request import (AlterDatabaseRequest, AlterFunctionRequest,
                                       AlterTableRequest, CommitLockRequest,
@@ -67,6 +66,7 @@ from pypaimon.common import user_agent
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.catalog.catalog_utils import check_function_name, is_valid_function_name
 from pypaimon.common.identifier import Identifier
 from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.list_permissions_request import \
@@ -96,7 +96,6 @@ class RESTApi:
     TOKEN_EXPIRATION_SAFE_TIME_MILLIS = 3_600_000
 
     # Function name validation pattern
-    _FUNCTION_NAME_PATTERN = re.compile(r'^(?=.*[A-Za-z])[A-Za-z0-9._-]+$')
 
     def __init__(self, options: Union[Options, Dict[str, str]], config_required: bool = True):
         if isinstance(options, dict):
@@ -641,16 +640,8 @@ class RESTApi:
         )
         return response.branches or []
 
-    @staticmethod
-    def is_valid_function_name(name: str) -> bool:
-        if not name:
-            return False
-        return RESTApi._FUNCTION_NAME_PATTERN.match(name) is not None
-
-    @staticmethod
-    def check_function_name(name: str) -> None:
-        if not RESTApi.is_valid_function_name(name):
-            raise IllegalArgumentError("Invalid function name: " + str(name))
+    is_valid_function_name = staticmethod(is_valid_function_name)
+    check_function_name = staticmethod(check_function_name)
 
     def list_functions(self, database_name: str) -> List[str]:
         return self.__list_data_from_page_api(
@@ -976,6 +967,3 @@ class RESTApi:
 
         # Validation must not rename a resource, including a branch suffix.
         return database_name, table_name
-
-
-from pypaimon.catalog.catalog_exception import IllegalArgumentError

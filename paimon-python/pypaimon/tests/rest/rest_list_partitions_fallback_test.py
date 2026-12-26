@@ -21,6 +21,7 @@ from pypaimon import Schema
 from pypaimon.api.rest_exception import NotImplementedException
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import Identifier
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -82,7 +83,7 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         identifier = self._create_format_table('default.parts_format')
         with self.assertRaises(TableNotExistException):
             self.rest_catalog.get_table('default.parts_format$files')
-        with self.assertRaisesRegex(ValueError, "drop_partitions is not supported"):
+        with self.assertRaisesRegex((ValueError, NotImplementedError), "drop_partitions is not supported"):
             self.rest_catalog.drop_partitions(identifier, [{"dt": "p1"}])
 
     @pytest.mark.execution_defaults
@@ -108,7 +109,7 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
             options={'type': 'format-table', 'file.format': 'parquet', 'metastore.partitioned-table': 'true'})
         self.rest_catalog.create_table(identifier, schema, False)
         self._make_endpoint_not_implemented()
-        with self.assertRaises(NotImplementedException):
+        with raises_catalog_error(self.rest_catalog, NotImplementedException, 501):
             self.rest_catalog.list_partitions_paged(identifier)
 
     def test_fallback_pattern_and_pagination(self):

@@ -117,14 +117,13 @@ from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilder
 from pypaimon.execution.native.read import native_search_plan
 from pypaimon.table.rust_table import RustTable
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': False})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': True})
 catalog.create_database('default', True)
 catalog.create_table('default.search', Schema.from_pyarrow_schema(
     pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
     options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
-source = catalog.get_table('default.search')
-table = RustTable(source.file_io, source.identifier, source.table_path, source.table_schema,
-                  source.catalog_environment)
+table = catalog.get_table('default.search')
+assert isinstance(table, RustTable)
 vector = (VectorSearchBuilderImpl(table).with_vector_column('embedding')
           .with_query_vector([1., 2.]).with_limit(2))
 batch = (BatchVectorSearchBuilderImpl(table).with_vector_column('embedding')

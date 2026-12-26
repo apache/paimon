@@ -28,7 +28,7 @@ from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.native.write.native_write import NativeBatchTableWrite, NativeTableWrite
-from pypaimon.write.row_kind import skip_write_row
+from pypaimon.execution.python.write.row_kind import skip_write_row
 
 
 _NATIVE = pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')

@@ -49,15 +49,6 @@ class ConsumersTable(SystemTable):
         return ["consumer_id"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
-        # consumers() maps consumer_id -> next_snapshot; sort by id so the
-        # output is deterministic. Build with explicit column types so an
-        # empty table still carries the declared (string, int64) schema
-        # rather than pyarrow's null-type inference.
-        consumers = self.base_table.metadata_reader().consumers()
-        consumer_ids = sorted(consumers.keys())
-        next_snapshot_ids = [consumers[cid] for cid in consumer_ids]
-        return pyarrow.table({
-            "consumer_id": pyarrow.array(consumer_ids, type=pyarrow.string()),
-            "next_snapshot_id": pyarrow.array(
-                next_snapshot_ids, type=pyarrow.int64()),
-        })
+        from pypaimon.execution.python.read.system.consumers import build_consumers
+
+        return build_consumers(self.base_table)

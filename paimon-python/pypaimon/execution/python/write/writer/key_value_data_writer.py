@@ -297,7 +297,8 @@ class KeyValueDataWriter(DataWriter):
 
     def _add_system_fields(self, data: pa.RecordBatch) -> pa.RecordBatch:
         """Add system fields: _KEY_{pk_key}, _SEQUENCE_NUMBER, _VALUE_KIND."""
-        from pypaimon.write.row_kind import row_kinds, write_value_schema
+        from pypaimon.execution.python.write.row_kind import row_kinds
+        from pypaimon.write.input_adapter import write_value_schema
 
         value_kind_column = row_kinds(self.options, data)
         if self._sparse_value_schema is not None:

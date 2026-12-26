@@ -609,27 +609,14 @@ class _PreFilterQuery(ScanQuery):
                 [to_native_scored_result(result)], ids.combine_chunks(), sort_by_score=self._sort_by_score)
             if len(indices) != len(ids):
                 raise ValueError("Missing score for a selected search row.")
-            if self._sort_by_score:
-                table = table.take(indices)
-            return self._with_scores(table, scores, added_row_id)
+        else:
+            from pypaimon.execution.python.read.search.result import score_rows
 
-        row_ids = ids.to_pylist()
-        scores = []
-        if row_ids:
-            getter = result.score_getter()
-            scores = [getter(row_id) for row_id in row_ids]
-            if any(score is None for score in scores):
-                raise ValueError("Missing score for a selected search row.")
-        table = self._with_scores(table, pa.array(scores, type=pa.float64()), added_row_id)
+            indices, scores = score_rows(
+                result, ids, sort_by_score=self._sort_by_score, vector=isinstance(self, VectorQuery))
         if self._sort_by_score:
-            if isinstance(self, VectorQuery):
-                from pypaimon.globalindex.vector_search_result import vector_score_order
-
-                order = sorted(range(len(row_ids)), key=lambda i: vector_score_order((row_ids[i], scores[i])))
-            else:
-                order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
-            table = table.take(pa.array(order, type=pa.int64()))
-        return table
+            table = table.take(indices)
+        return self._with_scores(table, scores, added_row_id)
 
     def pre_filter(self, predicate):
         predicate = self._coerce_predicate(predicate, "pre_filter()")
@@ -1019,7 +1006,7 @@ class BatchVectorQuery(_PreFilterQuery):
         projection = self._effective_projection()
         native = self._table.options.native_enabled()
         if len(results) > 1 and self._table.is_primary_key_table and not native:
-            from pypaimon.multimodal.primary_key_batch_lookup import read_primary_key_batch
+            from pypaimon.execution.python.read.search.primary_key_batch_lookup import read_primary_key_batch
             shared = read_primary_key_batch(self, results)
             if shared is not None:
                 return shared
@@ -1034,12 +1021,8 @@ class BatchVectorQuery(_PreFilterQuery):
             results = [to_native_scored_result(result) for result in results]
             selection = GlobalIndexResult.union_row_ids(results)
         else:
-            from pypaimon.globalindex.global_index_result import GlobalIndexResult
-            from pypaimon.utils.roaring_bitmap import RoaringBitmap64
-            row_ids = RoaringBitmap64()
-            for result in results:
-                row_ids = RoaringBitmap64.or_(row_ids, result.results())
-            selection = GlobalIndexResult.create(row_ids)
+            from pypaimon.execution.python.read.search.result import union_row_ids
+            selection = union_row_ids(results)
 
         lookup = copy(self)
         # Each result is already top-k. A shared read must not apply that limit
@@ -1058,16 +1041,10 @@ class BatchVectorQuery(_PreFilterQuery):
                 results, table.column(row_id_column).combine_chunks(), limit=self._limit,
                 sort_by_score=self._sort_by_score)
             return [self._with_scores(table.take(indices), scores, added_row_id) for indices, scores in matches]
-        positions = {row_id: i for i, row_id in enumerate(table.column(row_id_column).to_pylist())}
-        output = []
-        for result in results:
-            # Keep the physical read order, rather than imposing score or row-id order.
-            selected = sorted(positions[row_id] for row_id in result.results() if row_id in positions)
-            if self._limit is not None:
-                selected = selected[:self._limit]
-            selected_table = table.take(pa.array(selected, type=pa.int64()))
-            output.append(self._finish_search_result(selected_table, result, added_row_id))
-        return output
+        from pypaimon.execution.python.read.search.result import select_rows
+        matches = select_rows(results, table.column(row_id_column), self._limit)
+        return [self._finish_search_result(table.take(indices), result, added_row_id)
+                for result, indices in matches]
 
     def to_pandas(self, *, execution="local", concurrency=None, ray_remote_args=None):
         """Return one DataFrame per query, using the same options as to_arrow."""

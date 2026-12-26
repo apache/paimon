@@ -17,13 +17,12 @@
 
 """The ``$schemas`` system table — every committed table schema."""
 
-import json
-from typing import Any, List, Optional
+from typing import List
 
 import pyarrow
 
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
-from pypaimon.table.system.system_table import SystemTable, metadata_local_millis
+from pypaimon.table.system.system_table import SystemTable
 
 
 TABLE_TYPE = RowType(False, [
@@ -35,20 +34,6 @@ TABLE_TYPE = RowType(False, [
     DataField(5, "comment", AtomicType("STRING", nullable=True)),
     DataField(6, "update_time", AtomicType("TIMESTAMP(3)", nullable=False)),
 ])
-
-
-_TIMESTAMP_TYPE = pyarrow.timestamp("ms")
-
-
-def _to_json(value: Any) -> str:
-    """Compact JSON encoding for the four serialised columns.
-
-    Field ordering follows the source object (insertion order for dicts
-    and lists is preserved by ``json.dumps``); bit-exact equality with
-    any external encoder is not promised — callers compare decoded
-    structures, not raw strings.
-    """
-    return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
 
 
 class SchemasTable(SystemTable):
@@ -64,34 +49,6 @@ class SchemasTable(SystemTable):
         return ["schema_id"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
-        schemas = self.base_table.metadata_reader().list_schemas()
+        from pypaimon.execution.python.read.system.schemas import build_schemas
 
-        schema_ids: List[int] = []
-        fields_jsons: List[str] = []
-        partition_keys_jsons: List[str] = []
-        primary_keys_jsons: List[str] = []
-        options_jsons: List[str] = []
-        comments: List[Optional[str]] = []
-        update_times: List[int] = []
-
-        for schema in schemas:
-            schema_ids.append(int(schema.id))
-            fields_jsons.append(
-                _to_json([field.to_dict() for field in schema.fields]))
-            partition_keys_jsons.append(_to_json(list(schema.partition_keys)))
-            primary_keys_jsons.append(_to_json(list(schema.primary_keys)))
-            options_jsons.append(_to_json(dict(schema.options)))
-            comments.append(schema.comment)
-            update_times.append(metadata_local_millis(schema.time_millis))
-
-        return pyarrow.table({
-            "schema_id": pyarrow.array(schema_ids, type=pyarrow.int64()),
-            "fields": pyarrow.array(fields_jsons, type=pyarrow.string()),
-            "partition_keys": pyarrow.array(
-                partition_keys_jsons, type=pyarrow.string()),
-            "primary_keys": pyarrow.array(
-                primary_keys_jsons, type=pyarrow.string()),
-            "options": pyarrow.array(options_jsons, type=pyarrow.string()),
-            "comment": pyarrow.array(comments, type=pyarrow.string()),
-            "update_time": pyarrow.array(update_times, type=_TIMESTAMP_TYPE),
-        })
+        return build_schemas(self.base_table)

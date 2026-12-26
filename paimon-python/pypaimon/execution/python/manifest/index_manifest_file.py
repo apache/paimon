@@ -27,7 +27,7 @@ from pypaimon.manifest.reader import IndexManifestFileReader
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.manifest.centroid_index_groups import centroid_routers, check_centroid_deletes
+from pypaimon.execution.python.manifest.centroid_index_groups import centroid_routers, check_centroid_deletes
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import (GenericRowDeserializer,
                                             GenericRowSerializer)

@@ -64,11 +64,12 @@ def test_catalog_creation_defers_file_store_import():
 
         with tempfile.TemporaryDirectory() as path:
             CatalogFactory.create({'warehouse': path})
-            assert 'pypaimon.table.file_store_table' not in sys.modules
+            assert 'pypaimon.execution.python.file_store_table' not in sys.modules
+            assert 'pypaimon.execution.native.rust_table' not in sys.modules
     """)
 
 
-def test_api_modules_do_not_depend_on_file_store_table():
+def test_api_modules_do_not_depend_on_concrete_tables():
     root = Path(__file__).resolve().parents[1]
     paths = [root / 'table/table.py']
     for package in ('catalog', 'cli', 'daft', 'index', 'multimodal', 'ray', 'read',
@@ -80,7 +81,8 @@ def test_api_modules_do_not_depend_on_file_store_table():
                 names = [alias.name for alias in node.names]
                 if isinstance(node, ast.ImportFrom):
                     names.append(node.module or '')
-                assert not any(name == 'FileStoreTable' or name.endswith('file_store_table')
+                assert not any(name in ('FileStoreTable', 'RustTable')
+                               or name.endswith(('.file_store_table', '.rust_table'))
                                for name in names), f'{path}:{node.lineno}'
 
 
@@ -114,8 +116,8 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
                 pa.schema([('id', pa.int32())])), False)
             from pypaimon.table.rust_table import RustTable
-            base = catalog.get_table('default.lazy')
-            table = RustTable(base.file_io, base.identifier, base.table_path, base.table_schema)
+            table = catalog.get_table('default.lazy')
+            assert isinstance(table, RustTable)
             builder = table.new_read_builder()
             with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)):
                 assert builder.new_scan().plan().snapshot_id == 7

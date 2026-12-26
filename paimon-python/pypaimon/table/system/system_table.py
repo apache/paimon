@@ -40,24 +40,6 @@ if TYPE_CHECKING:  # pragma: no cover - import for type hints only
     from pypaimon.table.system.system_table_scan import SystemTableScan
 
 
-def metadata_local_millis(millis):
-    """Java DateTimeUtils.toLocalDateTime for an epoch-millisecond instant."""
-    from pypaimon.utils.temporal_utils import _local_offset, _signed
-    return _signed(int(millis) + _local_offset(int(millis) // 1000) * 1000, 64)
-
-
-def metadata_epoch_millis(millis):
-    """Java DataFileMeta.creationTimeEpochMillis for a stored local TIMESTAMP."""
-    from pypaimon.utils.temporal_utils import _local_to_utc_seconds, _signed
-    seconds, fraction = divmod(int(millis), 1000)
-    return _signed(_local_to_utc_seconds(seconds) * 1000 + fraction, 64)
-
-
-def metadata_snapshot(table):
-    """Use the table's captured view, including an explicitly empty snapshot."""
-    return table.resolve_snapshot()
-
-
 class _SystemPrimaryKeys(list):
     """Keep the original system_table.primary_keys() accessor working."""
 

@@ -25,8 +25,8 @@ from typing import Dict, List, Optional
 from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -143,7 +143,7 @@ class FileStoreCommit:
     def __init__(self, snapshot_commit: SnapshotCommit, table, commit_user: str,
                  commit_callbacks: Optional[List[CommitCallback]] = None,
                  close_commit_callbacks: bool = True):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.snapshot_commit = snapshot_commit
         self.table: FileStoreTable = table
@@ -357,7 +357,9 @@ class FileStoreCommit:
         if acquire_on_retry:
             if not self.table.options.rest_commit_lock_enabled():
                 raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
-            if not hasattr(self.snapshot_commit, "new_commit_lease"):
+            from pypaimon.catalog.rest.commit_lease import RESTCommitLease
+            from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+            if not isinstance(self.snapshot_commit, CatalogSnapshotCommit):
                 raise ValueError("REST commit leases require a REST catalog.")
 
         # Rewriting stale row IDs clears the cached retry result, but a prior
@@ -377,7 +379,9 @@ class FileStoreCommit:
             with ExitStack() as attempt:
                 lease = None
                 if lease_required:
-                    lease = self.snapshot_commit.new_commit_lease(self.commit_user)
+                    snapshot = self.snapshot_commit
+                    lease = RESTCommitLease(snapshot.catalog.rest_api, snapshot.identifier, snapshot.uuid,
+                                            self.commit_user)
                     # A busy lease consumes the same retry budget as a failed CAS.
                     # Keep the previous result for duplicate detection after acquisition.
                     remaining_lease_budget()
@@ -669,7 +673,7 @@ class FileStoreCommit:
             total_record_count += delta_record_count
             index_manifest = latest_snapshot.index_manifest if latest_snapshot else None
             if index_deletes or index_adds:
-                from pypaimon.manifest.index_manifest_file import IndexManifestFile
+                from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
                 previous_index_manifest = index_manifest
                 index_manifest = IndexManifestFile(self.table).combine_changes(
                     previous_index_manifest, index_adds or [], index_deletes or [])

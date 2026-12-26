@@ -22,7 +22,8 @@ import uuid
 
 from pypaimon.api.api_response import ConfigResponse
 from pypaimon.api.auth import BearTokenAuthProvider
-from pypaimon.api.rest_api import RESTApi, IllegalArgumentError
+from pypaimon.api.rest_api import RESTApi
+from pypaimon.catalog.catalog_exception import IllegalArgumentError
 from pypaimon.catalog.catalog_exception import (
     FunctionNotExistException,
     FunctionAlreadyExistException,

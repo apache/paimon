@@ -20,8 +20,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import Mock
 
-import pytest
 
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.api.model import (
     CreateModelRequest,
     GetModelResponse,
@@ -420,7 +420,7 @@ def test_model_crud_round_trip_with_rest_catalog_server(rest_client):
     assert [model.name for model in rest_client.list_models(
         "default")] == ["qwen_vl"]
 
-    with pytest.raises(ModelAlreadyExistException):
+    with raises_catalog_error(rest_client, ModelAlreadyExistException, 409):
         rest_client.create_model(identifier, _definition())
     assert rest_client.create_model(
         identifier,
@@ -429,12 +429,12 @@ def test_model_crud_round_trip_with_rest_catalog_server(rest_client):
     ).full_name == identifier
 
     rest_client.drop_model(identifier)
-    with pytest.raises(ModelNotExistException):
+    with raises_catalog_error(rest_client, ModelNotExistException, 404):
         rest_client.get_model(identifier)
     rest_client.drop_model(identifier, ignore_if_not_exists=True)
 
     rest_client.drop_database("default")
-    with pytest.raises(DatabaseNotExistException):
+    with raises_catalog_error(rest_client, DatabaseNotExistException, 404):
         rest_client.get_model(identifier)
 
 

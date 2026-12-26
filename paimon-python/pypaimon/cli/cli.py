@@ -140,7 +140,11 @@ def main():
         sys.exit(0)
     
     if hasattr(args, 'func'):
-        args.func(args)
+        try:
+            args.func(args)
+        except Exception as error:
+            print(f"Error: {error}", file=sys.stderr)
+            sys.exit(1)
     else:
         parser.print_help()
 

@@ -100,6 +100,8 @@ from pypaimon.multimodal.lerobot.source import (
     _validate_info_paths,
 )
 from pypaimon.multimodal.table import _target_schema
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.video_frame_index_utils import FrameIndex
 
 try:
@@ -164,12 +166,11 @@ def _replaced_contract(field, old, new):
 
 
 def _catalog_rows(connection, name):
-    try:
-        table = connection.catalog.get_table(connection._identifier(name))
-    except TableNotExistException:
+    table = get_table_if_exists(connection.catalog, connection._identifier(name))
+    if table is None:
         prefix, suffix = name.rsplit("_", 1)
         if suffix not in ("info", "stats", "tasks", "subtasks"):
-            raise
+            raise AssertionError(f"Missing table {name}")
         sources = _catalog_rows(connection, prefix + "_datasets")
         if not sources:
             return []
@@ -1803,7 +1804,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
             connection.catalog.drop_table(connection._identifier("robot_datasets"))
             with patch.object(connection.catalog, "create_tag") as create_tag:
-                with self.assertRaises(TableNotExistException):
+                with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                     connection.create_lerobot_tag("robot_frames", "incomplete")
             create_tag.assert_not_called()
 
@@ -1812,7 +1813,7 @@ class LeRobotValidationTest(unittest.TestCase):
                     "pypaimon.multimodal.lerobot.source._SourceFileIO",
                     return_value=_RemoteLeRobotFileIO(source, remote)):
                 connection.load_from_lerobot("no_stats", remote, tag_name="ready")
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("no_stats_stats")
             no_stats = connection.get_table("no_stats_frames")
             self.assertEqual(
@@ -2860,7 +2861,7 @@ class LeRobotValidationTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "non-empty"):
                     connection.load_from_lerobot("empty_frames", source)
             import_lerobot.assert_not_called()
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("empty_frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -3002,7 +3003,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "non-empty"):
                 connection.load_from_lerobot("frames", source)
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -3155,7 +3156,7 @@ class LeRobotValidationTest(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "fps must be positive"):
                 connection.load_from_lerobot("frames", source)
-            with self.assertRaises(TableNotExistException):
+            with raises_catalog_error(connection.catalog, TableNotExistException, 404):
                 connection.get_table("frames_frames")
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -5203,7 +5204,7 @@ class LeRobotImportTest(unittest.TestCase):
             self.connection.load_from_lerobot(
                 "stale", self.image_source)
 
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.connection.catalog, TableNotExistException, 404):
             self.connection.get_table("stale_frames")
         self.connection.catalog.get_table(stale)
 
@@ -5214,7 +5215,7 @@ class LeRobotImportTest(unittest.TestCase):
                 self.image_source,
                 options={"data-evolution.enabled": "false"},
             )
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.connection.catalog, TableNotExistException, 404):
             self.connection.catalog.get_table(
                 self.connection._identifier("invalid_options_frames"))
 

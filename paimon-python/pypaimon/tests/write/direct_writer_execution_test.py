@@ -350,16 +350,14 @@ from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableW
 
 writer_class = globals()[sys.argv[1]]
 postpone = writer_class is PostponeFixedBucketBatchTableWrite
-catalog = CatalogFactory.create({'warehouse': sys.argv[2], 'native.enabled': False})
+catalog = CatalogFactory.create({'warehouse': sys.argv[2], 'native.enabled': True})
 catalog.create_database('default', True)
 schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
 catalog.create_table('default.direct', Schema.from_pyarrow_schema(
     schema, primary_keys=['id'] if postpone else [], options={
         'bucket': '-2' if postpone else '-1', 'postpone.default-bucket-num': '2',
     }), False)
-from pypaimon.table.rust_table import RustTable
-source = catalog.get_table('default.direct')
-table = RustTable(source.file_io, source.identifier, source.table_path, source.table_schema)
+table = catalog.get_table('default.direct')
 native_table, builder, core = Mock(), Mock(), Mock()
 for name in ('new_batch_write_builder', 'new_stream_write_builder', 'new_postpone_fixed_bucket_write_builder'):
     getattr(native_table, name).return_value = builder

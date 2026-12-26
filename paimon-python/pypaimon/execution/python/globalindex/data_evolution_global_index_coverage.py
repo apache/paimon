@@ -128,10 +128,10 @@ class DataEvolutionGlobalIndexCoverage:
 
         manifest_list_manager = getattr(self._table, "manifest_list_manager", None)
         if manifest_list_manager is None:
-            from pypaimon.manifest.manifest_list_manager import ManifestListManager
+            from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
             manifest_list_manager = ManifestListManager(self._table)
         manifest_files = manifest_list_manager.read_all(self._snapshot)
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         manager = ManifestFileManager(self._table)
         entries = manager.read_entries_parallel(
             manifest_files,

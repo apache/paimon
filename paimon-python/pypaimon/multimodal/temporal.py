@@ -20,7 +20,7 @@ from bisect import bisect_left, bisect_right
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from datetime import timedelta
 from fractions import Fraction
-from functools import lru_cache, partial
+from functools import partial
 import json
 import math
 from numbers import Integral, Real
@@ -45,7 +45,6 @@ from pypaimon.utils.range import Range
 
 _ROW_ID = SpecialFields.ROW_ID.name
 _MAX_INT64 = (1 << 63) - 1
-_TIME_KEY = object()
 _TEMPORAL_ROW_GROUP_CACHE_MAX_SIZE = 64 * 1024 * 1024
 
 
@@ -320,13 +319,17 @@ class TemporalAlignment:
         native_keys = None
         if isinstance(anchor_rows, pa.Table):
             time_type = self._anchor_table_schema.field(self._on).type
+            anchor_ids = anchor_rows[_ROW_ID].to_pylist()
             if self._anchor._table.options.native_enabled():
                 from pypaimon.common.native_support import require_native
+                from pypaimon.execution.native.read.temporal import anchor_keys
+
                 native_keys = require_native(
-                    _native_anchor_keys(anchor_rows, self._on, self._by, time_type), 'temporal alignment keys')
-            anchor_ids = anchor_rows[_ROW_ID].to_pylist()
-            if native_keys is None:
-                anchor_rows = _metadata_rows(anchor_rows, self._on, time_type)
+                    anchor_keys(anchor_rows, self._on, self._by, time_type), 'temporal alignment keys')
+            else:
+                from pypaimon.execution.python.read.temporal import metadata_rows
+
+                anchor_rows = metadata_rows(anchor_rows, self._on, time_type)
         else:
             anchor_ids = [row[_ROW_ID] for row in anchor_rows]
         tasks = [partial(anchor_fetcher.fetch, anchor_ids)]
@@ -471,23 +474,6 @@ class _AsOfJoinRight:
         if len(metadata):
             self._index[previous] = (start, len(metadata))
 
-    def match(self, anchor_row):
-        key = tuple(anchor_row[name] for name in self.by)
-        bounds = self._index.get(key)
-        if bounds is None:
-            return None
-        target_key = anchor_row[_TIME_KEY]
-        index = _match_index(
-            self._time_keys, target_key, self.direction, *bounds,
-            allow_exact_matches=self.allow_exact_matches)
-        if index is None:
-            return None
-        matched_key = _python_scalar(self._time_keys[index])
-        if (self._tolerance_key is not None
-                and abs(matched_key - target_key) > self._tolerance_key):
-            return None
-        return self._row_ids[index].as_py()
-
     @staticmethod
     def output_field(field, effective=True):
         return field
@@ -499,9 +485,10 @@ class _AsOfJoinRight:
         ]
 
     def build_arrays(self, anchor_rows, fetcher, native_keys=None):
-        native = _native_matches(self, native_keys, self.direction)
-        if native is not None:
-            first, _ = native
+        if native_keys is not None:
+            from pypaimon.execution.native.read.temporal import native_matches
+
+            first, _ = native_matches(self, native_keys, self.direction)
             missing = first < 0
             ids = self._row_ids.to_numpy(zero_copy_only=False)
             requested = (ids[np.maximum(first, 0)] if len(ids)
@@ -512,8 +499,9 @@ class _AsOfJoinRight:
                             mask=missing, type=pa.int64())
             return [pc.take(values[field.name], take)
                     for field in self.payload_schema]
-        anchor_rows = _reference_rows(anchor_rows, self)
-        matches = [self.match(row) for row in anchor_rows]
+        from pypaimon.execution.python.read.temporal import match_asof
+
+        matches = [match_asof(self, row) for row in anchor_rows]
         matched_ids = [match for match in matches if match is not None]
         unique_ids = list(dict.fromkeys(matched_ids))
         values = fetcher.fetch(unique_ids)
@@ -558,42 +546,15 @@ class _LinearInterpolationRight(_AsOfJoinRight):
             field.name, output_type, nullable=True,
             metadata=field.metadata)
 
-    def match(self, anchor_row):
-        key = tuple(anchor_row[name] for name in self.by)
-        bounds = self._index.get(key)
-        if bounds is None:
-            return None
-        start, end = bounds
-        target = anchor_row[_TIME_KEY]
-        position = bisect_left(self._time_keys, target, start, end)
-        if position < end and self._time_keys[position] == target:
-            exact = bisect_right(
-                self._time_keys, target, position, end) - 1
-            row_id = self._row_ids[exact].as_py()
-            return row_id, row_id, 0.0, 0, 1
-        if position == start or position == end:
-            return None
-
-        before = position - 1
-        after = position
-        before_time = _python_scalar(self._time_keys[before])
-        after_time = _python_scalar(self._time_keys[after])
-        if (self._tolerance_key is not None
-                and max(target - before_time, after_time - target)
-                > self._tolerance_key):
-            return None
-        return (
-            self._row_ids[before].as_py(),
-            self._row_ids[after].as_py(),
-            *_linear_weight(target, before_time, after_time, self.time_type),
-        )
-
     def build_arrays(self, anchor_rows, fetcher, native_keys=None):
-        native = _native_matches(self, native_keys, "interpolate")
-        if native is None:
-            anchor_rows = _reference_rows(anchor_rows, self)
-            matches = [self.match(row) for row in anchor_rows]
+        if native_keys is None:
+            from pypaimon.execution.python.read.temporal import match_interpolation
+
+            matches = [match_interpolation(self, row) for row in anchor_rows]
         else:
+            from pypaimon.execution.native.read.temporal import native_matches
+
+            native = native_matches(self, native_keys, "interpolate")
             arrays = self._native_float_arrays(native_keys[0], fetcher, native)
             if arrays is not None:
                 return arrays
@@ -729,56 +690,16 @@ class _WindowJoinRight(_AsOfJoinRight):
                 metadata=source.metadata))
         return fields
 
-    def _match_range(self, anchor_row):
-        key = tuple(anchor_row[name] for name in self.by)
-        bounds = self._index.get(key)
-        if bounds is None:
-            return 0, 0
-        target = anchor_row[_TIME_KEY]
-        start, end = bounds
-        left = target - self._preceding_key
-        right = target + self._following_key
-        if (pa.types.is_integer(self.time_type)
-                or pa.types.is_timestamp(self.time_type)):
-            first_key = (
-                math.ceil(left)
-                if self.closed in ("both", "left")
-                else math.floor(left) + 1
-            )
-            last_key = (
-                math.floor(right)
-                if self.closed in ("both", "right")
-                else math.ceil(right) - 1
-            )
-            # Avoid comparing NumPy keys with out-of-range Python integers.
-            first_key = max(first_key, _python_scalar(self._time_keys[start]))
-            last_key = min(last_key, _python_scalar(self._time_keys[end - 1]))
-            if first_key > last_key:
-                return 0, 0
-            first = bisect_left(
-                self._time_keys, first_key, start, end)
-            last = bisect_right(
-                self._time_keys, last_key, first, end)
-        else:
-            first = (
-                bisect_left(self._time_keys, left, start, end)
-                if self.closed in ("both", "left")
-                else bisect_right(self._time_keys, left, start, end)
-            )
-            last = (
-                bisect_right(self._time_keys, right, first, end)
-                if self.closed in ("both", "right")
-                else bisect_left(self._time_keys, right, first, end)
-            )
-        return first, last
-
     def build_arrays(self, anchor_rows, fetcher, native_keys=None):
-        native = _native_matches(self, native_keys, "window")
-        ranges = ([self._match_range(row) for row in
-                   _reference_rows(anchor_rows, self)]
-                  if native is None else [
-                      (0, 0) if start < 0 else (int(start), int(end))
-                      for start, end in zip(*native)])
+        if native_keys is None:
+            from pypaimon.execution.python.read.temporal import match_window
+
+            ranges = [match_window(self, row) for row in anchor_rows]
+        else:
+            from pypaimon.execution.native.read.temporal import native_matches
+
+            native = native_matches(self, native_keys, "window")
+            ranges = [(0, 0) if start < 0 else (int(start), int(end)) for start, end in zip(*native)]
         slices = [(0, 0)] * len(ranges)
         unique_ids = []
         covered_end = 0
@@ -1467,82 +1388,6 @@ def _arrow_rows(table):
     ]
 
 
-def _reference_rows(metadata, source):
-    return (_metadata_rows(metadata, source.anchor_on, source.time_type)
-            if isinstance(metadata, pa.Table) else metadata)
-
-
-def _native_anchor_keys(metadata, on, by, time_type):
-    targets = _time_search_keys(metadata[on].combine_chunks(), time_type)
-    if targets.dtype.kind not in "if" or _temporal_match_kernel() is None:
-        return None
-    if len(by) == 1:
-        column = metadata[by[0]].combine_chunks()
-        data_type = column.type
-        if (pa.types.is_integer(data_type)
-                or pa.types.is_string(data_type)
-                or pa.types.is_large_string(data_type)
-                or pa.types.is_binary(data_type)
-                or pa.types.is_large_binary(data_type)
-                or pa.types.is_boolean(data_type)):
-            encoded = pc.dictionary_encode(column)
-            return (targets,
-                    [(key,) for key in encoded.dictionary.to_pylist()],
-                    encoded.indices.to_numpy(zero_copy_only=False))
-    keys, positions, codes = [], {}, []
-    for row in metadata.select(list(by)).to_pylist():
-        key = tuple(row[name] for name in by)
-        if key not in positions:
-            positions[key] = len(keys)
-            keys.append(key)
-        codes.append(positions[key])
-    return targets, keys, np.asarray(codes, dtype=np.int64)
-
-
-@lru_cache(maxsize=1)
-def _temporal_match_kernel():
-    try:
-        import pypaimon_rust
-    except ImportError:
-        return None
-    return pypaimon_rust.temporal_match
-
-
-def _native_matches(source, native_keys, mode):
-    if native_keys is None:
-        return None
-    tolerance = source._tolerance_key
-    preceding = getattr(source, "_preceding_key", 0)
-    following = getattr(source, "_following_key", 0)
-    closed = getattr(source, "closed", "both")
-    left_closed = closed in ("both", "left")
-    right_closed = closed in ("both", "right")
-    kernel = _temporal_match_kernel()
-    targets, keys, codes = native_keys
-    bounds = np.asarray([source._index.get(key, (0, 0)) for key in keys],
-                        dtype=np.int64).reshape((-1, 2))
-    result = kernel(
-        pa.array(source._time_keys), pa.array(targets),
-        pa.array(bounds[:, 0][codes]), pa.array(bounds[:, 1][codes]),
-        mode, exact=source.allow_exact_matches, tolerance=tolerance,
-        preceding=preceding, following=following,
-        left_closed=left_closed, right_closed=right_closed)
-    return tuple(column.to_numpy(zero_copy_only=False)
-                 for column in result.columns)
-
-
-def _metadata_rows(table, on, time_type):
-    rows = _arrow_rows(table)
-    if pa.types.is_timestamp(time_type):
-        times = table[on].combine_chunks()
-        for index, row in enumerate(rows):
-            row[_TIME_KEY] = times[index].value
-    else:
-        for row in rows:
-            row[_TIME_KEY] = row[on]
-    return rows
-
-
 def _plan_with_internal_row_id(
         builder, expected_snapshot_id, empty=False):
     scan = builder.new_scan()
@@ -1686,39 +1531,6 @@ def _project_effective_schema(
             field.name, masked_type, nullable=True,
             metadata=field.metadata))
     return pa.schema(fields, metadata=schema.metadata)
-
-
-def _match_index(times, target, method, start=0, end=None, *,
-                 allow_exact_matches=True):
-    end = len(times) if end is None else end
-    if start >= end:
-        return None
-    position = bisect_left(times, target, start, end)
-    if method == "backward":
-        if allow_exact_matches:
-            position = bisect_right(times, target, start, end)
-        return position - 1 if position > start else None
-    if method == "forward":
-        if not allow_exact_matches:
-            position = bisect_right(times, target, position, end)
-        return position if position < end else None
-    if method == "nearest":
-        if (allow_exact_matches
-                and position < end and times[position] == target):
-            return bisect_right(times, target, position, end) - 1
-        before = position - 1
-        if not allow_exact_matches:
-            position = bisect_right(times, target, position, end)
-        if before < start:
-            return position if position < end else None
-        if position == end:
-            return before
-        before_value = _python_scalar(times[before])
-        after_value = _python_scalar(times[position])
-        if target - before_value <= after_value - target:
-            return before
-        return position
-    raise ValueError("Unknown temporal match method %r." % method)
 
 
 def _time_search_keys(values, data_type):

@@ -202,19 +202,13 @@ class Table(ABC):
         raise self._unsupported("physical metadata inspection")
 
     def manifest_list_reader(self) -> "ManifestListReader":
-        self._require_file_store("manifest list reads")
-        from pypaimon.manifest.manifest_list_manager import ManifestListManager
-        return ManifestListManager(self)
+        raise self._unsupported("manifest list reads")
 
     def manifest_file_reader(self) -> "ManifestFileReader":
-        self._require_file_store("manifest file reads")
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-        return ManifestFileManager(self)
+        raise self._unsupported("manifest file reads")
 
     def index_manifest_file_reader(self) -> "IndexManifestFileReader":
-        self._require_file_store("index manifest reads")
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
-        return IndexManifestFile(self)
+        raise self._unsupported("index manifest reads")
 
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""

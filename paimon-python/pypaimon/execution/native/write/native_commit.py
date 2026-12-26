@@ -17,8 +17,6 @@
 
 """Keep prepared commits in Rust until Python accesses their mutable fields."""
 
-import json
-
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.table import _catalog_metastore
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
@@ -86,14 +84,12 @@ def _rest_source_uuid(table):
     """Identity of the catalog table used to reconstruct a copied FUSE view."""
     if table.catalog_environment.uuid is not None:
         return table.catalog_environment.uuid
-    from pypaimon.execution.native.table import _resolved_rest_table_response, _validate_native_fuse_binding
+    from pypaimon.execution.native.table import _validate_native_fuse_binding
     try:
         original = _validate_native_fuse_binding(table)
-        if original is None or original == table.identifier:
+        if table._native is None or original != table._file_io_identifier or original == table.identifier:
             return None
-        response = _resolved_rest_table_response(table, original)
-        uuid = json.loads(response).get('id') if response is not None else None
-        return uuid if isinstance(uuid, str) and uuid else None
+        return table._native.uuid()
     except (ValueError, RuntimeError):
         return None
 

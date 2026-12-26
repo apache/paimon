@@ -82,8 +82,9 @@ def test_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl,
     if not catalogless:
         context = table.catalog_environment.catalog_loader.context()
         table.catalog_environment.catalog_loader = RustCatalogLoader(context, config_required=False)
+    read_handle = Mock() if catalogless and impl in ('jindo', 'cpp') else None
     table = RustTable(ResolvingFileIO(options), table.identifier, 'oss://bucket/t',
-                      table.table_schema, None if catalogless else table.catalog_environment)
+                      table.table_schema, None if catalogless else table.catalog_environment, native=read_handle)
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
@@ -124,12 +125,10 @@ def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
 
     catalog, server = rest_catalog
     original = _table(catalog, 'data-evolution', guarded=guarded)
-    response = catalog.rest_api.get_table(original.identifier)
     # OpenDAL prepends the bucket to the endpoint, forming 127.0.0.1.
-    response.path = 'oss://127/segment'
+    server.table_path_overrides[original.identifier.get_full_name()] = 'oss://127/segment'
     options = dict(catalog.context.options.to_map(), **{'data-token.enabled': 'true'})
     with ThreadingHTTPServer(('127.0.0.1', 0), Store) as store, \
-            patch.object(server, 'mock_table', return_value=response), \
             patch('pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True), \
             patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
                   side_effect=AssertionError('Python commit')):

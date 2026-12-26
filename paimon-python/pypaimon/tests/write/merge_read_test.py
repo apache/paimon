@@ -86,11 +86,18 @@ def test_merge_reads_configurations_outside_python_subset(tmp_path, options, str
 
 
 @native_reader
-@pytest.mark.parametrize('backend', ['setup_failure', 'missing_binding'])
+def test_merge_reader_requires_binding_at_unpickle(tmp_path):
+    reader = _table(tmp_path).copy(_ADVANCED).new_read_builder().new_read()
+    payload = pickle.dumps(reader)
+    with patch.dict(sys.modules, {'pypaimon_rust': None, 'pypaimon_rust.datafusion': None}):
+        with pytest.raises(ImportError, match='pypaimon_rust'):
+            pickle.loads(payload)
+
+
+@native_reader
 @pytest.mark.parametrize('api', ['arrow', 'streaming', 'iterator'])
 @pytest.mark.parametrize('parallelism', [1, 2])
-def test_merge_setup_failure_does_not_dispatch_raw_splits(
-        tmp_path, backend, api, parallelism):
+def test_merge_setup_failure_does_not_dispatch_raw_splits(tmp_path, api, parallelism):
     table = _table(tmp_path)
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
@@ -106,20 +113,11 @@ def test_merge_setup_failure_does_not_dispatch_raw_splits(
     # Even raw-convertible splits must not be retried with the Python reader.
     read = table.copy(_ADVANCED).new_read_builder().new_read()
     splits = splits * parallelism
-    if backend == 'missing_binding':
-        # A worker restores the reader without the driver's cached Rust handles.
-        read = pickle.loads(pickle.dumps(read))
-        failure = patch.dict(sys.modules, {
-            'pypaimon_rust': None, 'pypaimon_rust.datafusion': None})
-    else:
-        failure = patch('pypaimon.execution.native.read.builder._native_read_builder',
-                        side_effect=RuntimeError('native setup failed'))
-    with failure, patch(
-        'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read'
-    ) as dispatch:
-        error = ImportError if backend == 'missing_binding' else RuntimeError
-        message = 'pypaimon_rust' if backend == 'missing_binding' else 'native setup failed'
-        with pytest.raises(error, match=message):
+    read = pickle.loads(pickle.dumps(read))
+    with patch('pypaimon.execution.native.read.builder._native_read_builder',
+               side_effect=RuntimeError('native setup failed')), patch(
+            'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read') as dispatch:
+        with pytest.raises(RuntimeError, match='native setup failed'):
             if api == 'arrow':
                 read.to_arrow(splits, parallelism=parallelism)
             elif api == 'streaming':

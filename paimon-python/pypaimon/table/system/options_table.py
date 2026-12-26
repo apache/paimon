@@ -44,11 +44,6 @@ class OptionsTable(SystemTable):
         return ["key"]
 
     def _build_arrow_table(self) -> pyarrow.Table:
-        schema = self.base_table.metadata_reader().latest_schema()
-        options = schema.options if schema is not None else {}
-        keys: List[str] = []
-        values: List[str] = []
-        for key, value in options.items():
-            keys.append(str(key))
-            values.append("" if value is None else str(value))
-        return pyarrow.table({"key": keys, "value": values})
+        from pypaimon.execution.python.read.system.options import build_options
+
+        return build_options(self.base_table)

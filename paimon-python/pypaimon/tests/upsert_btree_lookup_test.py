@@ -416,7 +416,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                 self.assertEqual(key_indexes_are_fresh(table, snapshot, ['id'], None), expected)
 
     def test_python_lookup_ignores_composite_indexes(self):
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 
         table, snapshot, _, index = self._freshness_metadata()
         key, payload = table.field_dict['id'].id, table.field_dict['payload'].id
@@ -428,7 +428,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
                 self.assertTrue(key_indexes_are_fresh(table, snapshot, ['id'], None))
 
     def test_python_lookup_checks_only_supported_scalar_indexes(self):
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 
         table, snapshot, split, original_index = self._freshness_metadata()
         baseline = DataEvolutionIndexSourceMeta.deserialize(

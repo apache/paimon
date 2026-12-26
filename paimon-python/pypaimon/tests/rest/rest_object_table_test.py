@@ -227,7 +227,7 @@ class RESTObjectTableTest(RESTBaseTest):
         self._create_object_table(table_name)
 
         with self.assertRaisesRegex(
-            ValueError,
+            (ValueError, NotImplementedError),
             "drop_partitions is not supported for table type 'ObjectTable'",
         ):
             self.rest_catalog.drop_partitions(

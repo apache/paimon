@@ -16,9 +16,9 @@
 # under the License.
 
 import json
+import pickle
 from contextlib import ExitStack
-from types import ModuleType
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -117,7 +117,10 @@ def test_external_snapshots_use_filesystem(external_table, existing_snapshot, by
         assert environment.catalog_loader is None
         assert environment.supports_version_management
         assert environment.catalog_context() is catalog.context
-        assert json.loads(environment.rest_table_response)['isExternal'] is True
+        if isinstance(table, RustTable):
+            assert table._native_table().is_external()
+        else:
+            assert json.loads(environment.rest_table_response)['isExternal'] is True
         assert table.file_io.properties.to_map()['opaque.file-io.option'] == 'preserved'
         assert isinstance(table.new_snapshot_commit(), RenamingSnapshotCommit)
         assert _rows(table) == expected
@@ -171,18 +174,22 @@ def test_internal_tables_keep_rest_snapshots(external_table):
 
 
 @pytest.mark.execution_defaults
-def test_external_native_writer_uses_resolved_filesystem_schema(external_table):
-    catalog, filesystem, _ = external_table
+def test_external_writer_reuses_pickled_table(external_table):
+    catalog, filesystem, server = external_table
     catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': True})
     table = catalog.get_table('default.external')
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
-        assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
-    args, kwargs = module.Table.from_resolved_schema.call_args
-    assert args[0] == table.table_path
-    assert json.loads(args[1])['fields'] == json.loads(
-        table.catalog_environment.rest_table_response)['schema']['fields']
-    assert kwargs['options']['opaque.file-io.option'] == 'preserved'
-    assert kwargs['database'] == 'default'
-    assert kwargs['table'] == 'external'
+    handle = create_native_write_table(table)
+    assert handle.uuid() == table.catalog_environment.uuid
+    assert create_native_write_table(table) is handle
+    with patch.object(server, '_table_handle', wraps=server._table_handle) as lookup:
+        worker = pickle.loads(pickle.dumps(table))
+        restored = create_native_write_table(worker)
+        assert restored is worker._native
+        assert restored.uuid() == handle.uuid()
+        assert restored.identifier_parts() == ('default', 'external')
+        assert restored.location() == table.table_path
+        assert json.loads(restored.schema_json()) == json.loads(handle.schema_json())
+        assert worker.file_io.properties.to_map()['opaque.file-io.option'] == 'preserved'
+        _write(worker, [1])
+        lookup.assert_not_called()
+    assert _rows(filesystem) == [1]

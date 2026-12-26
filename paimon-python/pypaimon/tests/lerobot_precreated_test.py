@@ -37,6 +37,7 @@ from pypaimon.multimodal.lerobot.metadata import (
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.blob import Blob
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.lerobot_aggregate_test import assert_dataset_uuids, rows, source
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
 
@@ -646,7 +647,7 @@ def test_missing_companions_are_rejected(tmp_path, missing):
     conn, uri = precreated(tmp_path)
     conn.drop_table("empty_" + missing)
     before = set(conn.catalog.list_tables("default"))
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.load_from_lerobot("empty", uri, append=True)
     assert set(conn.catalog.list_tables("default")) == before
 

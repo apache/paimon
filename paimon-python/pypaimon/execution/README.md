@@ -41,6 +41,7 @@ Keep this boundary when adding or moving code:
 
 ```text
 pypaimon/
+  catalog/                      Public factory, shared catalog contracts and models
   common/
     arrow_predicate.py          Standalone Arrow predicate and transform helpers
     external_path_provider.py   Shared external file placement strategies
@@ -56,29 +57,36 @@ pypaimon/
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata, definitions and input routing
+  manifest/                     Reader contracts, manifest entries and schemas
   table/source/
-  table/system/                 SystemSplit metadata and common Arrow output
+  table/system/                 System table schemas, SystemSplit and Arrow output
   ray/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     python/
+      catalog/                  Filesystem and REST catalog implementations
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
+      manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners/readers and merge execution
-        search/                 Vector/text/hybrid search and Python factories
+        search/                 Vector/text/hybrid search, hit selection and batch lookup
+        system/                 System table materialization, filtering and projection
+        temporal.py             As-of, interpolation and window matching
         blob_view_lookup.py     Upstream Blob descriptor planning, loading and resolution
         interval_partition.py   Primary-key sorted-run grouping
         map_shared_shredding.py Physical MAP decoding and selected-column pruning
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
-      write/                    File writers, committers and update execution
+      write/                    Row-kind filtering, file writers, commits and updates
       globalindex/              Index file codecs, readers, writers and build algorithms
       index/                    Primary-key index source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
+      catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
       table.py                  Rust table/configuration bridge
-      read/                     Rust scan/read/search and system metadata adapters
+      manifest.py               Rust manifest readers
+      read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
 
@@ -88,6 +96,13 @@ Corresponding Paimon APIs keep configuration, validation and explicit delegation
 they do not inherit either backend. Documented public method signatures, defaults, class
 paths and supported subclass/instance hooks remain stable. Shared input/result
 contracts include schemas, predicates, plans, splits and commit messages.
+
+The factory selects the built-in filesystem or REST catalog before importing
+its concrete implementation. Both backends share filesystem paths, system
+table routing, REST response conversion and error mapping. Each backend owns
+its table construction, partition operations and external schema resolution.
+Explicit imports of the existing catalog classes remain available. JDBC and
+custom catalog registrations keep their own constructors.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK
@@ -209,6 +224,8 @@ Ray package. Public Ray helper entry points delegate to those same helpers.
 Native system-table scans return one lightweight `SystemSplit`. The reader
 passes the predicate, projection and limit to Rust when it reads the metadata.
 Python system-table scans keep the materialized Arrow table in the split.
+The Python reader applies predicates before projection and limit. Both paths
+use the public system table schemas and output adapters.
 
 Search readers accept an optional `SearchTaskExecutor` when executing a complete
 plan. `SearchTask` and its dependency/context transport contract stay in

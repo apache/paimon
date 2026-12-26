@@ -21,11 +21,9 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema as PaimonSchema
 from pypaimon.catalog.catalog import Catalog
-from pypaimon.catalog.catalog_exception import (
-    DatabaseNotExistException,
-    TableAlreadyExistException,
-    TableNotExistException,
-)
+from pypaimon.catalog.catalog_exception import TableAlreadyExistException
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.common.native_support import is_native_catalog_error
 from pypaimon.multimodal.table import MultimodalTable, _to_arrow_table
 
 _DEFAULT_OPTIONS = {
@@ -68,22 +66,19 @@ class MultimodalConnection:
             ignore_if_exists: bool = False):
         """Create a multimodal table and optionally add initial data."""
         identifier = self._identifier(name)
-        already_exists = _table_exists(self.catalog, identifier)
-        if already_exists and ignore_if_exists:
-            try:
-                return self.get_table(name)
-            except (DatabaseNotExistException, TableNotExistException):
-                pass
+        if ignore_if_exists:
+            existing = get_table_if_exists(self, name)
+            if existing is not None:
+                return existing
         try:
             paimon_schema = _to_paimon_schema(
                 schema, data, options, partitioned)
             _validate_multimodal_schema(paimon_schema, identifier)
         except ValueError:
             if ignore_if_exists:
-                try:
-                    return self.get_table(name)
-                except (DatabaseNotExistException, TableNotExistException):
-                    pass
+                existing = get_table_if_exists(self, name)
+                if existing is not None:
+                    return existing
             raise
 
         self._create_database_for(identifier)
@@ -94,6 +89,9 @@ class MultimodalConnection:
             created = True
         except TableAlreadyExistException:
             if not ignore_if_exists:
+                raise
+        except ValueError as error:
+            if not ignore_if_exists or not is_native_catalog_error(error, 409, 'TABLE'):
                 raise
 
         table = self.get_table(name)
@@ -329,11 +327,7 @@ def _resolve_catalog(options):
 
 
 def _table_exists(catalog, identifier: str) -> bool:
-    try:
-        catalog.get_table(identifier)
-        return True
-    except (DatabaseNotExistException, TableNotExistException):
-        return False
+    return get_table_if_exists(catalog, identifier) is not None
 
 
 def _validate_multimodal_table(table, identifier: str):

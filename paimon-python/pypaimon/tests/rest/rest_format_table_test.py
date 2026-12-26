@@ -24,6 +24,7 @@ from parameterized import parameterized
 from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.table.format import FormatTable
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -679,7 +680,7 @@ class RESTFormatTableTest(RESTBaseTest):
         self.assertTableType(table, FormatTable)
 
         self.rest_catalog.drop_table(table_name, False)
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.get_table(table_name)
 
 

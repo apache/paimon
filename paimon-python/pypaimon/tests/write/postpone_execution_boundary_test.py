@@ -20,7 +20,6 @@
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -31,7 +30,7 @@ from pypaimon.execution.native.write.native_write import NativePostponeFixedBuck
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
 
-def test_public_postpone_input_planning_does_not_load_either_backend(tmp_path):
+def test_public_postpone_input_planning_does_not_load_either_backend():
     source = r'''
 import importlib.abc
 import sys
@@ -42,19 +41,22 @@ class BlockExecution(importlib.abc.MetaPathFinder):
             raise AssertionError('Input planning loaded an execution backend: ' + fullname)
 
 sys.meta_path.insert(0, BlockExecution())
+from types import SimpleNamespace
 import pyarrow as pa
-from pypaimon import CatalogFactory, Schema
+from pypaimon import Schema
+from pypaimon.common.options import Options
+from pypaimon.table.table import TableOptions
 from pypaimon.write.postpone_bucket import PostponeBucketPlan, PostponeBucketPlanner
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': False})
-catalog.create_database('default', True)
-catalog.create_table('default.data', Schema.from_pyarrow_schema(
+schema = Schema.from_pyarrow_schema(
     pa.schema([('id', pa.int32()), ('p', pa.string()), ('value', pa.int64())]),
     primary_keys=['id', 'p'], partition_keys=['p'], options={
         'bucket': '-2', 'postpone.target-row-num-per-bucket': '2',
         'postpone.batch-write-fixed-bucket.max-parallelism': '8',
-    }), False)
-table = catalog.get_table('default.data')
+    })
+table = SimpleNamespace(options=TableOptions(Options(schema.options)),
+                        partition_keys=schema.partition_keys,
+                        field_dict={field.name: field for field in schema.fields})
 data = pa.record_batch([
     pa.array(range(7), pa.int32()), ['first'] * 5 + ['second'] * 2,
     pa.array(range(7), pa.int64()),
@@ -76,14 +78,14 @@ assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon.execution
                for name in sys.modules)
 '''
     result = subprocess.run(
-        [sys.executable, '-c', source, str(tmp_path / 'warehouse')],
+        [sys.executable, '-c', source],
         cwd=str(Path(__file__).resolve().parents[3]),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _table(tmp_path, partition_name='p'):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), (partition_name, pa.string()), ('value', pa.int64())]),
@@ -92,9 +94,7 @@ def _table(tmp_path, partition_name='p'):
             'postpone.target-row-num-per-bucket': '2',
             'postpone.batch-write-fixed-bucket.max-parallelism': '8',
         }), False)
-    from pypaimon.table.rust_table import RustTable
-    table = catalog.get_table('default.t')
-    return RustTable(table.file_io, table.identifier, table.table_path, table.table_schema)
+    return catalog.get_table('default.t')
 
 
 def _native_table(table):
@@ -106,7 +106,8 @@ def _native_table(table):
 
 @pytest.fixture(autouse=True)
 def native_input_sdk(monkeypatch):
-    """These boundary tests supply SDK results without a native installation."""
+    import pypaimon_rust.datafusion as sdk
+
     def planner(_schema, known):
         core = Mock()
         core.current_plan.return_value = known
@@ -119,9 +120,8 @@ def native_input_sdk(monkeypatch):
         core.route.side_effect = lambda batch: pa.array([0] * batch.num_rows, type=pa.int32())
         return core
 
-    sdk = SimpleNamespace(PostponeBucketPlanner=Mock(side_effect=planner), BucketRouter=Mock(side_effect=router))
-    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', sdk)
-    return sdk
+    monkeypatch.setattr(sdk, 'PostponeBucketPlanner', Mock(side_effect=planner))
+    monkeypatch.setattr(sdk, 'BucketRouter', Mock(side_effect=router))
 
 
 @pytest.fixture
