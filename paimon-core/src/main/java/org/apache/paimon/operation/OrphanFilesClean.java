@@ -215,7 +215,7 @@ public abstract class OrphanFilesClean implements Serializable {
     }
 
     protected List<String> validBranches() {
-        List<String> branches = table.branchManager().branches();
+        List<String> branches = new ArrayList<>(table.branchManager().branches());
 
         List<String> abnormalBranches = new ArrayList<>();
         for (String branch : branches) {

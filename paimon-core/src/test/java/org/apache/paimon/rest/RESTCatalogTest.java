@@ -50,6 +50,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.operation.FileStoreWrite;
+import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionPredicate;
@@ -2610,6 +2611,32 @@ public abstract class RESTCatalogTest extends CatalogTestBase {
         assertThat(result).containsExactlyInAnyOrder("+I[5]", "+I[12]", "+I[18]");
         assertThat(branchResult)
                 .containsExactlyInAnyOrder("+I[5]", "+I[12]", "+I[18]", "+I[2]", "+I[1]", "+I[9]");
+    }
+
+    @Test
+    void testRemoveOrphanFiles() throws Exception {
+        Identifier id = Identifier.create("my_db", "orphan_table");
+        createTable(id, Maps.newHashMap(), Lists.newArrayList("col1"));
+        FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+        batchWrite(table, Lists.newArrayList(12, 5, 18));
+
+        Path orphanFile = new Path(table.location(), "manifest/orphan");
+        table.fileIO().overwriteFileUtf8(orphanFile, "orphan");
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        assertThat(table.fileIO().exists(orphanFile)).isFalse();
+        assertThat(batchRead(table)).containsExactlyInAnyOrder("+I[5]", "+I[12]", "+I[18]");
+
+        restCatalog.createBranch(id, "branch1", null);
+        FileStoreTable branchTable =
+                (FileStoreTable)
+                        catalog.getTable(new Identifier("my_db", "orphan_table", "branch1"));
+        batchWrite(branchTable, Lists.newArrayList(1, 9, 2));
+        table.fileIO().overwriteFileUtf8(orphanFile, "orphan");
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        assertThat(table.fileIO().exists(orphanFile)).isFalse();
+        assertThat(batchRead(table)).containsExactlyInAnyOrder("+I[5]", "+I[12]", "+I[18]");
+        assertThat(batchRead(branchTable))
+                .containsExactlyInAnyOrder("+I[5]", "+I[12]", "+I[18]", "+I[1]", "+I[2]", "+I[9]");
     }
 
     @Test
