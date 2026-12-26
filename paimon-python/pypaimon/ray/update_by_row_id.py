@@ -130,7 +130,8 @@ def update_by_row_id(
     update_schema = build_update_schema(target_pa, update_cols, rid)
 
     def _project_cast(batch: pa.Table) -> pa.Table:
-        return batch.select([rid] + update_cols).cast(update_schema)
+        from pypaimon.execution.python.write.arrow_cast import cast_arrow
+        return cast_arrow(batch.select([rid] + update_cols), update_schema)
 
     update_ds = source_ds.map_batches(_project_cast, batch_format="pyarrow")
 

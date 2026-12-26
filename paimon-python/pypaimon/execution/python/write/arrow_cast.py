@@ -34,26 +34,43 @@ def _has_map_bitmap(array):
     return False
 
 
-def prepare_arrow_cast(array):
+def _prepare_array(array):
     # Arrow 24/25 can abort after take(). Concatenation drops redundant
     # all-valid bitmaps on MAP entries and keys without changing the values.
     if not _FIX_MAP_CAST:
         return array
     if isinstance(array, pa.ChunkedArray):
         chunks = array.chunks
-        prepared = [prepare_arrow_cast(chunk) for chunk in chunks]
+        prepared = [_prepare_array(chunk) for chunk in chunks]
         if any(a is not b for a, b in zip(chunks, prepared)):
             return pa.chunked_array(prepared, type=array.type)
         return array
     return pa.concat_arrays([array]) if _has_map_bitmap(array) else array
 
 
+def _prepare_batch(data, schema=None):
+    if not _FIX_MAP_CAST:
+        return data
+    for i, field in enumerate(data.schema):
+        if not field.type.num_fields:
+            continue
+        target = schema[i].type if schema is not None else arrow_schema._normalize_string_type(field.type)
+        if field.type != target:
+            source = data.column(i)
+            prepared = _prepare_array(source)
+            if prepared is not source:
+                data = data.set_column(i, field, prepared)
+    return data
+
+
+def cast_arrow(data, target):
+    """Safely cast writer inputs while preserving chunk boundaries."""
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        return _prepare_batch(data, target).cast(target, safe=True)
+    if isinstance(data, pa.ChunkedArray):
+        return pa.chunked_array([cast_arrow(chunk, target) for chunk in data.chunks], type=target)
+    return _prepare_array(data).cast(target, safe=True)
+
+
 def normalize_arrow_strings(data):
-    if _FIX_MAP_CAST:
-        for i, field in enumerate(data.schema):
-            if field.type.num_fields and field.type != arrow_schema._normalize_string_type(field.type):
-                source = data.column(i)
-                prepared = prepare_arrow_cast(source)
-                if prepared is not source:
-                    data = data.set_column(i, field, prepared)
-    return arrow_schema.normalize_arrow_strings(data)
+    return arrow_schema.normalize_arrow_strings(_prepare_batch(data))

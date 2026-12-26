@@ -100,7 +100,8 @@ def vectorized_insert_transform(
 
 
 def cast_to_schema(batch: pa.Table, schema: pa.Schema) -> pa.Table:
-    return batch if batch.schema == schema else batch.cast(schema)
+    from pypaimon.execution.python.write.arrow_cast import cast_arrow
+    return batch if batch.schema == schema else cast_arrow(batch, schema)
 
 
 def build_update_schema(
@@ -155,15 +156,8 @@ def _resolve_spec_array(
                 f"{len(result)} != {batch.num_rows}."
             )
         if result.type != out_type:
-            from pypaimon.execution.python.write.arrow_cast import prepare_arrow_cast
-            result = prepare_arrow_cast(result)
-            if isinstance(result, pa.ChunkedArray):
-                result = pa.chunked_array(
-                    [chunk.cast(out_type) for chunk in result.chunks],
-                    type=out_type,
-                )
-            else:
-                result = result.cast(out_type)
+            from pypaimon.execution.python.write.arrow_cast import cast_arrow
+            result = cast_arrow(result, out_type)
         return result
     if isinstance(val, LiteralValue):
         return pa.array([val.value] * batch.num_rows, type=out_type)

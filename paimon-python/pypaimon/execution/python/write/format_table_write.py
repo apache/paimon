@@ -22,6 +22,7 @@ from typing import Dict, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.write.arrow_cast import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.format_table_read import _partition_key_types
 from pypaimon.execution.python.read.format_table_scan import _partition_matches
@@ -143,7 +144,7 @@ class PythonFormatTableWrite:
         for field, column in zip(target, data.columns):
             if not field.nullable and column.null_count:
                 raise ValueError(f"Null value in required field {field.name}")
-        return data if data.schema == target else data.cast(target, safe=True)
+        return data if data.schema == target else cast_arrow(data, target)
 
     def write_arrow(self, data: pyarrow.Table) -> None:
         return _write_arrow(self, data)
