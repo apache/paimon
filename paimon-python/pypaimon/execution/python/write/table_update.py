@@ -42,7 +42,8 @@ from pypaimon.read.split import DataSplit
 from pypaimon.read.read_type import OutputProjection
 from pypaimon.read.read_support import _ClosableArrowBatchReader, close_read_source
 from pypaimon.read.table_read import TableRead
-from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability, prepare_arrow_cast
+from pypaimon.execution.python.write.arrow_cast import prepare_arrow_cast
+from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER

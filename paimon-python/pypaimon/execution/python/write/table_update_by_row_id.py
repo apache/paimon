@@ -28,7 +28,8 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.split import DataSplit
 from pypaimon.read.table_read import TableRead
-from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability, prepare_arrow_cast
+from pypaimon.execution.python.write.arrow_cast import prepare_arrow_cast
+from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import (
     DataField,
     PyarrowFieldParser,

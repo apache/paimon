@@ -19,7 +19,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
-from pypaimon.schema.arrow_schema import normalize_arrow_strings
+from pypaimon.execution.python.write.arrow_cast import normalize_arrow_strings
 
 
 WRAPPERS = [
