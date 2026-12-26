@@ -80,7 +80,11 @@ public class CreateTagFromTimestampProcedure extends ProcedureBase {
                 String.format(
                         "Could not find any snapshot whose commit-time later than %s.", timestamp));
 
-        fileStoreTable.createTag(tagName, snapshot.id(), toDuration(timeRetained));
+        if (timeRetained == null) {
+            fileStoreTable.createTag(tagName, snapshot.id());
+        } else {
+            fileStoreTable.createTag(tagName, snapshot.id(), toDuration(timeRetained));
+        }
 
         return new Row[] {
             Row.of(
