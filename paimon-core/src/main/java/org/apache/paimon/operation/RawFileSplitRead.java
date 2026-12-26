@@ -303,6 +303,11 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
         return limit != null && limit <= Integer.MAX_VALUE ? limit.intValue() : null;
     }
 
+    @Nullable
+    protected String getFileBranch(DataFileMeta fileMeta) {
+        return null;
+    }
+
     private ReaderSupplier<InternalRow> createFileReader(
             BinaryRow partition,
             DataFilePathFactory dataFilePathFactory,
@@ -316,7 +321,7 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
 
         FormatReaderMapping formatReaderMapping =
                 formatReaderMappings.computeIfAbsent(
-                        new FormatKey(file.schemaId(), formatIdentifier),
+                        new FormatKey(file.schemaId(), formatIdentifier, null, getFileBranch(file)),
                         key ->
                                 formatBuilder.build(
                                         formatIdentifier,
