@@ -31,6 +31,7 @@ Use the scope that matches the setting you want to change:
 
 | Scope | How to set it | Example |
 | --- | --- | --- |
+| [Application-wide Hadoop settings](#application-wide-hadoop-settings) | Startup `--conf spark.hadoop.<key>=<value>` | `spark.hadoop.dfs.replication=2` |
 | Catalog connection | Startup `--conf spark.sql.catalog.<name>.<key>=<value>` | `spark.sql.catalog.paimon.warehouse=file:/tmp/paimon` |
 | Default options for newly created tables | Catalog option `table-default.<key>` | `spark.sql.catalog.paimon.table-default.file.format=parquet` |
 | Persistent table options | `CREATE TABLE ... TBLPROPERTIES` or `ALTER TABLE ... SET TBLPROPERTIES` | `'bucket' = '4'` |
@@ -41,6 +42,25 @@ Use the scope that matches the setting you want to change:
 Session and operation options are temporary; use table properties for persistent settings.
 Some connector options are session-only. Follow the scope in the option description and the
 relevant feature guide, such as [Schema Evolution on Write](./schema-evolution).
+
+## Application-wide Hadoop settings
+
+Paimon inherits the Spark application's Hadoop configuration. Set `spark.hadoop.<key>`
+when launching `spark-submit` or `spark-sql`. Spark removes the `spark.hadoop.` prefix
+when it builds the Hadoop configuration for the application.
+
+For example, start a Spark SQL session with a replication factor of two for new HDFS
+files and nine retries for HDFS block writes.
+
+```bash
+spark-sql \
+  --conf spark.hadoop.dfs.replication=2 \
+  --conf spark.hadoop.dfs.client.block.write.retries=9
+```
+
+These defaults also apply to other tables that use the same Hadoop configuration.
+Running `SET spark.hadoop.<key>=<value>` in an existing SQL session does not update
+the application's Hadoop configuration.
 
 ## Set and Reset Session Options
 

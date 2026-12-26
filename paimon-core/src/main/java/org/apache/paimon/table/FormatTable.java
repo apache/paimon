@@ -79,6 +79,11 @@ public interface FormatTable extends Table {
     @Override
     FormatTable copy(Map<String, String> dynamicOptions);
 
+    /** Copy this table with a job-specific FileIO. */
+    default FormatTable copyWithFileIO(FileIO jobIO) {
+        throw new UnsupportedOperationException("Cannot replace FileIO for " + getClass());
+    }
+
     CatalogContext catalogContext();
 
     /**
@@ -322,8 +327,17 @@ public interface FormatTable extends Table {
                 CatalogUtils.validateCatalogManagedPartitionOptions(newOptions);
             }
 
+            return copy(fileIO, newOptions);
+        }
+
+        @Override
+        public FormatTable copyWithFileIO(FileIO jobIO) {
+            return copy(jobIO, options);
+        }
+
+        private FormatTable copy(FileIO io, Map<String, String> newOptions) {
             return new FormatTableImpl(
-                    fileIO,
+                    io,
                     identifier,
                     rowType,
                     partitionKeys,

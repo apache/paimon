@@ -202,6 +202,21 @@ public class ChainTableFileStoreTableTest {
     }
 
     @Test
+    public void testCopyWithJobFileIO() throws Exception {
+        createChainTable(options -> {});
+        FileStoreTable table = loadTable();
+        LocalFileIO jobIO = LocalFileIO.create();
+        ChainTableFileStoreTable copy =
+                (ChainTableFileStoreTable)
+                        table.copyWithoutTimeTravel(Collections.emptyMap(), jobIO);
+        assertThat(table.fileIO()).isNotSameAs(jobIO);
+        assertThat(copy.wrapped().fileIO()).isSameAs(jobIO);
+        ChainGroupReadTable group = (ChainGroupReadTable) copy.other();
+        assertThat(group.wrapped().fileIO()).isSameAs(jobIO);
+        assertThat(group.other().fileIO()).isSameAs(jobIO);
+    }
+
+    @Test
     public void testMetadataCopyDefersRuntimeValidation() throws Exception {
         createChainTable(options -> {});
         FileStoreTable table = loadTable();
