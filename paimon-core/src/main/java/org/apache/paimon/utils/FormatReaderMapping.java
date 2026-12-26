@@ -36,6 +36,9 @@ import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 
@@ -407,19 +410,21 @@ public class FormatReaderMapping {
                 if (MapSelectedKeysMetadataUtils.isMapSelectedKeysField(expectedField)
                         && tableField != null
                         && tableField.type() instanceof MapType) {
-                    checkArgument(
-                            options.mapStorageLayout(tableField.name())
-                                    == MapStorageLayout.SHARED_SHREDDING,
-                            "Selected-key MAP pushdown only supports top-level shared-shredding MAP field: %s.",
-                            tableField.name());
-                    validateSelectedKeyValueTypes(expectedField, tableField);
+                    validateSelectedKeys(options, expectedField, tableField);
                     selectedKeysFieldIds.add(expectedField.id());
                 }
             }
             return selectedKeysFieldIds;
         }
 
-        private void validateSelectedKeyValueTypes(DataField expectedField, DataField tableField) {
+        /** Also used when aggregation reads a complete MAP and extracts the keys after merging. */
+        public static void validateSelectedKeys(
+                CoreOptions options, DataField expectedField, DataField tableField) {
+            checkArgument(
+                    options.mapStorageLayout(tableField.name())
+                            == MapStorageLayout.SHARED_SHREDDING,
+                    "Selected-key MAP pushdown only supports top-level shared-shredding MAP field: %s.",
+                    tableField.name());
             RowType selectedKeysType = (RowType) expectedField.type();
             DataType mapValueType = ((MapType) tableField.type()).getValueType();
             for (DataField selectedKeyField : selectedKeysType.getFields()) {
@@ -432,7 +437,7 @@ public class FormatReaderMapping {
 
         @Nullable
         private DataType pruneDataType(
-                DataType readType, DataType dataType, boolean nestedFieldEnabled) {
+                DataType readType, DataType dataType, boolean preserveRowStructure) {
             switch (readType.getTypeRoot()) {
                 case ROW:
                     RowType r = (RowType) readType;
@@ -445,7 +450,7 @@ public class FormatReaderMapping {
                         if (d.containsField(rf.id())) {
                             DataField df = d.getField(rf.id());
                             DataType newType =
-                                    pruneDataType(rf.type(), df.type(), nestedFieldEnabled);
+                                    pruneDataType(rf.type(), df.type(), preserveRowStructure);
                             if (newType == null) {
                                 continue;
                             }
@@ -457,9 +462,10 @@ public class FormatReaderMapping {
                         // Keep one physical child as a hidden anchor so the format reader can
                         // preserve the ROW's nullness and row count; the schema-evolution cast
                         // projects it away and null-fills the requested children.
-                        return !nestedFieldEnabled || d.getFields().isEmpty()
-                                ? null
-                                : d.copy(Collections.singletonList(d.getFields().get(0)));
+                        if (!preserveRowStructure || d.getFields().isEmpty()) {
+                            return null;
+                        }
+                        return smallestProjection(d);
                     }
                     return d.copy(newFields);
                 case MAP:
@@ -467,22 +473,24 @@ public class FormatReaderMapping {
                             pruneDataType(
                                     ((MapType) readType).getKeyType(),
                                     ((MapType) dataType).getKeyType(),
-                                    nestedFieldEnabled);
+                                    preserveRowStructure);
                     DataType valueType =
                             pruneDataType(
                                     ((MapType) readType).getValueType(),
                                     ((MapType) dataType).getValueType(),
-                                    nestedFieldEnabled);
+                                    preserveRowStructure);
                     if (keyType == null || valueType == null) {
                         return null;
                     }
                     return ((MapType) dataType).newKeyValueType(keyType, valueType);
                 case ARRAY:
+                    // Read a physical child even when all requested fields are new. Otherwise
+                    // an existing array of rows would be indistinguishable from a null array.
                     DataType elementType =
                             pruneDataType(
                                     ((ArrayType) readType).getElementType(),
                                     ((ArrayType) dataType).getElementType(),
-                                    nestedFieldEnabled);
+                                    true);
                     if (elementType == null) {
                         return null;
                     }
@@ -490,6 +498,52 @@ public class FormatReaderMapping {
                 default:
                     return dataType;
             }
+        }
+
+        // Read only enough of one child to recover the containing row's nullness.
+        // Collections can themselves contain wide rows. Maps require both key and value.
+        private static DataType smallestProjection(DataType type) {
+            if (type instanceof ArrayType) {
+                ArrayType array = (ArrayType) type;
+                return array.newElementType(smallestProjection(array.getElementType()));
+            }
+            if (type instanceof MapType) {
+                MapType map = (MapType) type;
+                return map.newKeyValueType(
+                        smallestProjection(map.getKeyType()),
+                        smallestProjection(map.getValueType()));
+            }
+            if (!(type instanceof RowType)) {
+                return type;
+            }
+
+            RowType row = (RowType) type;
+            DataField best = null;
+            for (DataField field : row.getFields()) {
+                DataType projected = smallestProjection(field.type());
+                if (best == null || anchorSize(projected) < anchorSize(best.type())) {
+                    best = field.newType(projected);
+                }
+            }
+            return best == null ? row : row.copy(Collections.singletonList(best));
+        }
+
+        // A projected ROW has one child. Prefer a bounded leaf reachable through ROWs
+        // alone, since a collection's default size describes just one entry.
+        private static long anchorSize(DataType type) {
+            while (type instanceof RowType && ((RowType) type).getFieldCount() == 1) {
+                type = ((RowType) type).getTypeAt(0);
+            }
+            // Use declared lengths for strings and binary fields. The default estimate
+            // for an unbounded value can be much smaller than the actual payload.
+            int size = type.defaultSize();
+            if (type.isAnyOf(DataTypeFamily.NUMERIC, DataTypeFamily.DATETIME)
+                    || type.is(DataTypeRoot.BOOLEAN)
+                    || (type.isAnyOf(DataTypeFamily.CHARACTER_STRING, DataTypeFamily.BINARY_STRING)
+                            && DataTypeChecks.getLength(type) < Integer.MAX_VALUE)) {
+                return size;
+            }
+            return (long) Integer.MAX_VALUE + size;
         }
 
         private List<Predicate> readFilters(

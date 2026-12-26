@@ -95,27 +95,33 @@ public class IncrementalDiffSplitRead implements SplitRead<InternalRow> {
     @Override
     public RecordReader<InternalRow> createReader(Split s) throws IOException {
         IncrementalSplit split = (IncrementalSplit) s;
+        RowType projection = mergeRead.nestedDiffProjection(readType);
+        boolean compareValues = !split.beforeFiles().isEmpty() && !split.afterFiles().isEmpty();
+        MergeFileSplitRead input =
+                projection == null ? mergeRead : mergeRead.forDiff(projection, compareValues);
         RecordReader<KeyValue> reader =
                 readDiff(
                         () ->
-                                mergeRead.createMergeReader(
+                                input.createMergeReader(
                                         split.partition(),
                                         split.bucket(),
                                         split.beforeFiles(),
                                         split.beforeDeletionFiles(),
                                         forceKeepDelete),
                         () ->
-                                mergeRead.createMergeReader(
+                                input.createMergeReader(
                                         split.partition(),
                                         split.bucket(),
                                         split.afterFiles(),
                                         split.afterDeletionFiles(),
                                         forceKeepDelete),
-                        mergeRead.keyComparator(),
-                        mergeRead.createUdsComparator(),
-                        mergeRead.mergeSorter(),
+                        input.keyComparator(),
+                        input.createUdsComparator(),
+                        input.mergeSorter(),
                         forceKeepDelete);
-        if (readType != null) {
+        if (projection != null) {
+            reader = input.projectValues(reader, projection);
+        } else if (readType != null) {
             // project from the merge read's actual output, which may itself be projected
             ProjectedRow projectedRow = ProjectedRow.from(readType, mergeRead.actualReadType());
             reader = reader.transform(kv -> kv.replaceValue(projectedRow.replaceRow(kv.value())));

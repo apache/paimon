@@ -18,6 +18,10 @@
 
 package org.apache.paimon.schema;
 
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.IsNotNull;
 import org.apache.paimon.predicate.IsNull;
@@ -39,6 +43,7 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link SchemaEvolutionUtil}. */
 public class SchemaEvolutionUtilTest {
@@ -65,7 +70,48 @@ public class SchemaEvolutionUtilTest {
                     new DataField(9, "e", new DoubleType()));
 
     @Test
+    public void testRetainCastedArrayElements() {
+        DataField input =
+                DataTypes.FIELD(
+                        0,
+                        "items",
+                        DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(1, "v", DataTypes.INT()))));
+        DataField target =
+                input.newType(
+                        DataTypes.ARRAY(
+                                DataTypes.ROW(DataTypes.FIELD(1, "v", DataTypes.BIGINT()))));
+        GenericArray array = new GenericArray(new Object[] {GenericRow.of(10), GenericRow.of(20)});
+        InternalArray casted =
+                SchemaEvolutionUtil.createIndexCastMapping(
+                                Collections.singletonList(target), Collections.singletonList(input))
+                        .getCastMapping()[0]
+                        .getFieldOrNull(GenericRow.of(array));
+        InternalRow first = casted.getRow(0, 1);
+        InternalRow second = casted.getRow(1, 1);
+        assertThat(first.getLong(0)).isEqualTo(10L);
+        assertThat(second.getLong(0)).isEqualTo(20L);
+    }
+
+    @Test
+    public void testRejectMapKeyTypeChange() {
+        DataField input = DataTypes.FIELD(0, "m", DataTypes.MAP(DataTypes.INT(), DataTypes.INT()));
+        DataField target = input.newType(DataTypes.MAP(DataTypes.BIGINT(), DataTypes.INT()));
+        assertThatThrownBy(
+                        () ->
+                                SchemaEvolutionUtil.createIndexCastMapping(
+                                        Collections.singletonList(target),
+                                        Collections.singletonList(input)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("different key types");
+    }
+
+    @Test
     public void testCreateIndexMapping() {
+        assertThat(SchemaEvolutionUtil.createIndexMapping(dataFields, dataFields)).isNull();
+        assertThat(SchemaEvolutionUtil.createIndexMapping(Collections.emptyList(), dataFields))
+                .isEmpty();
+        assertThat(SchemaEvolutionUtil.createIndexMapping(dataFields.subList(0, 2), dataFields))
+                .containsExactly(0, 1);
         int[] indexMapping = SchemaEvolutionUtil.createIndexMapping(tableFields1, dataFields);
 
         assert indexMapping != null;

@@ -252,6 +252,7 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
         protected final KeyValueFieldsExtractor extractor;
         protected final CoreOptions options;
 
+        private boolean preserveRowStructure;
         protected RowType readKeyType;
         protected RowType readValueType;
         @Nullable protected ReadBatchSizer readBatchSizer;
@@ -293,6 +294,7 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
                             pathFactory,
                             extractor,
                             options);
+            copy.preserveRowStructure = preserveRowStructure;
             copy.readBatchSizer = readBatchSizer;
             copy.fileFormatMetadataCache = fileFormatMetadataCache;
             return copy;
@@ -313,6 +315,12 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
             copy.readBatchSizer = readBatchSizer;
             copy.fileFormatMetadataCache = fileFormatMetadataCache;
             return copy;
+        }
+
+        /** Keep the parent ROW's nullness when a file lacks all requested children. */
+        public Builder preserveRowStructure() {
+            this.preserveRowStructure = true;
+            return this;
         }
 
         public Builder withReadKeyType(RowType readKeyType) {
@@ -399,7 +407,11 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
                     filters,
                     null,
                     null,
-                    options.dataEvolutionNestedFieldEnabled());
+                    preserveRowStructure || options.dataEvolutionNestedFieldEnabled());
+        }
+
+        public SchemaManager schemaManager() {
+            return schemaManager;
         }
 
         public FileIO fileIO() {

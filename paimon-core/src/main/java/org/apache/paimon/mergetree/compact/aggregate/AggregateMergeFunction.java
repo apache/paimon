@@ -29,6 +29,8 @@ import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastNonNullVal
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldLastValueAggFactory;
 import org.apache.paimon.mergetree.compact.aggregate.factory.FieldPrimaryKeyAggFactory;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
@@ -141,7 +143,8 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
         return new Factory(conf, rowType, primaryKeys);
     }
 
-    private static class Factory implements MergeFunctionFactory<KeyValue> {
+    /** Creates aggregators for the value layout selected by the reader. */
+    public static class Factory implements MergeFunctionFactory<KeyValue> {
 
         private static final long serialVersionUID = 2L;
 
@@ -155,6 +158,36 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
             this.rowType = rowType;
             this.primaryKeys = primaryKeys;
             this.removeRecordOnDelete = options.aggregationRemoveRecordOnDelete();
+        }
+
+        @Override
+        public RowType adjustReadType(RowType readType) {
+            return AggregateReadType.adjust(readType, rowType, options, this::aggregateFunction);
+        }
+
+        /** Resolves a projection for snapshots whose files have no DELETE or UPDATE_BEFORE rows. */
+        public RowType adjustReadTypeWithoutRetracts(RowType readType) {
+            return AggregateReadType.adjust(
+                    readType, rowType, options, this::aggregateFunction, false);
+        }
+
+        /** Whether an aggregated array uses a different name or element layout. */
+        public boolean hasNestedProjection(RowType projection) {
+            for (DataField field : projection.getFields()) {
+                if (!(field.type() instanceof ArrayType) || !rowType.containsField(field.id())) {
+                    continue;
+                }
+                DataField original = rowType.getField(field.id());
+                if ((!field.type().equals(original.type()) || !field.name().equals(original.name()))
+                        && AggregateReadType.isArrayAggregate(aggregateFunction(original.name()))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private String aggregateFunction(String name) {
+            return getAggFuncName(name, options, primaryKeys, options.sequenceField());
         }
 
         @Override
