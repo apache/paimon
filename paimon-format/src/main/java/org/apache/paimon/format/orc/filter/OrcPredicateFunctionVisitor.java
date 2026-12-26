@@ -318,7 +318,16 @@ public class OrcPredicateFunctionVisitor
 
         switch (litType) {
             case STRING:
-                return literalObj.toString();
+                String value = literalObj.toString();
+                // ORC orders string bounds by UTF-8 bytes but compares them with String.compareTo.
+                // UTF-16 reverses the order of supplementary characters and U+E000..U+FFFF.
+                // Below U+D800, a literal compares the same way in both orders.
+                for (int i = 0; i < value.length(); i++) {
+                    if (value.charAt(i) >= Character.MIN_SURROGATE) {
+                        return null;
+                    }
+                }
+                return value;
             case DECIMAL:
                 return ((Decimal) literalObj).toBigDecimal();
             case DATE:
