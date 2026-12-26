@@ -95,6 +95,11 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
     }
 
     @Test
+    public void testReusedStringBuffers() throws Exception {
+        testReusedStringBuffersRoundTrip();
+    }
+
+    @Test
     public void testGeospatialWkbRoundTrip() throws Exception {
         byte[] pointWkb =
                 new byte[] {
