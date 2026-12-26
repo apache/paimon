@@ -155,6 +155,8 @@ def _resolve_spec_array(
                 f"{len(result)} != {batch.num_rows}."
             )
         if result.type != out_type:
+            from pypaimon.execution.python.write.arrow_cast import prepare_arrow_cast
+            result = prepare_arrow_cast(result)
             if isinstance(result, pa.ChunkedArray):
                 result = pa.chunked_array(
                     [chunk.cast(out_type) for chunk in result.chunks],

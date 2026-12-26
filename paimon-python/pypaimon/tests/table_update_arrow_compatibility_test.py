@@ -18,8 +18,10 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon.execution.python.write.table_update import PythonTableUpdate
+from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.arrow_cast import normalize_arrow_strings
+from pypaimon.execution.python.write.table_update import PythonTableUpdate
+from pypaimon.write.merge_types import WhenNotMatched, source_col
 
 
 WRAPPERS = [
@@ -92,3 +94,34 @@ def test_cast_nested_map_after_take(chunked):
     data = normalize_arrow_strings(factory.from_arrays([values], names=['m']))
     assert data.column(0).type == target
     assert data.column(0).to_pylist() == expected
+
+
+@pytest.mark.skipif(int(pa.__version__.split('.')[0]) < 16, reason="Requires nested MAP cast support")
+@pytest.mark.parametrize("chunked", [False, True])
+def test_merge_insert_callback_casts_map_after_take(tmp_path, chunked):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': 'false'})
+    catalog.create_database('db', True)
+    target = pa.map_(pa.string(), pa.list_(pa.string()))
+    schema = pa.schema([('id', pa.int64()), ('m', target)])
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
+    }), False)
+    row = [('key', ['value', None])]
+
+    def values(batch):
+        dtype = pa.map_(pa.large_string(), pa.list_(pa.large_string()))
+        result = pa.array([row], type=dtype).take([0, 0])
+        if chunked:
+            return pa.chunked_array([result.slice(0, 1), result.slice(1)])
+        return result
+
+    builder = catalog.get_table('db.t').new_batch_write_builder()
+    messages = builder.new_update().merge_into(
+        pa.table({'id': [1, 2]}), on=['id'],
+        when_not_matched=[WhenNotMatched({'id': source_col('id'), 'm': values})])
+    builder.new_commit().commit(messages)
+    reader = catalog.get_table('db.t').new_read_builder()
+    result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert result.column('m').type == target
+    assert sorted(result.column('id').to_pylist()) == [1, 2]
+    assert result.column('m').to_pylist() == [row, row]
