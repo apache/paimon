@@ -48,11 +48,15 @@ public class FieldMergeMapAgg extends FieldAggregator {
     }
 
     private Object hashKey(Object key) {
-        return BinaryMapKeys.hashKey(binaryKey, key);
+        return binaryKey
+                ? BinaryMapKeys.hashKey(key)
+                : CompositeMapKey.wrap(((MapType) fieldType).getKeyType(), key);
     }
 
     private GenericMap toGenericMap(Map<Object, Object> map) {
-        return BinaryMapKeys.toGenericMap(binaryKey, map);
+        return binaryKey
+                ? BinaryMapKeys.toGenericMap(map)
+                : CompositeMapKey.toGenericMap(((MapType) fieldType).getKeyType(), map);
     }
 
     @Override
