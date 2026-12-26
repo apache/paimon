@@ -26,6 +26,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
@@ -74,6 +75,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.SnapshotTest.newSnapshotManager;
@@ -630,6 +632,46 @@ public class FilesTableTest extends TableTestBase {
         assertThat(normalFile.getString(10).toString()).isEqualTo("{blob=1, f0=0, f1=0}");
         assertThat(normalFile.getString(11).toString()).isEqualTo("{blob=null, f0=1, f1=a}");
         assertThat(normalFile.getString(12).toString()).isEqualTo("{blob=null, f0=1, f1=a}");
+    }
+
+    @Test
+    public void testReadStatsOpensSchemaFileOncePerSplit() throws Exception {
+        SchemaReadCountingFileIO fileIO = new SchemaReadCountingFileIO();
+        FilesTable countingFilesTable =
+                new FilesTable(
+                        FileStoreTableFactory.create(fileIO, table.location(), table.schema()));
+
+        // One read for each of the two partition splits.
+        assertThat(countSchemaReads(countingFilesTable, fileIO, 4)).isEqualTo(2);
+        for (int i = 0; i < 3; i++) {
+            write(table, GenericRow.of(3, 1, 10, 1), GenericRow.of(3, 2, 20, 1));
+        }
+        assertThat(countSchemaReads(countingFilesTable, fileIO, 10)).isEqualTo(2);
+    }
+
+    private int countSchemaReads(
+            FilesTable filesTable, SchemaReadCountingFileIO fileIO, int expectedFiles)
+            throws Exception {
+        fileIO.schemaReads.set(0);
+        List<InternalRow> rows = read(filesTable);
+        assertThat(rows).hasSize(expectedFiles);
+        assertThat(rows).allSatisfy(row -> assertThat(row.getString(11).toString()).contains("pk"));
+        return fileIO.schemaReads.get();
+    }
+
+    private static class SchemaReadCountingFileIO extends LocalFileIO {
+
+        private static final long serialVersionUID = 1L;
+
+        private final AtomicInteger schemaReads = new AtomicInteger();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            if (path.getName().startsWith("schema-")) {
+                schemaReads.incrementAndGet();
+            }
+            return super.newInputStream(path);
+        }
     }
 
     private void setFirstRowId(List<CommitMessage> commitables, long firstRowId) {
