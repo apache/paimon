@@ -243,6 +243,10 @@ public class SchemaValidation {
         }
 
         checkArgument(
+                options.writePrepareCommitParallelism() >= 1,
+                CoreOptions.WRITE_PREPARE_COMMIT_PARALLELISM.key() + " should be at least 1");
+
+        checkArgument(
                 options.targetFileRowNum() > 0,
                 CoreOptions.TARGET_FILE_ROW_NUM.key() + " should be at least 1");
 

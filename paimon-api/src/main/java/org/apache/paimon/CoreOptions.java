@@ -898,6 +898,24 @@ public class CoreOptions implements Serializable {
                     .withDescription(
                             "When in batch append inserting, if the writer number is greater than this option, we open the buffer cache and spill function to avoid out-of-memory. ");
 
+    public static final ConfigOption<Integer> WRITE_PREPARE_COMMIT_PARALLELISM =
+            key("write-prepare-commit-parallelism")
+                    .intType()
+                    .defaultValue(1)
+                    .withDescription(
+                            "How many data files can be closed at the same time when a checkpoint "
+                                    + "prepares its commit. Closing a file mostly means waiting for the "
+                                    + "upload to object storage such as S3. With the default 1, the files "
+                                    + "of all buckets are closed one after another. A larger value lets "
+                                    + "those waits overlap, which makes checkpoints much shorter when a "
+                                    + "writer has many buckets with small files. The data written is the "
+                                    + "same. Memory use grows with this value, because that many extra "
+                                    + "files are open at once, and closing a file can itself take "
+                                    + "memory and CPU, for example to write the footer and the last row "
+                                    + "group of a Parquet or ORC file. Must be at least 1. Only primary "
+                                    + "key tables with a merge tree writer use this option, not "
+                                    + "append-only tables and not tables with postpone bucket.");
+
     public static final ConfigOption<Integer> LOCAL_SORT_MAX_NUM_FILE_HANDLES =
             key("local-sort.max-num-file-handles")
                     .intType()
@@ -3944,6 +3962,10 @@ public class CoreOptions implements Serializable {
 
     public int writeMaxWritersToSpill() {
         return options.get(WRITE_MAX_WRITERS_TO_SPILL);
+    }
+
+    public int writePrepareCommitParallelism() {
+        return options.get(WRITE_PREPARE_COMMIT_PARALLELISM);
     }
 
     public long sortSpillBufferSize() {

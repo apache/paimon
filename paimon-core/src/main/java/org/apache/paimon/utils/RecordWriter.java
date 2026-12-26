@@ -20,8 +20,11 @@ package org.apache.paimon.utils;
 
 import org.apache.paimon.io.DataFileMeta;
 
+import javax.annotation.Nullable;
+
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.Executor;
 
 /**
  * The {@code RecordWriter} is responsible for writing data and handling in-progress files used to
@@ -63,6 +66,39 @@ public interface RecordWriter<T> {
      * @return Incremental files in this snapshot cycle
      */
     CommitIncrement prepareCommit(boolean waitCompaction) throws Exception;
+
+    /**
+     * Same as {@link #prepareCommit(boolean)}, but split in two parts so that many writers can wait
+     * for the file system at the same time.
+     *
+     * <p>This method does the first part and returns a handle. The slow part (closing data files
+     * and waiting for the upload) may be given to {@code closeExecutor}, so the caller can start
+     * the next writer meanwhile. The caller must then call {@link PendingCommit#finish()} exactly
+     * once, on the same thread. The result is the same as {@link #prepareCommit(boolean)}.
+     *
+     * <p>The default implementation does everything right away and ignores the executor.
+     *
+     * @param closeExecutor runs the slow file closing. {@code execute} may block when all its
+     *     threads are busy. With {@code null} everything runs on the calling thread.
+     */
+    default PendingCommit beginPrepareCommit(
+            boolean waitCompaction, @Nullable Executor closeExecutor) throws Exception {
+        CommitIncrement increment = prepareCommit(waitCompaction);
+        return () -> increment;
+    }
+
+    /** A commit preparation that was started but still has to be finished by the caller. */
+    @FunctionalInterface
+    interface PendingCommit {
+        CommitIncrement finish() throws Exception;
+
+        /**
+         * Gives up a commit preparation that will not be finished, for example because another
+         * writer failed. Deletes the files it wrote, without waiting for slow closes. Does nothing
+         * by default.
+         */
+        default void abort() {}
+    }
 
     /**
      * Check if a compaction is in progress, or if a compaction result remains to be fetched, or if
