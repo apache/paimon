@@ -394,6 +394,12 @@ public class TableCommitImpl implements InnerTableCommit {
         List<ManifestCommittable> retryCommittables = commit.filterCommitted(sortedCommittables);
 
         if (!retryCommittables.isEmpty()) {
+            if (overwritePartitionSpec == null && overwriteStaticPartitions == null) {
+                retryCommittables =
+                        retryCommittables.stream()
+                                .map(commit::filterReplacedAppends)
+                                .collect(Collectors.toList());
+            }
             checkFilesExistence(retryCommittables);
             commitMultiple(retryCommittables, checkAppendFiles);
         }

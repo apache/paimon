@@ -45,6 +45,6 @@ public interface TableCommit extends AutoCloseable {
     /** Set {@link MetricRegistry} to table commit. */
     TableCommit withMetricRegistry(MetricRegistry registry);
 
-    /** Abort an unsuccessful commit. The data files will be deleted. */
+    /** Abort a failed commit. Plain append files may be retained for safe replay. */
     void abort(List<CommitMessage> commitMessages);
 }

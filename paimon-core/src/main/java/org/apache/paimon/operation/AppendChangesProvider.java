@@ -1,0 +1,294 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.paimon.operation;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.Snapshot.CommitKind;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.manifest.FileEntry;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.manifest.ManifestFile;
+import org.apache.paimon.manifest.ManifestFileMeta;
+import org.apache.paimon.manifest.ManifestList;
+import org.apache.paimon.operation.commit.CommitChanges;
+import org.apache.paimon.operation.commit.CommitChangesProvider;
+import org.apache.paimon.operation.commit.ManifestEntryChanges;
+import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.DataFilePathFactories;
+import org.apache.paimon.utils.ExceptionUtils;
+import org.apache.paimon.utils.FileStorePathFactory;
+import org.apache.paimon.utils.SnapshotManager;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
+
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+import static org.apache.paimon.utils.Preconditions.checkArgument;
+
+/** Filters replayed appends whose files were removed after writer preparation. */
+final class AppendChangesProvider implements CommitChangesProvider {
+    private static final Logger LOG = LoggerFactory.getLogger(AppendChangesProvider.class);
+
+    private final FileStorePathFactory pathFactory;
+    private final SnapshotManager snapshotManager;
+    private final ManifestList manifestList;
+    private final ManifestFile manifestFile;
+    private final String tableName;
+    private final CommitChanges changes;
+    private final long base;
+    private final long maxAppendSnapshot;
+    private final int bucket;
+    private final RowType partitionType;
+    private final List<CommitMessage> appends = new ArrayList<>();
+
+    private final Set<FileEntry.Identifier> removed = new HashSet<>();
+    private long checkedThrough;
+
+    AppendChangesProvider(
+            CommitChanges changes,
+            List<CommitMessage> messages,
+            int bucket,
+            RowType partitionType,
+            FileStorePathFactory pathFactory,
+            SnapshotManager snapshotManager,
+            ManifestList manifestList,
+            ManifestFile manifestFile,
+            String tableName) {
+        this.changes = changes;
+        this.bucket = bucket;
+        this.partitionType = partitionType;
+        this.pathFactory = pathFactory;
+        this.snapshotManager = snapshotManager;
+        this.manifestList = manifestList;
+        this.manifestFile = manifestFile;
+        this.tableName = tableName;
+
+        long earliest = Long.MAX_VALUE;
+        long latest = Long.MIN_VALUE;
+        for (CommitMessage message : messages) {
+            Long snapshot = ((CommitMessageImpl) message).appendSnapshot();
+            if (snapshot != null) {
+                checkArgument(snapshot >= 0, "Invalid append snapshot: %s", snapshot);
+                appends.add(message);
+                earliest = Math.min(earliest, snapshot);
+                latest = Math.max(latest, snapshot);
+            }
+        }
+        this.base = earliest;
+        this.maxAppendSnapshot = latest;
+        this.checkedThrough = earliest;
+    }
+
+    @Override
+    public CommitChanges provide(@Nullable Snapshot latest) {
+        if (appends.isEmpty()) {
+            return changes;
+        }
+        Long gap = scanRemovals(latest);
+        if (gap != null) {
+            validatePendingFiles(gap);
+        }
+        return filteredChanges();
+    }
+
+    ManifestCommittable filterForRecovery(ManifestCommittable committable) {
+        // Recovery checks all remaining files, even when the snapshot history has gaps.
+        scanRemovals(snapshotManager.latestSnapshot());
+        if (removed.isEmpty() && checkedThrough == base) {
+            return committable;
+        }
+
+        List<CommitMessage> pending = new ArrayList<>();
+        for (CommitMessage message : committable.fileCommittables()) {
+            CommitMessageImpl msg = (CommitMessageImpl) message;
+            Long baseline = msg.appendSnapshot();
+            if (baseline == null) {
+                pending.add(msg);
+                continue;
+            }
+
+            // Only advance past history we actually checked. Commit still checks newer snapshots.
+            long checked = Math.max(checkedThrough, baseline);
+            if (removed.isEmpty()) {
+                pending.add(msg.withCheckFromSnapshot(checked));
+                continue;
+            }
+
+            ManifestEntryChanges entries = new ManifestEntryChanges(bucket);
+            entries.collect(msg);
+            List<DataFileMeta> files =
+                    entries.appendTableFiles.stream()
+                            .filter(e -> !removed.contains(e.identifier()))
+                            .map(ManifestEntry::file)
+                            .collect(Collectors.toList());
+            if (!files.isEmpty()) {
+                pending.add(
+                        new CommitMessageImpl(
+                                msg.partition(),
+                                msg.bucket(),
+                                msg.totalBuckets(),
+                                new DataIncrement(
+                                        files, Collections.emptyList(), Collections.emptyList()),
+                                msg.compactIncrement(),
+                                checked));
+            }
+        }
+        // A pending compaction can record the checkpoint identifier itself.
+        if (pending.stream().allMatch(m -> ((CommitMessageImpl) m).isEmpty())) {
+            return new RecoveredAppend(committable, pending);
+        }
+        return new ManifestCommittable(
+                committable.identifier(),
+                committable.watermark(),
+                pending,
+                committable.properties());
+    }
+
+    /** Preserve checkpoint progress even when recovery filters out every append file. */
+    static final class RecoveredAppend extends ManifestCommittable {
+        private RecoveredAppend(ManifestCommittable original, List<CommitMessage> pending) {
+            super(original.identifier(), original.watermark(), pending, original.properties());
+        }
+    }
+
+    @Nullable
+    private Long scanRemovals(@Nullable Snapshot latest) {
+        long end = latest == null ? Snapshot.FIRST_SNAPSHOT_ID - 1 : latest.id();
+        checkArgument(
+                maxAppendSnapshot <= end,
+                "Append snapshot %s is ahead of latest snapshot %s",
+                maxAppendSnapshot,
+                end);
+        if (checkedThrough == end) {
+            return null;
+        }
+
+        ManifestEntryChanges replay = new ManifestEntryChanges(bucket);
+        appends.forEach(replay::collect);
+        Set<FileEntry.Identifier> candidates =
+                replay.appendTableFiles.stream()
+                        .map(FileEntry::identifier)
+                        .collect(Collectors.toSet());
+        Set<String> names = candidates.stream().map(id -> id.fileName).collect(Collectors.toSet());
+        PartitionPredicate partitions =
+                PartitionPredicate.fromMultiple(
+                        partitionType,
+                        candidates.stream().map(id -> id.partition).collect(Collectors.toSet()));
+        // Scan newest first to find deletions before reaching a history gap.
+        for (long id = end; id > checkedThrough && removed.size() < candidates.size(); id--) {
+            try {
+                Snapshot snapshot = id == end ? latest : snapshotManager.tryGetSnapshot(id);
+                if (snapshot.commitKind() != CommitKind.COMPACT
+                        && snapshot.commitKind() != CommitKind.OVERWRITE) {
+                    continue;
+                }
+                for (ManifestFileMeta manifest : manifestList.readDeltaManifests(snapshot)) {
+                    if (manifest.numDeletedFiles() > 0
+                            && ManifestsReader.matchesPartitionFilter(manifest, partitions)) {
+                        manifestFile
+                                .readExpireFileEntries(
+                                        manifest.fileName(),
+                                        null,
+                                        entry ->
+                                                entry.kind() == FileKind.DELETE
+                                                        && names.contains(entry.fileName()))
+                                .stream()
+                                .map(FileEntry::identifier)
+                                .filter(candidates::contains)
+                                .forEach(removed::add);
+                    }
+                }
+            } catch (FileNotFoundException | RuntimeException e) {
+                // A cached snapshot can outlive its delta manifests.
+                if (e instanceof RuntimeException
+                        && (!ExceptionUtils.findThrowable(e, FileNotFoundException.class)
+                                        .isPresent()
+                                || snapshotManager.snapshotExists(id))) {
+                    throw (RuntimeException) e;
+                }
+                LOG.warn(
+                        "Missing snapshot {} during append replay for table {} (prepared at {}, "
+                                + "latest {}). Checking file existence, but earlier removals may be missed.",
+                        id,
+                        tableName,
+                        base,
+                        end);
+                return id;
+            }
+        }
+        checkedThrough = end;
+        return null;
+    }
+
+    private void validatePendingFiles(long missingSnapshot) {
+        ManifestEntryChanges pending = new ManifestEntryChanges(bucket);
+        for (CommitMessage message : appends) {
+            if (message.checkFromSnapshot() < missingSnapshot) {
+                pending.collect(message);
+            }
+        }
+        DataFilePathFactories paths = new DataFilePathFactories(pathFactory);
+        for (FileEntry entry : pending.appendTableFiles) {
+            if (removed.contains(entry.identifier())) {
+                continue;
+            }
+            Path path = paths.get(entry.partition(), entry.bucket()).toPath(entry);
+            try {
+                if (!snapshotManager.fileIO().exists(path)) {
+                    throw new FileNotFoundException("Missing append file: " + path);
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException("Cannot verify append file " + path, e);
+            }
+        }
+    }
+
+    private CommitChanges filteredChanges() {
+        if (removed.isEmpty()) {
+            return changes;
+        }
+        return new CommitChanges(
+                changes.tableFiles.stream()
+                        .filter(
+                                entry ->
+                                        entry.kind() != FileKind.ADD
+                                                || !removed.contains(entry.identifier()))
+                        .collect(Collectors.toList()),
+                changes.changelogFiles,
+                changes.indexFiles);
+    }
+}

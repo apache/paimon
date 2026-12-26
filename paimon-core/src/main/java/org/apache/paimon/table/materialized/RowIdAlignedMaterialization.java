@@ -315,11 +315,11 @@ final class RowIdAlignedMaterialization {
                     }
                     List<DataFileMeta> files =
                             writer.prepareCommit(false).newFilesIncrement().newFiles();
-                    // Track the prepared files before checking them so a failed refresh can abort.
                     if (files.size() != 1 || files.get(0).rowCount() != range.count()) {
+                        // These files are only for abort. A snapshot would mark them as replayable.
                         addMessage(
                                 messages,
-                                base,
+                                null,
                                 new DataIncrement(
                                         files, Collections.emptyList(), Collections.emptyList()));
                         throw new IllegalStateException(

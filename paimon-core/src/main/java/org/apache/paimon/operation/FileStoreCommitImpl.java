@@ -381,6 +381,48 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
+    public ManifestCommittable filterReplacedAppends(ManifestCommittable committable) {
+        List<CommitMessage> messages = committable.fileCommittables();
+        if (!discardDuplicateAppends()
+                || messages.stream()
+                        .noneMatch(m -> ((CommitMessageImpl) m).appendSnapshot() != null)) {
+            return committable;
+        }
+
+        ManifestEntryChanges changes = collectChanges(messages);
+        if (conflictDetection.shouldBeOverwriteCommit(
+                changes.appendTableFiles, changes.appendIndexFiles)) {
+            return committable;
+        }
+        return appendChangesProvider(appendChanges(changes), messages)
+                .filterForRecovery(committable);
+    }
+
+    private boolean discardDuplicateAppends() {
+        return options.commitDiscardDuplicateFiles()
+                && !(conflictDetection instanceof PrimaryKeyConflictDetection);
+    }
+
+    private static CommitChanges appendChanges(ManifestEntryChanges changes) {
+        return new CommitChanges(
+                changes.appendTableFiles, changes.appendChangelog, changes.appendIndexFiles);
+    }
+
+    private AppendChangesProvider appendChangesProvider(
+            CommitChanges append, List<CommitMessage> messages) {
+        return new AppendChangesProvider(
+                append,
+                messages,
+                options.bucket(),
+                partitionType,
+                pathFactory,
+                snapshotManager,
+                manifestList,
+                manifestFile,
+                tableName);
+    }
+
+    @Override
     public int commit(
             ManifestCommittable committable,
             boolean checkAppendFiles,
@@ -408,6 +450,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     SimpleFileEntry.from(changes.appendTableFiles);
             if (refreshState != null
                     || !ignoreEmptyCommit
+                    || committable instanceof AppendChangesProvider.RecoveredAppend
                     || !changes.appendTableFiles.isEmpty()
                     || !changes.appendChangelog.isEmpty()
                     || !changes.appendIndexFiles.isEmpty()) {
@@ -436,15 +479,20 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     checkAppendFiles = true;
                 }
 
+                CommitChanges append = appendChanges(changes);
+                CommitChangesProvider provider;
+                if (commitKind == CommitKind.APPEND
+                        && discardDuplicateAppends()
+                        && !append.tableFiles.isEmpty()) {
+                    provider = appendChangesProvider(append, commitMessages);
+                } else {
+                    provider =
+                            dataEvolutionChangesProvider(
+                                    append, commitKind, Collections.emptySet());
+                }
                 attempts +=
                         tryCommit(
-                                dataEvolutionChangesProvider(
-                                        new CommitChanges(
-                                                changes.appendTableFiles,
-                                                changes.appendChangelog,
-                                                changes.appendIndexFiles),
-                                        commitKind,
-                                        Collections.emptySet()),
+                                provider,
                                 emptyMap(),
                                 committable.identifier(),
                                 committable.watermark(),
@@ -804,12 +852,20 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         DataFilePathFactories dataFactories = new DataFilePathFactories(pathFactory);
         IndexFilePathFactories indexFactories = new IndexFilePathFactories(pathFactory);
         List<Path> filesToDelete = new ArrayList<>();
+        boolean appendTable = !(conflictDetection instanceof PrimaryKeyConflictDetection);
+        boolean discardDuplicates = appendTable && options.commitDiscardDuplicateFiles();
         for (CommitMessage message : commitMessages) {
+            CommitMessageImpl commitMessage = (CommitMessageImpl) message;
+            // Even an untagged append may already be live when the committer deduplicates.
+            if (appendTable
+                    && (discardDuplicates || commitMessage.checkFromSnapshot() != null)
+                    && commitMessage.isPlainAppend()) {
+                continue;
+            }
             DataFilePathFactory dataPathFactory =
                     dataFactories.get(message.partition(), message.bucket());
             IndexPathFactory indexPathFactory =
                     indexFactories.get(message.partition(), message.bucket());
-            CommitMessageImpl commitMessage = (CommitMessageImpl) message;
             List<DataFileMeta> dataFilesToDelete = new ArrayList<>();
             dataFilesToDelete.addAll(commitMessage.newFilesIncrement().newFiles());
             dataFilesToDelete.addAll(commitMessage.newFilesIncrement().changelogFiles());
@@ -958,6 +1014,11 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         Long checkFromSnapshot = null;
         for (CommitMessage message : commitMessages) {
             Long snapshotId = message.checkFromSnapshot();
+            // Plain appends may have different replay baselines within one commit.
+            if (rowIdCheck == RowIdCheck.DEFAULT
+                    && ((CommitMessageImpl) message).appendSnapshot() != null) {
+                continue;
+            }
             if (snapshotId == null) {
                 continue;
             }

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.append.dataevolution;
 
+import org.apache.paimon.AppendOnlyFileStore;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.RenamingSnapshotCommit;
@@ -25,9 +26,11 @@ import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.partition.PartitionStatistics;
@@ -40,11 +43,21 @@ import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.CommitMessageSerializer;
+import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.ThrowingConsumer;
+
+import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -57,6 +70,13 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /** Real data-evolution compaction commits with concurrent column updates. */
 public class DiscardingCompactChangesTest extends TableTestBase {
@@ -143,6 +163,27 @@ public class DiscardingCompactChangesTest extends TableTestBase {
         CommitMessageImpl taskB = compact(table, "b");
         updateQuality(table, "a", 0, 99);
         AtomicInteger attempts = new AtomicInteger();
+        FileStoreTable committingTable =
+                withConcurrentCommit(
+                        table,
+                        Snapshot.CommitKind.COMPACT,
+                        attempts,
+                        t -> updateQuality(t, "b", 2, 77));
+        commit(committingTable, Arrays.asList(taskA, taskB), true);
+        assertThat(attempts.get()).isEqualTo(2);
+        assertThat(liveFiles(table))
+                .containsAll(fileNames(taskA.compactIncrement().compactBefore()))
+                .containsAll(fileNames(taskB.compactIncrement().compactBefore()))
+                .doesNotContainAnyElementsOf(fileNames(taskA.compactIncrement().compactAfter()))
+                .doesNotContainAnyElementsOf(fileNames(taskB.compactIncrement().compactAfter()));
+        assertRows(table, 99, 0, 77, 0);
+    }
+
+    private FileStoreTable withConcurrentCommit(
+            FileStoreTable table,
+            Snapshot.CommitKind kind,
+            AtomicInteger attempts,
+            ThrowingConsumer<FileStoreTable, Exception> concurrent) {
         CatalogEnvironment environment =
                 new CatalogEnvironment(null, null, null, null, null, null, false, false) {
                     @Override
@@ -157,9 +198,9 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                                     String branch,
                                     List<PartitionStatistics> statistics)
                                     throws Exception {
-                                if (snapshot.commitKind() == Snapshot.CommitKind.COMPACT
+                                if (snapshot.commitKind() == kind
                                         && attempts.getAndIncrement() == 0) {
-                                    updateQuality(table, "b", 2, 77);
+                                    concurrent.accept(table);
                                 }
                                 return delegate.commit(baseUuid, snapshot, branch, statistics);
                             }
@@ -171,18 +212,8 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                         };
                     }
                 };
-        FileStoreTable committingTable =
-                FileStoreTableFactory.create(
-                        table.fileIO(), table.location(), table.schema(), environment);
-
-        commit(committingTable, Arrays.asList(taskA, taskB), true);
-        assertThat(attempts.get()).isEqualTo(2);
-        assertThat(liveFiles(table))
-                .containsAll(fileNames(taskA.compactIncrement().compactBefore()))
-                .containsAll(fileNames(taskB.compactIncrement().compactBefore()))
-                .doesNotContainAnyElementsOf(fileNames(taskA.compactIncrement().compactAfter()))
-                .doesNotContainAnyElementsOf(fileNames(taskB.compactIncrement().compactAfter()));
-        assertRows(table, 99, 0, 77, 0);
+        return FileStoreTableFactory.create(
+                table.fileIO(), table.location(), table.schema(), environment);
     }
 
     @Test
@@ -241,6 +272,515 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                 .containsAll(fileNames(taskB.compactIncrement().compactAfter()))
                 .doesNotContainAnyElementsOf(fileNames(taskB.compactIncrement().compactBefore()));
         assertThat(read(table)).hasSize(5);
+    }
+
+    private FileStoreTable replayTable() throws Exception {
+        createTableDefault();
+        Map<String, String> options = new HashMap<>();
+        options.put("commit.discard-duplicate-files", "true");
+        options.put("write-only", "true");
+        options.put("snapshot.num-retained.min", "1");
+        options.put("snapshot.num-retained.max", "1");
+        return getTableDefault().copy(options);
+    }
+
+    private List<CommitMessage> prepareAppend(FileStoreTable table, GenericRow row)
+            throws Exception {
+        try (BatchTableWrite writer = table.newBatchWriteBuilder().newWrite()) {
+            writer.write(row);
+            return writer.prepareCommit();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testExpiredCachedSnapshotDuringAppend(boolean mixed) throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        BinaryString b = BinaryString.fromString("b");
+        List<CommitMessage> pending = new ArrayList<>(prepareAppend(table, GenericRow.of(a, 1, 1)));
+        write(table, GenericRow.of(b, 2, 2));
+        write(table, GenericRow.of(b, 3, 3));
+        commit(table, Collections.singletonList(compact(table, "b")), false);
+        long compactId = table.snapshotManager().latestSnapshotId();
+        FileStoreTable other =
+                FileStoreTableFactory.create(
+                        table.fileIO(),
+                        table.location(),
+                        table.schema(),
+                        new CatalogEnvironment(null, null, null, null, null, null, false, false));
+        other.store().setSnapshotCache(Caffeine.newBuilder().build());
+        try (BatchTableCommit c = table.newBatchWriteBuilder().newCommit()) {
+            c.compactManifests();
+        }
+        write(table, GenericRow.of(b, 4, 4));
+        if (mixed) {
+            List<CommitMessage> live = prepareAppend(table, GenericRow.of(a, 5, 5));
+            commit(table, live, false);
+            pending.addAll(live);
+        }
+        long latest = table.snapshotManager().latestSnapshotId();
+        for (long id = compactId; id <= latest; id++) {
+            other.store().snapshotManager().snapshot(id);
+        }
+        assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
+                .isPositive();
+        assertThat(table.snapshotManager().snapshotExists(compactId)).isFalse();
+        assertThat(other.store().snapshotManager().snapshot(compactId).commitKind())
+                .isEqualTo(Snapshot.CommitKind.COMPACT);
+        try (BatchTableCommit c = other.newCommit("delayed")) {
+            c.commit(pending);
+        }
+        if (mixed) {
+            assertRows(table, 1, 5, 2, 3, 4);
+        } else {
+            assertRows(table, 1, 2, 3, 4);
+        }
+    }
+
+    @Test
+    void testMissingRetainedDeltaManifestList() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> pending = prepareAppend(table, GenericRow.of(a, 1, 1));
+        write(table, GenericRow.of(a, 2, 2));
+        write(table, GenericRow.of(a, 3, 3));
+        commit(table, Collections.singletonList(compact(table, "a")), false);
+        Snapshot snapshot = table.snapshotManager().latestSnapshot();
+        try (BatchTableCommit c = table.newBatchWriteBuilder().newCommit()) {
+            c.compactManifests();
+        }
+        assertThat(
+                        table.fileIO()
+                                .delete(
+                                        table.store()
+                                                .pathFactory()
+                                                .toManifestListPath(snapshot.deltaManifestList()),
+                                        false))
+                .isTrue();
+        assertThat(table.snapshotManager().snapshotExists(snapshot.id())).isTrue();
+        assertThat(snapshot.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        FileStoreTable fresh =
+                FileStoreTableFactory.create(
+                        table.fileIO(),
+                        table.location(),
+                        table.schema(),
+                        new CatalogEnvironment(null, null, null, null, null, null, false, false));
+        assertThatThrownBy(() -> commit(fresh, pending, false))
+                .hasRootCauseInstanceOf(FileNotFoundException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAppendRetryChecksOnlyNewSnapshots(boolean overwrite) throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        BinaryString b = BinaryString.fromString("b");
+        List<CommitMessage> original =
+                new ArrayList<>(prepareAppend(table, GenericRow.of(a, 1, 1)));
+        original.addAll(prepareAppend(table, GenericRow.of(b, 3, 3)));
+        commit(table, original, false);
+        write(table, GenericRow.of(a, 2, 2));
+        write(table, GenericRow.of(b, 4, 4));
+        commit(table, Collections.singletonList(compact(table, "a")), false);
+
+        AtomicInteger attempts = new AtomicInteger();
+        FileStoreTable retry =
+                withConcurrentCommit(
+                        table,
+                        Snapshot.CommitKind.APPEND,
+                        attempts,
+                        t -> {
+                            if (overwrite) {
+                                try (BatchTableCommit c =
+                                        t.newBatchWriteBuilder()
+                                                .withOverwrite(Collections.singletonMap("pt", "b"))
+                                                .newCommit()) {
+                                    c.commit(prepareAppend(t, GenericRow.of(b, 6, 6)));
+                                }
+                            } else {
+                                commit(t, Collections.singletonList(compact(t, "b")), false);
+                            }
+                        });
+        ManifestCommittable append = new ManifestCommittable(1);
+        original.forEach(append::addFileCommittable);
+        prepareAppend(table, GenericRow.of(BinaryString.fromString("c"), 5, 5))
+                .forEach(append::addFileCommittable);
+        AppendOnlyFileStore store = spy((AppendOnlyFileStore) retry.store());
+        SnapshotManager manager = spy(store.snapshotManager());
+        doReturn(manager).when(store).snapshotManager();
+        try (FileStoreCommit commit = store.newCommit("retry", retry)) {
+            commit.commit(append, false);
+        }
+        assertThat(attempts.get()).isEqualTo(2);
+        verify(manager).tryGetSnapshot(Snapshot.FIRST_SNAPSHOT_ID);
+        if (overwrite) {
+            assertRows(table, 1, 2, 6, 5);
+        } else {
+            assertRows(table, 1, 2, 3, 4, 5);
+        }
+    }
+
+    @Test
+    void testReplayAfterOverwrite() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> original = prepareAppend(table, GenericRow.of(a, 1, 1));
+        commit(table, original, false);
+        try (BatchTableCommit overwrite =
+                table.newBatchWriteBuilder().withOverwrite().newCommit()) {
+            overwrite.commit(prepareAppend(table, GenericRow.of(a, 2, 2)));
+        }
+        assertThat(table.snapshotManager().latestSnapshot().commitKind())
+                .isEqualTo(Snapshot.CommitKind.OVERWRITE);
+        try (BatchTableCommit committer = table.newBatchWriteBuilder().newCommit()) {
+            committer.compactManifests();
+        }
+        commit(table, original, false);
+        assertRows(table, 2);
+        assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
+                .isPositive();
+        assertRows(table, 2);
+    }
+
+    @Test
+    void testPrepareSnapshotsAfterDuplicateFilteringDisabled() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> messages =
+                new ArrayList<>(prepareAppend(table, GenericRow.of(a, 1, 1)));
+        write(table, GenericRow.of(a, 2, 2));
+        messages.addAll(prepareAppend(table, GenericRow.of(a, 3, 3)));
+        assertThat(messages.get(0).checkFromSnapshot())
+                .isNotEqualTo(messages.get(1).checkFromSnapshot());
+        FileStoreTable disabled =
+                table.copy(Collections.singletonMap("commit.discard-duplicate-files", "false"));
+        commit(disabled, messages, false);
+        assertRows(table, 1, 2, 3);
+    }
+
+    @Test
+    void testMixedAppendSnapshotsAheadOfLatest() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        write(table, GenericRow.of(a, 1, 1));
+        long latest = table.snapshotManager().latestSnapshotId();
+        CommitMessage current = prepareAppend(table, GenericRow.of(a, 2, 2)).get(0);
+        CommitMessageImpl future =
+                (CommitMessageImpl) prepareAppend(table, GenericRow.of(a, 3, 3)).get(0);
+        List<CommitMessage> mixed =
+                Arrays.asList(current, future.withCheckFromSnapshot(latest + 1));
+        assertThatThrownBy(() -> commit(table, mixed, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ahead of latest snapshot");
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(latest);
+    }
+
+    @Test
+    void testInvalidAppendSnapshot() throws Exception {
+        FileStoreTable table = replayTable();
+        CommitMessageImpl message =
+                (CommitMessageImpl)
+                        prepareAppend(table, GenericRow.of(BinaryString.fromString("a"), 1, 1))
+                                .get(0);
+        assertThatThrownBy(
+                        () ->
+                                commit(
+                                        table,
+                                        Collections.singletonList(
+                                                message.withCheckFromSnapshot(-1)),
+                                        false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid append snapshot");
+    }
+
+    @Test
+    void testLiveReplayWithExpiredHistory() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> original = prepareAppend(table, GenericRow.of(a, 1, 1));
+        commit(table, original, false);
+        write(table, GenericRow.of(a, 2, 2));
+        assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
+                .isPositive();
+        commit(table, original, false);
+        assertRows(table, 1, 2);
+
+        // A fresh message has complete history even when its companion does not.
+        List<CommitMessage> mixed = new ArrayList<>(original);
+        try (BatchTableWrite writer = table.newBatchWriteBuilder().newWrite()) {
+            writer.write(GenericRow.of(a, 3, 3));
+            mixed.addAll(writer.prepareCommit());
+        }
+        commit(table, mixed, false);
+        assertRows(table, 1, 2, 3);
+    }
+
+    @Test
+    void testSkipUnrelatedCompactManifest() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString b = BinaryString.fromString("b");
+        write(table, GenericRow.of(b, 1, 1));
+        write(table, GenericRow.of(b, 2, 2));
+        ManifestCommittable append = new ManifestCommittable(1);
+        try (BatchTableWrite writer = table.newBatchWriteBuilder().newWrite()) {
+            writer.write(GenericRow.of(BinaryString.fromString("a"), 3, 3));
+            writer.prepareCommit().forEach(append::addFileCommittable);
+        }
+        commit(table, Collections.singletonList(compact(table, "b")), false);
+
+        AppendOnlyFileStore store = spy((AppendOnlyFileStore) table.store());
+        ManifestFile manifest = spy(store.manifestFileFactory().create());
+        ManifestFile.Factory factory = mock(ManifestFile.Factory.class);
+        when(factory.create()).thenReturn(manifest);
+        doReturn(factory).when(store).manifestFileFactory();
+        try (FileStoreCommit commit = store.newCommit("append-a", table)) {
+            commit.commit(append, false);
+        }
+        verify(manifest, never()).readExpireFileEntries(any(), any(), any());
+        assertRows(table, 3, 1, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAbortAfterRejectedReplayPreservesLiveFiles(boolean tagged) throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> original =
+                new ArrayList<>(prepareAppend(table, GenericRow.of(a, 1, 1)));
+        FileStoreTable writer =
+                table.copy(
+                        Collections.singletonMap(
+                                "commit.discard-duplicate-files", Boolean.toString(tagged)));
+        List<CommitMessage> live =
+                prepareAppend(writer, GenericRow.of(BinaryString.fromString("b"), 4, 4));
+        assertThat(live.get(0).checkFromSnapshot() != null).isEqualTo(tagged);
+        original.addAll(live);
+        Path path = appendPath(table, original.get(0));
+        commit(table, original, false);
+        write(table, GenericRow.of(a, 2, 2));
+        commit(table, Collections.singletonList(compact(table, "a")), false);
+        try (BatchTableCommit committer = table.newBatchWriteBuilder().newCommit()) {
+            committer.compactManifests();
+        }
+        write(table, GenericRow.of(a, 3, 3));
+        table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire();
+        assertThat(table.fileIO().exists(path)).isFalse();
+        long latest = table.snapshotManager().latestSnapshotId();
+
+        try (BatchTableCommit committer = table.newBatchWriteBuilder().newCommit()) {
+            assertThatThrownBy(() -> committer.commit(original))
+                    .hasRootCauseInstanceOf(FileNotFoundException.class)
+                    .hasStackTraceContaining(path.getName());
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(latest);
+            assertRows(table, 1, 2, 3, 4);
+            committer.abort(original);
+        }
+        assertRows(table, 1, 2, 3, 4);
+    }
+
+    @Test
+    void testAbortPreservesUntaggedAppendsWithDeduplicationEnabled() throws Exception {
+        FileStoreTable table = replayTable();
+        FileStoreTable writer =
+                table.copy(Collections.singletonMap("commit.discard-duplicate-files", "false"));
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> messages =
+                new ArrayList<>(prepareAppend(writer, GenericRow.of(a, 1, 1)));
+        commit(table, messages, false);
+        messages.addAll(prepareAppend(writer, GenericRow.of(a, 2, 2)));
+        messages.addAll(prepareAppend(writer, GenericRow.of(a, 3, 3)));
+        assertThat(messages).allMatch(message -> message.checkFromSnapshot() == null);
+
+        // Recovery cannot tell which of the remaining files was already committed.
+        Path pending = appendPath(table, messages.get(1));
+        assertThat(table.fileIO().delete(appendPath(table, messages.get(2)), false)).isTrue();
+        try (StreamTableCommit committer = table.newCommit("recovery")) {
+            assertThatThrownBy(
+                            () ->
+                                    committer.filterAndCommit(
+                                            Collections.singletonMap(42L, messages)))
+                    .hasMessageContaining("Cannot recover from this checkpoint");
+            committer.abort(messages);
+        }
+        assertRows(table, 1);
+        assertThat(table.fileIO().exists(pending)).isTrue();
+    }
+
+    @Test
+    void testAbortCleansOnlyUntaggedAppendsWithDeduplicationDisabled() throws Exception {
+        FileStoreTable table = replayTable();
+        FileStoreTable disabled =
+                table.copy(Collections.singletonMap("commit.discard-duplicate-files", "false"));
+        BinaryString a = BinaryString.fromString("a");
+        CommitMessage tagged = prepareAppend(table, GenericRow.of(a, 1, 1)).get(0);
+        CommitMessage untagged = prepareAppend(disabled, GenericRow.of(a, 2, 2)).get(0);
+        Path retained = appendPath(table, tagged);
+        Path deleted = appendPath(table, untagged);
+        assertThat(table.fileIO().exists(deleted)).isTrue();
+        try (BatchTableCommit committer = disabled.newBatchWriteBuilder().newCommit()) {
+            committer.abort(Arrays.asList(tagged, untagged));
+        }
+        assertThat(table.fileIO().exists(retained)).isTrue();
+        assertThat(table.fileIO().exists(deleted)).isFalse();
+    }
+
+    private Path appendPath(FileStoreTable table, CommitMessage message) {
+        DataFileMeta file = ((CommitMessageImpl) message).newFilesIncrement().newFiles().get(0);
+        return table.store()
+                .pathFactory()
+                .createDataFilePathFactory(message.partition(), message.bucket())
+                .toPath(file);
+    }
+
+    @Test
+    void testDelayedExternalAppendAfterExpiration(@TempDir java.nio.file.Path external)
+            throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(), external.toUri().toString());
+        options.put(CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY.key(), "round-robin");
+        FileStoreTable table = replayTable().copy(options);
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> delayed = prepareAppend(table, GenericRow.of(a, 1, 1));
+        assertThat(
+                        ((CommitMessageImpl) delayed.get(0))
+                                .newFilesIncrement()
+                                .newFiles()
+                                .get(0)
+                                .externalPath())
+                .isPresent();
+        write(table, GenericRow.of(a, 2, 2));
+        write(table, GenericRow.of(a, 3, 3));
+        assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
+                .isPositive();
+        commit(table, delayed, false);
+        assertRows(table, 1, 2, 3);
+    }
+
+    @Test
+    void testLiveReplayWithDelayedFirstCommitAfterExpiration() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> original = prepareAppend(table, GenericRow.of(a, 1, 1));
+        List<CommitMessage> delayed = prepareAppend(table, GenericRow.of(a, 2, 2));
+        commit(table, original, false);
+        write(table, GenericRow.of(a, 3, 3));
+        assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
+                .isPositive();
+
+        // Both messages predate the gap. Only the first file is already live.
+        List<CommitMessage> mixed = new ArrayList<>(original);
+        mixed.addAll(delayed);
+        commit(table, mixed, false);
+        assertRows(table, 1, 2, 3);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void testReplayAfterCompaction(boolean expireAppends, boolean recovery) throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString partition = BinaryString.fromString("a");
+        List<CommitMessage> original = prepareAppend(table, GenericRow.of(partition, 1, 1));
+        List<CommitMessage> delayed = prepareAppend(table, GenericRow.of(partition, 3, 3));
+        commit(table, original, false);
+        write(table, GenericRow.of(partition, 2, 2));
+        commit(table, Collections.singletonList(compact(table, "a")), false);
+        if (expireAppends) {
+            assertThat(
+                            table.newExpireSnapshots()
+                                    .config(table.coreOptions().expireConfig())
+                                    .expire())
+                    .isPositive();
+        }
+        try (BatchTableCommit committer = table.newBatchWriteBuilder().newCommit()) {
+            committer.compactManifests();
+        }
+
+        // A history gap must not undo a confirmed deletion.
+        CommitMessageSerializer serializer = new CommitMessageSerializer();
+        List<CommitMessage> replay = new ArrayList<>();
+        replay.add(
+                serializer.deserialize(
+                        serializer.getVersion(), serializer.serialize(original.get(0))));
+        replay.addAll(delayed);
+        if (recovery) {
+            try (StreamTableCommit committer = table.newCommit("recovery-user")) {
+                committer.filterAndCommit(Collections.singletonMap(42L, replay));
+            }
+        } else {
+            commit(table, replay, false);
+        }
+        assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
+                .isPositive();
+        assertRows(table, 1, 2, 3);
+    }
+
+    @Test
+    void testRecoveryRejectsMissingDelayedAppend() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString partition = BinaryString.fromString("a");
+        List<CommitMessage> replay =
+                new ArrayList<>(prepareAppend(table, GenericRow.of(partition, 1, 1)));
+        commit(table, replay, false);
+        write(table, GenericRow.of(partition, 2, 2));
+        commit(table, Collections.singletonList(compact(table, "a")), false);
+        table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire();
+        Path replaced = appendPath(table, replay.get(0));
+        assertThat(table.fileIO().exists(replaced)).isFalse();
+
+        replay.addAll(prepareAppend(table, GenericRow.of(partition, 3, 3)));
+        Path missing = appendPath(table, replay.get(1));
+        assertThat(table.fileIO().delete(missing, false)).isTrue();
+        try (StreamTableCommit committer = table.newCommit("recovery-user")) {
+            assertThatThrownBy(
+                            () -> committer.filterAndCommit(Collections.singletonMap(42L, replay)))
+                    .hasMessageContaining("Cannot recover from this checkpoint")
+                    .hasMessageContaining(missing.getName())
+                    .hasMessageNotContaining(replaced.getName());
+        }
+        assertRows(table, 1, 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testReplayWithUnrelatedCompaction(boolean recovery) throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString a = BinaryString.fromString("a");
+        BinaryString b = BinaryString.fromString("b");
+        List<CommitMessage> original = prepareAppend(table, GenericRow.of(a, 1, 1));
+        commit(table, original, false);
+        write(table, GenericRow.of(a, 2, 2));
+        commit(table, Collections.singletonList(compact(table, "a")), false);
+        write(table, GenericRow.of(b, 3, 3));
+        write(table, GenericRow.of(b, 4, 4));
+        try (BatchTableCommit committer = table.newBatchWriteBuilder().newCommit()) {
+            committer.compactManifests();
+        }
+
+        CommitMessageImpl task = compact(table, "b");
+        List<CommitMessage> replay = Arrays.asList(original.get(0), task);
+        if (recovery) {
+            long before = table.snapshotManager().latestSnapshotId();
+            Map<Long, List<CommitMessage>> checkpoint = Collections.singletonMap(42L, replay);
+            try (StreamTableCommit committer = table.newCommit("recovery-user")) {
+                assertThat(committer.filterAndCommit(checkpoint)).isEqualTo(1);
+                Snapshot snapshot = table.snapshotManager().latestSnapshot();
+                assertThat(snapshot.id()).isEqualTo(before + 1);
+                assertThat(snapshot.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+                assertThat(snapshot.commitIdentifier()).isEqualTo(42L);
+                assertThat(committer.filterAndCommit(checkpoint)).isZero();
+                assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshot.id());
+            }
+        } else {
+            commit(table, replay, false);
+        }
+        assertThat(liveFiles(table))
+                .containsAll(fileNames(task.compactIncrement().compactAfter()))
+                .doesNotContainAnyElementsOf(fileNames(task.compactIncrement().compactBefore()));
+        assertRows(table, 1, 2, 3, 4);
+        assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
+                .isPositive();
+        assertRows(table, 1, 2, 3, 4);
     }
 
     private FileStoreTable prepare() throws Exception {
