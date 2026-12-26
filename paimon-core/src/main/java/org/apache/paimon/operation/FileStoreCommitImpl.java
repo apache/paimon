@@ -450,6 +450,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     SimpleFileEntry.from(changes.appendTableFiles);
             if (refreshState != null
                     || !ignoreEmptyCommit
+                    || committable instanceof AppendChangesProvider.RecoveredAppend
                     || !changes.appendTableFiles.isEmpty()
                     || !changes.appendChangelog.isEmpty()
                     || !changes.appendIndexFiles.isEmpty()) {

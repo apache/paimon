@@ -559,8 +559,12 @@ public class AppendOnlySimpleTableTest extends SimpleTableTestBase {
         doReturn(store).when(replayTable).store();
         try (TableCommitImpl commit = replayTable.newCommit("replay")) {
             if (recovery) {
+                long before = table.snapshotManager().latestSnapshotId();
                 assertThat(commit.filterAndCommit(Collections.singletonMap(1L, original)))
                         .isEqualTo(1);
+                assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before + 1);
+                assertThat(commit.filterAndCommit(Collections.singletonMap(1L, original))).isZero();
+                assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before + 1);
             } else {
                 commit.commit(original);
             }

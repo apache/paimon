@@ -167,11 +167,14 @@ final class AppendChangesProvider implements CommitChangesProvider {
                                 checked));
             }
         }
-        return new ManifestCommittable(
-                committable.identifier(),
-                committable.watermark(),
-                pending,
-                committable.properties());
+        return new RecoveredAppend(committable, pending);
+    }
+
+    /** Preserve checkpoint progress even when recovery filters out every append file. */
+    static final class RecoveredAppend extends ManifestCommittable {
+        private RecoveredAppend(ManifestCommittable original, List<CommitMessage> pending) {
+            super(original.identifier(), original.watermark(), pending, original.properties());
+        }
     }
 
     @Nullable
