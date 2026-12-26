@@ -24,6 +24,7 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.LocalZoneTimestamp;
+import org.apache.paimon.format.orc.OrcTimestampUtil;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BinaryType;
@@ -206,10 +207,10 @@ public class FieldWriterFactory implements DataTypeVisitor<FieldWriter> {
     @Override
     public FieldWriter visit(TimestampType timestampType) {
         return (rowId, column, getters, columnId) -> {
-            Timestamp timestamp =
-                    getters.getTimestamp(columnId, timestampType.getPrecision()).toSQLTimestamp();
+            org.apache.paimon.data.Timestamp timestamp =
+                    getters.getTimestamp(columnId, timestampType.getPrecision());
             TimestampColumnVector vector = (TimestampColumnVector) column;
-            vector.set(rowId, timestamp);
+            OrcTimestampUtil.writeWallClock(vector, rowId, timestamp);
             // Timestamp consists of milliseconds (long - 8 bytes) and nanos (int - 4 bytes)
             return 12;
         };

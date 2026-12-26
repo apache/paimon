@@ -126,11 +126,15 @@ public class OrcFileFormat extends FileFormat implements SupportsFieldMetadata {
             RowType projectedRowType,
             @Nullable List<Predicate> filters) {
         List<OrcFilters.Predicate> orcPredicates = new ArrayList<>();
+        List<Predicate> orcResidualPredicates = new ArrayList<>();
         if (filters != null) {
             for (Predicate pred : filters) {
                 Optional<OrcFilters.Predicate> orcPred =
                         pred.visit(OrcPredicateFunctionVisitor.VISITOR);
-                orcPred.ifPresent(orcPredicates::add);
+                if (orcPred.isPresent()) {
+                    orcPredicates.add(orcPred.get());
+                    orcResidualPredicates.add(pred);
+                }
             }
         }
 
@@ -140,7 +144,8 @@ public class OrcFileFormat extends FileFormat implements SupportsFieldMetadata {
                 orcPredicates,
                 readBatchSize,
                 deletionVectorsEnabled,
-                legacyTimestampLtzType);
+                legacyTimestampLtzType,
+                orcResidualPredicates);
     }
 
     @Override

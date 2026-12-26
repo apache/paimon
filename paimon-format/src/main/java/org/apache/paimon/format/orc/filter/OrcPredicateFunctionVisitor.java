@@ -20,10 +20,12 @@ package org.apache.paimon.format.orc.filter;
 
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.format.orc.OrcTimestampUtil;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FunctionVisitor;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeRoot;
 
 import org.apache.hadoop.hive.ql.io.sarg.PredicateLeaf;
 
@@ -32,6 +34,7 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.sql.Date;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
@@ -146,7 +149,7 @@ public class OrcPredicateFunctionVisitor
 
     @Override
     public Optional<OrcFilters.Predicate> visitLessThan(FieldRef fieldRef, Object literal) {
-        return convertBinary(fieldRef, literal, OrcFilters.LessThan::new);
+        return convertBinary(fieldRef, literal, OrcFilters.LessThan::new, true);
     }
 
     @Override
@@ -156,7 +159,8 @@ public class OrcPredicateFunctionVisitor
                 literal,
                 (colName, litType, serializableLiteral) ->
                         new OrcFilters.Not(
-                                new OrcFilters.LessThan(colName, litType, serializableLiteral)));
+                                new OrcFilters.LessThan(colName, litType, serializableLiteral)),
+                true);
     }
 
     @Override
@@ -166,17 +170,18 @@ public class OrcPredicateFunctionVisitor
                 literal,
                 (colName, litType, serializableLiteral) ->
                         new OrcFilters.Not(
-                                new OrcFilters.Equals(colName, litType, serializableLiteral)));
+                                new OrcFilters.Equals(colName, litType, serializableLiteral)),
+                false);
     }
 
     @Override
     public Optional<OrcFilters.Predicate> visitLessOrEqual(FieldRef fieldRef, Object literal) {
-        return convertBinary(fieldRef, literal, OrcFilters.LessThanEquals::new);
+        return convertBinary(fieldRef, literal, OrcFilters.LessThanEquals::new, true);
     }
 
     @Override
     public Optional<OrcFilters.Predicate> visitEqual(FieldRef fieldRef, Object literal) {
-        return convertBinary(fieldRef, literal, OrcFilters.Equals::new);
+        return convertBinary(fieldRef, literal, OrcFilters.Equals::new, false);
     }
 
     @Override
@@ -187,7 +192,8 @@ public class OrcPredicateFunctionVisitor
                 (colName, litType, serializableLiteral) ->
                         new OrcFilters.Not(
                                 new OrcFilters.LessThanEquals(
-                                        colName, litType, serializableLiteral)));
+                                        colName, litType, serializableLiteral)),
+                true);
     }
 
     @Override
@@ -210,17 +216,25 @@ public class OrcPredicateFunctionVisitor
             }
         }
 
-        Object[] orcLiterals = new Object[literals.size()];
         for (int i = 0; i < literals.size(); i++) {
-            Object orcLiteral = toOrcObject(colType, literals.get(i));
+            if (unsafeTimestampEqualityPushdown(fieldRef, literals.get(i))
+                    || unsafeTimestampRangePushdown(fieldRef, literals.get(i))) {
+                return Optional.empty();
+            }
+        }
+
+        List<Object> orcLiterals = new ArrayList<>();
+        for (int i = 0; i < literals.size(); i++) {
+            Object orcLiteral = toOrcObject(fieldRef.type(), colType, literals.get(i));
             if (orcLiteral == null && literals.get(i) != null) {
                 // If conversion fails for non-null value, skip this predicate
                 return Optional.empty();
             }
-            orcLiterals[i] = orcLiteral;
+            orcLiterals.add(orcLiteral);
         }
 
-        return Optional.of(new OrcFilters.In(fieldRef.name(), colType, orcLiterals));
+        return Optional.of(
+                new OrcFilters.In(fieldRef.name(), colType, orcLiterals.toArray(new Object[0])));
     }
 
     @Override
@@ -257,10 +271,43 @@ public class OrcPredicateFunctionVisitor
         return c2.map(value -> new OrcFilters.Or(c1.get(), value));
     }
 
+    private static boolean unsafeTimestampEqualityPushdown(FieldRef fieldRef, Object literal) {
+        return fieldRef.type().getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                && literal instanceof Timestamp
+                && OrcTimestampUtil.hasStatisticsRepresentationShift((Timestamp) literal);
+    }
+
+    private static boolean unsafeTimestampRangePushdown(FieldRef fieldRef, Object literal) {
+        if (fieldRef.type().getTypeRoot() != DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
+                || !(literal instanceof Timestamp)) {
+            return false;
+        }
+        Timestamp timestamp = (Timestamp) literal;
+        if (OrcTimestampUtil.hasStatisticsRepresentationShift(timestamp)) {
+            return true;
+        }
+        // ORC compares range literals in stock representation while negative fractional values
+        // can be shifted in column statistics, reversing order at integral-second boundaries.
+        return timestamp.getMillisecond() < 0;
+    }
+
     private Optional<OrcFilters.Predicate> convertBinary(
             FieldRef fieldRef,
             Object literal,
             TriFunction<String, PredicateLeaf.Type, Serializable, OrcFilters.Predicate> func) {
+        return convertBinary(fieldRef, literal, func, false);
+    }
+
+    private Optional<OrcFilters.Predicate> convertBinary(
+            FieldRef fieldRef,
+            Object literal,
+            TriFunction<String, PredicateLeaf.Type, Serializable, OrcFilters.Predicate> func,
+            boolean rangeComparison) {
+        if (rangeComparison
+                ? unsafeTimestampRangePushdown(fieldRef, literal)
+                : unsafeTimestampEqualityPushdown(fieldRef, literal)) {
+            return Optional.empty();
+        }
         PredicateLeaf.Type litType = toOrcType(fieldRef.type());
         if (litType == null
                 || signedZeroPushdown(litType, literal)
@@ -268,7 +315,7 @@ public class OrcPredicateFunctionVisitor
             return Optional.empty();
         }
         // fetch literal and ensure it is serializable
-        Object orcObj = toOrcObject(litType, literal);
+        Object orcObj = toOrcObject(fieldRef.type(), litType, literal);
         // validate that literal is serializable
         return orcObj instanceof Serializable
                 ? Optional.of(func.apply(fieldRef.name(), litType, (Serializable) orcObj))
@@ -311,7 +358,8 @@ public class OrcPredicateFunctionVisitor
     }
 
     @Nullable
-    private static Object toOrcObject(PredicateLeaf.Type litType, Object literalObj) {
+    private static Object toOrcObject(
+            DataType dataType, PredicateLeaf.Type litType, Object literalObj) {
         if (literalObj == null) {
             return null;
         }
@@ -324,7 +372,11 @@ public class OrcPredicateFunctionVisitor
             case DATE:
                 return Date.valueOf(LocalDate.ofEpochDay(((Number) literalObj).longValue()));
             case TIMESTAMP:
-                return ((Timestamp) literalObj).toSQLTimestamp();
+                Timestamp timestamp = (Timestamp) literalObj;
+                if (dataType.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE) {
+                    return OrcTimestampUtil.toSqlTimestamp(timestamp);
+                }
+                return timestamp.toSQLTimestamp();
             default:
                 return literalObj;
         }

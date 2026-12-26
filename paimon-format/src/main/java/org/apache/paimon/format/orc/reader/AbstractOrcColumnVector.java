@@ -69,7 +69,8 @@ public abstract class AbstractOrcColumnVector
             ColumnVector vector,
             VectorizedRowBatch orcBatch,
             DataType dataType,
-            boolean legacyTimestampLtzType) {
+            boolean legacyTimestampLtzType,
+            boolean shiftedNegativeTimestampWrite) {
         if (vector instanceof LongColumnVector) {
             if (dataType.getTypeRoot() == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE) {
                 return new OrcLegacyTimestampColumnVector((LongColumnVector) vector, orcBatch);
@@ -83,22 +84,33 @@ public abstract class AbstractOrcColumnVector
         } else if (vector instanceof DecimalColumnVector) {
             return new OrcDecimalColumnVector((DecimalColumnVector) vector, orcBatch);
         } else if (vector instanceof TimestampColumnVector) {
-            return new OrcTimestampColumnVector(vector, orcBatch, dataType, legacyTimestampLtzType);
+            return new OrcTimestampColumnVector(
+                    vector,
+                    orcBatch,
+                    dataType,
+                    legacyTimestampLtzType,
+                    shiftedNegativeTimestampWrite);
         } else if (vector instanceof ListColumnVector) {
             return new OrcArrayColumnVector(
                     (ListColumnVector) vector,
                     orcBatch,
                     (ArrayType) dataType,
-                    legacyTimestampLtzType);
+                    legacyTimestampLtzType,
+                    shiftedNegativeTimestampWrite);
         } else if (vector instanceof StructColumnVector) {
             return new OrcRowColumnVector(
                     (StructColumnVector) vector,
                     orcBatch,
                     (RowType) dataType,
-                    legacyTimestampLtzType);
+                    legacyTimestampLtzType,
+                    shiftedNegativeTimestampWrite);
         } else if (vector instanceof MapColumnVector) {
             return new OrcMapColumnVector(
-                    (MapColumnVector) vector, orcBatch, (MapType) dataType, legacyTimestampLtzType);
+                    (MapColumnVector) vector,
+                    orcBatch,
+                    (MapType) dataType,
+                    legacyTimestampLtzType,
+                    shiftedNegativeTimestampWrite);
         } else {
             throw new UnsupportedOperationException(
                     "Unsupported vector: " + vector.getClass().getName());
