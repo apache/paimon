@@ -35,6 +35,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.data.NestedRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.WrappedGenericArray;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
@@ -236,7 +237,13 @@ public class InternalRowUtils {
 
             for (int i = 0; i < row.getFieldCount(); ++i) {
                 DataType fieldType = rowType.getTypeAt(i);
-                ret.setField(i, copy(get(row, i, fieldType), fieldType));
+                Object field = get(row, i, fieldType);
+                if (field == null
+                        && row instanceof GenericRow
+                        && ((GenericRow) row).getRawField(i) instanceof WrappedGenericArray) {
+                    field = ((GenericRow) row).getRawField(i);
+                }
+                ret.setField(i, copy(field, fieldType));
             }
 
             return ret;
@@ -246,6 +253,10 @@ public class InternalRowUtils {
     public static InternalArray copyArray(InternalArray from, DataType eleType) {
         if (from instanceof BinaryArray) {
             return ((BinaryArray) from).copy();
+        }
+        if (from instanceof WrappedGenericArray) {
+            return ((WrappedGenericArray) from)
+                    .copy(array -> (GenericArray) copyArray(array, eleType));
         }
 
         if (!eleType.isNullable()) {
