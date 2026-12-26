@@ -35,6 +35,9 @@ public class FieldLastNonNullValueAgg extends FieldAggregator {
     }
 
     @Override
+    public void validateRetract(Object accumulator, Object retractField) {}
+
+    @Override
     public Object retract(Object accumulator, Object retractField) {
         return retractField != null ? null : accumulator;
     }
