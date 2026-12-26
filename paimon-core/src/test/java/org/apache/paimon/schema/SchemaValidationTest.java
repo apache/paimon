@@ -1280,6 +1280,34 @@ class SchemaValidationTest {
     }
 
     @Test
+    public void testDedicatedMapOptions() {
+        List<DataField> fields =
+                singletonList(
+                        new DataField(
+                                0,
+                                "metrics",
+                                DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT())));
+        Map<String, String> options = new HashMap<>();
+        options.put(BUCKET.key(), "-1");
+        options.put("fields.metrics.map.storage-layout", "shared-shredding");
+        options.put("fields.metrics.map.shared-shredding.column-placement-policy", "dedicated");
+        options.put("fields.metrics.map.shared-shredding.max-columns", "1");
+        options.put("map.shared-shredding.infer-rows", "0");
+        Runnable validate =
+                () ->
+                        validateTableSchema(
+                                new TableSchema(
+                                        1, fields, 0, emptyList(), emptyList(), options, ""));
+        assertThatThrownBy(validate::run).hasMessageContaining("needs required-keys");
+        options.put("fields.metrics.map.shared-shredding.required-keys", "a,b");
+        assertThatThrownBy(validate::run).hasMessageContaining("exceeds max-columns");
+        options.put("fields.metrics.map.shared-shredding.required-keys", "a,a");
+        validate.run();
+        options.put("fields.metrics.map.shared-shredding.column-placement-policy", "lru");
+        assertThatThrownBy(validate::run).hasMessageContaining("requires the dedicated policy");
+    }
+
+    @Test
     public void testMapStorageLayout() {
         List<DataField> fields =
                 Arrays.asList(

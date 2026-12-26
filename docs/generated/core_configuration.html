@@ -1264,6 +1264,18 @@ Mainly to resolve data skew on primary keys. We recommend starting with 64 mb wh
             <td>Suggested file size of a manifest file.</td>
         </tr>
         <tr>
+            <td><h5>map.shared-shredding.infer-memory</h5></td>
+            <td style="word-wrap: break-word;">64 mb</td>
+            <td>MemorySize</td>
+            <td>Stop sampling dedicated MAP columns when buffered binary rows reach this size.</td>
+        </tr>
+        <tr>
+            <td><h5>map.shared-shredding.infer-rows</h5></td>
+            <td style="word-wrap: break-word;">10000</td>
+            <td>Integer</td>
+            <td>Maximum rows sampled per file for dedicated MAP columns. Set to zero to use only required keys.</td>
+        </tr>
+        <tr>
             <td><h5>merge-engine</h5></td>
             <td style="word-wrap: break-word;">deduplicate</td>
             <td><p>Enum</p></td>

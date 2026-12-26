@@ -161,6 +161,126 @@ public class MapSharedShreddingTableTest extends TableTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc"})
+    public void testMissingDedicatedKeyWithNonNullValues(String format) throws Exception {
+        Schema schema =
+                nonNullMapSchema(format, 1)
+                        .option(
+                                "fields.metrics.map.shared-shredding.column-placement-policy",
+                                "dedicated")
+                        .option("fields.metrics.map.shared-shredding.required-keys", "hot")
+                        .build();
+        catalog.createTable(identifier(format), schema, false);
+        Table table = catalog.getTable(identifier(format));
+
+        write(table, GenericRow.of(1, mapOf("cold", 1L)));
+
+        assertThat(readMapsById(table.newReadBuilder()))
+                .containsOnlyKeys(1)
+                .containsEntry(1, javaMapOf("cold", 1L));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"parquet,plain", "parquet,sequential", "parquet,lru", "orc,lru"})
+    public void testUnusedSharedColumnWithNonNullValues(String format, String policy)
+            throws Exception {
+        Schema schema =
+                nonNullMapSchema(format, 2)
+                        .option(
+                                "fields.metrics.map.shared-shredding.column-placement-policy",
+                                policy)
+                        .build();
+        catalog.createTable(identifier(format), schema, false);
+        Table table = catalog.getTable(identifier(format));
+
+        write(table, GenericRow.of(1, mapOf("a", 1L)), GenericRow.of(2, mapOf()));
+
+        assertThat(readMapsById(table.newReadBuilder()))
+                .containsOnlyKeys(1, 2)
+                .containsEntry(1, javaMapOf("a", 1L))
+                .containsEntry(2, javaMapOf());
+    }
+
+    private Schema.Builder nonNullMapSchema(String format, int maxColumns) {
+        return Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column(
+                        "metrics",
+                        DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.BIGINT().notNull()))
+                .option("bucket", "-1")
+                .option("file.format", format)
+                .option("fields.metrics.map.storage-layout", "shared-shredding")
+                .option(
+                        "fields.metrics.map.shared-shredding.max-columns",
+                        String.valueOf(maxColumns));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"parquet,2,64mb", "orc,2,64mb", "parquet,0,64mb", "orc,10000,1b"})
+    public void testDedicatedColumns(String format, int inferRows, String memory) throws Exception {
+        createTable(format, 2, "metrics", "labels");
+        catalog.alterTable(
+                identifier(format),
+                Arrays.asList(
+                        SchemaChange.setOption(
+                                "fields.metrics.map.shared-shredding.column-placement-policy",
+                                "dedicated"),
+                        SchemaChange.setOption(
+                                "fields.metrics.map.shared-shredding.required-keys", "key1, key1"),
+                        SchemaChange.setOption(
+                                "map.shared-shredding.infer-rows", String.valueOf(inferRows)),
+                        SchemaChange.setOption("map.shared-shredding.infer-memory", memory)),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier(format));
+        write(
+                table,
+                GenericRow.of(1, mapOf("key2", 10L), mapOf("x", 1L)),
+                GenericRow.of(2, mapOf("key2", 20L, "cold", 30L), mapOf("y", 2L)),
+                GenericRow.of(3, mapOf("key1", 40L, "cold", 50L), mapOf()),
+                GenericRow.of(4, mapOf("key1", null, "cold", 60L), null));
+
+        DataFileWithSplit file = currentDataFiles(table).get(0);
+        MapSharedShreddingFieldMeta meta = readSharedShreddingFieldMeta(table, file, "metrics");
+        assertThat(meta.fieldToColumns().get(meta.nameToId().get("key1"))).containsExactly(0);
+        assertThat(meta.overflowFieldSet()).contains(meta.nameToId().get("cold"));
+        if (inferRows == 0) {
+            assertThat(meta.numColumns()).isOne();
+            assertThat(meta.overflowFieldSet()).contains(meta.nameToId().get("key2"));
+        } else {
+            assertThat(meta.numColumns()).isEqualTo(2);
+            assertThat(meta.fieldToColumns().get(meta.nameToId().get("key2"))).containsExactly(1);
+        }
+        assertThat(readSharedShreddingFieldMeta(table, file, "labels").overflowFieldSet())
+                .isEmpty();
+        RowType value = DataTypes.ROW(DataTypes.FIELD(0, "0", DataTypes.BIGINT()));
+        RowType projection =
+                DataTypes.ROW(
+                        MapSelectedKeysMetadataUtils.withSelectedKeys(
+                                DataTypes.FIELD(1, "metrics", value),
+                                value,
+                                Collections.singletonList("key1")));
+        RowType physical =
+                MapSharedShreddingUtils.buildPhysicalReadType(
+                        projection, Collections.singletonMap("metrics", meta));
+        assertThat(((RowType) physical.getTypeAt(0)).getFieldNames())
+                .containsExactly("__field_mapping", "__col_0");
+        assertThat(readSelectedKeysById(table))
+                .containsEntry(1, Arrays.asList(null, 10L, null))
+                .containsEntry(2, Arrays.asList(null, 20L, null))
+                .containsEntry(3, Arrays.asList(40L, null, null))
+                .containsEntry(4, Arrays.asList(null, null, null));
+        Map<Integer, Map<String, Long>> actual = new LinkedHashMap<>();
+        for (InternalRow row : read(table)) {
+            actual.put(row.getInt(0), toJavaMap(row.getMap(1)));
+        }
+        assertThat(actual)
+                .containsEntry(1, javaMapOf("key2", 10L))
+                .containsEntry(2, javaMapOf("key2", 20L, "cold", 30L))
+                .containsEntry(3, javaMapOf("key1", 40L, "cold", 50L))
+                .containsEntry(4, javaMapOf("key1", null, "cold", 60L));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"orc", "parquet"})
     public void testReadSelectedKeysAsRow(String format) throws Exception {
         Table table = createTable(format, 1, "metrics");
