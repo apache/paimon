@@ -20,6 +20,7 @@ package org.apache.paimon.format.blob;
 
 import org.apache.paimon.data.BlobConsumer;
 import org.apache.paimon.data.BlobFetchMetricReporter;
+import org.apache.paimon.data.BlobViewStruct;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -82,6 +83,8 @@ interface BlobElementSerializer {
     interface Reader extends Closeable {
 
         Object placeholder();
+
+        void setAccessLogReference(BlobViewStruct reference);
 
         Object read(long payloadPosition, long payloadLength);
     }
