@@ -2111,8 +2111,9 @@ public class SchemaManagerTest {
                 .isEqualTo(DataTypes.MAP(DataTypes.INT(), DataTypes.BIGINT()));
     }
 
-    @Test
-    public void testUpdateRowTypeInArrayAndMap() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"value", "placeholder"})
+    public void testUpdateRowTypeInArrayAndMap(String mapValueMarker) throws Exception {
         RowType innerType =
                 RowType.of(
                         new DataField(2, "f1", DataTypes.INT()),
@@ -2135,15 +2136,17 @@ public class SchemaManagerTest {
 
         SchemaChange addColumn =
                 SchemaChange.addColumn(
-                        new String[] {"v", "element", "value", "f3"},
+                        new String[] {"v", "element", mapValueMarker, "f3"},
                         DataTypes.STRING(),
                         null,
                         SchemaChange.Move.first("f3"));
         SchemaChange dropColumn =
-                SchemaChange.dropColumn(new String[] {"v", "element", "value", "f2"});
+                SchemaChange.dropColumn(new String[] {"v", "element", mapValueMarker, "f2"});
         SchemaChange updateColumnType =
                 SchemaChange.updateColumnType(
-                        new String[] {"v", "element", "value", "f1"}, DataTypes.BIGINT(), false);
+                        new String[] {"v", "element", mapValueMarker, "f1"},
+                        DataTypes.BIGINT(),
+                        false);
         manager.commitChanges(addColumn, dropColumn, updateColumnType);
 
         innerType =

@@ -978,11 +978,11 @@ final class SchemaManagerUtils {
                     return extractRowDataFields(
                             ((ArrayType) type).getElementType(), nestedFields, depth + 1);
                 case MAP:
+                    // Some clients use placeholders other than "value" for map values.
                     checkArgument(
                             depth >= updateFieldNames.length
-                                    || SchemaMergingUtils.MAP_VALUE_FIELD_NAME.equalsIgnoreCase(
-                                            updateFieldNames[depth]),
-                            "Cannot alter '%s'. Only map values can be altered.",
+                                    || !"key".equalsIgnoreCase(updateFieldNames[depth]),
+                            "Cannot alter a map key in column path '%s'.",
                             String.join(".", updateFieldNames));
                     return extractRowDataFields(
                             ((MapType) type).getValueType(), nestedFields, depth + 1);
