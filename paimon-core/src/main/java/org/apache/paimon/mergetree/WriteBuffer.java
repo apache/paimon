@@ -74,5 +74,13 @@ public interface WriteBuffer {
     @FunctionalInterface
     interface KvConsumer {
         void accept(KeyValue kv) throws IOException;
+
+        /** Forward both parts of a partial aggregate in order. */
+        default void accept(@Nullable KeyValue previous, KeyValue current) throws IOException {
+            if (previous != null) {
+                accept(previous);
+            }
+            accept(current);
+        }
     }
 }

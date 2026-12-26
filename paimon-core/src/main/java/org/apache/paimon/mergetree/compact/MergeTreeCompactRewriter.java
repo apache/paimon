@@ -24,12 +24,13 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.FileReaderFactory;
 import org.apache.paimon.io.KeyValueFileWriterFactory;
-import org.apache.paimon.io.RollingFileWriter;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.mergetree.DropDeleteReader;
 import org.apache.paimon.mergetree.MergeSorter;
 import org.apache.paimon.mergetree.MergeTreeReaders;
+import org.apache.paimon.mergetree.MergeTreeRunWriter;
 import org.apache.paimon.mergetree.SortedRun;
+import org.apache.paimon.mergetree.compact.MergeFunction.PartialMerge;
 import org.apache.paimon.operation.metrics.CompactionMetrics;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.RecordReaderIterator;
@@ -77,18 +78,31 @@ public class MergeTreeCompactRewriter extends AbstractCompactRewriter {
 
     protected CompactResult rewriteCompaction(
             int outputLevel, boolean dropDelete, List<List<SortedRun>> sections) throws Exception {
-        RollingFileWriter<KeyValue, DataFileMeta> writer =
-                writerFactory.createRollingMergeTreeFileWriter(outputLevel, FileSource.COMPACT);
+        MergeTreeRunWriter writer =
+                new MergeTreeRunWriter(writerFactory, outputLevel, FileSource.COMPACT);
         RecordReader<KeyValue> reader = null;
         Exception collectedExceptions = null;
         try {
+            MergeFunction<KeyValue> function = mfFactory.create();
+            // An older run may still contain a value cleared by this partial merge.
+            PartialMerge partial =
+                    dropDelete || mfFactory instanceof LookupMergeFunction.Factory
+                            ? null
+                            : function.createPartialMerge(
+                                    writerFactory.keyType(), writerFactory.valueType());
             reader =
                     readerForMergeTree(
-                            sections, new ReducerMergeFunctionWrapper(mfFactory.create()));
+                            sections,
+                            partial != null ? partial : new ReducerMergeFunctionWrapper(function));
             if (dropDelete) {
                 reader = new DropDeleteReader(reader);
             }
-            writer.write(new RecordReaderIterator<>(reader));
+            try (RecordReaderIterator<KeyValue> records = new RecordReaderIterator<>(reader)) {
+                while (records.hasNext()) {
+                    KeyValue result = records.next();
+                    writer.accept(partial == null ? null : partial.previousResult(), result);
+                }
+            }
         } catch (Exception e) {
             collectedExceptions = e;
         } finally {
