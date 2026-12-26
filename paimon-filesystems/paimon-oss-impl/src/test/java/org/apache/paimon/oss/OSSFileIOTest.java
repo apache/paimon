@@ -44,6 +44,7 @@ import com.aliyun.oss.model.UploadPartCopyRequest;
 import com.aliyun.oss.model.UploadPartCopyResult;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 
 import java.net.MalformedURLException;
 import java.net.URI;
@@ -61,6 +62,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -69,6 +73,19 @@ import static org.mockito.Mockito.when;
 
 /** Tests for {@link OSSFileIO}. */
 public class OSSFileIOTest {
+
+    @Test
+    public void testGuardedWriteUsesOssAtomicWrite() throws Exception {
+        OSSFileIO fileIO = mock(OSSFileIO.class, CALLS_REAL_METHODS);
+        Path target = new Path("oss://bucket/table/snapshot/snapshot-2");
+        doReturn(true).when(fileIO).tryToWriteAtomic(target, "content");
+        Runnable guard = mock(Runnable.class);
+
+        assertThat(fileIO.tryToWriteAtomic(target, "content", guard)).isTrue();
+        InOrder order = inOrder(guard, fileIO);
+        order.verify(guard).run();
+        order.verify(fileIO).tryToWriteAtomic(target, "content");
+    }
 
     @Test
     public void testCreateBlobPresignedUrlMaterializesSinglePart() throws Exception {

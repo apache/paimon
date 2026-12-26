@@ -26,6 +26,7 @@ import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.RemoteIterator;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.VectoredReadable;
+import org.apache.paimon.utils.FileIOUtils;
 import org.apache.paimon.utils.Pair;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
@@ -261,6 +262,12 @@ public abstract class HadoopCompliantFileIO implements FileIO {
     public boolean mkdirs(Path path) throws IOException {
         org.apache.hadoop.fs.Path hadoopPath = path(path);
         return getFileSystem(hadoopPath, false).mkdirs(hadoopPath);
+    }
+
+    @Override
+    public boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
+            throws IOException {
+        return FileIOUtils.tryToWriteAtomicByRename(this, path, content, beforePublish);
     }
 
     @Override

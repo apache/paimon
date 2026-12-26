@@ -23,6 +23,7 @@ import org.apache.paimon.RefreshState;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.annotation.VisibleForTesting;
+import org.apache.paimon.catalog.RenamingSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
@@ -1406,6 +1407,19 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 snapshotCache.put(
                         commitFailRetry.latestSnapshot.id(), commitFailRetry.latestSnapshot);
                 startCheckSnapshot = commitFailRetry.latestSnapshot.id() + 1;
+            }
+            // Only a rejected filesystem publication is known not to have committed. An
+            // exception or a catalog returning false can still mean success, so those retries
+            // must not skip missing history when checking the commit identity.
+            if (snapshotCommit instanceof RenamingSnapshotCommit
+                    && commitFailRetry.exception == null
+                    && startCheckSnapshot < latestSnapshot.id()) {
+                Long earliest = snapshotManager.earliestSnapshotId();
+                if (earliest != null && earliest > startCheckSnapshot) {
+                    startCheckSnapshot = earliest;
+                    // Missing deltas invalidate the previous attempt's incremental conflict scan.
+                    retryResult = null;
+                }
             }
             for (long i = startCheckSnapshot; i <= latestSnapshot.id(); i++) {
                 Snapshot snapshot = snapshotCache.computeIfAbsent(i, snapshotManager::snapshot);

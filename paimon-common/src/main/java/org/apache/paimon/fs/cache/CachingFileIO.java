@@ -208,6 +208,12 @@ public class CachingFileIO implements FileIO {
     }
 
     @Override
+    public boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
+            throws IOException {
+        return delegate.tryToWriteAtomic(path, content, beforePublish);
+    }
+
+    @Override
     public RemoteIterator<FileStatus> listFilesIterative(Path path, boolean recursive)
             throws IOException {
         // the interface default would hide the delegate's iterative listing override and list

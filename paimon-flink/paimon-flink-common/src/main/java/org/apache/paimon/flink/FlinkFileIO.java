@@ -116,6 +116,12 @@ public class FlinkFileIO implements FileIO {
     }
 
     @Override
+    public boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
+            throws IOException {
+        return FileIOUtils.tryToWriteAtomicByRename(this, path, content, beforePublish);
+    }
+
+    @Override
     public boolean rename(Path src, Path dst) throws IOException {
         org.apache.flink.core.fs.Path flinkSrc = path(src);
         org.apache.flink.core.fs.Path flinkDst = path(dst);

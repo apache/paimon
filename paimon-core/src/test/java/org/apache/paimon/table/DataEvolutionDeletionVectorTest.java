@@ -1343,7 +1343,7 @@ public class DataEvolutionDeletionVectorTest extends DataEvolutionTestBase {
                                 return invocation.callRealMethod();
                             })
                     .when(fileIO)
-                    .tryToWriteAtomic(any(Path.class), anyString());
+                    .tryToWriteAtomic(any(Path.class), anyString(), any());
             commitTable =
                     new AppendOnlyFileStoreTable(
                             fileIO, table.location(), table.schema(), table.catalogEnvironment());

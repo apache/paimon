@@ -404,18 +404,18 @@ public interface FileIO extends Serializable, Closeable {
      * @return false if target file exists
      */
     default boolean tryToWriteAtomic(Path path, String content) throws IOException {
-        Path tmp = path.createTempPath();
-        boolean success = false;
-        try {
-            writeFile(tmp, content, false);
-            success = rename(tmp, path);
-        } finally {
-            if (!success) {
-                deleteQuietly(tmp);
-            }
-        }
+        return FileIOUtils.tryToWriteAtomicByRename(this, path, content, () -> {});
+    }
 
-        return success;
+    /**
+     * Like {@link #tryToWriteAtomic(Path, String)}, but abort if {@code beforePublish} throws.
+     * Implementations staging a temporary file should run the check after closing it, just before
+     * rename. By default retain the file system's existing atomic write (e.g. a conditional PUT).
+     */
+    default boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
+            throws IOException {
+        beforePublish.run();
+        return tryToWriteAtomic(path, content);
     }
 
     default void writeFile(Path path, String content, boolean overwrite) throws IOException {

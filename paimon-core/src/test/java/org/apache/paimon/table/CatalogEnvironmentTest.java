@@ -54,6 +54,7 @@ import static org.apache.paimon.options.CatalogOptions.METASTORE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -469,7 +470,7 @@ class CatalogEnvironmentTest {
         when(manager.fileIO()).thenReturn(fileIO);
         when(manager.branch()).thenReturn("main");
         when(manager.snapshotPath(1L)).thenReturn(snapshotPath);
-        when(fileIO.tryToWriteAtomic(snapshotPath, "{}")).thenReturn(true);
+        when(fileIO.tryToWriteAtomic(eq(snapshotPath), eq("{}"), any())).thenReturn(true);
         Snapshot snapshot = mock(Snapshot.class);
         when(snapshot.id()).thenReturn(1L);
         when(snapshot.toJson())

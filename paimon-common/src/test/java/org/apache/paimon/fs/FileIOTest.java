@@ -25,6 +25,7 @@ import org.apache.paimon.options.Options;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 import java.io.File;
@@ -56,6 +57,18 @@ import static org.assertj.core.api.Assertions.tuple;
 public class FileIOTest {
 
     @TempDir java.nio.file.Path tempDir;
+
+    @Test
+    public void testGuardedWritePreservesAtomicOverride() throws IOException {
+        FileIO fileIO = Mockito.mock(FileIO.class, Mockito.CALLS_REAL_METHODS);
+        Path target = new Path(tempDir.resolve("target").toUri());
+        Mockito.doReturn(true).when(fileIO).tryToWriteAtomic(target, "content");
+        Runnable guard = Mockito.mock(Runnable.class);
+        assertThat(fileIO.tryToWriteAtomic(target, "content", guard)).isTrue();
+        InOrder order = Mockito.inOrder(guard, fileIO);
+        order.verify(guard).run();
+        order.verify(fileIO).tryToWriteAtomic(target, "content");
+    }
 
     @Test
     public void testAtomicWritePreservesFlushFailure() throws IOException {
