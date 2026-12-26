@@ -171,15 +171,21 @@ def check_update_access(table):
     table._native_table()._authorize_update()
 
 
+def _index_messages(operation, prepare, request, partition_filter, **kwargs):
+    try:
+        messages = prepare(request, partition_filter, **kwargs)
+    except NotImplementedError as error:
+        unsupported_native(str(error))
+    return require_native(messages, 'global index {} for {}'.format(operation, request._index_type))
+
+
 def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
     from pypaimon.execution.native.write.native_index_build import build_native_global_index
-    from pypaimon.execution.native.write.native_index_build import native_index_messages
-    return native_index_messages(
+    return _index_messages(
         'build', build_native_global_index, request, partition_filter,
         execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
 
 
 def build_global_index_drop(request, partition_filter):
     from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
-    from pypaimon.execution.native.write.native_index_build import native_index_messages
-    return native_index_messages('drop', build_native_global_index_drop, request, partition_filter)
+    return _index_messages('drop', build_native_global_index_drop, request, partition_filter)

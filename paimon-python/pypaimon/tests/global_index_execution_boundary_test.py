@@ -50,7 +50,7 @@ from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
-from pypaimon.execution.native.write import native_index_build, native_index_drop
+from pypaimon.execution.native.write import builder as native_write, native_index_build, native_index_drop
 
 runtime = ModuleType('pypaimon_rust')
 runtime.__path__ = []
@@ -71,7 +71,7 @@ options = CoreOptions(Options({
     'bucket': '-1', 'row-tracking.enabled': 'true', 'native.enabled': 'true',
 }))
 table = SimpleNamespace(
-    options=options, identifier='db.table', is_primary_key_table=False,
+    _write=native_write, options=options, identifier='db.table', is_primary_key_table=False,
     field_dict={'embedding': DataField(0, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT')))},
 )
 def copy_table(values):
@@ -196,10 +196,12 @@ from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 
+from pypaimon.execution.python.write import builder as python_write
+
 read_builder = Mock()
 read_builder.new_scan.return_value.plan_all.return_value.splits.return_value = []
 table = SimpleNamespace(
-    options=CoreOptions(Options({
+    _write=python_write, options=CoreOptions(Options({
         'bucket': '-1', 'row-tracking.enabled': 'true', 'native.enabled': 'false',
     })),
     identifier='db.table', is_primary_key_table=False,
