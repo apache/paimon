@@ -83,12 +83,12 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
 
     private static final Logger LOG = LoggerFactory.getLogger(RawFileSplitRead.class);
 
-    private final FileIO fileIO;
-    private final SchemaManager schemaManager;
-    private final TableSchema schema;
+    protected final FileIO fileIO;
+    protected final SchemaManager schemaManager;
+    protected final TableSchema schema;
     private final Function<TableSchema, List<DataField>> fieldsExtractor;
     private final FileFormatDiscover formatDiscover;
-    private final FileStorePathFactory pathFactory;
+    protected final FileStorePathFactory pathFactory;
     private final Map<FormatKey, FormatReaderMapping> formatReaderMappings;
     private final boolean fileIndexReadEnabled;
     private final boolean fileIndexReadIgnoreUnknownType;
@@ -216,12 +216,17 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
             List<DataFileMeta> files,
             List<DeletionFile> deletionFiles)
             throws IOException {
+        return createReader(partition, bucket, files, createDvFactories(files, deletionFiles));
+    }
+
+    protected Map<String, IOExceptionSupplier<DeletionVector>> createDvFactories(
+            List<DataFileMeta> files, @Nullable List<DeletionFile> deletionFiles) {
         DeletionVector.Factory dvFactory = DeletionVector.factory(fileIO, files, deletionFiles);
         Map<String, IOExceptionSupplier<DeletionVector>> dvFactories = new HashMap<>();
         for (DataFileMeta file : files) {
             dvFactories.put(file.fileName(), () -> dvFactory.create(file.fileName()).orElse(null));
         }
-        return createReader(partition, bucket, files, dvFactories);
+        return dvFactories;
     }
 
     public RecordReader<InternalRow> createReader(
@@ -230,8 +235,19 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
             List<DataFileMeta> files,
             @Nullable Map<String, IOExceptionSupplier<DeletionVector>> dvFactories)
             throws IOException {
-        DataFilePathFactory dataFilePathFactory =
-                pathFactory.createDataFilePathFactory(partition, bucket);
+        return createReader(
+                partition,
+                pathFactory.createDataFilePathFactory(partition, bucket),
+                files,
+                dvFactories);
+    }
+
+    protected RecordReader<InternalRow> createReader(
+            BinaryRow partition,
+            DataFilePathFactory dataFilePathFactory,
+            List<DataFileMeta> files,
+            @Nullable Map<String, IOExceptionSupplier<DeletionVector>> dvFactories)
+            throws IOException {
         List<ReaderSupplier<InternalRow>> suppliers = new ArrayList<>();
 
         RowType outputRowType = readRowType;
@@ -303,6 +319,16 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
         return limit != null && limit <= Integer.MAX_VALUE ? limit.intValue() : null;
     }
 
+    protected TableSchema getDataSchema(DataFileMeta fileMeta) {
+        long schemaId = fileMeta.schemaId();
+        return schemaId == schema.id() ? schema : schemaManager.schema(schemaId);
+    }
+
+    @Nullable
+    protected String getFileBranch(DataFileMeta fileMeta) {
+        return null;
+    }
+
     private ReaderSupplier<InternalRow> createFileReader(
             BinaryRow partition,
             DataFilePathFactory dataFilePathFactory,
@@ -312,18 +338,11 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
             @Nullable Map<String, IOExceptionSupplier<DeletionVector>> dvFactories,
             @Nullable RoaringBitmap32 selectedPositions) {
         String formatIdentifier = DataFilePathFactory.formatIdentifier(file.fileName());
-        long schemaId = file.schemaId();
 
         FormatReaderMapping formatReaderMapping =
                 formatReaderMappings.computeIfAbsent(
-                        new FormatKey(file.schemaId(), formatIdentifier),
-                        key ->
-                                formatBuilder.build(
-                                        formatIdentifier,
-                                        schema,
-                                        schemaId == schema.id()
-                                                ? schema
-                                                : schemaManager.schema(schemaId)));
+                        new FormatKey(file.schemaId(), formatIdentifier, null, getFileBranch(file)),
+                        key -> formatBuilder.build(formatIdentifier, schema, getDataSchema(file)));
 
         IOExceptionSupplier<DeletionVector> dvFactory =
                 dvFactories == null ? null : dvFactories.get(file.fileName());

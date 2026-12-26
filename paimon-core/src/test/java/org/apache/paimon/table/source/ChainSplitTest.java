@@ -22,8 +22,12 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataFileMetaSerializer;
 import org.apache.paimon.io.DataFileTestDataGenerator;
+import org.apache.paimon.io.DataInputDeserializer;
+import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.SerializationUtils;
 
 import org.junit.jupiter.api.Test;
 
@@ -124,5 +128,64 @@ public class ChainSplitTest {
                         .withDataFiles(Collections.singletonList(file))
                         .build();
         assertThat(ChainSplit.from(dataSplit, "snapshot").bucket()).isEqualTo(3);
+    }
+
+    @Test
+    public void testRawConvertiblePropagationAndSerde() throws IOException, ClassNotFoundException {
+        DataFileMeta file = DataFileTestDataGenerator.builder().build().next().meta;
+        DataSplit rawBatchSplit =
+                DataSplit.builder()
+                        .withPartition(BinaryRow.EMPTY_ROW)
+                        .withBucket(1)
+                        .withBucketPath("file:/warehouse/branch/branch-snapshot/bucket-1")
+                        .withDataFiles(Collections.singletonList(file))
+                        .rawConvertible(true)
+                        .build();
+        ChainSplit rawChainSplit = ChainSplit.from(rawBatchSplit, "snapshot");
+        assertThat(rawChainSplit.rawConvertible()).isTrue();
+
+        byte[] bytes = InstantiationUtil.serializeObject(rawChainSplit);
+        ChainSplit restored =
+                InstantiationUtil.deserializeObject(bytes, ChainSplit.class.getClassLoader());
+        assertThat(restored.rawConvertible()).isTrue();
+        assertThat(restored).isEqualTo(rawChainSplit);
+
+        DataSplit streamingSplit =
+                DataSplit.builder()
+                        .withPartition(BinaryRow.EMPTY_ROW)
+                        .withBucket(1)
+                        .withBucketPath("file:/warehouse/branch/branch-snapshot/bucket-1")
+                        .withDataFiles(Collections.singletonList(file))
+                        .rawConvertible(true)
+                        .isStreaming(true)
+                        .build();
+        assertThat(ChainSplit.from(streamingSplit, "snapshot").rawConvertible()).isFalse();
+    }
+
+    @Test
+    public void testDeserializeLegacyVersion3DefaultsRawConvertibleFalse() throws IOException {
+        BinaryRow logicalPartition = new BinaryRow(1);
+        BinaryRowWriter writer = new BinaryRowWriter(logicalPartition);
+        writer.writeString(0, BinaryString.fromString("20251202"));
+        DataFileMeta file = DataFileTestDataGenerator.builder().build().next().meta;
+
+        DataOutputSerializer out = new DataOutputSerializer(256);
+        out.writeInt(3);
+        SerializationUtils.serializeBinaryRow(logicalPartition, out);
+        out.writeInt(1);
+        new DataFileMetaSerializer().serialize(file, out);
+        out.writeInt(1);
+        out.writeUTF(file.fileName());
+        out.writeUTF("dt=20251202/bucket-0");
+        out.writeInt(1);
+        out.writeUTF(file.fileName());
+        out.writeUTF("snapshot");
+        DeletionFile.serializeList(out, null);
+
+        ChainSplit restored =
+                ChainSplit.deserialize(new DataInputDeserializer(out.getCopyOfBuffer()));
+        assertThat(restored.rawConvertible()).isFalse();
+        assertThat(restored.dataFiles()).containsExactly(file);
+        assertThat(restored.fileBranchMapping()).containsEntry(file.fileName(), "snapshot");
     }
 }

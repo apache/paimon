@@ -70,4 +70,18 @@ public class ChainReadDataFilePathFactory extends DataFilePathFactory {
                                 chainReadContext.fileBucketPathMapping().get(file.fileName()),
                                 file.fileName()));
     }
+
+    @Override
+    public Path toAlignedPath(String fileName, DataFileMeta aligned) {
+        return new Path(
+                aligned.externalPathDir()
+                        .map(Path::new)
+                        .orElseGet(
+                                () ->
+                                        new Path(
+                                                chainReadContext
+                                                        .fileBucketPathMapping()
+                                                        .get(aligned.fileName()))),
+                fileName);
+    }
 }
