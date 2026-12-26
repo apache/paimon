@@ -17,9 +17,8 @@
 
 """WHERE literal casting on the Python 3.6/3.7 lane.
 
-The full ``where_parser_test`` is excluded from the 3.6/3.7 subset, yet DATE and
-TIME casting must stay off ``date.fromisoformat`` / ``time.fromisoformat`` (both
-3.7+). These pure-casting checks run on that lane to guard the floor.
+The full ``where_parser_test`` is excluded from the 3.6/3.7 subset. These
+pure-casting checks guard compatibility with Python 3.6.
 """
 
 import datetime
@@ -50,6 +49,14 @@ class WhereLiteralCastPy36Test(unittest.TestCase):
     def test_cast_date_rejects_malformed(self):
         with self.assertRaises(ValueError):
             _cast_literal('not-a-date', 'DATE')
+
+    def test_cast_timestamp_with_fraction(self):
+        self.assertEqual(_cast_literal('2024-01-02T03:04:05.123456', 'TIMESTAMP(6)'),
+                         datetime.datetime(2024, 1, 2, 3, 4, 5, 123456))
+
+    def test_cast_timestamp_date_only(self):
+        self.assertEqual(_cast_literal('2024-01-02', 'TIMESTAMP(6)'),
+                         datetime.datetime(2024, 1, 2))
 
     def test_cast_high_precision_decimal_rescales(self):
         value = _cast_literal('123456789012345678901234567890123456',

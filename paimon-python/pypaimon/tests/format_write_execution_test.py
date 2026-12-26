@@ -309,6 +309,15 @@ def test_static_overwrite_rejects_reserved_or_mismatched_partition(tmp_path):
     writer.close()
 
 
+def test_static_overwrite_rejects_different_nanosecond(tmp_path):
+    data = pa.table({'id': [1], 'pt': pa.array([1], type=pa.timestamp('ns'))})
+    table = _table(tmp_path, pa_schema=data.schema)
+    writer = table.new_batch_write_builder().overwrite({'pt': '1970-01-01 00:00:00'}).new_write()
+    with pytest.raises(ValueError, match='static overwrite'):
+        writer.write_arrow(data)
+    writer.close()
+
+
 def test_format_overwrite_captures_static_partition(tmp_path):
     table = _table(tmp_path)
     writer = FormatTableWrite(table)
@@ -608,7 +617,8 @@ def test_format_read_float_partition_literal(tmp_path):
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='Windows does not allow colons in partition directory names')
 @pytest.mark.parametrize('unit,tz,year,suffix', [
-    ('us', None, 2024, ''), ('us', 'UTC', 2024, '+00:00'), ('us', 'UTC', 2024, '+08:00'),
+    ('us', None, 2024, ''), ('ms', None, 2024, '.123'),
+    ('us', 'UTC', 2024, '+00:00'), ('us', 'UTC', 2024, '+08:00'),
     ('ms', 'UTC', 2024, '.123Z'), ('ms', 'UTC', 2024, '.123+08:00'), ('ms', 'UTC', 9999, '.999Z'),
 ])
 def test_format_read_timestamp_partition_literal(tmp_path, unit, tz, year, suffix):
@@ -624,8 +634,36 @@ def test_format_read_timestamp_partition_literal(tmp_path, unit, tz, year, suffi
     predicate = parse_where_clause(f"pt = '{literal}'", table.fields)
     builder.with_filter(predicate).with_projection(['id'])
     assert builder.new_read().to_arrow(all_splits).to_pydict() == {'id': [1]}
-    assert predicate.literals == [literal]
+    assert predicate.literals == [literal if tz else pd.Timestamp(literal)]
     assert [s.partition for s in builder.new_scan().plan().splits()] == [{'pt': literal}]
+
+
+def test_format_read_legacy_timestamp_marker(tmp_path):
+    marker = '2024-01-01'
+    schema = pa.schema([('id', pa.int64()), ('pt', pa.timestamp('ms'))])
+    table = _table(tmp_path, {'partition.default-name': marker}, pa_schema=schema)
+    directory = Path(table.location()) / f'pt={marker}'
+    directory.mkdir(parents=True)
+    data = pa.table({'id': [1, 2], 'pt': [pd.Timestamp(marker), None]}, schema=schema)
+    pq.write_table(data, directory / 'data.parquet')
+    predicate = parse_where_clause(f"pt = '{marker}'", table.fields)
+    builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
+    assert builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pydict() == {'id': [1]}
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Windows does not allow colons in partition directory names')
+def test_format_read_nanosecond_partition_literal(tmp_path):
+    schema = pa.schema([('id', pa.int64()), ('pt', pa.timestamp('ns'))])
+    table = _table(tmp_path, pa_schema=schema)
+    for i in (0, 1):
+        directory = Path(table.location()) / f'pt=1970-01-01T00:00:00.00000000{i}'
+        directory.mkdir(parents=True)
+        pq.write_table(pa.table({'id': [i]}), directory / 'data.parquet')
+    builder = table.new_read_builder()
+    builder.with_filter(builder.new_predicate_builder().equal('pt', pd.Timestamp(1, unit='ns')))
+    splits = builder.new_scan().plan().splits()
+    assert len(splits) == 1
+    assert builder.new_read().to_arrow(splits)['id'].to_pylist() == [1]
 
 
 @pytest.mark.parametrize('unit,ticks', [('ns', -(2 ** 63)), ('ms', 253402300800000), ('ns', 1001)])

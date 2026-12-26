@@ -15,7 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Dict, Optional
+from datetime import datetime
+from typing import Dict, Optional, Union
 
 from pypaimon.table.source import TableScan
 from pypaimon.read.plan import Plan
@@ -27,7 +28,7 @@ class FormatTableScan(TableScan):
     def __init__(
         self,
         table: FormatTable,
-        partition_filter: Optional[Dict[str, str]] = None,
+        partition_filter: Optional[Dict[str, Union[str, datetime]]] = None,
         include_unknown_partitions: bool = False,
     ):
         self.table = table
