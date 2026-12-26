@@ -90,3 +90,53 @@ class GlobalIndexFamilyParityTest(BatchModeMixin, DataEvolutionTestBase, unittes
                     self.assertGreater(table.create_global_index('name', index_type=family), 0)
                     self._append(table, [3], ['match'])
                     self._assert_scan(table, [Range(0, 0)], [1] if mode == 'fast' else [1, 3])
+
+    def test_half_open_integer_range_preserves_unindexed_matches(self):
+        for family in ('btree', 'bitmap'):
+            with self.subTest(family=family):
+                options = dict(self.table_options, **{'global-index.search-mode': 'full'})
+                table = self._create_table(options=options)
+                self._append(table, [-1, 0, 4, 5], ['x'] * 4)
+                self.assertGreater(table.create_global_index('id', index_type=family), 0)
+                self._append(table, [3, 6], ['x'] * 2)
+                read = table.new_read_builder()
+                b = read.new_predicate_builder()
+                predicate = b.and_predicates([b.greater_or_equal('id', 0), b.less_than('id', 5)])
+                with DataEvolutionGlobalIndexScanner.create(table, predicate=predicate) as scanner:
+                    self.assertEqual([1, 2], scanner.scan(predicate).results().to_list())
+                self.assertEqual('and', predicate.method)
+                read.with_filter(predicate)
+                rows = read.new_read().to_arrow(read.new_scan().plan().splits())
+                self.assertEqual([0, 3, 4], sorted(rows.column('id').to_pylist()))
+
+
+class ScalarBoundTest(unittest.TestCase):
+    def test_scan_uses_one_integer_range_without_mutating_residual(self):
+        from unittest.mock import Mock
+        from pypaimon.common.predicate_builder import PredicateBuilder
+        from pypaimon.schema.data_types import AtomicType, DataField
+
+        fields = [DataField(i, k, AtomicType(t)) for i, (k, t) in enumerate(
+            [('x', 'INT'), ('y', 'BIGINT'), ('z', 'DOUBLE')])]
+        b = PredicateBuilder(fields)
+        with DataEvolutionGlobalIndexScanner(fields, None, '', []) as scanner:
+            scanner._evaluator = Mock()
+
+            def rewritten(expr):
+                scanner.scan_with_coverage(expr)
+                return scanner._evaluator.evaluate_with_contributing_fields.call_args[0][0]
+
+            for low, high in [(0, 5), (-10, -4), (-2**31, -2**31 + 1)]:
+                parts = [b.greater_or_equal('x', low), b.less_than('x', high)]
+                for pair in [parts, parts[::-1]]:
+                    expr = b.and_predicates(pair)
+                    self.assertEqual(b.between('x', low, high - 1), rewritten(expr))
+                    self.assertEqual('and', expr.method)
+                disj = b.or_predicates(parts)
+                self.assertIs(disj, rewritten(disj))
+            for lo, hi in [('x', 'y'), ('z', 'z')]:
+                expr = b.and_predicates([b.greater_or_equal(lo, 0), b.less_than(hi, 5)])
+                self.assertIs(expr, rewritten(expr))
+            for value in [-2**31, 0, 7.5, 2**40, None]:
+                expr = b.and_predicates([b.greater_or_equal('x', 0), b.less_than('x', value)])
+                self.assertIs(expr, rewritten(expr))
