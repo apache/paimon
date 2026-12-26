@@ -240,10 +240,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
                 pinnedSnapshot,
                 partitionFilter,
                 indexFiles.stream()
-                        .filter(
-                                file ->
-                                        !isMultiFieldIndex(file)
-                                                && schema.supportsColumnFilter(file))
+                        .filter(file -> isScalarFilterIndex(file, schema))
                         .collect(Collectors.toList()),
                 searchMode,
                 schema);
@@ -421,6 +418,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         return indexFileFilter;
     }
 
+    static boolean isScalarFilterIndex(IndexFileMeta file, DataEvolutionIndexSchema schema) {
+        return !isMultiFieldIndex(file) && schema.supportsColumnFilter(file);
+    }
+
     private static boolean isMultiFieldIndex(IndexFileMeta file) {
         GlobalIndexMeta meta = file.globalIndexMeta();
         return meta != null && meta.extraFieldIds() != null && meta.extraFieldIds().length > 0;
@@ -430,6 +431,34 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     static boolean isIndexInSchema(RowType rowType, IndexFileMeta file) {
         return file.globalIndexMeta().getIndexedFieldIds().stream()
                 .allMatch(rowType::containsField);
+    }
+
+    public static List<Predicate> normalizedChildren(CompoundPredicate predicate) {
+        return GlobalIndexEvaluator.normalizedChildren(predicate);
+    }
+
+    /** Checks per-predicate coverage on full-text fields without opening index files. */
+    public static boolean hasPartialTextCoverage(
+            FileStoreTable table,
+            @Nullable Predicate filter,
+            List<IndexFileMeta> scalarFiles,
+            List<Range> dataRanges,
+            DataEvolutionGlobalIndexCoverage coverage,
+            DataEvolutionIndexSchema schema) {
+        return GlobalIndexQuery.hasPartialTextCoverage(
+                table, filter, scalarFiles, dataRanges, coverage, schema);
+    }
+
+    /** Returns the ranges missing coverage for any predicate on a full-text field. */
+    public static List<Range> unindexedTextRanges(
+            FileStoreTable table,
+            @Nullable Predicate filter,
+            Collection<IndexFileMeta> scalarFiles,
+            @Nullable List<Range> dataRanges,
+            DataEvolutionGlobalIndexCoverage coverage,
+            DataEvolutionIndexSchema schema) {
+        return GlobalIndexQuery.unindexedTextRanges(
+                table, filter, scalarFiles, dataRanges, coverage, schema);
     }
 
     public Optional<GlobalIndexResult> scan(Predicate predicate) {
@@ -502,7 +531,25 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     }
 
     private boolean requiresTextQuery(@Nullable Predicate predicate) {
-        return TextMatch.isPresentIn(predicate) && !uniformFullTextIndex();
+        if (predicate == null || uniformFullTextIndex()) {
+            return false;
+        }
+        return TextMatch.isPresentIn(predicate) || touchesFullTextField(predicate);
+    }
+
+    private boolean touchesFullTextField(Predicate predicate) {
+        Set<Integer> predicateFieldIds = collectFieldIds(rowType, predicate);
+        if (predicateFieldIds.isEmpty()) {
+            return false;
+        }
+        for (IndexFileMeta file : indexFiles) {
+            if (TextMatch.INDEX_TYPE.equals(file.indexType())
+                    && !isMultiFieldIndex(file)
+                    && predicateFieldIds.contains(file.globalIndexMeta().indexFieldId())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean uniformFullTextIndex() {
@@ -548,6 +595,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         GlobalIndexQuery query = planQuery(predicate);
         if (hasArrayFieldPredicate(predicate)
                 || TextMatch.isPresentIn(predicate)
+                || requiresTextQuery(predicate)
                 || (query != null && query.hasCompositeQuery() && query.hasScalarQuery())) {
             // Scalar shards can decline a predicate at runtime, so the legacy API must use
             // evaluated coverage as well. Internal callers retain the evaluation directly.

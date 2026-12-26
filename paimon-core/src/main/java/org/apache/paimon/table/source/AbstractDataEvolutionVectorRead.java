@@ -402,12 +402,13 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return matched;
             }
             if (!FilteredRowIdReader.shouldRefine(table, filter)) {
-                // Exclude unverified candidates, but keep independently proven OR matches.
+                // Keep proven matches while excluding unverified candidates.
                 RoaringNavigableMap64 exactMatches =
-                        FilteredRowIdReader.exactOrMatches(
+                        FilteredRowIdReader.exactMatches(
                                 scanner,
                                 table.rowType(),
                                 filter,
+                                evaluation.get(),
                                 scalarIndexFiles,
                                 splitRows,
                                 schema);
@@ -458,9 +459,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
                 return null;
             }
             include.or(result.get().result().results());
-            include.or(
-                    scanner.unindexedRowsForContributingFields(result.get().contributingFieldIds())
-                            .results());
+            include.or(scanner.unindexedRowsForEvaluation(result.get()).results());
         } catch (IOException e) {
             throw new RuntimeException(e);
         }

@@ -19,6 +19,7 @@
 package org.apache.paimon.globalindex;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
@@ -70,12 +71,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Stream;
 
+import static org.apache.paimon.globalindex.TextMatchTestUtils.RAW;
+import static org.apache.paimon.globalindex.TextMatchTestUtils.SIMPLE;
+import static org.apache.paimon.globalindex.TextMatchTestUtils.mockTextIndex;
+import static org.apache.paimon.globalindex.TextMatchTestUtils.textFile;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -84,11 +90,13 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /** Tests predicate type preservation and unsupported predicates in index queries. */
@@ -200,6 +208,119 @@ class GlobalIndexQueryTest {
     }
 
     @TempDir java.nio.file.Path tempDir;
+
+    @Test
+    void testTextAndBTreeOnSameField() throws Exception {
+        RowType type = RowType.of(new DataField(0, "content", DataTypes.STRING()));
+        IndexPathFactory paths = mock(IndexPathFactory.class);
+        when(paths.newPathFromName(any()))
+                .thenAnswer(call -> new Path(tempDir.resolve(call.<String>getArgument(0)).toUri()));
+        when(paths.toPath(any(IndexFileMeta.class)))
+                .thenAnswer(
+                        call ->
+                                paths.newPathFromName(
+                                        call.<IndexFileMeta>getArgument(0).fileName()));
+        FileIO io = LocalFileIO.create();
+        Options options = new Options();
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter)
+                        GlobalIndexBuilderUtils.createIndexWriter(
+                                new GlobalIndexFileReadWrite(io, paths),
+                                "btree",
+                                type.getFields(),
+                                options);
+        BinaryString lake = BinaryString.fromString("lake");
+        writer.write(BinaryString.fromString("a lake"), 0);
+        writer.write(lake, 1);
+        writer.write(BinaryString.fromString("river"), 2);
+        Range range = new Range(0, 2);
+        List<IndexFileMeta> files =
+                GlobalIndexBuilderUtils.toIndexFileMetas(
+                        io, new CoreOptions(options), range, 0, "btree", writer.finish());
+        files.add(textFile("terms", 0, 0, 2, SIMPLE));
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate term = builder.textMatch(0, "lake", false, SIMPLE);
+        Predicate comparison = builder.greaterOrEqual(0, lake);
+        Map<Predicate, List<Long>> expected = new LinkedHashMap<>();
+        expected.put(comparison, Arrays.asList(1L, 2L));
+        expected.put(builder.equal(0, lake), Collections.singletonList(1L));
+        expected.put(term, Arrays.asList(0L, 1L));
+        expected.put(PredicateBuilder.and(term, comparison), Collections.singletonList(1L));
+        expected.put(PredicateBuilder.and(comparison, term), Collections.singletonList(1L));
+        expected.put(PredicateBuilder.or(term, comparison), Arrays.asList(0L, 1L, 2L));
+        RoaringNavigableMap64 eligible = GlobalIndexResult.fromRange(range).results();
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            mockTextIndex(factories, GlobalIndexResult.fromRange(new Range(0, 1)));
+            for (Map.Entry<Predicate, List<Long>> entry : expected.entrySet()) {
+                GlobalIndexEvaluator.Evaluation evaluation =
+                        GlobalIndexQuery.create(type, entry.getKey(), files, paths, options)
+                                .evaluateWithCoverage(io, options, null, eligible)
+                                .get();
+                assertThat(evaluation.result().results())
+                        .as(entry.getKey().toString())
+                        .containsExactlyElementsOf(entry.getValue());
+                assertThat(evaluation.allPredicatesEvaluated()).isTrue();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testTextCoverageRequiresEveryFileInGroup(boolean multiFile) throws Exception {
+        FileStoreTable table = mock(FileStoreTable.class, RETURNS_DEEP_STUBS);
+        RowType type = RowType.of(new DataField(0, "content", DataTypes.STRING()));
+        when(table.rowType()).thenReturn(type);
+        IndexPathFactory paths = table.store().pathFactory().globalIndexFileFactory();
+        when(paths.toPath(any(IndexFileMeta.class))).thenReturn(new Path("index"));
+        Snapshot snapshot = mock(Snapshot.class);
+        when(snapshot.nextRowId()).thenReturn(6L);
+        List<IndexFileMeta> files = new ArrayList<>();
+        if (multiFile) {
+            files.add(textFile("simple-part", 0, 0, 2, SIMPLE));
+        }
+        files.add(textFile("raw", 0, 0, 2, RAW));
+        files.add(textFile("simple", 0, 3, 5, SIMPLE));
+        Predicate term = new PredicateBuilder(type).textMatch(0, "lake", false, SIMPLE);
+        DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
+        DataEvolutionGlobalIndexCoverage coverage =
+                new DataEvolutionGlobalIndexCoverage(
+                        table,
+                        snapshot,
+                        null,
+                        files,
+                        CoreOptions.GlobalIndexSearchMode.FULL,
+                        schema);
+        Range data = new Range(0, 5);
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories =
+                mockStatic(GlobalIndexerFactoryUtils.class)) {
+            GlobalIndexer indexer =
+                    mockTextIndex(factories, GlobalIndexResult.fromRange(new Range(1, 1)));
+            GlobalIndexQuery query =
+                    GlobalIndexQuery.create(type, term, files, paths, new Options());
+            assertThat(query.coveredRanges()).containsExactly(new Range(3, 5));
+            assertThat(
+                            DataEvolutionGlobalIndexScanner.hasPartialTextCoverage(
+                                    table,
+                                    term,
+                                    files,
+                                    Collections.singletonList(data),
+                                    coverage,
+                                    schema))
+                    .isTrue();
+            verifyNoInteractions(indexer);
+            for (RoaringNavigableMap64 eligible :
+                    Arrays.asList(null, GlobalIndexResult.fromRange(data).results())) {
+                GlobalIndexEvaluator.Evaluation evaluation =
+                        query.evaluateWithCoverage(
+                                        mock(FileIO.class), new Options(), null, eligible)
+                                .get();
+                assertThat(evaluation.result().results()).containsExactly(4L);
+                assertThat(evaluation.coveredRanges()).containsExactly(new Range(3, 5));
+                assertThat(evaluation.allPredicatesEvaluated()).isTrue();
+            }
+        }
+    }
 
     @Test
     void workerReceivesRoutedFilesAfterSplitSerialization() throws Exception {
@@ -1301,8 +1422,9 @@ class GlobalIndexQueryTest {
 
     @Test
     void testDedicatedLeadingIndexPreferredOnlyWithCompleteCoverage() {
-        RowType rowType = RowType.of(DataTypes.INT(), DataTypes.INT());
-        Predicate predicate = new PredicateBuilder(rowType).equal(0, 7);
+        RowType rowType = RowType.of(DataTypes.STRING(), DataTypes.STRING());
+        Predicate predicate =
+                new PredicateBuilder(rowType).equal(0, BinaryString.fromString("lake"));
         IndexPathFactory paths = mock(IndexPathFactory.class);
         when(paths.toPath(any(IndexFileMeta.class)))
                 .thenAnswer(
@@ -1315,6 +1437,15 @@ class GlobalIndexQueryTest {
                 GlobalIndexQuery.create(
                         rowType, predicate, Arrays.asList(composite, first), paths, new Options());
         assertThat(partial.hasCompositeQuery()).isTrue();
+        GlobalIndexQuery withText =
+                GlobalIndexQuery.create(
+                        rowType,
+                        predicate,
+                        Arrays.asList(composite, first, textFile("terms", 0, 0, 99, SIMPLE)),
+                        paths,
+                        new Options());
+        assertThat(withText.hasCompositeQuery()).isTrue();
+        assertThat(withText.coveredRanges()).containsExactly(new Range(0, 99));
         GlobalIndexQuery complete =
                 GlobalIndexQuery.create(
                         rowType,
