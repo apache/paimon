@@ -155,7 +155,8 @@ public class FileIndexesTable implements ReadonlyTable {
 
     private static class FileIndexesScan extends ReadOnceTableScan {
 
-        @Nullable private LeafPredicate partitionPredicate;
+        private List<LeafPredicate> partitionPredicates = Collections.emptyList();
+        @Nullable private Predicate remainingPartitionFilter;
         @Nullable private LeafPredicate bucketPredicate;
 
         private final FileStoreTable storeTable;
@@ -172,7 +173,13 @@ public class FileIndexesTable implements ReadonlyTable {
 
             Map<String, LeafPredicate> leafPredicates =
                     pushdown.visit(LeafPredicateExtractor.INSTANCE);
-            partitionPredicate = leafPredicates.get("partition");
+            partitionPredicates = PartitionPredicateHelper.extractPartitionPredicates(pushdown);
+            remainingPartitionFilter =
+                    PredicateBuilder.andNullable(
+                            PredicateBuilder.pickTransformFieldMapping(
+                                    FilesTable.scanResidualPredicates(pushdown),
+                                    TABLE_TYPE.getFieldNames(),
+                                    Collections.singletonList("partition")));
             bucketPredicate = leafPredicates.get("bucket");
             return this;
         }
@@ -182,16 +189,20 @@ public class FileIndexesTable implements ReadonlyTable {
             SnapshotReader snapshotReader = storeTable.newSnapshotReader();
             boolean hasResults =
                     PartitionPredicateHelper.applyPartitionFilter(
-                            snapshotReader,
-                            partitionPredicate,
-                            storeTable.partitionKeys(),
-                            storeTable.schema().logicalPartitionType());
+                            snapshotReader, partitionPredicates, storeTable);
             if (!hasResults) {
                 return Collections::emptyList;
             }
 
+            // Check remaining partition conditions before opening any file indexes.
+            CastExecutor<InternalRow, BinaryString> cast = partitionCast(storeTable);
             return () ->
                     snapshotReader.partitions().stream()
+                            .filter(
+                                    partition ->
+                                            remainingPartitionFilter == null
+                                                    || remainingPartitionFilter.test(
+                                                            GenericRow.of(cast.cast(partition))))
                             .map(
                                     partition ->
                                             // Keep file inventory planning aligned with FilesTable.
@@ -225,6 +236,7 @@ public class FileIndexesTable implements ReadonlyTable {
                             .filter(p -> onlyContainsFields(p, FILE_PUSHDOWN_FIELDS))
                             .collect(Collectors.toList());
             remaining.removeAll(filePredicates);
+            remaining.removeIf(PartitionPredicateHelper::isPartitionPredicate);
 
             this.filePredicate =
                     filePredicates.isEmpty() ? null : PredicateBuilder.and(filePredicates);
@@ -262,13 +274,7 @@ public class FileIndexesTable implements ReadonlyTable {
                 return new IteratorRecordReader<>(Collections.emptyIterator());
             }
 
-            @SuppressWarnings("unchecked")
-            CastExecutor<InternalRow, BinaryString> partitionCastExecutor =
-                    (CastExecutor<InternalRow, BinaryString>)
-                            CastExecutors.resolveToString(
-                                    storeTable.schema().logicalPartitionType());
-
-            Iterator<InternalRow> iterator = splitRows(dataSplits, partitionCastExecutor);
+            Iterator<InternalRow> iterator = splitRows(dataSplits, partitionCast(storeTable));
             if (predicate != null) {
                 iterator = Iterators.filter(iterator, predicate::test);
             }
@@ -437,5 +443,11 @@ public class FileIndexesTable implements ReadonlyTable {
             return BinaryString.fromString(
                     file.externalPath().orElse(dataSplit.bucketPath() + "/" + file.fileName()));
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static CastExecutor<InternalRow, BinaryString> partitionCast(FileStoreTable table) {
+        return (CastExecutor<InternalRow, BinaryString>)
+                CastExecutors.resolveToString(table.schema().logicalPartitionType());
     }
 }

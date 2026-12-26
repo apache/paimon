@@ -146,7 +146,7 @@ public class FileKeyRangesTable implements ReadonlyTable {
 
     private static class FileKeyRangesScan extends ReadOnceTableScan {
 
-        @Nullable private LeafPredicate partitionPredicate;
+        private List<LeafPredicate> partitionPredicates = Collections.emptyList();
         @Nullable private LeafPredicate bucketPredicate;
         @Nullable private LeafPredicate levelPredicate;
 
@@ -164,7 +164,8 @@ public class FileKeyRangesTable implements ReadonlyTable {
 
             Map<String, LeafPredicate> leafPredicates =
                     pushdown.visit(LeafPredicateExtractor.INSTANCE);
-            this.partitionPredicate = leafPredicates.get("partition");
+            this.partitionPredicates =
+                    PartitionPredicateHelper.extractPartitionPredicates(pushdown);
             this.bucketPredicate = leafPredicates.get("bucket");
             this.levelPredicate = leafPredicates.get("level");
             return this;
@@ -173,11 +174,9 @@ public class FileKeyRangesTable implements ReadonlyTable {
         @Override
         public Plan innerPlan() {
             SnapshotReader snapshotReader = fileStoreTable.newSnapshotReader();
-            List<String> partitionKeys = fileStoreTable.partitionKeys();
-            RowType partitionType = fileStoreTable.schema().logicalPartitionType();
             boolean hasResults =
                     PartitionPredicateHelper.applyPartitionFilter(
-                            snapshotReader, partitionPredicate, partitionKeys, partitionType);
+                            snapshotReader, partitionPredicates, fileStoreTable);
             if (!hasResults) {
                 return Collections::emptyList;
             }

@@ -177,7 +177,7 @@ public class FilesTable implements ReadonlyTable {
 
     private static class FilesScan extends ReadOnceTableScan {
 
-        @Nullable private LeafPredicate partitionPredicate;
+        private List<LeafPredicate> partitionPredicates = Collections.emptyList();
         @Nullable private LeafPredicate bucketPredicate;
         @Nullable private LeafPredicate levelPredicate;
 
@@ -195,7 +195,8 @@ public class FilesTable implements ReadonlyTable {
 
             Map<String, LeafPredicate> leafPredicates =
                     pushdown.visit(LeafPredicateExtractor.INSTANCE);
-            this.partitionPredicate = leafPredicates.get("partition");
+            this.partitionPredicates =
+                    PartitionPredicateHelper.extractPartitionPredicates(pushdown);
             this.bucketPredicate = leafPredicates.get("bucket");
             this.levelPredicate = leafPredicates.get("level");
             return this;
@@ -204,11 +205,9 @@ public class FilesTable implements ReadonlyTable {
         @Override
         public Plan innerPlan() {
             SnapshotReader snapshotReader = fileStoreTable.newSnapshotReader();
-            List<String> partitionKeys = fileStoreTable.partitionKeys();
-            RowType partitionType = fileStoreTable.schema().logicalPartitionType();
             boolean hasResults =
                     PartitionPredicateHelper.applyPartitionFilter(
-                            snapshotReader, partitionPredicate, partitionKeys, partitionType);
+                            snapshotReader, partitionPredicates, fileStoreTable);
             if (!hasResults) {
                 return Collections::emptyList;
             }
@@ -353,9 +352,8 @@ public class FilesTable implements ReadonlyTable {
     }
 
     /**
-     * The scan pushes down only one leaf per field. Keep other bucket and level predicates for row
-     * filtering. Plain partition predicates use the partition types in the scan and must not be
-     * evaluated against the formatted partition string.
+     * The scan pushes down only one bucket and one level predicate. Do not evaluate partition
+     * comparisons again on the formatted string after comparing the underlying partition values.
      */
     static List<Predicate> scanResidualPredicates(Predicate predicate) {
         Map<String, LeafPredicate> leafPredicates =
@@ -363,16 +361,8 @@ public class FilesTable implements ReadonlyTable {
         List<Predicate> remaining = PredicateBuilder.splitAnd(predicate);
         remaining.remove(leafPredicates.get("bucket"));
         remaining.remove(leafPredicates.get("level"));
-        remaining.removeIf(FilesTable::isPartitionPredicate);
+        remaining.removeIf(PartitionPredicateHelper::isPartitionPredicate);
         return remaining;
-    }
-
-    private static boolean isPartitionPredicate(Predicate predicate) {
-        return predicate instanceof LeafPredicate
-                && ((LeafPredicate) predicate)
-                        .fieldRefOptional()
-                        .filter(ref -> "partition".equals(ref.name()))
-                        .isPresent();
     }
 
     private static class FilesRead implements InnerTableRead {

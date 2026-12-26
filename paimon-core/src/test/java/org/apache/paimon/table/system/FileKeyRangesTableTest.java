@@ -21,6 +21,7 @@ package org.apache.paimon.table.system;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.predicate.Equal;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.In;
 import org.apache.paimon.predicate.LeafPredicate;
@@ -42,6 +43,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
 import static org.apache.paimon.io.DataFileTestUtils.row;
@@ -107,6 +109,20 @@ public class FileKeyRangesTableTest extends TableTestBase {
         for (String row : rows) {
             assertThat(row).startsWith("{1}-");
         }
+
+        // Like List.of on JDK 9+, this list rejects null even for contains.
+        List<Object> literals =
+                new ArrayList<Object>() {
+                    @Override
+                    public boolean contains(Object value) {
+                        return super.contains(Objects.requireNonNull(value));
+                    }
+                };
+        literals.add(BinaryString.fromString("{1}"));
+        DataField partition = FileKeyRangesTable.TABLE_TYPE.getFields().get(0);
+        Predicate predicate =
+                new LeafPredicate(Equal.INSTANCE, partition.type(), 0, partition.name(), literals);
+        assertThat(readPartBucketLevel(predicate)).containsExactlyInAnyOrderElementsOf(rows);
     }
 
     @Test
@@ -134,6 +150,77 @@ public class FileKeyRangesTableTest extends TableTestBase {
             String[] parts = row.split("-");
             assertThat(parts[1]).isEqualTo("0");
         }
+    }
+
+    @Test
+    public void testPartitionFilterOrder() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        Predicate first = builder.equal(0, BinaryString.fromString("{1}"));
+        Predicate second = builder.equal(0, BinaryString.fromString("{2}"));
+        assertThat(readPartBucketLevel(PredicateBuilder.and(first, second))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(second, first))).isEmpty();
+
+        Predicate prefix = builder.startsWith(0, BinaryString.fromString("{1"));
+        assertThat(readPartBucketLevel(PredicateBuilder.and(prefix, second))).isEmpty();
+        assertThat(readPartBucketLevel(PredicateBuilder.and(second, prefix))).isEmpty();
+    }
+
+    @Test
+    public void testNullablePartitionRange() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("pt", DataTypes.INT())
+                        .partitionKeys("pt")
+                        .option("bucket", "-1")
+                        .build();
+        catalog.createTable(identifier("NullablePartition"), schema, false);
+        FileStoreTable nullable = getTable(identifier("NullablePartition"));
+        write(nullable, GenericRow.of(1, 1), GenericRow.of(2, null), GenericRow.of(3, 0));
+        fileKeyRangesTable = new FileKeyRangesTable(nullable);
+
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        BinaryString nullPartition = BinaryString.fromString("{null}");
+        assertThat(readPartBucketLevel(builder.equal(0, nullPartition)))
+                .containsExactly("{null}-0-0");
+        assertThat(readPartBucketLevel(builder.notEqual(0, nullPartition)))
+                .containsExactlyInAnyOrder("{0}-0-0", "{1}-0-0");
+        assertThat(
+                        readPartBucketLevel(
+                                builder.between(0, BinaryString.fromString("{1}"), nullPartition)))
+                .isEmpty();
+        Predicate range = builder.greaterOrEqual(0, BinaryString.fromString("{1}"));
+        assertThat(readPartBucketLevel(range)).containsExactly("{1}-0-0");
+        Predicate different = builder.notEqual(0, BinaryString.fromString("{1}"));
+        assertThat(readPartBucketLevel(PredicateBuilder.and(different, range))).isEmpty();
+    }
+
+    @Test
+    public void testNullableStringPartitionFilter() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .partitionKeys("pt")
+                        .option("bucket", "-1")
+                        .build();
+        catalog.createTable(identifier("NullableStringPartition"), schema, false);
+        FileStoreTable nullable = getTable(identifier("NullableStringPartition"));
+        write(
+                nullable,
+                GenericRow.of(1, null),
+                GenericRow.of(2, BinaryString.fromString("null")),
+                GenericRow.of(3, BinaryString.fromString("a")));
+        fileKeyRangesTable = new FileKeyRangesTable(nullable);
+
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        BinaryString partition = BinaryString.fromString("{null}");
+        assertThat(readPartBucketLevel(builder.equal(0, partition))).containsExactly("{null}-0-0");
+        assertThat(readPartBucketLevel(builder.notEqual(0, partition))).containsExactly("{a}-0-0");
+
+        List<Object> candidates = new ArrayList<>(Collections.nCopies(20, partition));
+        candidates.add(BinaryString.fromString("{missing}"));
+        assertThat(readPartBucketLevel(builder.in(0, candidates))).containsExactly("{null}-0-0");
     }
 
     @Test
@@ -222,6 +309,19 @@ public class FileKeyRangesTableTest extends TableTestBase {
         }
         assertThat(hasPt1).isTrue();
         assertThat(hasPt2).isTrue();
+
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        Predicate lower = builder.greaterThan(0, BinaryString.fromString("{1}"));
+        BinaryString two = BinaryString.fromString("{02}");
+        write(table, GenericRow.of(3, 3, 50));
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.and(inPredicate, lower),
+                        PredicateBuilder.and(lower, inPredicate),
+                        builder.in(0, Arrays.asList(two, BinaryString.fromString("{4}"))),
+                        builder.in(0, Collections.nCopies(21, two)))) {
+            assertThat(readPartBucketLevel(filter)).containsExactly("{2}-0-0", "{2}-0-0");
+        }
     }
 
     @Test
@@ -261,19 +361,61 @@ public class FileKeyRangesTableTest extends TableTestBase {
     }
 
     @Test
+    public void testPartitionPatternPushdown() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
+        for (Predicate predicate :
+                Arrays.asList(
+                        builder.like(0, BinaryString.fromString("%1}")),
+                        builder.like(0, BinaryString.fromString("%1%")),
+                        builder.like(0, BinaryString.fromString("_1}")),
+                        builder.notLike(0, BinaryString.fromString("{2%")),
+                        builder.startsWith(0, BinaryString.fromString("{2")).negate().get())) {
+            ReadBuilder readBuilder = fileKeyRangesTable.newReadBuilder().withFilter(predicate);
+            assertThat(readBuilder.newScan().plan().splits()).hasSize(1);
+            assertThat(readPartBucketLevel(predicate))
+                    .extracting(row -> row.split("-")[0])
+                    .containsExactly("{1}", "{1}");
+        }
+
+        Predicate none = builder.startsWith(0, BinaryString.fromString("{")).negate().get();
+        ReadBuilder readBuilder = fileKeyRangesTable.newReadBuilder().withFilter(none);
+        assertThat(readBuilder.newScan().plan().splits()).isEmpty();
+        assertThat(readPartBucketLevel(none)).isEmpty();
+    }
+
+    @Test
     public void testReadWithPartitionRangeScanPushdown() throws Exception {
-        write(table, GenericRow.of(3, 11, 50));
+        write(table, GenericRow.of(3, 20, 50), GenericRow.of(4, 4, 60));
 
         PredicateBuilder builder = new PredicateBuilder(FileKeyRangesTable.TABLE_TYPE);
-        List<String> rows =
-                readPartBucketLevel(builder.lessThan(0, BinaryString.fromString("{11}")));
-
-        assertThat(rows).isNotEmpty();
-        for (String row : rows) {
-            assertThat(row).doesNotStartWith("{11}-");
+        Predicate range =
+                builder.between(0, BinaryString.fromString("{1}"), BinaryString.fromString("{3}"));
+        ReadBuilder readBuilder = fileKeyRangesTable.newReadBuilder().withFilter(range);
+        assertThat(readBuilder.newScan().plan().splits()).hasSize(2);
+        for (Predicate filter :
+                Arrays.asList(
+                        range,
+                        PredicateBuilder.and(
+                                builder.greaterOrEqual(0, BinaryString.fromString("{1}")),
+                                builder.lessOrEqual(0, BinaryString.fromString("{3}"))),
+                        builder.lessThan(0, BinaryString.fromString("{4}")))) {
+            assertThat(readPartBucketLevel(filter))
+                    .extracting(row -> row.split("-")[0])
+                    .containsOnly("{1}", "{2}");
         }
-        assertThat(rows.stream().anyMatch(r -> r.startsWith("{1}-"))).isTrue();
-        assertThat(rows.stream().anyMatch(r -> r.startsWith("{2}-"))).isTrue();
+        assertThat(readPartBucketLevel(builder.lessThan(0, BinaryString.fromString("{11}"))))
+                .extracting(row -> row.split("-")[0])
+                .containsOnly("{1}", "{2}", "{4}");
+        assertThat(
+                        readPartBucketLevel(
+                                builder.notIn(
+                                        0,
+                                        Collections.nCopies(21, BinaryString.fromString("{02}")))))
+                .extracting(row -> row.split("-")[0])
+                .containsOnly("{1}", "{4}", "{20}");
+        assertThat(readPartBucketLevel(range.negate().get()))
+                .extracting(row -> row.split("-")[0])
+                .containsOnly("{4}", "{20}");
     }
 
     private List<String> readPartBucketLevel(Predicate predicate) throws IOException {
