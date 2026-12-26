@@ -185,6 +185,16 @@ def _cast_time(value_str: str) -> datetime.time:
         raise ValueError(f"Invalid TIME literal: {value_str!r}") from None
 
 
+def _cast_boolean(value_str: str) -> bool:
+    """Parse a BOOLEAN literal, accepting the same spellings as Java ``BinaryStringUtils.toBoolean``."""
+    literal = value_str.lower()
+    if literal in ('t', 'true', 'y', 'yes', '1'):
+        return True
+    if literal in ('f', 'false', 'n', 'no', '0'):
+        return False
+    raise ValueError(f"Invalid BOOLEAN literal: {value_str!r}")
+
+
 def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     """Cast a literal string to the appropriate Python type based on the field type."""
     if value_str is None:
@@ -205,7 +215,7 @@ def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     if base_type in decimal_types:
         return _cast_decimal(value_str, type_name)
     if base_type == 'BOOLEAN':
-        return value_str.lower() in ('true', '1', 'yes')
+        return _cast_boolean(value_str)
     if base_type == 'DATE':
         # DATE/TIME columns read back as datetime.date / datetime.time; leaving the
         # literal a string makes the arrow comparison kernel raise instead of

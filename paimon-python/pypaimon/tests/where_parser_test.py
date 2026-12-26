@@ -131,11 +131,17 @@ class WhereParserCastLiteralTest(unittest.TestCase):
             _cast_literal('25:00:00', 'TIME(0)')
 
     def test_cast_boolean(self):
-        self.assertTrue(_cast_literal('true', 'BOOLEAN'))
-        self.assertTrue(_cast_literal('True', 'BOOLEAN'))
-        self.assertTrue(_cast_literal('1', 'BOOLEAN'))
-        self.assertFalse(_cast_literal('false', 'BOOLEAN'))
-        self.assertFalse(_cast_literal('0', 'BOOLEAN'))
+        for literal in ('t', 'true', 'True', 'y', 'yes', '1'):
+            with self.subTest(literal=literal):
+                self.assertIs(_cast_literal(literal, 'BOOLEAN'), True)
+        for literal in ('f', 'false', 'False', 'n', 'no', '0'):
+            with self.subTest(literal=literal):
+                self.assertIs(_cast_literal(literal, 'BOOLEAN'), False)
+
+    def test_cast_boolean_rejects_malformed(self):
+        for literal in ('ture', 'on', '2', ''):
+            with self.subTest(literal=literal), self.assertRaises(ValueError):
+                _cast_literal(literal, 'BOOLEAN')
 
     def test_cast_binary(self):
         for type_name in ('BLOB', 'BINARY(3)', 'VARBINARY(32)'):
