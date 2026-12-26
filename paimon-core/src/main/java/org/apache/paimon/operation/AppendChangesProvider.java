@@ -167,7 +167,15 @@ final class AppendChangesProvider implements CommitChangesProvider {
                                 checked));
             }
         }
-        return new RecoveredAppend(committable, pending);
+        // A pending compaction can record the checkpoint identifier itself.
+        if (pending.stream().allMatch(m -> ((CommitMessageImpl) m).isEmpty())) {
+            return new RecoveredAppend(committable, pending);
+        }
+        return new ManifestCommittable(
+                committable.identifier(),
+                committable.watermark(),
+                pending,
+                committable.properties());
     }
 
     /** Preserve checkpoint progress even when recovery filters out every append file. */

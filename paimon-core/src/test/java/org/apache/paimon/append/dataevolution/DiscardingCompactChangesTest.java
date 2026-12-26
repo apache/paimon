@@ -741,8 +741,9 @@ public class DiscardingCompactChangesTest extends TableTestBase {
         assertRows(table, 1, 2);
     }
 
-    @Test
-    void testReplayWithUnrelatedCompaction() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testReplayWithUnrelatedCompaction(boolean recovery) throws Exception {
         FileStoreTable table = replayTable();
         BinaryString a = BinaryString.fromString("a");
         BinaryString b = BinaryString.fromString("b");
@@ -757,7 +758,22 @@ public class DiscardingCompactChangesTest extends TableTestBase {
         }
 
         CommitMessageImpl task = compact(table, "b");
-        commit(table, Arrays.asList(original.get(0), task), false);
+        List<CommitMessage> replay = Arrays.asList(original.get(0), task);
+        if (recovery) {
+            long before = table.snapshotManager().latestSnapshotId();
+            Map<Long, List<CommitMessage>> checkpoint = Collections.singletonMap(42L, replay);
+            try (StreamTableCommit committer = table.newCommit("recovery-user")) {
+                assertThat(committer.filterAndCommit(checkpoint)).isEqualTo(1);
+                Snapshot snapshot = table.snapshotManager().latestSnapshot();
+                assertThat(snapshot.id()).isEqualTo(before + 1);
+                assertThat(snapshot.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+                assertThat(snapshot.commitIdentifier()).isEqualTo(42L);
+                assertThat(committer.filterAndCommit(checkpoint)).isZero();
+                assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(snapshot.id());
+            }
+        } else {
+            commit(table, replay, false);
+        }
         assertThat(liveFiles(table))
                 .containsAll(fileNames(task.compactIncrement().compactAfter()))
                 .doesNotContainAnyElementsOf(fileNames(task.compactIncrement().compactBefore()));
