@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution
 
 import org.apache.paimon.utils.StringUtils
 
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
@@ -31,11 +32,12 @@ import org.apache.spark.sql.connector.expressions.{Expressions, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, SupportsOverwriteV2, Write, WriteBuilder}
 import org.apache.spark.sql.execution.datasources._
-import org.apache.spark.sql.execution.datasources.v2.csv.{CSVScanBuilder, CSVTable}
-import org.apache.spark.sql.execution.datasources.v2.json.JsonTable
-import org.apache.spark.sql.execution.datasources.v2.orc.OrcTable
-import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
-import org.apache.spark.sql.execution.datasources.v2.text.{TextScanBuilder, TextTable}
+import org.apache.spark.sql.execution.datasources.v2.FileScan
+import org.apache.spark.sql.execution.datasources.v2.csv.{CSVScan, CSVScanBuilder, CSVTable}
+import org.apache.spark.sql.execution.datasources.v2.json.{JsonScan, JsonTable}
+import org.apache.spark.sql.execution.datasources.v2.orc.{OrcScan, OrcTable}
+import org.apache.spark.sql.execution.datasources.v2.parquet.{ParquetScan, ParquetTable}
+import org.apache.spark.sql.execution.datasources.v2.text.{TextScan, TextScanBuilder, TextTable}
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -46,6 +48,23 @@ import scala.collection.JavaConverters._
 
 /** Format Table implementation with spark. */
 object SparkFormatTable {
+
+  private[execution] def tableHadoopConf(table: PartitionedFormatTable): Configuration =
+    hadoopConf(table.sparkSession, table.options)
+
+  private[execution] def scanHadoopConf(scan: FileScan): Configuration = scan match {
+    case parquet: ParquetScan => parquet.hadoopConf
+    case orc: OrcScan => orc.hadoopConf
+    case csv: CSVScan => hadoopConf(csv.sparkSession, csv.options)
+    case json: JsonScan => hadoopConf(json.sparkSession, json.options)
+    case text: TextScan => hadoopConf(text.sparkSession, text.options)
+    case other => other.sparkSession.sessionState.newHadoopConf()
+  }
+
+  private def hadoopConf(
+      sparkSession: SparkSession,
+      options: CaseInsensitiveStringMap): Configuration =
+    sparkSession.sessionState.newHadoopConfWithOptions(options.asCaseSensitiveMap().asScala.toMap)
 
   // Copy from spark and override FileIndex's partitionSchema
   def createFileIndex(
@@ -62,7 +81,7 @@ object SparkFormatTable {
 
     val caseSensitiveMap = options.asCaseSensitiveMap.asScala.toMap
     // Hadoop Configurations are case-sensitive.
-    val hadoopConf = sparkSession.sessionState.newHadoopConfWithOptions(caseSensitiveMap)
+    val hadoopConf = SparkFormatTable.hadoopConf(sparkSession, options)
     if (
       SparkShimLoader.shim.hasFileStreamSinkMetadata(
         paths,
@@ -134,6 +153,12 @@ object SparkFormatTable {
 }
 
 trait PartitionedFormatTable extends SupportsPartitionManagement {
+
+  def sparkSession: SparkSession
+
+  def paths: Seq[String]
+
+  def options: CaseInsensitiveStringMap
 
   val partitionSchema_ : StructType
 

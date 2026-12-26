@@ -21,11 +21,15 @@ package org.apache.paimon.catalog;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+
+import java.util.Collections;
+import java.util.Map;
 
 import static org.apache.paimon.CoreOptions.FILE_FORMAT;
 import static org.apache.paimon.CoreOptions.FORMAT_TABLE_IMPLEMENTATION;
@@ -43,6 +47,20 @@ import static org.mockito.Mockito.when;
 
 /** Tests for {@link CatalogUtils}. */
 class CatalogUtilsTest {
+
+    @Test
+    void testReplaceDropsTable() {
+        Table dataTable = mock(FileStoreTable.class);
+        Table formatTable = mock(FormatTable.class);
+        Map<String, String> table = Collections.singletonMap(TYPE.key(), "table");
+        Map<String, String> materialized =
+                Collections.singletonMap(TYPE.key(), "materialized-table");
+
+        assertThat(CatalogUtils.replaceDropsTable(dataTable, table)).isFalse();
+        assertThat(CatalogUtils.replaceDropsTable(dataTable, Collections.emptyMap())).isFalse();
+        assertThat(CatalogUtils.replaceDropsTable(dataTable, materialized)).isTrue();
+        assertThat(CatalogUtils.replaceDropsTable(formatTable, table)).isTrue();
+    }
 
     @Test
     void testRejectNonPositiveTargetRows() {

@@ -22,6 +22,7 @@ import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory
 import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, HybridSearchRoute, VectorSearch}
 import org.apache.paimon.spark.{PaimonScan, PaimonSparkTestBase}
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.types.StructType
 import org.mockito.Mockito.{spy, when}
 
@@ -32,6 +33,38 @@ import scala.collection.mutable.ListBuffer
 
 /** Tests for vector search query-time options. */
 class VectorSearchOptionsTest extends PaimonSparkTestBase {
+
+  test("self-referencing RTAS with a ranked search over the table is rejected") {
+    withTable("t") {
+      sql("""
+            |CREATE TABLE t (id INT, v ARRAY<FLOAT>, p INT)
+            |USING paimon PARTITIONED BY (p)
+            |TBLPROPERTIES (
+            |  'bucket' = '-1',
+            |  'row-tracking.enabled' = 'true',
+            |  'data-evolution.enabled' = 'true',
+            |  'test.vector.dimension' = '2',
+            |  'test.vector.metric' = 'l2')
+            |""".stripMargin)
+      sql("INSERT INTO t VALUES (1, array(1.0F, 0.0F), 0), (2, array(0.0F, 1.0F), 0)")
+      sql(
+        s"CALL sys.create_global_index(table => 't', index_column => 'v', " +
+          s"index_type => '${TestVectorGlobalIndexerFactory.IDENTIFIER}')")
+      val source = "SELECT id, v, p FROM vector_search('t', 'v', array(1.0F, 0.0F), 1)"
+      checkAnswer(sql(s"SELECT id FROM ($source)"), Row(1) :: Nil)
+      val snapshot = sql("SELECT max(snapshot_id) FROM `t$snapshots`").collect().toSeq
+      val e =
+        intercept[Exception](sql(s"REPLACE TABLE t USING paimon PARTITIONED BY (p) AS $source"))
+      assert(
+        Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists {
+          t => String.valueOf(t.getMessage).contains("through a ranked search")
+        },
+        e.toString
+      )
+      checkAnswer(sql("SELECT id FROM t"), Row(1) :: Row(2) :: Nil)
+      checkAnswer(sql("SELECT max(snapshot_id) FROM `t$snapshots`"), snapshot)
+    }
+  }
 
   Seq("vector", "full-text", "hybrid").foreach {
     kind =>
