@@ -19,7 +19,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.python.write.arrow_cast import normalize_arrow_strings
+from pypaimon.schema.arrow_schema import normalize_arrow_strings
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.write.merge_types import WhenNotMatched, source_col
 
@@ -125,3 +125,36 @@ def test_merge_insert_callback_casts_map_after_take(tmp_path, chunked):
     assert result.column('m').type == target
     assert sorted(result.column('id').to_pylist()) == [1, 2]
     assert result.column('m').to_pylist() == [row, row]
+
+
+@pytest.fixture
+def map_after_take():
+    if int(pa.__version__.split('.')[0]) < 16:
+        pytest.skip("Requires nested MAP cast support")
+    source = pa.map_(pa.large_string(), pa.large_string())
+    values = pa.array([[('a', 'x')], [], [('b', None)]], type=source).take([0, 0, 2])
+    return pa.table({'m': values}), pa.schema([('m', pa.map_(pa.string(), pa.string()))])
+
+
+@pytest.mark.execution_defaults
+def test_native_map_after_take(tmp_path, map_after_take):
+    pytest.importorskip('pypaimon_rust')
+    from pypaimon.tests.catalog.file_table_test import _format_table, _prepare
+
+    data, schema = map_after_take
+    table = _format_table(tmp_path, schema)
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(_prepare(builder, data))
+    reader = table.new_read_builder()
+    result = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+    assert result.schema == schema
+    assert result.to_pylist() == data.to_pylist()
+
+
+def test_multimodal_map_after_take(map_after_take):
+    from pypaimon.multimodal.arrow_utils import strict_arrow_table
+
+    data, schema = map_after_take
+    result = strict_arrow_table(data, schema, 'input.h5', 0, 'HDF5')
+    assert result.schema == schema
+    assert result.to_pylist() == data.to_pylist()

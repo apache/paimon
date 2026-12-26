@@ -23,6 +23,7 @@ from dataclasses import replace
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, RowType
 
 
@@ -259,11 +260,11 @@ def normalize_arrow_strings(data):
         if isinstance(data, pa.RecordBatch):
             # RecordBatch.cast is unavailable in Arrow 6/12. Casting through
             # Table produces one chunk per column, or no chunks for empty input.
-            table = pa.Table.from_batches([data]).cast(schema, safe=True)
+            table = cast_arrow(pa.Table.from_batches([data]), schema)
             arrays = [column.chunk(0) if column.num_chunks else pa.array([], type=field.type)
                       for column, field in zip(table.columns, schema)]
             return pa.RecordBatch.from_arrays(arrays, schema=schema)
-        return data.cast(schema, safe=True)
+        return cast_arrow(data, schema)
     except (ValueError, TypeError, NotImplementedError) as error:
         raise ValueError(
             "Cannot convert large_string input to string with PyArrow %s: %s"

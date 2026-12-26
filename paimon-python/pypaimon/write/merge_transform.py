@@ -21,6 +21,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.write.merge_types import (
     LiteralValue as LiteralValue,
     OnSpec as OnSpec,
@@ -100,7 +101,6 @@ def vectorized_insert_transform(
 
 
 def cast_to_schema(batch: pa.Table, schema: pa.Schema) -> pa.Table:
-    from pypaimon.execution.python.write.arrow_cast import cast_arrow
     return batch if batch.schema == schema else cast_arrow(batch, schema)
 
 
@@ -156,7 +156,6 @@ def _resolve_spec_array(
                 f"{len(result)} != {batch.num_rows}."
             )
         if result.type != out_type:
-            from pypaimon.execution.python.write.arrow_cast import cast_arrow
             result = cast_arrow(result, out_type)
         return result
     if isinstance(val, LiteralValue):

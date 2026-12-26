@@ -21,7 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.execution.python.write.arrow_cast import cast_arrow
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import (DeduplicateMergeFunction)
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import sparse_update_metadata

@@ -20,9 +20,8 @@ from typing import List, Optional
 import pyarrow as pa
 
 from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
-from pypaimon.execution.python.write.arrow_cast import normalize_arrow_strings
 from pypaimon.schema.arrow_schema import (
-    arrow_schemas_compatible, normalize_arrow_write_nullability, project_arrow_batch)
+    arrow_schemas_compatible, normalize_arrow_strings, normalize_arrow_write_nullability, project_arrow_batch)
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.write.row_utils import (

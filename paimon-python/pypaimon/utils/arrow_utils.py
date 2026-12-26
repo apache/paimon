@@ -51,3 +51,53 @@ def clear_blob_data(batch):
         fields.append(field.with_metadata(metadata or None))
     return pa.RecordBatch.from_arrays(
         batch.columns, schema=pa.schema(fields, metadata=batch.schema.metadata))
+
+
+_FIX_MAP_CAST = int(pa.__version__.split('.')[0]) in (24, 25)
+
+
+def _has_map_bitmap(array):
+    if pa.types.is_map(array.type):
+        return (array.values.buffers()[0] is not None or array.keys.buffers()[0] is not None
+                or _has_map_bitmap(array.keys) or _has_map_bitmap(array.items))
+    if pa.types.is_struct(array.type):
+        return any(_has_map_bitmap(array.field(i)) for i in range(array.type.num_fields))
+    if (pa.types.is_list(array.type) or pa.types.is_large_list(array.type)
+            or pa.types.is_fixed_size_list(array.type)):
+        return _has_map_bitmap(array.values)
+    return False
+
+
+def _prepare_array(array):
+    # Arrow 24/25 can abort after take(). Concatenation drops redundant
+    # all-valid bitmaps on MAP entries and keys without changing the values.
+    if not _FIX_MAP_CAST:
+        return array
+    if isinstance(array, pa.ChunkedArray):
+        chunks = array.chunks
+        prepared = [_prepare_array(chunk) for chunk in chunks]
+        if any(a is not b for a, b in zip(chunks, prepared)):
+            return pa.chunked_array(prepared, type=array.type)
+        return array
+    return pa.concat_arrays([array]) if _has_map_bitmap(array) else array
+
+
+def _prepare_batch(data, schema):
+    if not _FIX_MAP_CAST:
+        return data
+    for i, (field, target) in enumerate(zip(data.schema, schema)):
+        if field.type.num_fields and field.type != target.type:
+            source = data.column(i)
+            prepared = _prepare_array(source)
+            if prepared is not source:
+                data = data.set_column(i, field, prepared)
+    return data
+
+
+def cast_arrow(data, target):
+    """Safely cast writer inputs while preserving chunk boundaries."""
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        return _prepare_batch(data, target).cast(target, safe=True)
+    if isinstance(data, pa.ChunkedArray):
+        return pa.chunked_array([cast_arrow(chunk, target) for chunk in data.chunks], type=target)
+    return _prepare_array(data).cast(target, safe=True)

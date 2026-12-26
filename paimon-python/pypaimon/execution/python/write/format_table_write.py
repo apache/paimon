@@ -22,7 +22,7 @@ from typing import Dict, List, Optional
 
 import pyarrow
 
-from pypaimon.execution.python.write.arrow_cast import cast_arrow
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.format_table_read import _partition_key_types
 from pypaimon.execution.python.read.format_table_scan import _partition_matches

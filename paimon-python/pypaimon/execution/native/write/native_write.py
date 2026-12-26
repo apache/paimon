@@ -20,6 +20,7 @@ from typing import List
 
 import pyarrow as pa
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.table import sink
 from pypaimon.write.commit_message import CommitMessage
@@ -166,7 +167,7 @@ class NativeTableWrite:
             if data.schema.equals(self._table_schema, check_metadata=True):
                 return data
             self.table.validate_write_columns(names)
-            return data.select(self._table_schema.names).cast(self._table_schema, safe=True)
+            return cast_arrow(data.select(self._table_schema.names), self._table_schema)
         if len(set(names)) == len(names) and all(name in self._table_schema.names for name in names):
             expected = pa.schema([self._table_schema.field(name) for name in names])
             if arrow_schemas_compatible(data.schema, expected, **compatible):

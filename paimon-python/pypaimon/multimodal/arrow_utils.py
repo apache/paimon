@@ -19,6 +19,8 @@
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.utils.arrow_utils import cast_arrow
+
 
 def strict_arrow_table(
         data,
@@ -64,7 +66,7 @@ def strict_arrow_table(
         _validate_nested_nullability(table, target_schema)
         if table.schema.equals(target_schema, check_metadata=False):
             return table
-        casted = table.cast(target_schema, safe=True)
+        casted = cast_arrow(table, target_schema)
         _validate_nested_nullability(casted, target_schema)
         return casted
     except (ValueError, TypeError, NotImplementedError) as error:

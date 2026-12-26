@@ -42,7 +42,6 @@ from pypaimon.read.split import DataSplit
 from pypaimon.read.read_type import OutputProjection
 from pypaimon.read.read_support import _ClosableArrowBatchReader, close_read_source
 from pypaimon.read.table_read import TableRead
-from pypaimon.execution.python.write.arrow_cast import cast_arrow
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
@@ -52,7 +51,7 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.update_validation import predicate_fields
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 
 from pypaimon.write.update_validation import _authorize_update
 

@@ -22,7 +22,7 @@ FileIO supplies streams and locations; it does not construct table codecs.
 
 import pyarrow as pa
 
-from pypaimon.execution.python.write.arrow_cast import cast_arrow
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter
 from pypaimon.execution.python.write.writer.format_row_writer import FormatRowWriter
 from pypaimon.schema.arrow_schema import parquet_storage_schema
