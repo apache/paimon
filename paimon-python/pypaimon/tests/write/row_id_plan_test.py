@@ -116,6 +116,21 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
 
 
 @pytest.mark.execution_defaults
+def test_unchanged_plan_retains_native_splits(table):
+    if not isinstance(table, RustTable):
+        pytest.skip("Requires Rust splits")
+    from pypaimon.execution.native.write.row_id_plan import native_plan
+
+    _append(table, [1, 2])
+    plan = table.new_read_builder().new_scan().plan_all()
+    with patch('pypaimon.read.split_serializer.serialize_split_v1',
+               side_effect=AssertionError('re-encoded a native split')):
+        captured = capture_row_id_plan(table, plan)
+        assert len(captured.groups) == 1
+        assert native_plan(captured.table, captured.plan).snapshot_id() == 1
+
+
+@pytest.mark.execution_defaults
 def test_captured_plan_does_not_construct_python_index(table):
     _append(table, [1, 2])
     plan = table.new_read_builder().new_scan().plan_all()
@@ -151,14 +166,14 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     assert operation.writer is update.new_update_by_row_id.return_value
 
 
+@pytest.mark.execution_defaults
 def test_planned_native_authorization_error_is_not_replayed(table):
     from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
     _append(table, [1])
     captured = capture_row_id_plan(table)
     failure = PermissionError('worker grant denied')
-    with patch.object(table.options, 'native_enabled', return_value=True), \
-            patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
-                  side_effect=failure), \
+    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
+               side_effect=failure), \
             patch('pypaimon.write.table_update_by_row_id.create_python_row_id_update',
                   side_effect=AssertionError('Python replay')):
         with pytest.raises(PermissionError) as raised:

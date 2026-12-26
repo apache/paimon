@@ -236,6 +236,24 @@ def test_create_namespace_single_part():
 
 class DaftRestReadTest(RESTBaseTest):
 
+    def test_workers_preserve_the_resolved_table_identity(self):
+        from daft.pickle import dumps, loads
+
+        from pypaimon.daft.daft_datasink import PaimonDataSink
+        from pypaimon.daft.daft_paimon import _source_for_table
+
+        table = self.rest_catalog.get_table_by_id(self.table.uuid())
+        payloads = [dumps(worker) for worker in (
+            _source_for_table(table, self.options),
+            _source_for_table(table.pin_read_view(), self.options),
+            PaimonDataSink(table))]
+        metadata = self.server.table_metadata_store["default.test_reader_iterator"]
+        with patch.object(metadata, "_uuid", "replacement-uuid"):
+            for payload in payloads:
+                worker_table = loads(payload)._table
+                self.assertEqual(worker_table.uuid(), table.uuid())
+                self.assertEqual(worker_table.location(), table.location())
+
     def test_read_table_forwards_full_catalog_options_to_datasource(self):
         from pypaimon.daft.daft_datasource import PaimonDataSource
         from pypaimon.daft.daft_paimon import _read_table
@@ -309,11 +327,16 @@ class DaftRestReadTest(RESTBaseTest):
             "fs.oss.accessKeySecret": "refreshed-secret",
             "fs.oss.securityToken": "refreshed-token",
         }
-        fake_token = MagicMock()
-        fake_token.token = initial_token
-        fake_file_io = MagicMock()
-        fake_file_io.token = fake_token
+        from types import SimpleNamespace
 
+        class WorkerFileIO:
+            def __init__(self):
+                self.token = None
+
+            def try_to_refresh_token(self):
+                self.token = SimpleNamespace(token=initial_token if self.token is None else refreshed_token)
+
+        fake_file_io = WorkerFileIO()
         catalog_options = {**self.options, "warehouse": "morax_test"}
         fake_file_io.properties = catalog_options
         table_path = "oss://my-bucket/db.db/tbl-abc"
@@ -324,12 +347,7 @@ class DaftRestReadTest(RESTBaseTest):
             source = _source_for_table(self.table, catalog_options=catalog_options)
             serialized = dumps(source)
 
-            fake_token.token = refreshed_token
-            with patch(
-                "pypaimon.daft.daft_datasource._load_table",
-                return_value=self.table,
-            ):
-                restored = loads(serialized)
+            restored = loads(serialized)
 
         initial_oss = source._storage_config.io_config.opendal_backends["oss"]
         restored_oss = (restored._storage_config.io_config.opendal_backends or {}).get(
@@ -351,7 +369,7 @@ class DaftRestReadTest(RESTBaseTest):
             ),
             ("refreshed-key", "refreshed-secret", "refreshed-token"),
         )
-        self.assertEqual(fake_file_io.try_to_refresh_token.call_count, 2)
+        self.assertEqual(restored._table.file_io.token.token, refreshed_token)
 
     def test_enrich_is_noop_when_not_rest_metastore(self):
         from pypaimon.daft.daft_paimon import _enrich_options_with_rest_token

@@ -108,7 +108,7 @@ class MultimodalTemporalTest(unittest.TestCase):
 
     def test_python_alignment_does_not_invoke_native_kernel(self):
         self._use_python()
-        with mock.patch.object(native_temporal, "_temporal_match_kernel", side_effect=AssertionError("native kernel")):
+        with mock.patch.object(native_temporal, "native_matches", side_effect=AssertionError("native kernel")):
             self.assertEqual(len(self._parallel_alignment().to_list()), 3)
 
     def test_parallel_sources_preserve_results_and_bound_reads(self):
@@ -299,78 +299,44 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(metadata, pa.concat_tables([first] + remaining))
         self.assertEqual([True], closed)
 
-    def test_interpolation_scans_right_time_bounds_only_during_plan(self):
-        reductions = []
-
-        class TrackedTimes(np.ndarray):
-            def min(self, *args, **kwargs):
-                reductions.append("min")
-                return super().min(*args, **kwargs)
-
-            def max(self, *args, **kwargs):
-                reductions.append("max")
-                return super().max(*args, **kwargs)
-
-        right = temporal._LinearInterpolationRight.__new__(
-            temporal._LinearInterpolationRight)
-        right.query = mock.Mock()
-        right.on = "event_time"
-        right.by = ("episode_id",)
-        right.time_type = pa.int64()
-        right.payload_schema = pa.schema([("value", pa.float64())])
-        row_ids = np.arange(1_000_000, dtype=np.int64)
-        times = (row_ids * 2).view(TrackedTimes)
-        metadata = pa.table({"episode_id": np.zeros(len(times), dtype=np.int32),
-                             "event_time": times, temporal._ROW_ID: row_ids})
-        fetcher = mock.Mock(schema=right.payload_schema)
-        fetcher.fetch.side_effect = lambda ids: pa.table({
-            "value": pa.array(ids, type=pa.float64())})
-        with mock.patch.object(temporal, "_metadata_table", return_value=metadata), \
-                mock.patch.object(temporal, "_time_search_keys", return_value=times):
-            right.plan()
-        self.assertEqual(["min", "max"], reductions)
-        for batch_size in (32, 1024):
-            for start in (0, 1024, 2048):
-                before = np.arange(start, start + batch_size, dtype=np.int64)
-                targets = before * 2 + 1
-                arrays = right._native_float_arrays(
-                    targets, fetcher, (before, before + 1))
-                self.assertEqual((before + 0.5).tolist(), arrays[0].to_pylist())
-            # Wide target spans still fall back without scanning the right side.
-            self.assertIsNone(right._native_float_arrays(
-                np.array([2 ** 54], dtype=np.int64), fetcher,
-                (np.array([0]), np.array([1]))))
-        self.assertEqual(["min", "max"], reductions)
+    def test_interpolation_gathers_shared_endpoints_once(self):
+        self._require_temporal_binding()
+        source = temporal._LinearInterpolationRight.__new__(temporal._LinearInterpolationRight)
+        source.by = ("group",)
+        source._time_keys = np.array([2 ** 60, 2 ** 60 + 2], dtype=np.int64)
+        source._row_ids = pa.array([4, 10])
+        source.allow_exact_matches = True
+        source._tolerance_key = None
+        source._index = native_temporal.build_index(source, pa.table({"group": [1, 1]}))
+        source.payload_schema = pa.schema([("value", pa.int64())])
+        fetcher = mock.Mock()
+        fetcher.fetch.return_value = pa.table({"value": [10, 20]})
+        targets = pa.table({"group": [1, 1, 1], "time": [2 ** 60 + 1] * 3})
+        keys = native_temporal.anchor_keys(targets, "time", source.by, pa.int64())
+        arrays = native_temporal.interpolate(source, keys, fetcher)
+        self.assertEqual([4, 10], fetcher.fetch.call_args.args[0].tolist())
+        self.assertEqual([15.0] * 3, arrays[0].to_pylist())
 
     def test_anchor_keys_preserve_timestamp_precision(self):
         times = pa.array([1, 2, 3], type=pa.timestamp("ns"))
         metadata = pa.table({"episode_id": [1, 1, 2], "event_time": times,
                              temporal._ROW_ID: [8, 9, 10]})
-        with mock.patch.object(native_temporal, "_temporal_match_kernel", return_value=object()):
-            targets, keys, codes = native_temporal.anchor_keys(
-                metadata, "event_time", ("episode_id",), times.type)
-        self.assertEqual([1, 2, 3], targets.tolist())
-        self.assertEqual([(1,), (2,)], keys)
-        self.assertEqual([0, 0, 1], codes.tolist())
+        targets, keys = native_temporal.anchor_keys(
+            metadata, "event_time", ("episode_id",), times.type)
+        self.assertEqual([1, 2, 3], targets.to_pylist())
+        self.assertEqual([1, 1, 2], keys.column(0).to_pylist())
 
-    def test_temporal_kernel_without_rust_extension(self):
-        native_temporal._temporal_match_kernel.cache_clear()
-        self.addCleanup(native_temporal._temporal_match_kernel.cache_clear)
-        with mock.patch.dict(sys.modules, {"pypaimon_rust": None}):
-            self.assertIsNone(native_temporal._temporal_match_kernel())
-
-    def test_ci_rejects_missing_temporal_kernel(self):
-        with mock.patch.dict(os.environ, {"PYPAIMON_TEST_EXECUTION": "native"}), \
-                mock.patch.object(native_temporal, "_temporal_match_kernel", return_value=None):
-            with self.assertRaisesRegex(AssertionError, "Native CI requires temporal_match"):
-                self.test_temporal_matching_matches_reference()
+    def _require_temporal_binding(self):
+        try:
+            import pypaimon_rust
+        except ImportError:
+            if os.environ.get("PYPAIMON_TEST_EXECUTION") == "native":
+                raise
+            self.skipTest("Requires pypaimon_rust")
+        return pypaimon_rust
 
     def test_temporal_matching_matches_reference(self):
-        kernel = native_temporal._temporal_match_kernel()
-        if os.environ.get("PYPAIMON_TEST_EXECUTION") == "native":
-            self.assertIsNotNone(kernel, "Native CI requires temporal_match")
-        if kernel is None:
-            self.skipTest("Requires pypaimon_rust temporal_match")
+        self._require_temporal_binding()
         rng = np.random.default_rng(123)
         for direction in ("backward", "forward", "nearest"):
             for exact in (False, True):
@@ -379,7 +345,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                     source.by = ("episode_id",)
                     source._time_keys = np.sort(rng.integers(-20, 20, size=40))
                     source._row_ids = pa.array(range(40), type=pa.int64())
-                    source._index = {(1,): (0, 40)}
+                    source._index = native_temporal.build_index(source, pa.table({"episode_id": [1] * 40}))
                     source.direction = direction
                     source.allow_exact_matches = exact
                     source._tolerance_key = tolerance
@@ -388,6 +354,8 @@ class MultimodalTemporalTest(unittest.TestCase):
                     native_keys = native_temporal.anchor_keys(
                         metadata, "event_time", ("episode_id",), pa.int64())
                     first, _ = native_temporal.native_matches(source, native_keys, direction)
+                    first = first.to_pylist()
+                    source._index = {(1,): (0, 40)}
                     expected = [python_temporal.match_asof(source, row) for row in
                                 python_temporal.metadata_rows(metadata, "event_time", pa.int64())]
                     self.assertEqual(expected, [None if value < 0 else int(value) for value in first])
@@ -829,7 +797,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                 fetcher.fetch.return_value = values
                 with mock.patch.object(
                         temporal.pc, "take", wraps=temporal.pc.take) as take:
-                    arrays = source.build_arrays(anchors, fetcher)
+                    arrays = python_temporal.window(source, anchors, fetcher)
 
                 fetcher.fetch.assert_called_once_with([11, 12, 13, 14])
                 self.assertEqual(len(aggregations), len(arrays))
@@ -895,7 +863,7 @@ class MultimodalTemporalTest(unittest.TestCase):
 
         tracemalloc.start()
         try:
-            arrays = source.build_arrays(anchors, fetcher)
+            arrays = python_temporal.window(source, anchors, fetcher)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
@@ -934,7 +902,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                 for operation, expected in (("first", first), ("last", last)):
                     with self.subTest(data_type=data_type, operation=operation,
                                       selected=selected):
-                        result = temporal._aggregate_values(selected, operation)
+                        result = python_temporal._aggregate_values(selected, operation)
                         if isinstance(expected, float) and np.isnan(expected):
                             self.assertTrue(np.isnan(result))
                         else:
@@ -948,7 +916,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             for operation in ("first", "last"):
                 with self.subTest(operation=operation, selected=selected):
                     self.assertEqual(
-                        "value", temporal._aggregate_values(selected, operation))
+                        "value", python_temporal._aggregate_values(selected, operation))
 
     def test_window_endpoints_do_not_materialize_full_payload(self):
         payload = b"x" * 1024
@@ -958,7 +926,7 @@ class MultimodalTemporalTest(unittest.TestCase):
             with self.subTest(operation=operation):
                 tracemalloc.start()
                 try:
-                    result = temporal._aggregate_values(selected, operation)
+                    result = python_temporal._aggregate_values(selected, operation)
                     _, peak = tracemalloc.get_traced_memory()
                 finally:
                     tracemalloc.stop()
@@ -2869,7 +2837,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         aligned = object.__new__(temporal.TemporalAlignment)
         aligned._anchor_schema = schema
         aligned._sources = ()
-        rows = [{temporal._ROW_ID: value} for value in range(2)]
+        rows = pa.table({temporal._ROW_ID: [0, 1]})
 
         batches = list(aligned._build_batches(
             rows, Fetcher(), [], schema))

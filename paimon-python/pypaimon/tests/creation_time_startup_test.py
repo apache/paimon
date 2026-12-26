@@ -17,6 +17,7 @@
 
 """Batch startup modes based on data-file and snapshot creation times."""
 
+import pickle
 import json
 from contextlib import closing
 from dataclasses import replace
@@ -157,7 +158,7 @@ def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
     for view in pinned:
         assert read_ids(view) == [2]
         assert read_ids(view.copy({'read.parallelism': '1'}).pin_read_view()) == [2]
-        assert read_ids(view.metadata_reader().pinned_view().restore(catalog.get_table('default.t'))) == [2]
+        assert read_ids(pickle.loads(pickle.dumps(view))) == [2]
 
 
 def test_from_file_creation_time_reads_only_new_files(catalog, staged):

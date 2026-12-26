@@ -285,7 +285,7 @@ def test_incremental_ignores_deletion_vectors_from_window_end(catalog):
 def test_invalid_timestamp_window_is_rejected_even_for_empty_tables(catalog, window):
     table = _table(catalog, 'invalid')
     with pytest.raises(ValueError):
-        table.copy({'incremental-between-timestamp': window}).new_read_builder().new_scan()
+        table.copy({'incremental-between-timestamp': window}).new_read_builder().new_scan().plan()
 
 
 @pytest.mark.parametrize('engine,dv', [

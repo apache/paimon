@@ -31,6 +31,45 @@ from pypaimon.table.table import Table
 from pypaimon.write.write_builder import BatchWriteBuilder
 
 
+class PythonReadBuilder(ReadBuilder):
+    @staticmethod
+    def reader_type(read):
+        from pypaimon.execution.python.read.merge_engine_support import validate_read
+        from pypaimon.execution.python.read.table_read import PythonTableRead
+        validate_read(read)
+        return PythonTableRead
+
+    @staticmethod
+    def configure_scan(scan):
+        from dataclasses import replace
+        from pypaimon.execution.python.read.scan_config import validate_scan_options
+        from pypaimon.execution.python.read.table_scan import PythonTableScan
+        from pypaimon.read.auth_support import table_query_auth
+        from pypaimon.read.scan_request import scan_partition_predicate
+        validate_scan_options(scan.table)
+        scan._query_auth_fn = table_query_auth(scan.table)
+        if scan.partition_predicate is None and scan.predicate is not None:
+            scan._scan_configuration = replace(
+                scan._scan_configuration,
+                partition_key_predicate=scan_partition_predicate(scan.table, scan.predicate, None))
+        return PythonTableScan
+
+    @staticmethod
+    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+        from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+        execution = AsyncStreamingTableScan(
+            table=scan.table,
+            predicate=scan.predicate,
+            poll_interval_ms=poll_interval_ms,
+            bucket_filter=scan._bucket_filter,
+            prefetch_enabled=prefetch_enabled,
+            diff_threshold=diff_threshold,
+            consumer_id=scan._consumer_id
+        )
+        execution._read_type = scan._read_type
+        return execution
+
+
 class FileStoreTable(Table):
     def _require_file_store(self, operation):
         """File-store operations are available on this table."""
@@ -38,6 +77,7 @@ class FileStoreTable(Table):
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
         self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=False)
+        self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
 
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':
@@ -301,8 +341,25 @@ class FileStoreTable(Table):
     def bucket_mode(self) -> BucketMode:
         return BucketMode.from_table(self)
 
+    _read_builder_type = PythonReadBuilder
+
     def new_read_builder(self) -> 'ReadBuilder':
-        return ReadBuilder(self)
+        return self._read_builder_type(self)
+
+    @property
+    def _search(self):
+        from pypaimon.execution.python.read.search import factories
+        return factories
+
+    @property
+    def _temporal(self):
+        from pypaimon.execution.python.read import temporal
+        return temporal
+
+    @property
+    def _write(self):
+        from pypaimon.execution.python.write import builder
+        return builder
 
     def new_batch_write_builder(self) -> BatchWriteBuilder:
         return BatchWriteBuilder(self)
@@ -358,7 +415,7 @@ class FileStoreTable(Table):
 
     def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
         """Pin the snapshot without widening delta or file-filtered scans to full reads."""
-        from pypaimon.read.scan_config import validate_scan_options
+        from pypaimon.execution.python.read.scan_config import validate_scan_options
         # Validate the user's selectors before a snapshot id replaces them.
         validate_scan_options(self)
         if snapshot is None:
@@ -484,6 +541,12 @@ class FileStoreTable(Table):
                 historical_schema, options, dynamic_option_keys))
         except Exception:
             return None
+
+    def _with_schema(self, schema: "TableSchema") -> "Table":
+        view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
+        view._applied_dynamic_options = {
+            key: schema.options.get(key) for key in getattr(self, '_applied_dynamic_options', ())}
+        return view
 
     def copy_with_latest_schema(self) -> Table:
         latest = self.metadata_reader().latest_schema()

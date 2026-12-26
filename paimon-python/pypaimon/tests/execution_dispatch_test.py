@@ -27,7 +27,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon.common import native_support
-from pypaimon.write import table_write
+from pypaimon.execution.python.write import builder as table_write
 
 
 @pytest.mark.parametrize('result', [None, [], False, 0])
@@ -65,8 +65,9 @@ def test_write_error_cannot_trigger_python_replay():
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
     with patch('pypaimon.read.merge_engine_support.check_sequence_field_supported'), \
             patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
-            patch.object(table_write, 'create_python_write') as python_write:
-        writer = table_write.new_native_write(table, 'writer')
+            patch.object(table_write, 'new_writer') as python_write:
+        from pypaimon.execution.native.write.builder import new_writer
+        writer = new_writer(table, 'writer')
         with pytest.raises(OSError) as caught:
             writer.write_arrow_batch('batch')
         assert caught.value is failure
@@ -82,7 +83,8 @@ def test_row_id_updater_keeps_the_public_return_type():
     native = object.__new__(NativeTableUpdateByRowId)
     with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                return_value=native):
-        table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True))
+        from pypaimon.execution.native.write import builder
+        table = SimpleNamespace(_write=builder)
         from pypaimon.write.table_update import StreamTableUpdate
         result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
     assert result is native

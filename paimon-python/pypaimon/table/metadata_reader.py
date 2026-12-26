@@ -18,7 +18,6 @@
 
 """Access to versioned and physical metadata without exposing storage managers."""
 
-from dataclasses import dataclass
 from typing import List, Optional, TYPE_CHECKING
 
 from pypaimon.common.options.core_options import CoreOptions
@@ -28,27 +27,6 @@ if TYPE_CHECKING:
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.table.table import Table
     from pypaimon.utils.file_store_path_factory import FileStorePathFactory
-
-
-@dataclass(frozen=True)
-class _PinnedReadView:
-    """Resolved metadata for a worker, independent of its local catalog and FileIO."""
-
-    schema: "TableSchema"
-    snapshot: Optional["Snapshot"]
-    branch: str
-    full_scan: bool = False
-    dynamic_option_keys: tuple = ()
-
-    def restore(self, table: "Table") -> "Table":
-        if table.current_branch() != self.branch:
-            table = table.copy_without_time_travel({"branch": self.branch})
-        view = table._with_schema(self.schema)
-        view._applied_dynamic_options = {key: self.schema.options.get(key) for key in self.dynamic_option_keys}
-        view._read_snapshot = self.snapshot
-        if self.full_scan:
-            view._read_full_scan = True
-        return view
 
 
 class TableMetadataReader:
@@ -84,15 +62,6 @@ class TableMetadataReader:
 
     def list_snapshots(self, limit: Optional[int] = None) -> List["Snapshot"]:
         return self.snapshot_manager().list_snapshots(limit)
-
-    def pinned_view(self) -> _PinnedReadView:
-        """Capture a fixed snapshot, including an explicitly empty read."""
-        table = self._table
-        if not table.is_snapshot_pinned():
-            raise ValueError("The table has no pinned read view")
-        return _PinnedReadView(table.schema(), table.resolve_snapshot(), table.current_branch(),
-                               getattr(table, '_read_full_scan', False),
-                               tuple(getattr(table, '_applied_dynamic_options', ())))
 
     def consumers(self):
         return self.consumer_manager().consumers()

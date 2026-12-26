@@ -157,7 +157,7 @@ def test_vector_write_preserves_slices_and_nulls(
     try:
         assert isinstance(writer, NativeTableWrite)
         assert writer._native_writer is not None
-        with patch('pypaimon.write.table_write.create_python_write',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Vector fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
@@ -182,7 +182,7 @@ def test_vortex_vector_write(rest_client, streaming):
     try:
         assert isinstance(writer, NativeTableWrite)
         data = pa.Table.from_pylist([{'id': 1, 'embedding': [1., 2.]}], schema=schema)
-        with patch('pypaimon.write.table_write.create_python_write',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Vortex fallback')):
             writer.write_arrow(data)
         messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
@@ -337,7 +337,7 @@ def test_writer_abort_preserves_native_commit_files(rest_client, failure):
         assert isinstance(writer, NativeTableWrite)
         writer.write_arrow_batch(_batch([1, 2], ['a', 'b']))
         messages = writer.prepare_commit()
-        prepared = commit._prepare_native_commit(messages)
+        prepared = commit._prepare(messages)
         assert prepared is not None
         native, native_messages = prepared
         proxy = Mock(wraps=native)
@@ -349,7 +349,7 @@ def test_writer_abort_preserves_native_commit_files(rest_client, failure):
                 raise RuntimeError('Native commit outcome is unknown')
 
         proxy.commit.side_effect = publish
-        with patch.object(commit, '_prepare_native_commit', return_value=(proxy, native_messages)), \
+        with patch.object(commit, '_prepare', return_value=(proxy, native_messages)), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
                       'FileStoreCommit.commit',
                       side_effect=AssertionError('Python commit fallback')):
@@ -396,7 +396,7 @@ def test_partial_native_write_preserves_write_columns(tmp_path, evolution, strea
         partial = pa.schema([PyarrowFieldParser.from_paimon_schema(table.fields).field(name)
                              for name in ['pt', 'id']])
         data = pa.table({'pt': ['b', 'a', None], 'id': [1, 2, 3]}, schema=partial)
-        with patch('pypaimon.write.table_write.create_python_write',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Partial write fallback')):
             if input_kind == 'arrow':
                 writer.write_arrow(data)
@@ -478,7 +478,7 @@ def test_blob_only_partial_write_uses_native_and_updates_existing_range(tmp_path
         writer.close()
     writer = builder.new_write().with_write_type(['payload'])
     try:
-        with patch('pypaimon.write.table_write.create_python_write',
+        with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Blob-only write fallback')):
             writer.write_arrow(pa.table(
                 {'payload': [b'first', None, b'third']},

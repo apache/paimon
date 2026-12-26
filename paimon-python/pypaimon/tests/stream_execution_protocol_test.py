@@ -47,7 +47,7 @@ import inspect
 from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 for name in ('plan', 'checkpoint', 'restore', 'watermark',
-             'notify_checkpoint_complete', 'close', 'stream', 'stream_sync'):
+             'notify_checkpoint_complete', 'close'):
     assert inspect.signature(getattr(AsyncStreamingTableScan, name)) == inspect.signature(
         getattr(StreamTableScan, name)), name
 """

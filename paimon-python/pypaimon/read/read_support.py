@@ -26,7 +26,6 @@ import pyarrow
 
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.constants import ROW_KIND_COLUMN
-from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import is_blob_file_field
@@ -349,22 +348,6 @@ def _project_batch_to_output(self, batch: pyarrow.RecordBatch) -> pyarrow.Record
         return zero_column_batch(batch.num_rows, batch.schema.metadata)
     return pyarrow.RecordBatch.from_arrays(
         arrays, schema=pyarrow.schema(fields))
-
-
-def _begin_auth_read(self, splits):
-    """Refresh the schema the rules are validated against, once for this read.
-
-    Splits are read concurrently and temporal alignment gives each one its own rule object,
-    so a per-split refresh would ask the catalog once per worker; a per-reader one would let
-    a later read reuse a schema fetched for an earlier one.
-    """
-    from pypaimon.read.auth_support import latest_auth_fields
-
-    self._auth_schema = None
-    for split in splits:
-        if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
-            self._auth_schema = latest_auth_fields(self.table)
-            return
 
 
 def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:

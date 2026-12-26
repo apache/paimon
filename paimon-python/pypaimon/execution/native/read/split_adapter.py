@@ -66,6 +66,17 @@ def from_native_split(table, native):
     return split
 
 
+def plan_split(split, prepare=None):
+    """Reuse an intact native split. Respect Python edits and outer selectors."""
+    if (isinstance(split, _DataSplit) and '_files' not in vars(split)
+            and getattr(split, '_native_split', None) is split._source
+            and split.snapshot_id == split._source.snapshot_id()
+            and split.bucket_path == split._source.bucket_path()):
+        return split._source
+    from pypaimon_rust.datafusion import Split
+    return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
+
+
 def _native_read_split(split, ranges_use_row_ids):
     """Express Python's file slices with the existing indexed-split selector."""
     from pypaimon.globalindex.indexed_split import IndexedSplit

@@ -43,7 +43,7 @@ from pypaimon.read.push_down_utils import (
     trim_and_transform_predicate)
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
-    apply_push_down_limit, has_non_partition_filter, validate_chunk_shuffle_compat,
+    has_non_partition_filter, validate_chunk_shuffle_compat,
     normalize_row_ranges, scan_partition_predicate, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
@@ -1048,3 +1048,32 @@ class FileScanner:
             deletion_files[data_file_name] = deletion_file
 
         return deletion_files
+
+
+def apply_push_down_limit(
+        splits: List[DataSplit], *, limit, data_evolution,
+        deletion_vectors_enabled, non_partition_filter,
+        auth_has_non_partition_filter, explicit_partition_filter,
+        predicate) -> List[DataSplit]:
+    """Apply Java's DV-aware metadata LIMIT only when no row filter remains."""
+    if limit is None:
+        return splits
+    if data_evolution and deletion_vectors_enabled:
+        return splits
+    if (non_partition_filter or auth_has_non_partition_filter
+            # An explicit selector replaces ordinary partition pruning.
+            # Count rows only after the reader has checked the full filter.
+            or (explicit_partition_filter and predicate is not None)):
+        return splits
+
+    scanned_row_count = 0
+    limited_splits: List[DataSplit] = []
+    for split in splits:
+        merged = split.merged_row_count()
+        if merged is None:
+            return splits
+        limited_splits.append(split)
+        scanned_row_count += merged
+        if scanned_row_count >= limit:
+            return limited_splits
+    return splits

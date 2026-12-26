@@ -24,7 +24,7 @@ from pypaimon.execution.python.read.auth_support import prune_scanner_by_auth
 from pypaimon.read.query_auth_split import wrap_plan_with_auth
 from pypaimon.read.auth_support import authorization_columns
 from pypaimon.read.push_down_utils import predicate_field_names
-from pypaimon.read.scan_config import resolve_incremental_snapshot_range
+from pypaimon.execution.python.read.scan_config import resolve_incremental_snapshot_range
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
 from pypaimon.utils.range import Range
 

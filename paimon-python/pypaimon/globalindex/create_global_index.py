@@ -282,18 +282,5 @@ def build_global_index(request, partition_filter, *, execution="local", concurre
         if constant is True:
             partition_filter = None
 
-    if request._table.options.native_enabled():
-        from pypaimon.execution.native.write.native_index_build import build_native_global_index
-        from pypaimon.execution.native.write.native_index_build import native_index_messages
-        return native_index_messages(
-            'build', build_native_global_index, request, partition_filter,
-            execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
-    if request._centroid_sharding or request._multi_vector:
-        feature = 'Centroid-sharded vector indexes' if request._centroid_sharding else 'MultiVector indexes'
-        raise NotImplementedError(
-            '%s require native.enabled and a supported pypaimon-rust runtime and table.'
-            % feature)
-    from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
-    return PythonGlobalIndexBuilder(request).build(
-        partition_filter, execution=execution, concurrency=concurrency,
-        ray_remote_args=ray_remote_args)
+    return request._table._write.build_global_index(
+        request, partition_filter, execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)

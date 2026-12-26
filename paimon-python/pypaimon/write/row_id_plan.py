@@ -22,7 +22,6 @@ Ray transports Python metadata; file grouping belongs to the selected backend.
 Workers reuse complete logical groups and the original snapshot.
 """
 
-from pypaimon.common.native_support import require_native
 from dataclasses import dataclass, field, replace
 
 import pyarrow as pa
@@ -138,12 +137,7 @@ def capture_row_id_plan(table, plan=None):
 
 def create_row_id_plan_execution(table, plan):
     """Select pure routing once; execution errors never replay another backend."""
-    if table.options.native_enabled():
-        from pypaimon.execution.native.write.row_id_plan import create_native_row_id_plan, NativeRowIdPlan
-        native = create_native_row_id_plan(table, plan)
-        return NativeRowIdPlan(table, plan, native=require_native(native, 'row ID planning'))
-    from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
-    return PythonRowIdPlan(plan)
+    return table._write.create_row_id_plan_execution(table, plan)
 
 
 def _validate_captured_row_id_plan(table, captured):

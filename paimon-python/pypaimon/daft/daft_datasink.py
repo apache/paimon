@@ -31,90 +31,12 @@ from daft.schema import Schema
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from pypaimon.common.identifier import Identifier
     from pypaimon.table.table import Table
 
 
 logger = logging.getLogger(__name__)
 
 COMMIT_MESSAGES_COLUMN = "__paimon_commit_messages__"
-_WORKER_TABLE_CACHE: dict[tuple[Any, ...], Table] = {}
-_WORKER_TABLE_CACHE_SIZE = 32
-
-
-def _options_to_dict(options: Any) -> dict[str, Any]:
-    if options is None:
-        return {}
-    if isinstance(options, dict):
-        return dict(options)
-
-    to_map = getattr(options, "to_map", None)
-    if callable(to_map):
-        return dict(to_map())
-
-    data = getattr(options, "data", None)
-    if isinstance(data, dict):
-        return dict(data)
-
-    return {}
-
-
-def _extract_catalog_options(table: Table) -> dict[str, Any]:
-    file_io = getattr(table, "file_io", None)
-    properties = getattr(file_io, "properties", None)
-    if properties is None:
-        properties = getattr(file_io, "catalog_options", None)
-    return _options_to_dict(properties)
-
-
-def _extract_identifier(table: Table) -> Identifier | None:
-    return table.identifier
-
-
-def _load_table(
-    catalog_options: dict[str, Any],
-    table_identifier: Identifier | None,
-    table_path: str | None,
-) -> Table:
-    if catalog_options and table_identifier is not None:
-        from pypaimon.catalog.catalog_factory import CatalogFactory
-
-        catalog = CatalogFactory.create(catalog_options)
-        return catalog.get_table(table_identifier)
-
-    if table_path:
-        from pypaimon.table.table import Table
-
-        return Table.from_path(table_path)
-
-    raise RuntimeError(
-        "Unable to reconstruct Paimon table while deserializing PaimonDataSink."
-    )
-
-
-def _load_worker_table(
-    catalog_options: dict[str, Any],
-    table_identifier: Identifier | None,
-    table_path: str | None,
-    schema_token: tuple[int, int],
-) -> Table:
-    """Reuse immutable table metadata within a Daft worker process."""
-    cache_key = (
-        tuple(sorted((str(key), repr(value))
-                     for key, value in catalog_options.items())),
-        table_identifier,
-        table_path,
-        schema_token,
-    )
-    cached = _WORKER_TABLE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    loaded = _load_table(catalog_options, table_identifier, table_path)
-    if len(_WORKER_TABLE_CACHE) >= _WORKER_TABLE_CACHE_SIZE:
-        _WORKER_TABLE_CACHE.pop(next(iter(_WORKER_TABLE_CACHE)))
-    _WORKER_TABLE_CACHE[cache_key] = loaded
-    return loaded
 
 
 class PaimonDataSink(DataSink[list[Any]]):
@@ -128,44 +50,20 @@ class PaimonDataSink(DataSink[list[Any]]):
         if mode not in ("append", "overwrite"):
             raise ValueError(f"Only 'append' or 'overwrite' mode is supported, got: {mode!r}")
         self._mode = mode
-        self._catalog_options = _extract_catalog_options(table)
-        self._table_identifier = _extract_identifier(table)
-        self._table_path = table.location()
         self._commit_user: str | None = None
         self._init_table(table)
 
     def __getstate__(self) -> dict[str, Any]:
         return {
             "_mode": self._mode,
-            "_catalog_options": self._catalog_options,
-            "_table_identifier": self._table_identifier,
-            "_table_path": self._table_path,
-            "_table_type": type(self._table),
-            "_table_options": dict(self._table.options()),
+            "_table": self._table,
             "_commit_user": self._commit_user,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self._mode = state["_mode"]
-        self._catalog_options = state["_catalog_options"]
-        self._table_identifier = state["_table_identifier"]
-        self._table_path = state["_table_path"]
         self._commit_user = state["_commit_user"]
-        table = _load_table(
-            self._catalog_options,
-            self._table_identifier,
-            self._table_path,
-        )
-        if type(table) is not state["_table_type"] or table.location() != self._table_path:
-            raise ValueError("Daft worker resolved a different Paimon write target")
-        # Reapply effective options, including removals, before constructing the
-        # writer. The driver's committer uses the same partition layout.
-        options = state["_table_options"]
-        current = table.options()
-        if current != options:
-            table = table.copy({key: options.get(key) for key in current.keys() | options.keys()
-                                if current.get(key) != options.get(key)})
-        self._init_table(table)
+        self._init_table(state["_table"])
 
     def _init_table(self, table: Table) -> None:
         self._table = table
@@ -492,13 +390,6 @@ def make_dynamic_bucket_assignment_udf(
     from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.write.input_adapter import create_dynamic_bucket_assigner
 
-    catalog_options = _extract_catalog_options(table)
-    table_identifier = _extract_identifier(table)
-    table_path = table.location()
-    schema_token = (
-        table.schema().id,
-        table.schema().time_millis,
-    )
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     data_column_count = len(schema)
     partition_names = set(table.partition_keys)
@@ -538,14 +429,8 @@ def make_dynamic_bucket_assignment_udf(
         arrow_table = _series_to_arrow_table(
             columns[:data_column_count], schema
         ).combine_chunks()
-        worker_table = _load_worker_table(
-            catalog_options,
-            table_identifier,
-            table_path,
-            schema_token,
-        )
         assigner = create_dynamic_bucket_assigner(
-            worker_table, num_channels, num_assigners, assign_id,
+            table, num_channels, num_assigners, assign_id,
             ignore_existing=ignore_existing, base_snapshot_id=base_snapshot_id)
         buckets = assigner.assign(arrow_table, key_hashes=columns[data_column_count + 1].to_arrow())
         arrays = [
@@ -585,13 +470,6 @@ def make_group_write_udf(
     from pypaimon.schema.data_types import PyarrowFieldParser
     from pypaimon.table.bucket_mode import BucketMode
 
-    catalog_options = _extract_catalog_options(table)
-    table_identifier = _extract_identifier(table)
-    table_path = table.location()
-    schema_token = (
-        table.schema().id,
-        table.schema().time_millis,
-    )
     schema = PyarrowFieldParser.from_paimon_schema(table.fields)
     data_column_count = len(schema)
     dynamic_bucket = BucketMode.from_table(table) == BucketMode.HASH_DYNAMIC
@@ -630,13 +508,7 @@ def make_group_write_udf(
                     )
 
         arrow_table = _series_to_arrow_table(data_columns, schema)
-        worker_table = _load_worker_table(
-            catalog_options,
-            table_identifier,
-            table_path,
-            schema_token,
-        )
-        write_builder = worker_table.new_batch_write_builder()
+        write_builder = table.new_batch_write_builder()
         if commit_user is not None:
             write_builder.commit_user = commit_user
         if mode == "overwrite":

@@ -55,7 +55,7 @@ class StreamReadBuilder:
         """Initialize the StreamReadBuilder."""
         self.table = table
         self._predicate: Optional[Predicate] = None
-        self._read_builder = ReadBuilder(table)
+        self._read_builder = table.new_read_builder()
         self._poll_interval_ms: int = 1000
         self._include_row_kind: bool = False
         self._bucket_filter: Optional[Callable[[int], bool]] = None

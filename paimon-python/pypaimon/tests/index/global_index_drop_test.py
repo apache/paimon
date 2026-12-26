@@ -38,8 +38,9 @@ native_drop = pytest.mark.skipif(
 
 @native_drop
 def test_preparation_failure_does_not_retry_python_planning():
+    from pypaimon.execution.native.write import builder
     table = SimpleNamespace(
-        field_dict={'id': None}, identifier='default.indexes',
+        _write=builder, field_dict={'id': None}, identifier='default.indexes',
         options=SimpleNamespace(native_enabled=lambda: True, query_auth_enabled=False))
     native = Mock()
     native.with_index_columns.return_value = native

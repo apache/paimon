@@ -19,14 +19,45 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from copy import copy
+from functools import cached_property
 
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot
 from pypaimon.schema.table_schema import TableSchema
+from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.table import Table
 from pypaimon.tag.tag import Tag
+
+
+class NativeReadBuilder(ReadBuilder):
+    @staticmethod
+    def reader_type(read):
+        from pypaimon_rust import TableType
+        from pypaimon.execution.native.read.table_read import NativeTableRead
+        if read.table.table_type is TableType.OBJECT_TABLE:
+            from pypaimon.schema.data_types import PyarrowFieldParser
+            read._schema_for_read = PyarrowFieldParser.from_paimon_schema
+        return NativeTableRead
+
+    @staticmethod
+    def configure_scan(scan):
+        from pypaimon.execution.native.read.plan import NativeTableScan
+        return NativeTableScan.prepare
+
+    @staticmethod
+    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+        from pypaimon.common.native_support import propagate_fork_safety_error
+        try:
+            from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
+            return StreamTableScan(
+                scan.table, predicate=scan.predicate, read_type=scan._read_type,
+                poll_interval_ms=poll_interval_ms, bucket_filter=scan._bucket_filter,
+                consumer_id=scan._consumer_id)
+        except Exception as error:
+            propagate_fork_safety_error(error)
+            raise
 
 
 class RustTable(Table):
@@ -123,19 +154,34 @@ class RustTable(Table):
     def bucket_mode(self):
         return BucketMode.from_table(self)
 
+    _read_builder_type = NativeReadBuilder
+
     def new_read_builder(self):
         from pypaimon_rust import TableType
-        from pypaimon.read.read_builder import ReadBuilder
         if self.table_type is TableType.ICEBERG_TABLE:
             raise self._unsupported("read")
-        return ReadBuilder(self)
+        return self._read_builder_type(self)
+
+    @property
+    def _search(self):
+        from pypaimon.execution.native.read import native_search_plan
+        return native_search_plan
+
+    @property
+    def _temporal(self):
+        from pypaimon.execution.native.read import temporal
+        return temporal
+
+    @property
+    def _write(self):
+        from pypaimon.execution.native.write import builder
+        return builder
 
     def new_batch_write_builder(self):
         from pypaimon_rust import TableType
-        from pypaimon.write.write_builder import BatchWriteBuilder
         if self.table_type is not TableType.FORMAT_TABLE:
             self._require_file_store("batch write")
-        return BatchWriteBuilder(self)
+        return self._write.NativeBatchWriteBuilder(self)
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):
@@ -156,6 +202,11 @@ class RustTable(Table):
         identifier = Identifier(*native.identifier_parts(), branch=native.branch())
         return cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
                    table_type=native.table_type(), native=native)
+
+    @cached_property
+    def schema_manager(self):
+        from pypaimon.schema.schema_manager import SchemaManager
+        return SchemaManager(self.file_io, self.table_path, branch=self.current_branch())
 
     def _native_table(self):
         from pypaimon.execution.native.table import _native_table

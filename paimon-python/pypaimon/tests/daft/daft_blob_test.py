@@ -195,7 +195,7 @@ class BlobColumnToFileArrayTest(unittest.TestCase):
         explicit = serialize_io_config(IOConfig(s3=S3Config(key_id="USERKEY", access_key="SK")))
 
         def blob_key(catalog_options):
-            task = _PaimonPKSplitTask(catalog_options, None, None, {}, None, None,
+            task = _PaimonPKSplitTask(catalog_options, None, None, None,
                                       blob_column_names={"x"}, explicit_io_config_bytes=explicit)
             return IOConfig._from_serialized(task._blob_io_config_bytes(None)).s3.key_id
 
@@ -229,7 +229,7 @@ class BlobColumnToFileArrayTest(unittest.TestCase):
                 return "oss://b/db.db/t"
 
         explicit = serialize_io_config(IOConfig(s3=S3Config(key_id="USERKEY", access_key="SK")))
-        task = _PaimonPKSplitTask({}, None, None, {}, None, None,
+        task = _PaimonPKSplitTask({}, None, None, None,
                                   blob_column_names={"x"}, explicit_io_config_bytes=explicit)
         cfg = IOConfig._from_serialized(task._blob_io_config_bytes(_OssTable()))
         self.assertEqual(cfg.s3.key_id, "USERKEY")

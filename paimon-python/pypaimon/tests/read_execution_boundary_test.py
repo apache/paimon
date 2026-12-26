@@ -397,8 +397,8 @@ def _python_read_source(primary=None, cleanup=None):
 
     source = Source()
     read = SimpleNamespace(
-        table=SimpleNamespace(is_primary_key_table=False),
-        _begin_auth_read=lambda splits: None,
+        table=SimpleNamespace(is_primary_key_table=False,
+                              options=SimpleNamespace(data_evolution_enabled=lambda: False)),
         _blob_as_descriptor=False,
         _blob_view_output_indices=(),
         _project_batch_to_output=lambda batch: batch,

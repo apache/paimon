@@ -201,7 +201,7 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
     _write(current, [{'id': 2, 'extra': 'new'}])
     _native_table(current)
     with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
-            patch.object(RustTable, '_with_schema', side_effect=AssertionError('rebuilt from Python schema')):
+            patch.object(native, '_resolved_schema', side_effect=AssertionError('rebuilt from Python schema')):
         _, previous = current.metadata_reader().snapshot_view(1)
         selected = current.copy({'scan.snapshot-id': '1'})
         for historical in (previous, selected):
@@ -212,8 +212,8 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
             assert _read(refreshed) == [1]
             assert historical.field_names == ['id']
         assert _read(current) == [1, 2]
-    captured = removed.copy_with_snapshot(original.snapshot(1)).metadata_reader().pinned_view()
-    worker = pickle.loads(pickle.dumps(captured)).restore(current)
+    captured = removed.copy_with_snapshot(original.snapshot(1))
+    worker = pickle.loads(pickle.dumps(captured))
     for source in (removed, pickle.loads(pickle.dumps(removed)), worker):
         refreshed = source.copy_with_latest_schema()
         assert refreshed.field_names == ['id', 'extra']
