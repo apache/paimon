@@ -71,6 +71,11 @@ public interface FileStoreCommit extends AutoCloseable {
     /** Find out which committables need to be retried when recovering from the failure. */
     List<ManifestCommittable> filterCommitted(List<ManifestCommittable> committables);
 
+    /** Exclude proven replaced appends before checking checkpoint files for recovery. */
+    default ManifestCommittable filterReplacedAppends(ManifestCommittable committable) {
+        return committable;
+    }
+
     /** Commit from manifest committable with checkAppendFiles. */
     default int commit(ManifestCommittable committable, boolean checkAppendFiles) {
         return commit(committable, checkAppendFiles, null);

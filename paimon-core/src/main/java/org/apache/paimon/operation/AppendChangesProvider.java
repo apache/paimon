@@ -21,8 +21,12 @@ package org.apache.paimon.operation;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestCommittable;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestList;
@@ -47,6 +51,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -113,6 +118,64 @@ final class AppendChangesProvider implements CommitChangesProvider {
         if (appends.isEmpty()) {
             return changes;
         }
+        Long gap = scanRemovals(latest);
+        if (gap != null) {
+            validatePendingFiles(gap);
+        }
+        return filteredChanges();
+    }
+
+    ManifestCommittable filterForRecovery(ManifestCommittable committable) {
+        // Recovery checks all remaining files, even when the snapshot history has gaps.
+        scanRemovals(snapshotManager.latestSnapshot());
+        if (removed.isEmpty() && checkedThrough == base) {
+            return committable;
+        }
+
+        List<CommitMessage> pending = new ArrayList<>();
+        for (CommitMessage message : committable.fileCommittables()) {
+            CommitMessageImpl msg = (CommitMessageImpl) message;
+            Long baseline = msg.appendSnapshot();
+            if (baseline == null) {
+                pending.add(msg);
+                continue;
+            }
+
+            // Only advance past history we actually checked. Commit still checks newer snapshots.
+            long checked = Math.max(checkedThrough, baseline);
+            if (removed.isEmpty()) {
+                pending.add(msg.withCheckFromSnapshot(checked));
+                continue;
+            }
+
+            ManifestEntryChanges entries = new ManifestEntryChanges(bucket);
+            entries.collect(msg);
+            List<DataFileMeta> files =
+                    entries.appendTableFiles.stream()
+                            .filter(e -> !removed.contains(e.identifier()))
+                            .map(ManifestEntry::file)
+                            .collect(Collectors.toList());
+            if (!files.isEmpty()) {
+                pending.add(
+                        new CommitMessageImpl(
+                                msg.partition(),
+                                msg.bucket(),
+                                msg.totalBuckets(),
+                                new DataIncrement(
+                                        files, Collections.emptyList(), Collections.emptyList()),
+                                msg.compactIncrement(),
+                                checked));
+            }
+        }
+        return new ManifestCommittable(
+                committable.identifier(),
+                committable.watermark(),
+                pending,
+                committable.properties());
+    }
+
+    @Nullable
+    private Long scanRemovals(@Nullable Snapshot latest) {
         long end = latest == null ? Snapshot.FIRST_SNAPSHOT_ID - 1 : latest.id();
         checkArgument(
                 maxAppendSnapshot <= end,
@@ -120,7 +183,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
                 maxAppendSnapshot,
                 end);
         if (checkedThrough == end) {
-            return filteredChanges();
+            return null;
         }
 
         ManifestEntryChanges replay = new ManifestEntryChanges(bucket);
@@ -173,12 +236,11 @@ final class AppendChangesProvider implements CommitChangesProvider {
                         tableName,
                         base,
                         end);
-                validatePendingFiles(id);
-                return filteredChanges();
+                return id;
             }
         }
         checkedThrough = end;
-        return filteredChanges();
+        return null;
     }
 
     private void validatePendingFiles(long missingSnapshot) {

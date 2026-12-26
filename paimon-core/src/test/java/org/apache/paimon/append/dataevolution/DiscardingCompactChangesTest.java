@@ -54,6 +54,7 @@ import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caff
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.FileNotFoundException;
@@ -675,8 +676,8 @@ public class DiscardingCompactChangesTest extends TableTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testReplayAfterCompaction(boolean expireAppends) throws Exception {
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void testReplayAfterCompaction(boolean expireAppends, boolean recovery) throws Exception {
         FileStoreTable table = replayTable();
         BinaryString partition = BinaryString.fromString("a");
         List<CommitMessage> original = prepareAppend(table, GenericRow.of(partition, 1, 1));
@@ -702,10 +703,42 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                 serializer.deserialize(
                         serializer.getVersion(), serializer.serialize(original.get(0))));
         replay.addAll(delayed);
-        commit(table, replay, false);
+        if (recovery) {
+            try (StreamTableCommit committer = table.newCommit("recovery-user")) {
+                committer.filterAndCommit(Collections.singletonMap(42L, replay));
+            }
+        } else {
+            commit(table, replay, false);
+        }
         assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
                 .isPositive();
         assertRows(table, 1, 2, 3);
+    }
+
+    @Test
+    void testRecoveryRejectsMissingDelayedAppend() throws Exception {
+        FileStoreTable table = replayTable();
+        BinaryString partition = BinaryString.fromString("a");
+        List<CommitMessage> replay =
+                new ArrayList<>(prepareAppend(table, GenericRow.of(partition, 1, 1)));
+        commit(table, replay, false);
+        write(table, GenericRow.of(partition, 2, 2));
+        commit(table, Collections.singletonList(compact(table, "a")), false);
+        table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire();
+        Path replaced = appendPath(table, replay.get(0));
+        assertThat(table.fileIO().exists(replaced)).isFalse();
+
+        replay.addAll(prepareAppend(table, GenericRow.of(partition, 3, 3)));
+        Path missing = appendPath(table, replay.get(1));
+        assertThat(table.fileIO().delete(missing, false)).isTrue();
+        try (StreamTableCommit committer = table.newCommit("recovery-user")) {
+            assertThatThrownBy(
+                            () -> committer.filterAndCommit(Collections.singletonMap(42L, replay)))
+                    .hasMessageContaining("Cannot recover from this checkpoint")
+                    .hasMessageContaining(missing.getName())
+                    .hasMessageNotContaining(replaced.getName());
+        }
+        assertRows(table, 1, 2);
     }
 
     @Test

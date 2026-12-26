@@ -381,6 +381,48 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     @Override
+    public ManifestCommittable filterReplacedAppends(ManifestCommittable committable) {
+        List<CommitMessage> messages = committable.fileCommittables();
+        if (!discardDuplicateAppends()
+                || messages.stream()
+                        .noneMatch(m -> ((CommitMessageImpl) m).appendSnapshot() != null)) {
+            return committable;
+        }
+
+        ManifestEntryChanges changes = collectChanges(messages);
+        if (conflictDetection.shouldBeOverwriteCommit(
+                changes.appendTableFiles, changes.appendIndexFiles)) {
+            return committable;
+        }
+        return appendChangesProvider(appendChanges(changes), messages)
+                .filterForRecovery(committable);
+    }
+
+    private boolean discardDuplicateAppends() {
+        return options.commitDiscardDuplicateFiles()
+                && !(conflictDetection instanceof PrimaryKeyConflictDetection);
+    }
+
+    private static CommitChanges appendChanges(ManifestEntryChanges changes) {
+        return new CommitChanges(
+                changes.appendTableFiles, changes.appendChangelog, changes.appendIndexFiles);
+    }
+
+    private AppendChangesProvider appendChangesProvider(
+            CommitChanges append, List<CommitMessage> messages) {
+        return new AppendChangesProvider(
+                append,
+                messages,
+                options.bucket(),
+                partitionType,
+                pathFactory,
+                snapshotManager,
+                manifestList,
+                manifestFile,
+                tableName);
+    }
+
+    @Override
     public int commit(
             ManifestCommittable committable,
             boolean checkAppendFiles,
@@ -436,27 +478,12 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                     checkAppendFiles = true;
                 }
 
-                CommitChanges append =
-                        new CommitChanges(
-                                changes.appendTableFiles,
-                                changes.appendChangelog,
-                                changes.appendIndexFiles);
+                CommitChanges append = appendChanges(changes);
                 CommitChangesProvider provider;
                 if (commitKind == CommitKind.APPEND
-                        && options.commitDiscardDuplicateFiles()
-                        && !(conflictDetection instanceof PrimaryKeyConflictDetection)
+                        && discardDuplicateAppends()
                         && !append.tableFiles.isEmpty()) {
-                    provider =
-                            new AppendChangesProvider(
-                                    append,
-                                    commitMessages,
-                                    options.bucket(),
-                                    partitionType,
-                                    pathFactory,
-                                    snapshotManager,
-                                    manifestList,
-                                    manifestFile,
-                                    tableName);
+                    provider = appendChangesProvider(append, commitMessages);
                 } else {
                     provider =
                             dataEvolutionChangesProvider(
