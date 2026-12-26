@@ -82,9 +82,21 @@ For map-style image batches, use
 to allow up to eight concurrent BLOB range reads per split, subject to the
 reader's total concurrency budget. This controls payload I/O within a batch.
 It does not change the sampler, DataLoader workers, or streaming prefetch.
-The default (`None`) keeps the underlying Arrow reader's policy. Use `1`
-for serial reads within each split, for example with a throttled HTTP origin.
-When the dataset materializes at construction, the setting applies then.
+Use `1` for serial reads within each split, for example with a throttled HTTP
+origin. When the dataset materializes at construction, the setting applies then.
+
+With `blob_parallelism=None` and automatic split parallelism, the Python
+reader pools aligned, on-demand Data Evolution BLOB reads on OSS across
+the batch. Each Dataset in each worker process can use up to eight range
+reads per CPU in its affinity mask (or per reported CPU if affinity is
+unavailable), capped at 64. This is not a shared limit across DataLoader
+workers. Set an explicit value to control concurrency per split.
+Other reads keep the underlying Arrow reader's default.
+
+For these automatic OSS batches, the default gap between ranges merged
+into a single read is at most the mean positive payload size in the batch,
+capped at 1 MiB. This can transfer fewer unused bytes at the expense of
+more requests. Set `file-io.read-coalesce.max-gap` to use a fixed gap.
 
 For aligned Python Data Evolution batches, each Dataset can reuse range
 workers and BLOB input streams across requests. Concurrent first reads of
