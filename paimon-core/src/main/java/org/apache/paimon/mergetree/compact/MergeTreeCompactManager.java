@@ -43,6 +43,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.IntSummaryStatistics;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
@@ -72,6 +73,9 @@ public class MergeTreeCompactManager extends CompactFutureManager {
     private final String bucketInfo;
 
     @Nullable private final RecordLevelExpire recordLevelExpire;
+
+    private int lastSplitLevel = -1;
+    private boolean newFilesSinceCompaction;
 
     public MergeTreeCompactManager(
             ExecutorService executor,
@@ -124,6 +128,7 @@ public class MergeTreeCompactManager extends CompactFutureManager {
         // if overwrite an empty partition, the snapshot will be changed to APPEND, then its files
         // might be upgraded to high level, thus we should use #update
         levels.update(Collections.emptyList(), Collections.singletonList(file));
+        newFilesSinceCompaction = true;
         MetricUtils.safeCall(this::reportMetrics, LOG);
     }
 
@@ -168,6 +173,14 @@ public class MergeTreeCompactManager extends CompactFutureManager {
                                             unit.files().size() > 1
                                                     || unit.files().get(0).level()
                                                             != unit.outputLevel());
+
+            // A partial merge can leave two runs to preserve a map entry removal. Rewriting
+            // just those runs would reproduce the same pair on every idle checkpoint.
+            if (!newFilesSinceCompaction
+                    && optionalUnit.isPresent()
+                    && optionalUnit.get().outputLevel() == lastSplitLevel) {
+                optionalUnit = includeOlderRun(runs);
+            }
         }
 
         optionalUnit.ifPresent(
@@ -201,6 +214,18 @@ public class MergeTreeCompactManager extends CompactFutureManager {
                     }
                     submitCompaction(unit, dropDelete);
                 });
+    }
+
+    private Optional<CompactUnit> includeOlderRun(List<LevelSortedRun> runs) {
+        for (int i = 0; i < runs.size(); i++) {
+            if (runs.get(i).level() > lastSplitLevel) {
+                int end = i + 1;
+                int outputLevel =
+                        end == runs.size() ? levels.maxLevel() : runs.get(end).level() - 1;
+                return Optional.of(CompactUnit.fromLevelRuns(outputLevel, runs.subList(0, end)));
+            }
+        }
+        return Optional.empty();
     }
 
     @VisibleForTesting
@@ -256,6 +281,7 @@ public class MergeTreeCompactManager extends CompactFutureManager {
                             .collect(Collectors.joining(", ")));
         }
         taskFuture = executor.submit(task);
+        newFilesSinceCompaction = false;
         if (metricsReporter != null) {
             metricsReporter.increaseCompactionsQueuedCount();
             metricsReporter.increaseCompactionsTotalCount();
@@ -276,6 +302,12 @@ public class MergeTreeCompactManager extends CompactFutureManager {
                                 r.after());
                     }
                     levels.update(r.before(), r.after());
+                    IntSummaryStatistics outputLevels =
+                            r.after().stream().mapToInt(DataFileMeta::level).summaryStatistics();
+                    lastSplitLevel =
+                            outputLevels.getMin() < outputLevels.getMax()
+                                    ? outputLevels.getMax()
+                                    : -1;
                     MetricUtils.safeCall(this::reportMetrics, LOG);
                     if (LOG.isDebugEnabled()) {
                         LOG.debug(

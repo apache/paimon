@@ -32,6 +32,9 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.StreamTableCommit;
+import org.apache.paimon.table.sink.StreamTableWrite;
+import org.apache.paimon.table.sink.StreamWriteBuilder;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.RowKind;
@@ -111,9 +114,27 @@ class MapKeyTimeBatchTest {
         compact();
         String olderFile = files().get(0).fileName();
         write(event(1, 7, 20));
-        write(remove(1, 7));
-        assertThat(files()).extracting(DataFileMeta::fileName).contains(olderFile);
-        assertThat(read().get(1)).isEmpty();
+
+        StreamWriteBuilder builder = table().newStreamWriteBuilder();
+        try (StreamTableWrite writer = builder.newWrite();
+                StreamTableCommit commit = builder.newCommit()) {
+            writer.write(remove(1, 7));
+            commit.commit(1, writer.prepareCommit(true, 1));
+            assertThat(files()).extracting(DataFileMeta::fileName).contains(olderFile);
+            assertThat(read().get(1)).isEmpty();
+
+            // Compact the split result with the older run, then leave the bucket idle.
+            commit.commit(2, writer.prepareCommit(true, 2));
+            List<DataFileMeta> compacted = files();
+            assertThat(compacted).hasSize(1);
+            String fileName = compacted.get(0).fileName();
+            for (long id = 3; id <= 5; id++) {
+                commit.commit(id, writer.prepareCommit(true, id));
+                assertThat(files()).extracting(DataFileMeta::fileName).containsExactly(fileName);
+            }
+            assertThat(read().get(1)).isEmpty();
+        }
+
         write(event(1, 7, 5));
         assertThat(read().get(1)).containsEntry(7, 5);
         compact();
