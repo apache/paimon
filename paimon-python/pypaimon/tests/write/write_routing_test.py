@@ -82,8 +82,9 @@ def test_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl,
     if not catalogless:
         context = table.catalog_environment.catalog_loader.context()
         table.catalog_environment.catalog_loader = RustCatalogLoader(context, config_required=False)
+    read_handle = Mock() if catalogless and impl in ('jindo', 'cpp') else None
     table = RustTable(ResolvingFileIO(options), table.identifier, 'oss://bucket/t',
-                      table.table_schema, None if catalogless else table.catalog_environment)
+                      table.table_schema, None if catalogless else table.catalog_environment, native=read_handle)
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \

@@ -167,7 +167,7 @@ def test_rust_table_metadata_and_copies_use_native_handles(catalog):
         assert table.delete_tag('first')
 
 
-def test_copy_keeps_resolved_table_until_serialization(catalog):
+def test_copy_keeps_resolved_table_across_serialization(catalog):
     from pypaimon.execution.native import table as native
 
     _create(catalog)
@@ -175,11 +175,13 @@ def test_copy_keeps_resolved_table_until_serialization(catalog):
     _write(table, [{'id': 1}])
     _write(table, [{'id': 2}])
     view = table.copy({'scan.snapshot-id': '1'})
-    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
-            patch.object(native, '_load_rest_table', side_effect=AssertionError('reloaded REST')):
+    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')):
+        assert view._native is _native_table(view)
         assert _read(view) == [1]
         assert _native_table(view.copy({})) is _native_table(view)
-    assert _read(pickle.loads(pickle.dumps(view))) == [1]
+        worker = pickle.loads(pickle.dumps(view))
+        assert _native_table(worker) is worker._native
+        assert _read(worker) == [1]
     assert _read(table) == [1, 2]
 
 
@@ -199,7 +201,6 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
     _write(current, [{'id': 2, 'extra': 'new'}])
     _native_table(current)
     with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
-            patch.object(native, '_load_rest_table', side_effect=AssertionError('reloaded REST')), \
             patch.object(RustTable, '_with_schema', side_effect=AssertionError('rebuilt from Python schema')):
         _, previous = current.metadata_reader().snapshot_view(1)
         selected = current.copy({'scan.snapshot-id': '1'})

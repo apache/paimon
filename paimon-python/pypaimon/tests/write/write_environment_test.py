@@ -166,14 +166,17 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     module.PaimonCatalog = Mock()
-    source = Mock(spec=['copy'])
+    source = Mock(spec=['copy', 'branch'])
+    source.branch.return_value = 'main'
     target = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
     source.copy.return_value = target
     target.location.return_value = table.table_path if invalid != 'target-path' else '/different'
     target.uuid.return_value = original.catalog_environment.uuid if invalid != 'source-uuid' else 'replacement'
     target.branch.return_value = 'dev' if invalid != 'target-branch' else 'main'
     target.copy_with_resolved_schema.return_value = target
-    module.PaimonCatalog.return_value.restore_table.return_value = source
+    table._native = Mock()
+    table._native.uuid.return_value = original.catalog_environment.uuid
+    table._native._with_catalog.return_value = source
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
         if invalid == 'target-branch':
             with pytest.raises(RuntimeError, match='requested branch'):
@@ -188,11 +191,11 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
     assert schema['options']['branch'] == 'dev'
 
 
-def test_copied_fuse_write_requires_original_registration(tmp_path, rest_client):
+def test_copied_fuse_write_requires_original_table(tmp_path, rest_client):
     table = _table(tmp_path, rest_client)
     _bind_fuse(table, tmp_path / 'fuse')
     table = table.copy_without_time_travel({'branch': 'dev'})
-    table._registration = None
+    table._native = None
     assert not _rest_catalog_supported(table)
 
 

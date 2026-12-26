@@ -87,10 +87,9 @@ def _rest_source_uuid(table):
     from pypaimon.execution.native.table import _validate_native_fuse_binding
     try:
         original = _validate_native_fuse_binding(table)
-        registration = table._registration
-        if registration is None or original != registration.identifier or original == table.identifier:
+        if table._native is None or original != table._file_io_identifier or original == table.identifier:
             return None
-        return registration.uuid
+        return table._native.uuid()
     except (ValueError, RuntimeError):
         return None
 

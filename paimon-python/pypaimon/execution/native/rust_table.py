@@ -32,13 +32,16 @@ from pypaimon.tag.tag import Tag
 class RustTable(Table):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
-    def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None, *, table_type=None):
+    def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None, *,
+                 table_type=None, native=None):
         from pypaimon_rust import TableType
         from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
 
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         self._native_handle = _ProcessLocalHandles()
-        self._registration = None
+        self._native = native
+        self._native_schema = (table_schema, table_schema.options.copy()) if native is not None else None
+        self._file_io_identifier = identifier
         self._applied_dynamic_options = {}
         self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=True)
         if self.table_type is TableType.OBJECT_TABLE and not self.fields:
@@ -80,7 +83,7 @@ class RustTable(Table):
 
     def _copy(self, options, *, resolve_time_travel):
         from pypaimon_rust import TableType
-        from pypaimon.execution.native.table import _native_table, copy_native_table
+        from pypaimon.execution.native.table import copy_native_table
         from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.snapshot.time_travel_util import SCAN_KEYS
@@ -92,7 +95,7 @@ class RustTable(Table):
         pinned = self.is_snapshot_pinned() and not any(
             key in options for key in SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + ['scan.mode', 'branch'])
         native = None
-        if self.table_type is TableType.ICEBERG_TABLE:
+        if not options or self.table_type is TableType.ICEBERG_TABLE:
             schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
         else:
             schema, native = copy_native_table(self, options, applied, resolve=resolve_time_travel and not pinned)
@@ -102,15 +105,17 @@ class RustTable(Table):
                                            branch=options['branch'] or DEFAULT_MAIN_BRANCH)
             if env.identifier is not None:
                 env = env.copy(identifier)
-        view = RustTable(self.file_io, identifier, self.table_path, schema, env, table_type=self.table_type)
-        view._registration = self._registration
+        view = RustTable(self.file_io, identifier, self.table_path, schema, env,
+                         table_type=self.table_type, native=native)
+        if native is None:
+            view._native = self._native
+            view._native_schema = self._native_schema
+        view._file_io_identifier = self._file_io_identifier
         view._applied_dynamic_options = applied
         if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             validate_simple_table_read(view)
         if not options:
             view._native_handle = self._native_handle
-        elif native is not None:
-            _native_table(view, resolved=native)
         if pinned:
             self._copy_read_state(view)
         return view
@@ -141,7 +146,6 @@ class RustTable(Table):
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
-        from pypaimon.execution.native.table import retain_storage_table
 
         path = native_filesystem_path(str(table_path).rstrip('/'))
         if relative_local_path(path):
@@ -150,10 +154,8 @@ class RustTable(Table):
         options = _options_to_native(file_io.properties.to_map())
         native = Table.from_path(path, options=options)
         identifier = Identifier(*native.identifier_parts(), branch=native.branch())
-        table = cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
-                    table_type=native.table_type())
-        retain_storage_table(table, native, options=options)
-        return table
+        return cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
+                   table_type=native.table_type(), native=native)
 
     def _native_table(self):
         from pypaimon.execution.native.table import _native_table
@@ -207,8 +209,6 @@ class RustTable(Table):
 
     def copy_with_latest_schema(self):
         from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
-        from pypaimon.execution.native.table import _native_table
-
         self._require_file_store("schema refresh")
         native = self._native_table().copy_with_latest_schema()
         schema = TableSchema.from_json(native.schema_json())
@@ -216,11 +216,12 @@ class RustTable(Table):
         if schema.id == self.table_schema.id and schema.options == self.table_schema.options:
             return self
         view = copy(self)
+        view._native = native
         view._native_handle = _ProcessLocalHandles()
         view._set_schema(schema, native=True)
         # A refresh can supply a new default for a previously removed option.
         view._applied_dynamic_options = {key: schema.options.get(key) for key in self._applied_dynamic_options}
-        _native_table(view, resolved=native)
+        view._native_schema = (schema, schema.options.copy())
         return view
 
     def copy_with_snapshot(self, snapshot):

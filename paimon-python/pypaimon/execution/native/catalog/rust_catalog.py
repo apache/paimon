@@ -93,8 +93,20 @@ class RustCatalogLoader(CatalogLoader):
             from pypaimon_rust.datafusion import PaimonCatalog
             catalog = PaimonCatalog(self.native_options(), config_required=True)
             self._context = context.with_options(Options(catalog.rest_options()))
-            options = self.native_options()
-            self._handles.get_or_create(options, lambda: catalog, variant=tuple(sorted(options.items())))
+            self._bind(catalog)
+
+    def _bind(self, catalog):
+        options = self.native_options()
+        self._handles.get_or_create(options, lambda: catalog, variant=tuple(sorted(options.items())))
+
+    def __getstate__(self):
+        # Pickle shares the catalog with its tables, including across copies.
+        return self._context, self.native_catalog()
+
+    def __setstate__(self, state):
+        context, catalog = state
+        self.__init__(context, config_required=False)
+        self._bind(catalog)
 
     def context(self):
         return self._context
@@ -236,7 +248,6 @@ class RustCatalog(Catalog):
     def _wrap_table(self, native, identifier=None):
         from pypaimon_rust import TableType
         from pypaimon.execution.native.rust_table import RustTable
-        from pypaimon.execution.native.table import _TableRegistration, retain_storage_table, _native_table
 
         identifier = identifier or Identifier.create(*native.identifier_parts())
         schema = TableSchema.from_json(native.schema_json())
@@ -256,15 +267,7 @@ class RustCatalog(Catalog):
                 path = self.get_table_path(identifier)
             environment = CatalogEnvironment(identifier=identifier, catalog_loader=self._loader)
             file_io = self.file_io
-        table = RustTable(file_io, identifier, path, schema, environment, table_type=kind)
-        if self._rest and environment.catalog_loader is not None:
-            table._registration = _TableRegistration(identifier, environment.uuid, native.registration())
-            table._registration.get(self._native, resolved=native)
-            if 'query-auth.enabled' not in schema.options:
-                _native_table(table, resolved=native)
-        else:
-            retain_storage_table(table, native, catalog=None if self._rest else self._native)
-        return table
+        return RustTable(file_io, identifier, path, schema, environment, table_type=kind, native=native)
 
     def file_io_from_options(self, table_path: str) -> FileIO:
         return CachingFileIO.wrap_with_caching_if_needed(

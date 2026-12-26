@@ -404,7 +404,8 @@ class TestTimeTravelSchemaEvolution:
         assert switched.catalog_environment.identifier == direct.identifier
         assert switched.catalog_environment.uuid is None
         if isinstance(catalog, RustCatalog):
-            assert switched._registration is main._registration
+            assert switched._native.branch() == 'dev'
+            assert switched._native.uuid() == direct._native.uuid()
         else:
             assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
 

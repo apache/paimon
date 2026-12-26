@@ -163,23 +163,11 @@ def test_rest_reuses_data_token_across_scans_and_worker_restore(
             assert table.new_read_builder().new_scan().plan().snapshot_id == 2
         assert load.call_count == 1
 
-        # The worker must open its own Rust FileIO when no token was serialized.
+        # Like Java RESTTokenFileIO, transfer the valid token but recreate the client.
         worker = pickle.loads(pickle.dumps(table))
         assert worker.new_read_builder().new_scan().plan().snapshot_id == 2
-        assert load.call_count == 2
-
-        # A token already obtained for a Python FileIO operation can seed the worker.
-        file_io = table.file_io
-        assert isinstance(file_io, CachingFileIO) == local_cache
-        if local_cache:
-            file_io = file_io._delegate
-        assert isinstance(file_io, RESTTokenFileIO)
-        file_io.valid_token()
-        assert file_io.api_instance is None
-        assert load.call_count == 3
-        worker = pickle.loads(pickle.dumps(table))
-        assert worker.new_read_builder().new_scan().plan().snapshot_id == 2
-        assert load.call_count == 3
+        assert load.call_count == 1
+        assert isinstance(worker.file_io, CachingFileIO) == local_cache
 
 
 @pytest.mark.parametrize('branch,by_id', [(None, False), ('dev', False), (None, True)])
