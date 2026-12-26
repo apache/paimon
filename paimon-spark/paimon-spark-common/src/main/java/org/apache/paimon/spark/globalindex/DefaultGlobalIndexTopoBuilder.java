@@ -25,6 +25,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexRefreshPlanner;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
@@ -44,6 +45,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
@@ -65,6 +67,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_BUILD_MAX_PARALLELISM;
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION;
+import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_COMPACTION_ENABLED;
 import static org.apache.paimon.CoreOptions.GLOBAL_INDEX_ROW_COUNT_PER_SHARD;
 import static org.apache.paimon.CoreOptions.GlobalIndexColumnUpdateAction.IGNORE;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite;
@@ -122,40 +125,45 @@ public class DefaultGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilder
                         table, snapshot, indexType, indexFields, partitionPredicate);
         Set<IndexManifestEntry> indexesToRefresh =
                 GlobalIndexBuilderUtils.indexesWithIncompatibleSchema(table, currentIndexes);
-        List<Range> rowRangesToBuild =
-                GlobalIndexBuilderUtils.rowRangesToBuild(
-                        snapshot, currentIndexes, indexesToRefresh);
-        byte[] sourceMeta =
-                new DataEvolutionIndexSourceMeta(snapshot.id(), table.schema().id()).serialize();
-        boolean detectDataFileChange =
-                new Options(table.options(), options.toMap()).get(GLOBAL_INDEX_COLUMN_UPDATE_ACTION)
-                        == IGNORE;
-        if (rowRangesToBuild.isEmpty() && !detectDataFileChange) {
-            return Collections.emptyList();
-        }
-        List<ManifestEntry> entries =
-                table.store()
-                        .newScan()
-                        .withSnapshot(snapshot)
-                        .withPartitionFilter(partitionPredicate)
-                        .plan()
-                        .files();
-        if (detectDataFileChange) {
+        LazyField<List<ManifestEntry>> entries =
+                new LazyField<>(
+                        () ->
+                                table.store()
+                                        .newScan()
+                                        .withSnapshot(snapshot)
+                                        .withPartitionFilter(partitionPredicate)
+                                        .plan()
+                                        .files());
+        Options mergedOptions = new Options(table.options(), options.toMap());
+        if (mergedOptions.get(GLOBAL_INDEX_COLUMN_UPDATE_ACTION) == IGNORE) {
             indexesToRefresh.addAll(
                     DataEvolutionGlobalIndexRefreshPlanner.findIndexesToRefresh(
-                            table.schemaManager(), entries, currentIndexes, indexFields));
-            rowRangesToBuild =
-                    GlobalIndexBuilderUtils.rowRangesToBuild(
-                            snapshot, currentIndexes, indexesToRefresh);
+                            table.schemaManager(), entries.get(), currentIndexes, indexFields));
         }
+        List<Range> unindexed =
+                GlobalIndexBuilderUtils.unindexedRowRanges(snapshot, currentIndexes);
+        if (mergedOptions.get(GLOBAL_INDEX_COMPACTION_ENABLED) && !currentIndexes.isEmpty()) {
+            indexesToRefresh.addAll(
+                    GlobalIndexCompaction.genericIndexesToCompact(
+                            table,
+                            indexType,
+                            indexField.name(),
+                            mergedOptions,
+                            currentIndexes,
+                            unindexed.isEmpty() ? Collections.emptyList() : entries.get()));
+        }
+        List<Range> rowRangesToBuild =
+                GlobalIndexBuilderUtils.rowRangesToBuild(unindexed, indexesToRefresh);
         if (rowRangesToBuild.isEmpty()) {
             return Collections.emptyList();
         }
         // generate splits for each partition && shard
         List<IndexedSplit> splits =
                 GlobalIndexBuilderUtils.createShardIndexedSplits(
-                        table, entries, rowsPerShard, rowRangesToBuild);
+                        table, entries.get(), rowsPerShard, rowRangesToBuild);
 
+        byte[] sourceMeta =
+                new DataEvolutionIndexSourceMeta(snapshot.id(), table.schema().id()).serialize();
         JavaSparkContext javaSparkContext = new JavaSparkContext(spark.sparkContext());
         List<Pair<byte[], byte[]>> taskList = new ArrayList<>();
         for (IndexedSplit indexedSplit : splits) {

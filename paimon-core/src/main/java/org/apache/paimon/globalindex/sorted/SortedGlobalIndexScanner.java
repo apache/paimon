@@ -22,9 +22,11 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexRefreshPlanner;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.table.FileStoreTable;
@@ -54,9 +56,11 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
+import static org.apache.paimon.globalindex.DataEvolutionIndexSchema.isArrayFieldIndex;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.currentIndexEntries;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.indexesWithIncompatibleSchema;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.rowRangesToBuild;
+import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.unindexedRowRanges;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.DataEvolutionUtils.retrieveAnchorFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -71,6 +75,7 @@ public class SortedGlobalIndexScanner implements Serializable {
     private final Options options;
 
     private List<DataField> indexFields;
+    private boolean shardBitmap;
 
     @Nullable private Snapshot snapshot;
 
@@ -98,6 +103,12 @@ public class SortedGlobalIndexScanner implements Serializable {
                     table.fullName());
             indexFields.add(rowType.getField(name));
         }
+        return this;
+    }
+
+    /** Spark builds Bitmap indexes in fixed row ID shards instead of sorted key ranges. */
+    public SortedGlobalIndexScanner withShardedBitmap(boolean shardBitmap) {
+        this.shardBitmap = shardBitmap;
         return this;
     }
 
@@ -153,14 +164,25 @@ public class SortedGlobalIndexScanner implements Serializable {
                 currentIndexEntries(table, snapshot, indexType, indexFields, partitionPredicate);
         Set<IndexManifestEntry> deletedIndexEntries =
                 indexesWithIncompatibleSchema(table, currentIndexes);
-        if (detectDataFileChange()) {
+        Options mergedOptions = new Options(table.options(), options.toMap());
+        if (mergedOptions.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION)
+                == CoreOptions.GlobalIndexColumnUpdateAction.IGNORE) {
             // Scans data manifests through reusable binary views without materializing entries.
             deletedIndexEntries.addAll(
                     DataEvolutionGlobalIndexRefreshPlanner.findIndexesToRefresh(
                             table, snapshot, partitionPredicate, currentIndexes, indexFields));
         }
 
-        List<Range> rangesToBuild = rowRangesToBuild(snapshot, currentIndexes, deletedIndexEntries);
+        List<Range> unindexed = unindexedRowRanges(snapshot, currentIndexes);
+        // Existing ARRAY<ROW> indexes may cover different child fields from the current build.
+        if (mergedOptions.get(CoreOptions.GLOBAL_INDEX_COMPACTION_ENABLED)
+                && !currentIndexes.isEmpty()
+                && !isArrayFieldIndex(indexType, indexFields.get(0).type())) {
+            deletedIndexEntries.addAll(
+                    indexesToCompact(snapshot, currentIndexes, unindexed, mergedOptions));
+        }
+
+        List<Range> rangesToBuild = rowRangesToBuild(unindexed, deletedIndexEntries);
         if (rangesToBuild.isEmpty()) {
             return Optional.empty();
         }
@@ -175,6 +197,44 @@ public class SortedGlobalIndexScanner implements Serializable {
         return Optional.of(
                 new ScanResult<>(
                         snapshot.id(), buildRanges, splits, new ArrayList<>(deletedIndexEntries)));
+    }
+
+    private List<IndexManifestEntry> indexesToCompact(
+            Snapshot snapshot,
+            List<IndexManifestEntry> currentIndexes,
+            List<Range> unindexed,
+            Options mergedOptions) {
+        // The table-wide gaps can include other partitions or holes left by deleted files.
+        List<ManifestEntry> dataFiles =
+                unindexed.isEmpty()
+                        ? Collections.emptyList()
+                        : table.store()
+                                .newScan()
+                                .withSnapshot(snapshot)
+                                .withPartitionFilter(partitionPredicate)
+                                .withRowRanges(unindexed)
+                                .dropStats()
+                                .plan()
+                                .files();
+        if (shardBitmap) {
+            return GlobalIndexCompaction.indexesToCompact(
+                    currentIndexes,
+                    dataFiles,
+                    mergedOptions.get(CoreOptions.GLOBAL_INDEX_ROW_COUNT_PER_SHARD),
+                    true);
+        }
+
+        SortedGlobalIndexWriter writer =
+                new SortedGlobalIndexWriter(table, indexType, mergedOptions)
+                        .withIndexFields(
+                                indexFields.stream()
+                                        .map(DataField::name)
+                                        .collect(Collectors.toList()));
+        return GlobalIndexCompaction.indexesToCompact(
+                currentIndexes,
+                dataFiles,
+                writer.targetRecordsPerFile(),
+                writer.keyExtractor().localSort());
     }
 
     private boolean hasPotentiallyLiveRows(List<DataSplit> splits, RowRangeIndex buildRanges) {
@@ -235,12 +295,6 @@ public class SortedGlobalIndexScanner implements Serializable {
             // Keep the normal build path when the deletion check cannot complete.
             return true;
         }
-    }
-
-    private boolean detectDataFileChange() {
-        Options mergedOptions = new Options(table.options(), options.toMap());
-        return mergedOptions.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION)
-                == CoreOptions.GlobalIndexColumnUpdateAction.IGNORE;
     }
 
     private SnapshotReader withManifestEntryFilter(SnapshotReader snapshotReader) {
