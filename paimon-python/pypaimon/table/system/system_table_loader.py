@@ -47,6 +47,7 @@ SYSTEM_TABLES: Tuple[str, ...] = (
     "tags",
     "branches",
     "file_key_ranges",
+    "row_ranges",
     "file_indexes",
     "table_indexes",
     "consumers",
@@ -75,6 +76,7 @@ SYSTEM_TABLE_LOADERS: Dict[str, Callable[..., "SystemTable"]] = {
     "branches": _lazy("pypaimon.table.system.branches_table", "BranchesTable"),
     "file_key_ranges": _lazy(
         "pypaimon.table.system.file_key_ranges_table", "FileKeyRangesTable"),
+    "row_ranges": _lazy("pypaimon.table.system.row_ranges_table", "RowRangesTable"),
     "file_indexes": _lazy(
         "pypaimon.table.system.file_indexes_table", "FileIndexesTable"),
     "table_indexes": _lazy(
@@ -84,7 +86,7 @@ SYSTEM_TABLE_LOADERS: Dict[str, Callable[..., "SystemTable"]] = {
 }
 
 
-_PHYSICAL_METADATA_TABLES = ("files", "file_key_ranges", "file_indexes", "binlog", "statistics")
+_PHYSICAL_METADATA_TABLES = ("files", "file_key_ranges", "row_ranges", "file_indexes", "binlog", "statistics")
 
 
 def load(name: str, base_table: "Table") -> Optional["SystemTable"]:
