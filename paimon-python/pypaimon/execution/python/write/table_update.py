@@ -42,7 +42,7 @@ from pypaimon.read.split import DataSplit
 from pypaimon.read.read_type import OutputProjection
 from pypaimon.read.read_support import _ClosableArrowBatchReader, close_read_source
 from pypaimon.read.table_read import TableRead
-from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
+from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability, prepare_arrow_cast
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -291,6 +291,7 @@ class PythonTableUpdate:
         if array.type != data_type:
             PythonTableUpdate._validate_assignment_struct_fields(
                 array.type, data_type)
+            array = prepare_arrow_cast(array)
             if isinstance(array, pa.ChunkedArray):
                 array = pa.chunked_array(
                     [chunk.cast(data_type) for chunk in array.chunks],

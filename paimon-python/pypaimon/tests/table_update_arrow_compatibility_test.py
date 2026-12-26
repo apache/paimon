@@ -19,6 +19,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
+from pypaimon.schema.arrow_schema import normalize_arrow_strings
 
 
 WRAPPERS = [
@@ -72,3 +73,22 @@ def test_predicate_assignment_struct_cast(wrap_type, wrap_value, chunked, projec
         result = PythonTableUpdate._assignment_to_array(values, target, 2)
         assert result.type == target
         assert result.to_pylist() == expected
+
+
+@pytest.mark.skipif(int(pa.__version__.split('.')[0]) < 16, reason="Requires nested MAP cast support")
+@pytest.mark.parametrize("chunked", [False, True])
+def test_cast_nested_map_after_take(chunked):
+    source = pa.list_(pa.map_(pa.large_string(), pa.large_string()))
+    target = pa.list_(pa.map_(pa.string(), pa.string()))
+    row = [[('key', None), ('other', 'value')]]
+    values = pa.array([row, [], None], type=source).take([0, 0, 1, 2])
+    if chunked:
+        values = pa.chunked_array([values.slice(0, 1), values.slice(1)])
+    expected = [row, row, [], None]
+    result = PythonTableUpdate._assignment_to_array(values, target, len(values))
+    assert result.type == target
+    assert result.to_pylist() == expected
+    factory = pa.Table if chunked else pa.RecordBatch
+    data = normalize_arrow_strings(factory.from_arrays([values], names=['m']))
+    assert data.column(0).type == target
+    assert data.column(0).to_pylist() == expected

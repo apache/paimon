@@ -381,6 +381,8 @@ jobs:
             pypaimon/tests/s3_client_compatibility_test.py pypaimon/tests/oss_legacy_mode_test.py \
             pypaimon/tests/file_io_test.py pypaimon/tests/filesystem_catalog_test.py \
             pypaimon/tests/table_update_arrow_compatibility_test.py
+          PYPAIMON_TEST_EXECUTION=python python -m pytest -q \
+            pypaimon/tests/write/upsert_layout_test.py::test_upsert_large_strings_in_keys_partitions_and_nested_values
 
   native-timezones:
     needs: rust-backend

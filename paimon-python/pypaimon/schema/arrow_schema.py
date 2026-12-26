@@ -243,6 +243,32 @@ def _with_child_nullability(array, data_type):
     return array
 
 
+def _has_map_bitmap(array):
+    if pa.types.is_map(array.type):
+        return (array.values.buffers()[0] is not None or array.keys.buffers()[0] is not None
+                or _has_map_bitmap(array.keys) or _has_map_bitmap(array.items))
+    if pa.types.is_struct(array.type):
+        return any(_has_map_bitmap(array.field(i)) for i in range(array.type.num_fields))
+    if (pa.types.is_list(array.type) or pa.types.is_large_list(array.type)
+            or pa.types.is_fixed_size_list(array.type)):
+        return _has_map_bitmap(array.values)
+    return False
+
+
+def prepare_arrow_cast(array):
+    # Arrow 24/25 can abort casting MAPs after take(). Concatenation drops
+    # redundant all-valid bitmaps on map entries and keys.
+    if int(pa.__version__.split('.')[0]) not in (24, 25):
+        return array
+    if isinstance(array, pa.ChunkedArray):
+        chunks = array.chunks
+        prepared = [pa.concat_arrays([c]) if _has_map_bitmap(c) else c for c in chunks]
+        if any(a is not b for a, b in zip(chunks, prepared)):
+            return pa.chunked_array(prepared, type=array.type)
+        return array
+    return pa.concat_arrays([array]) if _has_map_bitmap(array) else array
+
+
 def normalize_arrow_strings(data):
     """Safely normalize large_string input before routing or buffering rows.
 
@@ -256,6 +282,12 @@ def normalize_arrow_strings(data):
     if data.schema.equals(schema, check_metadata=False):
         return data
     try:
+        for i, field in enumerate(schema):
+            if data.schema[i].type != field.type:
+                source = data.column(i)
+                prepared = prepare_arrow_cast(source)
+                if prepared is not source:
+                    data = data.set_column(i, data.schema[i], prepared)
         if isinstance(data, pa.RecordBatch):
             # RecordBatch.cast is unavailable in Arrow 6/12. Casting through
             # Table produces one chunk per column, or no chunks for empty input.
