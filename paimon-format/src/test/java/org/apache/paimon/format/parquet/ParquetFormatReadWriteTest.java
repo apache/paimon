@@ -814,6 +814,112 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
         return rows;
     }
 
+    /**
+     * A substring match prunes, by dictionary, the row groups holding no matching value, and keeps
+     * whole the one that does: its non-matching rows come back too, left to the engine.
+     */
+    @Test
+    public void testStringMatchPrunesRowGroupsByDictionary() throws Exception {
+        Options options = new Options();
+        // a tiny row-group size gives a row group per 100 rows
+        options.set("parquet.block.size", "1");
+        ParquetFileFormat format =
+                new ParquetFileFormat(new FileFormatFactory.FormatContext(options, 1024, 1024));
+        RowType rowType = RowType.builder().field("path", DataTypes.STRING()).build();
+        String[][] groups = {
+            {"/api/orders", "/api/users"}, {"/api/refund", "/api/orders"}, {"/health", null}
+        };
+        GenericRow[] written = new GenericRow[300];
+        for (int i = 0; i < written.length; i++) {
+            String value = groups[i / 100][i % 2];
+            written[i] = GenericRow.of(value == null ? null : BinaryString.fromString(value));
+        }
+        write(format.createWriterFactory(rowType), file, written);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Assertions.assertThat(readPaths(format, rowType, builder.contains(0, "refund")))
+                .hasSize(100)
+                .containsOnly("/api/refund", "/api/orders");
+        Assertions.assertThat(readPaths(format, rowType, builder.endsWith(0, "alth")))
+                .hasSize(100)
+                .containsOnly("/health", null);
+        Assertions.assertThat(
+                        readPaths(
+                                format,
+                                rowType,
+                                builder.like(0, BinaryString.fromString("/api/_s%"))))
+                .hasSize(100)
+                .contains("/api/users");
+        Assertions.assertThat(readPaths(format, rowType, builder.contains(0, "pay"))).isEmpty();
+    }
+
+    /** A top-level name spelled with a dot is one column, never split into a nested path. */
+    @Test
+    public void testFilterOnDottedTopLevelName() throws Exception {
+        ParquetFileFormat format =
+                new ParquetFileFormat(
+                        new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
+        RowType rowType = RowType.builder().field("request.path", DataTypes.STRING()).build();
+        GenericRow[] written = new GenericRow[100];
+        for (int i = 0; i < written.length; i++) {
+            written[i] = GenericRow.of(BinaryString.fromString("/api/refund"));
+        }
+        write(format.createWriterFactory(rowType), file, written);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Assertions.assertThat(
+                        readPaths(
+                                format,
+                                rowType,
+                                builder.equal(0, BinaryString.fromString("/api/refund"))))
+                .hasSize(100);
+        Assertions.assertThat(
+                        readPaths(
+                                format,
+                                rowType,
+                                builder.contains(0, BinaryString.fromString("refund"))))
+                .hasSize(100);
+    }
+
+    /** A literal holding malformed UTF-8 matches by its bytes, not by a String round trip. */
+    @Test
+    public void testStringMatchOnMalformedUtf8Literal() throws Exception {
+        ParquetFileFormat format =
+                new ParquetFileFormat(
+                        new FileFormatFactory.FormatContext(new Options(), 1024, 1024));
+        RowType rowType = RowType.builder().field("path", DataTypes.STRING()).build();
+        byte[] bytes = {'a', (byte) 0xFE};
+        GenericRow[] written = new GenericRow[100];
+        for (int i = 0; i < written.length; i++) {
+            written[i] = GenericRow.of(BinaryString.fromBytes(bytes));
+        }
+        write(format.createWriterFactory(rowType), file, written);
+
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        BinaryString suffix = BinaryString.fromBytes(new byte[] {(byte) 0xFE});
+        Assertions.assertThat(
+                        readRows(
+                                format,
+                                rowType,
+                                Collections.singletonList(builder.contains(0, suffix))))
+                .hasSize(100);
+        Assertions.assertThat(
+                        readRows(
+                                format,
+                                rowType,
+                                Collections.singletonList(builder.endsWith(0, suffix))))
+                .hasSize(100);
+    }
+
+    private List<String> readPaths(ParquetFileFormat format, RowType rowType, Predicate predicate)
+            throws IOException {
+        List<String> paths = new ArrayList<>();
+        for (InternalRow row : readRows(format, rowType, Collections.singletonList(predicate))) {
+            paths.add(row.isNullAt(0) ? null : row.getString(0).toString());
+        }
+        return paths;
+    }
+
     @Test
     public void testMillisFieldOnMicrosFileWithSubMillis() throws Exception {
         Options options = new Options();
