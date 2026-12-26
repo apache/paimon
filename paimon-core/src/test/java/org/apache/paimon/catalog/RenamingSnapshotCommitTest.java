@@ -44,7 +44,7 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import javax.annotation.Nullable;
 
@@ -68,9 +68,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  */
 public class RenamingSnapshotCommitTest {
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testConcurrentPublishBeforeRename(boolean expire, @TempDir java.nio.file.Path tmp)
+    @ParameterizedTest(name = "expire={0}, delayedLatestHint={1}")
+    @CsvSource({"false, false", "true, false", "true, true"})
+    public void testConcurrentPublishBeforeRename(
+            boolean expire, boolean delayedLatestHint, @TempDir java.nio.file.Path tmp)
             throws Exception {
         Path tablePath = new Path(tmp.toUri());
         FileIO plain = new LocalFileIO();
@@ -94,6 +95,10 @@ public class RenamingSnapshotCommitTest {
                             commitRow(fast, 3);
                             if (expire) {
                                 expireAllButLatest(fast);
+                                if (delayedLatestHint) {
+                                    // Writer 1 completes its delayed LATEST write.
+                                    manager.commitLatestHint(1L);
+                                }
                             }
                             assertThat(manager.snapshotExists(2)).isEqualTo(!expire);
                         }
