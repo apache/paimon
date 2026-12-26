@@ -90,6 +90,25 @@ public class ParquetFormatReadWriteTest extends FormatReadWriteTest {
     }
 
     @Test
+    public void testDottedColumnStatsWithNestedField() throws IOException {
+        FileFormat format = fileFormat();
+        RowType nested = DataTypes.ROW(DataTypes.FIELD(1, "b", DataTypes.INT()));
+        RowType rowType =
+                DataTypes.ROW(
+                        DataTypes.FIELD(0, "a", nested),
+                        DataTypes.FIELD(2, "a.b", DataTypes.INT()));
+        write(format.createWriterFactory(rowType), file, GenericRow.of(GenericRow.of(2), 1));
+
+        SimpleColStats[] stats =
+                format.createStatsExtractor(
+                                rowType, SimpleColStatsCollector.createFullStatsFactories(2))
+                        .get()
+                        .extract(fileIO, file, fileIO.getFileSize(file));
+        Assertions.assertThat(stats)
+                .containsExactly(SimpleColStats.NONE, new SimpleColStats(1, 1, 0L));
+    }
+
+    @Test
     public void testArrayBlobDescriptors() throws Exception {
         testArrayBlobDescriptorRoundTrip();
     }
