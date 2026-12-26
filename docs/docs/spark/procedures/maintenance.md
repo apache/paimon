@@ -78,6 +78,88 @@ CALL sys.compact(
 );
 ```
 
+## plan_compaction
+
+Preview one call to `sys.compact` for an ordinary bucket-unaware append table in Spark.
+The procedure reads table metadata and, when needed, deletion vector (DV) indexes. It returns
+one row per partition with candidate tasks and makes no changes to the table.
+
+**Arguments**
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `table` | `STRING` | Required. The target table identifier. |
+| `partitions` | `STRING` | Optional. Partition specifications in the same format as `sys.compact`, using commas for AND and semicolons for OR. Mutually exclusive with `where`. |
+| `where` | `STRING` | Optional. A SQL predicate over partition columns, with the same validation as `sys.compact`. Mutually exclusive with `partitions`. |
+| `partition_idle_time` | `STRING` | Optional. Include only partitions that have received no new data for this duration, for example `'60s'`. Uses the same filter as `sys.compact`. |
+| `options_map` | `MAP<STRING, STRING>` | Optional. Table option overrides for this call, such as `target-file-size`. |
+
+**Result**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `snapshot_id` | `BIGINT` | The snapshot used to plan the tasks. |
+| `partition` | `STRING` | The partition in the same format as the `$files` system table. |
+| `task_count` | `BIGINT` | Number of candidate compaction tasks. |
+| `input_file_count` | `BIGINT` | Number of candidate data files across those tasks. |
+| `input_bytes` | `BIGINT` | Total size in bytes of the candidate data files. |
+| `estimated_output_file_count` | `BIGINT` | Estimated number of data files written by the tasks. |
+| `estimated_output_bytes` | `BIGINT` | Estimated total size in bytes of the rewritten data files. |
+| `partition_spec` | `MAP<STRING, STRING>` | Partition column names and values. Null partition values are SQL `NULL`. An unpartitioned table returns an empty map. |
+
+```sql
+CALL sys.plan_compaction(
+  table => 'default.events',
+  partitions => 'dt=2026-12-20;dt=2026-12-21',
+  options_map => map('target-file-size', '128 MB')
+);
+```
+
+| snapshot_id | partition | task_count | input_file_count | input_bytes | estimated_output_file_count | estimated_output_bytes | partition_spec |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 42 | `{2026-12-20}` | 1 | 20 | 100000000 | 1 | 90000000 | `{dt -> 2026-12-20}` |
+| 42 | `{2026-12-21}` | 1 | 5 | 120000000 | 1 | 120000000 | `{dt -> 2026-12-21}` |
+
+Use `input_bytes` to compare the amount of data each partition would rewrite. Subtract
+`estimated_output_file_count` from `input_file_count` to compare the expected file count reduction.
+In the example, the first partition has fewer input bytes and an estimated reduction of 19 files,
+compared to 4 files in the second partition.
+
+Use `partition_spec` to identify a partition when display strings coincide. Binary values are
+hexadecimal, and timestamps with local time zone are ISO 8601 instants in UTC. When a partition
+value contains a comma or semicolon, use a `where` predicate with a SQL literal to select that
+partition in `sys.compact`. Use `IS NULL` for a null partition value.
+
+### Limitations
+
+- **Supported tables.** The first version supports Spark SQL and ordinary append tables with
+  `bucket=-1`, no primary key, and both Data Evolution and incremental clustering disabled.
+  The procedure returns an unsupported error for other table types and for tables with
+  `query-auth.enabled=true`, since it reports raw partition values and file statistics.
+- **Branch selection.** Use the same branch-qualified table name in both calls, for example
+  ``table => 'default.`events$branch_dev`'``. The branch determines the schema, table options,
+  and query authorization settings used for planning. `sys.plan_compaction` rejects `branch`
+  in `options_map`. Branch names follow the Spark catalog's resolution rules. A REST catalog
+  may fail to resolve `events$branch_main`. To preview `main`, use the base table name
+  (`default.events`) in a session with no other branch selected.
+- **One batch.** `compaction.file-num-limit` limits the candidate coverage of each call. Zero rows
+  means the planner selected no tasks for this call or the table has no snapshot.
+- **Snapshot freshness.** The result describes the returned `snapshot_id`. When `sys.compact`
+  runs, it plans again. Writes or compaction between the calls can change the candidates.
+  The preview checks `partition_idle_time` at the planning snapshot. Execution checks it after
+  planning, so a new write during planning can cause `sys.compact` to skip a partition.
+- **Estimated output file count.** For each task with surviving rows, the procedure divides
+  its estimated output bytes by the effective `target-file-size` and rounds up to at least one
+  file. Tasks with no surviving rows contribute zero. The result sums those estimates per
+  partition. Actual file counts can vary with file rolling and compression.
+- **Estimated output bytes.** For each input file, the estimate is its size multiplied by the
+  fraction of rows that survive, using deletion counts from the planning snapshot. Files with no
+  surviving rows or zero rows contribute zero. The procedure rounds the partition total to a
+  whole byte. The model assumes that deleted and surviving rows have similar average byte sizes.
+  If no rows were deleted, a nonempty file contributes its full input size. This column measures
+  the estimated size of the rewritten data files. Actual storage reclamation depends on when
+  the old files cease to be referenced by retained snapshots and are cleaned up.
+
 ## sort_data_evolution
 
 Sort a Data Evolution append table within an inclusive range of input row IDs. Pass `range` as a
