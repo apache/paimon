@@ -73,6 +73,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.CoreOptions.AGG_FUNCTION;
 import static org.apache.paimon.CoreOptions.BUCKET_KEY;
+import static org.apache.paimon.CoreOptions.CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS;
 import static org.apache.paimon.CoreOptions.CLUSTERING_COLUMNS;
 import static org.apache.paimon.CoreOptions.DATA_FILE_EXTERNAL_PATHS_STRATEGY;
 import static org.apache.paimon.CoreOptions.DELETION_VECTORS_ENABLED;
@@ -691,6 +692,23 @@ final class SchemaManagerUtils {
             List<String> newSequenceFields =
                     applyNotNestedColumnRename(sequenceFields, renameMappings);
             newOptions.put(SEQUENCE_FIELD.key(), String.join(",", newSequenceFields));
+        }
+
+        // changelog row-deduplicate ignore fields rename, reading this option trims the names
+        String ignoreFieldsStr =
+                options.get(CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key());
+        if (!StringUtils.isNullOrWhitespaceOnly(ignoreFieldsStr)) {
+            List<String> ignoreFields =
+                    Arrays.stream(ignoreFieldsStr.split(","))
+                            .map(String::trim)
+                            .collect(Collectors.toList());
+            for (RenameColumn rename : renameColumns) {
+                ignoreFields.replaceAll(
+                        field -> field.equals(rename.fieldNames()[0]) ? rename.newName() : field);
+            }
+            newOptions.put(
+                    CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key(),
+                    String.join(",", ignoreFields));
         }
 
         // case 2: the option key is composed of certain fixed prefixes, suffixes, and the field
