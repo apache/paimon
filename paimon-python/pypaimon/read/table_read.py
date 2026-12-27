@@ -569,7 +569,9 @@ class TableRead(source.TableRead):
                 format. Binding limits read serially to preserve the selected
                 prefix.
             blob_parallelism: Maximum concurrent BLOB range reads per split
-                for map-style datasets. None preserves the Arrow reader default.
+                for map-style datasets. None uses automatic concurrency for
+                aligned Python OSS BLOB batches with automatic split parallelism.
+                Other reads keep the Arrow reader default.
             batch_format: ``"row"``, ``"pyarrow"``, or ``"torch"``. Batch
                 formats require streaming. Map-style row format supports named
                 columns, nested paths and float32 VARIANT extractions. Named

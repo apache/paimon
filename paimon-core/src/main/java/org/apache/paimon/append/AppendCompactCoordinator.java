@@ -73,6 +73,7 @@ public class AppendCompactCoordinator {
     protected static final int COMPACT_AGE = 5;
 
     private final SnapshotManager snapshotManager;
+    @Nullable private final Snapshot batchSnapshot;
     private final long targetFileSize;
     private final long compactionFileSize;
     private final double deleteThreshold;
@@ -95,8 +96,25 @@ public class AppendCompactCoordinator {
             FileStoreTable table,
             boolean isStreaming,
             @Nullable PartitionPredicate partitionPredicate) {
+        this(table, isStreaming, partitionPredicate, null);
+    }
+
+    /** Creates a batch coordinator for the specified snapshot. */
+    public static AppendCompactCoordinator forSnapshot(
+            FileStoreTable table,
+            Snapshot snapshot,
+            @Nullable PartitionPredicate partitionPredicate) {
+        return new AppendCompactCoordinator(table, false, partitionPredicate, snapshot);
+    }
+
+    private AppendCompactCoordinator(
+            FileStoreTable table,
+            boolean isStreaming,
+            @Nullable PartitionPredicate partitionPredicate,
+            @Nullable Snapshot batchSnapshot) {
         checkArgument(table.primaryKeys().isEmpty());
         this.snapshotManager = table.snapshotManager();
+        this.batchSnapshot = batchSnapshot;
         CoreOptions options = table.coreOptions();
         this.targetFileSize = options.targetFileSize(false);
         this.compactionFileSize = options.compactionFileSize(false);
@@ -120,6 +138,22 @@ public class AppendCompactCoordinator {
         }
 
         return Collections.emptyList();
+    }
+
+    /** Returns the deleted row count, reading the index only if its metadata lacks a count. */
+    public long deletedRowCount(BinaryRow partition, String fileName) {
+        if (dvMaintainerCache == null) {
+            return 0;
+        }
+        AppendDeleteFileMaintainer maintainer = dvMaintainerCache.dvMaintainer(partition);
+        DeletionFile deletionFile = maintainer.getDeletionFile(fileName);
+        if (deletionFile == null) {
+            return 0;
+        }
+        Long cardinality = deletionFile.cardinality();
+        return cardinality == null
+                ? maintainer.getDeletionVector(fileName).getCardinality()
+                : cardinality;
     }
 
     @VisibleForTesting
@@ -373,7 +407,7 @@ public class AppendCompactCoordinator {
             }
 
             private boolean enoughInputFiles() {
-                return bin.size() >= minFileNum;
+                return bin.size() >= minFileNum && (dvMaintainerCache != null || bin.size() > 1);
             }
         }
     }
@@ -398,7 +432,11 @@ public class AppendCompactCoordinator {
                     partition,
                     p ->
                             BaseAppendDeleteFileMaintainer.forUnawareAppend(
-                                    indexFileHandler, snapshotManager.latestSnapshot(), p));
+                                    indexFileHandler,
+                                    batchSnapshot == null
+                                            ? snapshotManager.latestSnapshot()
+                                            : batchSnapshot,
+                                    p));
         }
     }
 
@@ -430,7 +468,10 @@ public class AppendCompactCoordinator {
         private void assignNewIterator() {
             currentIterator = null;
             if (nextSnapshot == null) {
-                nextSnapshot = snapshotManager.latestSnapshotId();
+                nextSnapshot =
+                        batchSnapshot == null
+                                ? snapshotManager.latestSnapshotId()
+                                : Long.valueOf(batchSnapshot.id());
                 if (nextSnapshot == null) {
                     if (!streamingMode) {
                         throw new EndOfScanException();
@@ -445,11 +486,12 @@ public class AppendCompactCoordinator {
                 snapshotReader.withMode(ScanMode.DELTA);
             }
 
-            if (!snapshotManager.snapshotExists(nextSnapshot)) {
+            if (batchSnapshot == null && !snapshotManager.snapshotExists(nextSnapshot)) {
                 return;
             }
 
-            Snapshot snapshot = snapshotManager.snapshot(nextSnapshot);
+            Snapshot snapshot =
+                    batchSnapshot == null ? snapshotManager.snapshot(nextSnapshot) : batchSnapshot;
             nextSnapshot++;
 
             if (dvMaintainerCache != null) {

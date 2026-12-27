@@ -40,7 +40,11 @@ import org.apache.paimon.table.DataTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.StreamTableScan;
@@ -49,6 +53,7 @@ import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Pair;
 
 import org.junit.jupiter.api.Test;
 
@@ -117,6 +122,64 @@ public class BinlogTableTest extends TableTestBase {
         List<InternalRow> result = read(binlogTable);
         List<InternalRow> expectRow = getExpectedResult();
         assertThat(result).containsExactlyInAnyOrderElementsOf(expectRow);
+    }
+
+    @Test
+    public void testReadIncrementalDiff() throws Exception {
+        BinlogTable table = createBinlogTable("binlog_diff", false);
+        List<InternalRow> rows =
+                read(
+                        table,
+                        new int[] {0, 3},
+                        Pair.of(CoreOptions.INCREMENTAL_BETWEEN, "2,3"),
+                        Pair.of(CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE, "diff"));
+        assertThat(rows)
+                .containsExactly(
+                        GenericRow.of(
+                                BinaryString.fromString("+I"), new GenericArray(new Object[] {5})));
+    }
+
+    @Test
+    public void testStreamingReadOverwrite() throws Exception {
+        String name = "binlog_overwrite";
+        catalog.createTable(
+                identifier(name),
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "1")
+                        .option(CoreOptions.STREAMING_READ_OVERWRITE.key(), "true")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier(name));
+        write(table, GenericRow.of(1, 10));
+        long nextSnapshotId = table.snapshotManager().latestSnapshotId() + 1;
+        BatchWriteBuilder builder = table.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1, 20));
+            commit.commit(write.prepareCommit());
+        }
+
+        ReadBuilder readBuilder =
+                catalog.getTable(identifier(name + "$binlog"))
+                        .newReadBuilder()
+                        .withProjection(new int[] {0, 2});
+        StreamTableScan scan = readBuilder.newStreamScan();
+        scan.restore(nextSnapshotId);
+        TableScan.Plan plan = scan.plan();
+        assertThat(plan.splits())
+                .singleElement()
+                .isInstanceOfSatisfying(
+                        IncrementalSplit.class, split -> assertThat(split.isStreaming()).isTrue());
+        assertThat(readRows(readBuilder, plan, false))
+                .containsExactly(
+                        GenericRow.of(
+                                BinaryString.fromString("-D"), new GenericArray(new Object[] {10})),
+                        GenericRow.of(
+                                BinaryString.fromString("+I"),
+                                new GenericArray(new Object[] {20})));
     }
 
     @Test

@@ -195,6 +195,12 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
                 () -> super.visitBetween(fieldRef, from, to));
     }
 
+    @Override
+    protected GlobalIndexResult baseRows() {
+        GlobalIndexResult allRows = super.baseRows();
+        return rowIdFilter == null ? allRows : allRows.and(GlobalIndexResult.create(rowIdFilter));
+    }
+
     // Only use for predicates whose matching keys form one contiguous interval.
     private CompletableFuture<Optional<GlobalIndexResult>> visitWithAllMatch(
             java.util.function.Predicate<Object> predicate,
@@ -202,11 +208,7 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
         if (fullRangeBounds != null
                 && predicate.test(fullRangeBounds.getLeft())
                 && predicate.test(fullRangeBounds.getRight())) {
-            return CompletableFuture.completedFuture(
-                    Optional.of(
-                            rowIdFilter == null
-                                    ? GlobalIndexResult.fromRange(new Range(0, totalRowCount - 1))
-                                    : GlobalIndexResult.create(rowIdFilter)));
+            return CompletableFuture.completedFuture(Optional.of(baseRows()));
         }
         return fallback.get();
     }

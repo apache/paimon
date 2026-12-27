@@ -867,6 +867,23 @@ class TorchReadTest(unittest.TestCase):
         self.addCleanup(restored.close)
         self.assertEqual(expected[1], restored[1])
 
+        # Exercise the OSS scheduling policy using the same local payloads.
+        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(io)), \
+                patch('os.sched_getaffinity', return_value={0, 1}, create=True), \
+                patch.object(io, 'read_blobs_concurrent', wraps=io.read_blobs_concurrent) as fetch:
+            auto = read.to_torch(splits)
+            self.addCleanup(auto.close)
+            self.assertEqual([expected[i] for i in positions], auto.__getitems__(positions))
+            self.assertEqual(1, fetch.call_count)
+            self.assertEqual(16, fetch.call_args.args[1])
+            self.assertTrue(auto._io_session.auto_oss)
+            for limit in (1, 3):
+                tuned = read.to_torch(splits, blob_parallelism=limit)
+                self.addCleanup(tuned.close)
+                self.assertEqual(expected[0], tuned[0])
+                self.assertEqual(limit, fetch.call_args.args[1])
+                self.assertFalse(tuned._io_session.auto_oss)
+
         # Instance-level wrappers can still use the original two arguments.
         for method in ("read_blobs_concurrent", "read_ranges_coalesced"):
             original = getattr(io, method)
@@ -1305,6 +1322,28 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(len(all_user_ids), 8, "Should read 8 rows with prefetch_concurrency")
         self.assertEqual(sorted_user_ids, expected_user_ids)
         self.assertEqual(sorted_behaviors, expected_behaviors)
+
+    def test_torch_streaming_drop_last_per_worker(self):
+        table = self._create_shuffle_append_table(
+            'default.torch_drop_last', total_rows=10, partition_keys=['dt'])
+        builder = table.new_read_builder().with_projection(['user_id'])
+        # Give one worker two 3-row splits and the other two 2-row splits.
+        splits = sorted(builder.new_scan().plan().splits(), key=lambda s: s.row_count, reverse=True)
+        read = builder.new_read()
+        stream = read.to_torch(splits, streaming=True)
+        map_style = read.to_torch(splits, streaming=False)
+
+        def batch_sizes(dataset, num_workers, drop_last):
+            loader = DataLoader(
+                dataset, batch_size=8, num_workers=num_workers, drop_last=drop_last,
+                multiprocessing_context='spawn' if num_workers else None,
+            )
+            return sorted(len(batch['user_id']) for batch in loader)
+
+        self.assertEqual(batch_sizes(stream, 2, drop_last=False), [4, 6])
+        self.assertEqual(batch_sizes(stream, 2, drop_last=True), [])
+        self.assertEqual(batch_sizes(stream, 0, drop_last=True), [8])
+        self.assertEqual(batch_sizes(map_style, 2, drop_last=True), [8])
 
     def test_torch_streaming_pyarrow_batches(self):
         schema = Schema.from_pyarrow_schema(

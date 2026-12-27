@@ -82,9 +82,21 @@ For map-style image batches, use
 to allow up to eight concurrent BLOB range reads per split, subject to the
 reader's total concurrency budget. This controls payload I/O within a batch.
 It does not change the sampler, DataLoader workers, or streaming prefetch.
-The default (`None`) keeps the underlying Arrow reader's policy. Use `1`
-for serial reads within each split, for example with a throttled HTTP origin.
-When the dataset materializes at construction, the setting applies then.
+Use `1` for serial reads within each split, for example with a throttled HTTP
+origin. When the dataset materializes at construction, the setting applies then.
+
+In automatic OSS mode, a hot file can use more than the usual 16 lanes
+when other files have little work. All files still share the same batch
+budget. To limit requests to one object, explicitly set
+`file-io.read-coalesce.max-lanes-per-path` (for example, to `16`).
+
+With `blob_parallelism=None` and automatic split parallelism, the Python
+reader pools aligned, on-demand Data Evolution BLOB reads on OSS across
+the batch. Each Dataset in each worker process can use up to eight range
+reads per CPU in its affinity mask (or per reported CPU if affinity is
+unavailable), capped at 64. This is not a shared limit across DataLoader
+workers. Set an explicit value to control concurrency per split.
+Other reads keep the underlying Arrow reader's default.
 
 For aligned Python Data Evolution batches, each Dataset can reuse range
 workers and BLOB input streams across requests. Concurrent first reads of
@@ -217,6 +229,37 @@ DataLoader through an `if __name__ == "__main__":` guarded entry point.
 A rank may receive fewer rows because splits have different sizes; `join()`
 keeps DDP collectives aligned while preserving every row without duplication.
 A limit that may truncate the input is rejected when multiple ranks are active.
+
+### Incomplete batches with multiple workers
+
+With `streaming=True` and the default `batch_format="row"`, each worker
+batches the rows from its own splits. PyTorch applies
+[`drop_last=True`](https://docs.pytorch.org/docs/stable/data.html#loading-batched-and-non-batched-data)
+to each worker's incomplete batch. A training loop can receive **zero batches**
+even when the total row count exceeds the batch size.
+
+For example, suppose two workers read 6 and 4 rows after filtering.
+With `batch_size=8`, neither worker can form a full batch.
+
+| Dataset | `num_workers` | Batch sizes with `drop_last=False` | Batch sizes with `drop_last=True` |
+| --- | --- | --- | --- |
+| Streaming | 2 | 6 and 4 | No batches |
+| Streaming | 0 | 8 and 2 | 8 |
+| Map-style | 2 | 8 and 2 | 8 |
+
+Before training, check batch sizes with the same splits and worker count.
+For a dataset that includes `user_id`, run this inside the guarded entry point.
+
+```python
+loader = DataLoader(dataset, batch_size=8, num_workers=2, drop_last=False,
+                    multiprocessing_context="spawn")
+for batch in loader:
+    print(len(batch["user_id"]))
+```
+
+Keep `drop_last=False` to retain all rows. If training requires full batches,
+reduce the batch size or worker count, or use `streaming=False` so the
+DataLoader groups indices into batches before assigning them to workers.
 
 ### Batch Streaming
 

@@ -210,7 +210,7 @@ def test_python_vector_executor_never_selects_the_native_vindex_facade():
                'PythonVindexVectorGlobalIndexReader', return_value=expected) as create, \
             patch.dict(sys.modules, {'pypaimon.globalindex.vindex_reader': None}):
         assert _create_vector_reader('ivf-flat', 'io', 'path', ['meta'], {'nprobe': '2'}) is expected
-    create.assert_called_once_with('io', 'path', ['meta'], {'nprobe': '2'})
+    create.assert_called_once_with('io', 'path', ['meta'], {'nprobe': '2'}, metric_only=False)
 
 
 @pytest.mark.parametrize('outcome', ['success', 'schema-error', 'stream-error'])

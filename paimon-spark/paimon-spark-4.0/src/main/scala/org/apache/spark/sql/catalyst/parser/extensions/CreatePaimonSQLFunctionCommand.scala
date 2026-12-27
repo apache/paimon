@@ -24,6 +24,7 @@ import org.apache.paimon.spark.leafnode.PaimonLeafRunnableCommand
 
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
+import org.apache.spark.sql.execution.command.CreateUserDefinedFunctionCommand
 
 /**
  * Simplified version of CreatePaimonSQLFunctionCommand for Spark 4.0. Persists the function without
@@ -60,7 +61,9 @@ case class CreatePaimonSQLFunctionCommand(
       comment,
       isDeterministic,
       containsSQL,
-      parser)
+      parser,
+      CreateUserDefinedFunctionCommand.sqlConfigsToProps(sparkSession.sessionState.conf)
+    )
 
     if (replace) {
       catalog.dropV1Function(name, true)
