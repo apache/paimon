@@ -31,6 +31,7 @@ import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.utils.DataEvolutionUtils;
+import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SnapshotManager;
@@ -85,26 +86,29 @@ public final class TagRepacker {
         long removed = 0;
         TagManager tags = table.tagManager();
         SortedMap<Snapshot, List<String>> groups = tags.tags();
-        Set<String> retained = Collections.emptySet();
+        // Expiration checks only the nearest preceding tag. A rollback can reintroduce
+        // files from any earlier tag, so keep their references in intervening tags.
+        Set<String> retained = new HashSet<>();
         for (Map.Entry<Snapshot, List<String>> group : groups.entrySet()) {
             Snapshot snapshot = group.getKey();
             // Cleanup groups tags by snapshot ID. Never publish different manifests for aliases.
-            if (snapshot.id() >= earliest
-                    || group.getValue().size() != 1
+            if (snapshot.id() >= earliest) {
+                break;
+            }
+            if (group.getValue().size() != 1
                     || (tagName != null && !group.getValue().contains(tagName))
                     || snapshots.snapshotExists(snapshot.id())) {
+                retained.addAll(retainedFiles(snapshot));
                 continue;
             }
-            if (snapshot.id() > groups.firstKey().id() && retained.isEmpty()) {
-                retained = retainedFiles(snapshots.snapshot(earliest));
-            }
             removed += repack(snapshot, tags.tagPath(group.getValue().get(0)), dryRun, retained);
+            if (tagName != null) {
+                break;
+            }
         }
         return removed;
     }
 
-    // Expiration checks only the nearest preceding tag. Breaking a chain of shared references
-    // between an older tag and the first retained snapshot could let expiration delete live files.
     private Set<String> retainedFiles(Snapshot snapshot) {
         Set<String> names = new HashSet<>();
         List<ManifestFileMeta> data = lists.readDataManifests(snapshot);
@@ -118,7 +122,12 @@ public final class TagRepacker {
         List<ManifestFileMeta> base =
                 lists.read(snapshot.baseManifestList(), snapshot.baseManifestListSize());
         Map<FileEntry.Identifier, ManifestEntry> active = new HashMap<>();
-        FileEntry.mergeEntries(FileEntry.readManifestEntries(manifests, base, null), active);
+        // Include raw entries, even if a later delete cancels them in the merged view.
+        Set<String> names = new HashSet<>();
+        for (ManifestEntry entry : FileEntry.readManifestEntries(manifests, base, null)) {
+            names.add(entry.fileName());
+            FileEntry.mergeEntries(Collections.singletonList(entry), active);
+        }
         // Delta entries affect visibility but must remain intact for incremental reads.
         List<ManifestEntry> delta = new ArrayList<>();
         FileEntry.readManifestEntries(manifests, lists.readDeltaManifests(snapshot), null)
@@ -127,6 +136,9 @@ public final class TagRepacker {
         Set<FileEntry.Identifier> obsolete = obsoleteFiles(active.values());
         delta.forEach(entry -> obsolete.remove(entry.identifier()));
         obsolete.removeIf(id -> retained.contains(id.fileName));
+        obsolete.forEach(id -> names.remove(id.fileName));
+        retained.addAll(names);
+        delta.forEach(entry -> retained.add(entry.fileName()));
         if (dryRun || obsolete.isEmpty()) {
             return obsolete.size();
         }
@@ -142,9 +154,16 @@ public final class TagRepacker {
             }
         }
         Pair<String, Long> list = lists.write(rewritten);
-        // Keep the original creation time, retention and all other tag metadata unchanged.
+        // Tags without a TTL use the file modification time until the first rewrite.
         ObjectNode tag =
                 JsonSerdeUtil.fromJson(table.fileIO().readFileUtf8(path), ObjectNode.class);
+        if (!tag.hasNonNull("tagCreateTime")) {
+            long time = table.fileIO().getFileStatus(path).getModificationTime();
+            tag.set(
+                    "tagCreateTime",
+                    JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.valueToTree(
+                            DateTimeUtils.toLocalDateTime(time)));
+        }
         tag.put("baseManifestList", list.getLeft());
         tag.put("baseManifestListSize", list.getRight());
         table.fileIO().overwriteFileUtf8(path, JsonSerdeUtil.toJson(tag));
