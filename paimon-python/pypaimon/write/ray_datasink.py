@@ -31,7 +31,6 @@ from ray.data.block import BlockAccessor, Block
 from ray.data._internal.execution.interfaces import TaskContext
 import pyarrow as pa
 
-from pypaimon.table.table_factory import is_rust_table
 from pypaimon.write.commit_callback import CommitCallback
 
 if TYPE_CHECKING:
@@ -251,11 +250,9 @@ class PaimonDatasink(_DatasinkBase):
             table_commit = self._writer_builder.new_commit()
             recorder = _SnapshotIdRecorder()
             # Only snapshot-producing commits report a snapshot ID.
-            if is_rust_table(self.table):
-                from pypaimon_rust import TableType
-                if self.table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
-                    table_commit.add_commit_callback(recorder)
-            elif hasattr(table_commit, "add_commit_callback"):
+            from pypaimon.table.format.format_table import FormatTable
+            if (self.table._table_type_name != FormatTable._table_type_name
+                    and hasattr(table_commit, "add_commit_callback")):
                 table_commit.add_commit_callback(recorder)
             table_commit.commit(messages)
             if recorder.snapshot_id is not None:

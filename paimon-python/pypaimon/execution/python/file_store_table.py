@@ -31,13 +31,78 @@ from pypaimon.table.table import Table
 from pypaimon.write.write_builder import BatchWriteBuilder
 
 
+class PythonReadBuilder(ReadBuilder):
+    def plan_for_merge(self):
+        return self.new_scan().plan()
+
+    new_merge_read = ReadBuilder.new_read
+
+    @staticmethod
+    def indexed_lookup():
+        from pypaimon.execution.python.read import indexed_lookup
+        return indexed_lookup
+
+    @staticmethod
+    def read_system_table(read, splits):
+        from pypaimon.execution.python.read.system.reader import read_system_table
+        return read_system_table(read, splits)
+
+    @staticmethod
+    def frame_locator(table, snapshot, splits):
+        from pypaimon.execution.python.read.lerobot import _FrameLocator
+        return _FrameLocator(table, snapshot, splits)
+
+    @staticmethod
+    def video_indexes(table, split, names):
+        from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
+        return DataEvolutionSplitRead.video_indexes(table, split, names)
+
+    @staticmethod
+    def reader_type(read):
+        from pypaimon.execution.python.read.merge_engine_support import validate_read
+        from pypaimon.execution.python.read.table_read import PythonTableRead
+        validate_read(read)
+        return PythonTableRead
+
+    @staticmethod
+    def configure_scan(scan):
+        from dataclasses import replace
+        from pypaimon.execution.python.read.scan_config import validate_scan_options
+        from pypaimon.execution.python.read.table_scan import PythonTableScan
+        from pypaimon.read.auth_support import table_query_auth
+        from pypaimon.read.scan_request import scan_partition_predicate
+        validate_scan_options(scan.table)
+        scan._query_auth_fn = table_query_auth(scan.table)
+        if scan.partition_predicate is None and scan.predicate is not None:
+            scan._scan_configuration = replace(
+                scan._scan_configuration,
+                partition_key_predicate=scan_partition_predicate(scan.table, scan.predicate, None))
+        return PythonTableScan
+
+    @staticmethod
+    def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
+        from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+        execution = AsyncStreamingTableScan(
+            table=scan.table,
+            predicate=scan.predicate,
+            poll_interval_ms=poll_interval_ms,
+            bucket_filter=scan._bucket_filter,
+            prefetch_enabled=prefetch_enabled,
+            diff_threshold=diff_threshold,
+            consumer_id=scan._consumer_id
+        )
+        execution._read_type = scan._read_type
+        return execution
+
+
 class FileStoreTable(Table):
     def _require_file_store(self, operation):
         """File-store operations are available on this table."""
 
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
-        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=False)
+        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment)
+        self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
 
     @classmethod
     def from_path(cls, table_path: str, file_io_options: Optional[dict] = None) -> 'FileStoreTable':
@@ -301,8 +366,34 @@ class FileStoreTable(Table):
     def bucket_mode(self) -> BucketMode:
         return BucketMode.from_table(self)
 
+    _read_builder_type = PythonReadBuilder
+
     def new_read_builder(self) -> 'ReadBuilder':
-        return ReadBuilder(self)
+        return self._read_builder_type(self)
+
+    @property
+    def _search(self):
+        if self.options.query_auth_enabled:
+            raise ValueError(
+                "Search is not supported on a query-auth table: the index ranks raw values, "
+                "which a column mask invalidates.")
+        from pypaimon.execution.python.read.search import factories
+        return factories
+
+    @property
+    def _search_result(self):
+        from pypaimon.execution.python.read.search import result
+        return result
+
+    @property
+    def _temporal(self):
+        from pypaimon.execution.python.read import temporal
+        return temporal
+
+    @property
+    def _write(self):
+        from pypaimon.execution.python.write import builder
+        return builder
 
     def new_batch_write_builder(self) -> BatchWriteBuilder:
         return BatchWriteBuilder(self)
@@ -358,7 +449,7 @@ class FileStoreTable(Table):
 
     def copy_with_snapshot(self, snapshot) -> 'FileStoreTable':
         """Pin the snapshot without widening delta or file-filtered scans to full reads."""
-        from pypaimon.read.scan_config import validate_scan_options
+        from pypaimon.execution.python.read.scan_config import validate_scan_options
         # Validate the user's selectors before a snapshot id replaces them.
         validate_scan_options(self)
         if snapshot is None:
@@ -485,6 +576,12 @@ class FileStoreTable(Table):
         except Exception:
             return None
 
+    def _with_schema(self, schema: "TableSchema") -> "Table":
+        view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
+        view._applied_dynamic_options = {
+            key: schema.options.get(key) for key in getattr(self, '_applied_dynamic_options', ())}
+        return view
+
     def copy_with_latest_schema(self) -> Table:
         latest = self.metadata_reader().latest_schema()
         if latest is None:
@@ -520,6 +617,17 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
+    def bind_split_stats(self, splits, snapshot_id):
+        """Return additional file statistics from the same snapshot as the scan."""
+        import logging
+        try:
+            snapshot = self._table.snapshot(snapshot_id)
+            entries = self._table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
+        except Exception as error:
+            logging.getLogger(__name__).warning("Manifest stats unavailable (%s)", error)
+            return ()
+        return (entry.file for entry in entries)
+
     def schema(self, schema_id: int) -> Optional[TableSchema]:
         return self._table.schema_manager.get_schema(schema_id)
 

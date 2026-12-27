@@ -30,18 +30,25 @@ class _DataSplit(DataSplit):
     """Only materialize file metadata when a Python caller inspects it."""
 
     def __init__(self, table, split):
-        from pypaimon.table.source.deletion_file import DeletionFile
         self._source = split
         self._key_fields = table.trimmed_primary_keys_fields
-        self._partition = GenericRowDeserializer.from_bytes(split.partition_bytes(), table.partition_keys_fields)
+        self._partition_fields = table.partition_keys_fields
         self._bucket = split.bucket()
         self.raw_convertible = split.raw_convertible()
         self.snapshot_id = split.snapshot_id()
         self.is_streaming = split.is_streaming()
         self.bucket_path = split.bucket_path()
         self.total_buckets = split.total_buckets()
-        deletions = split.deletion_files()
-        self.data_deletion_files = None if deletions is None else [
+
+    @cached_property
+    def _partition(self):
+        return GenericRowDeserializer.from_bytes(self._source.partition_bytes(), self._partition_fields)
+
+    @cached_property
+    def data_deletion_files(self):
+        from pypaimon.table.source.deletion_file import DeletionFile
+        deletions = self._source.deletion_files()
+        return None if deletions is None else [
             None if d is None else DeletionFile(to_file_io_path(d[0]), *d[1:]) for d in deletions]
 
     @cached_property
@@ -64,6 +71,20 @@ def from_native_split(table, native):
         split = QueryAuthSplit(split, TableQueryAuthResult(auth.filter, auth.column_masking))
     split._native_split = native
     return split
+
+
+def plan_split(split, prepare=None):
+    """Reuse an intact native split. Respect Python edits and outer selectors."""
+    if (isinstance(split, _DataSplit) and getattr(split, '_native_split', None) is split._source
+            and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files'))
+            and split.snapshot_id == split._source.snapshot_id()
+            and split.bucket_path == split._source.bucket_path()
+            and split.total_buckets == split._source.total_buckets()
+            and split.is_streaming == split._source.is_streaming()
+            and split.raw_convertible == split._source.raw_convertible()):
+        return split._source
+    from pypaimon_rust.datafusion import Split
+    return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
 
 def _native_read_split(split, ranges_use_row_ids):

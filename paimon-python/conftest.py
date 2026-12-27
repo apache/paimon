@@ -87,7 +87,7 @@ def _track_operations():
         NativeTableUpsert, NativeShardTableUpdator,
     )
     from pypaimon.execution.native.write.native_write import NativeTableWrite
-    from pypaimon.write.table_commit import TableCommit
+    from pypaimon.execution.native.write import builder
 
     def prepared(owner, result, *args, **kwargs):
         return result is not None
@@ -105,7 +105,7 @@ def _track_operations():
     _track(StreamTableScan, 'plan', 'plan', prepared)
     _track(NativeTableRead, 'read_batches', 'read', read)
     _track(NativeTableWrite, 'write_arrow_batch', 'write', written)
-    _track(TableCommit, '_prepare_native_commit', 'commit', prepared)
+    _track(builder, 'prepare_commit', 'commit', prepared)
     _track(NativeBatchTableUpdate, 'update_by_arrow_with_row_id', 'update.row_id', updated)
     _track(NativeBatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', updated)
     _track(NativePredicateTableUpdate, 'update', 'update.predicate', updated)

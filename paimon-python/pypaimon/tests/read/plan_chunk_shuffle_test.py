@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
 from collections import Counter
@@ -116,7 +117,7 @@ def row_tracking_append_table(tmp_path):
 
 
 def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=None):
-    native = table.options.native_enabled()
+    native = is_rust_table(table)
     plan_builder = table.new_read_builder()
     if predicate is not None:
         plan_builder.with_filter(predicate)

@@ -20,7 +20,6 @@ from abc import ABC
 from typing import Optional
 
 from pypaimon.table import Table, sink
-from pypaimon.write import table_write
 from pypaimon.write.table_commit import (BatchTableCommit, StreamTableCommit,
                                          TableCommit)
 from pypaimon.write.table_update import (BatchTableUpdate, StreamTableUpdate,
@@ -31,8 +30,6 @@ from pypaimon.write.table_write import StreamTableWrite, TableWrite
 class WriteBuilder(ABC):
     def __init__(self, table: Table):
         self.table = table
-        self._writer = (table_write.new_native_write if table.options.native_enabled()
-                        else table_write.create_python_write)
         self.commit_user = self._create_commit_user()
         self.restore_snapshot_id = None
 
@@ -76,7 +73,7 @@ class WriteBuilder(ABC):
     def _new_writer(self, *args, **kwargs):
         from pypaimon.read.merge_engine_support import check_sequence_field_supported
         check_sequence_field_supported(self.table)
-        return self._writer(self.table, self.commit_user, *args, **kwargs)
+        return self.table._write.new_writer(self.table, self.commit_user, *args, **kwargs)
 
 
 class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
@@ -86,9 +83,7 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
         self.static_partition = None
 
     def validate_input_columns(self, names):
-        from pypaimon.table.table_factory import is_rust_table
-        if is_rust_table(self.table):
-            self.table.validate_write_columns(names)
+        """Validate an input projection before starting distributed writers."""
 
     def overwrite(self, static_partition: Optional[dict] = None):
         self.static_partition = static_partition if static_partition is not None else {}

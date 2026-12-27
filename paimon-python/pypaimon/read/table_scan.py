@@ -18,13 +18,10 @@
 from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
-from pypaimon.common.native_support import unsupported_native
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.auth_support import (
-    authorize, latest_auth_fields, table_query_auth, validate_auth_rules)
+    authorize, latest_auth_fields, validate_auth_rules)
 from pypaimon.read.plan import Plan
-from pypaimon.read.scan_config import (
-    _validate_scan_mode, _parse_incremental_timestamp_window, validate_scan_options)
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.table import source
@@ -49,12 +46,11 @@ class TableScan(source.TableScan):
         self.limit = limit
         self.partition_predicate = partition_predicate
         self._read_type = None
-        self._query_auth_fn = None if table.options.native_enabled() else table_query_auth(table)
         self._file_scanner = None
         self._execution = None
-        validate_scan_options(self.table)
         self._scan_configuration = ScanRequest.for_table(
             table, predicate, limit, partition_predicate)
+        self._planner_type = table._read_builder_type.configure_scan(self)
 
     @property
     def file_scanner(self):
@@ -118,17 +114,8 @@ class TableScan(source.TableScan):
             type(scanner) is not FileScanner or bool(FileScanner._EXECUTION_HOOKS & vars(scanner).keys()))
 
     def _planner(self):
-        if self.table.options.native_enabled():
-            from pypaimon.execution.native.read.plan import NativeTableScan
-            if self._has_scanner_hooks():
-                unsupported_native('custom Python scanner hooks')
-            execution = self._execution or NativeTableScan(self)
-            if not execution._native_plan_supported():
-                unsupported_native('this scan configuration')
-            self._execution = execution
-        elif self._execution is None:
-            from pypaimon.execution.python.read.table_scan import PythonTableScan
-            self._execution = PythonTableScan(self)
+        if self._execution is None:
+            self._execution = self._planner_type(self)
         return self._execution
 
     def plan(self, *, _file_scanner_base=False) -> Plan:
@@ -196,9 +183,6 @@ class TableScan(source.TableScan):
             self._file_scanner.with_chunk_shuffle(seed, chunk_size)
         return self
 
-    def _validate_scan_mode(self):
-        _validate_scan_mode(self.table)
-
     def _create_file_scanner(self) -> "FileScanner":
         from pypaimon.read.file_scanner import FileScanner
         return FileScanner(self)
@@ -206,5 +190,4 @@ class TableScan(source.TableScan):
 
 __all__ = [
     "TableScan", "authorize", "latest_auth_fields", "validate_auth_rules",
-    "_validate_scan_mode", "_parse_incremental_timestamp_window",
 ]

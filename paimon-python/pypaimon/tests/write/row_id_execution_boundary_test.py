@@ -105,7 +105,8 @@ def test_selected_python_delete_coordinator_keeps_anchor_snapshot():
 def test_builder_row_id_rejects_unsupported_native_update():
     from pypaimon.write.table_update import BatchTableUpdate
 
-    table = Mock()
+    from pypaimon.execution.native.write import builder
+    table = Mock(_write=builder)
     with patch('pypaimon.write.update_validation._authorize_update'), \
             patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                   return_value=None) as prepare, \
@@ -146,7 +147,8 @@ class Execution:
 
 native_update.create_native_update_by_row_id = lambda *args: Execution()
 native_update.create_native_row_id_delete = lambda *args: Execution()
-table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True), identifier=object(),
+from pypaimon.execution.native.write import builder
+table = SimpleNamespace(_write=builder, identifier=object(),
                         catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
 if sys.argv[1] == 'update':
     update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)

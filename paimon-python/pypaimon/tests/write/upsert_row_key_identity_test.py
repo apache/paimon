@@ -179,10 +179,10 @@ def test_row_transport_qualifies_keys_before_constructing_a_core_updater(
         upsert = TableUpsertByKey(target, 'row-key-identity', BATCH_COMMIT_IDENTIFIER)
         if not accepted:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
-                upsert._create_native_upsert(rows, ['key'], ['value'])
+                upsert.table._write.upsert(upsert, rows, ['key'], ['value'], False)
             native_table.new_batch_write_builder.assert_not_called()
             return
-        writer = upsert._create_native_upsert(rows, ['key'], ['value'])
+        writer = upsert.table._write.upsert(upsert, rows, ['key'], ['value'], False)
     assert isinstance(writer, NativeTableUpsert)
     native_table.new_batch_write_builder.assert_called_once()
     encoded = [value for batch in writer.data for value in batch.column('key').to_pylist()]

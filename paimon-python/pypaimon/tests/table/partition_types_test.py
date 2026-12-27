@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
@@ -68,7 +69,7 @@ def _write(table, schema, rows, stream=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        if table.options.native_enabled():
+        if is_rust_table(table):
             assert isinstance(writer, NativeTableWrite)
         writer.write_arrow(pa.Table.from_pylist(rows, schema=schema))
         messages = writer.prepare_commit(71) if stream else writer.prepare_commit()

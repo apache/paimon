@@ -345,12 +345,7 @@ class RustCatalog(Catalog):
             max_results = page_token = None
         rows, token = self._native.list_partitions_paged(
             identifier_pair(identifier), max_results, page_token, partition_name_pattern)
-        partitions = partition_rows(rows)
-        if not self._rest and partitions and len(partitions[0].spec) > 1:
-            keys = self.get_table_schema(identifier).partition_keys
-            for part in partitions:
-                part.spec = {key: part.spec[key] for key in keys}
-        return _responses.PagedList(partitions, token)
+        return _responses.PagedList(partition_rows(rows), token)
 
     def load_snapshot(self, identifier):
         if not self._rest:

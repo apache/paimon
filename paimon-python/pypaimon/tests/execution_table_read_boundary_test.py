@@ -20,10 +20,6 @@
 import subprocess
 import sys
 import textwrap
-from types import SimpleNamespace
-from unittest.mock import Mock
-
-import pyarrow as pa
 
 
 def test_importing_and_configuring_special_table_readers_is_lazy():
@@ -41,7 +37,7 @@ def test_importing_and_configuring_special_table_readers_is_lazy():
             ObjectTableRead(table, projection=['name'], limit=1)
             ObjectTableScan(table)
             SystemTableRead(table, [], predicate=None, limit=1)
-            SystemTableScan(table)
+            SystemTableScan()
             for module in (
                 'format_table_read', 'format_table_scan',
                 'object_table_read', 'object_table_scan',
@@ -54,29 +50,10 @@ def test_importing_and_configuring_special_table_readers_is_lazy():
     assert result.returncode == 0, result.stderr
 
 
-def test_native_system_scan_returns_a_single_task_without_rows():
+def test_system_scan_returns_a_single_task_without_rows():
     from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
 
-    provider = SimpleNamespace(
-        system_table_name=lambda: 'snapshots',
-        _build_arrow_table=Mock(side_effect=AssertionError('Python provider')),
-        base_table=SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True)),
-    )
-    plan = SystemTableScan(provider).plan()
-    provider._build_arrow_table.assert_not_called()
-    split, = plan.splits()
+    split, = SystemTableScan().plan().splits()
     assert isinstance(split, SystemSplit)
     assert split.row_count == 1
-    assert split.arrow_table() is None
-
-
-def test_python_system_scan_materializes_once_and_keeps_the_public_split():
-    from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
-
-    rows = pa.table({'id': [3]})
-    provider = SimpleNamespace(_build_arrow_table=Mock(return_value=rows))
-    plan = SystemTableScan(provider).plan()
-    provider._build_arrow_table.assert_called_once_with()
-    split, = plan.splits()
-    assert isinstance(split, SystemSplit)
-    assert split.arrow_table().equals(rows)
+    assert not vars(split)

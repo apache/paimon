@@ -57,7 +57,6 @@ from pypaimon.schema.data_types import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from pypaimon.common.identifier import Identifier
     from pypaimon.common.predicate import Predicate
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.read.explain import ExplainSplitInfo
@@ -220,56 +219,6 @@ def _extract_catalog_options(table: Table) -> dict[str, Any]:
     return _options_to_dict(table.file_io.properties)
 
 
-def _extract_table_options(table: Table) -> dict[str, Any]:
-    return dict(table.options())
-
-
-def _option_changes(table: Table, expected: dict[str, Any]) -> dict[str, Any]:
-    current = table.options()
-    return {key: expected.get(key) for key in current.keys() | expected.keys()
-            if current.get(key) != expected.get(key)}
-
-
-def _pinned_view(table: Table):
-    # An empty pinned view has no snapshot id to encode in the scan options.
-    return table.metadata_reader().pinned_view() if table.is_snapshot_pinned() else None
-
-
-def _load_table(
-    catalog_options: dict[str, Any],
-    table_identifier: Identifier | None,
-    table_path: str | None,
-    table_options: dict[str, Any],
-    pinned_view=None,
-) -> Table:
-    if catalog_options and table_identifier is not None:
-        from pypaimon.catalog.catalog_factory import CatalogFactory
-
-        catalog = CatalogFactory.create(catalog_options)
-        table = catalog.get_table(table_identifier)
-    elif table_path:
-        from pypaimon.table.table import Table
-
-        table = Table.from_path(table_path)
-    else:
-        raise RuntimeError(
-            "Unable to reconstruct Paimon table while deserializing PaimonDataSource."
-        )
-
-    if pinned_view is not None:
-        return pinned_view.restore(table)
-    changes = _option_changes(table, table_options)
-    if changes:
-        table = table.copy(changes)
-        # Resolving a historical schema can change merge options that initially
-        # matched the catalog. Restore the driver's effective values, including
-        # explicit removals, without resolving the snapshot a second time.
-        overrides = _option_changes(table, table_options)
-        if overrides:
-            table = table.copy_without_time_travel(overrides)
-    return table
-
-
 def _build_storage_config(
     table: Table,
     catalog_options: dict[str, Any],
@@ -301,9 +250,7 @@ class _PaimonPKSplitTask(DataSourceTask):
     def __init__(
         self,
         table_catalog_options: dict[str, Any],
-        table_identifier: Identifier | None,
-        table_path: str | None,
-        table_options: dict[str, Any],
+        table: Table,
         split: Split,
         schema: Schema,
         read_columns: list[str] | None = None,
@@ -314,14 +261,10 @@ class _PaimonPKSplitTask(DataSourceTask):
         explicit_io_config_bytes: bytes | None = None,
         array_blob_column_names: set[str] | None = None,
         map_blob_column_names: set[str] | None = None,
-        pinned_view=None,
         partition_filter=None,
     ) -> None:
         self._table_catalog_options = table_catalog_options
-        self._table_identifier = table_identifier
-        self._table_path = table_path
-        self._table_options = table_options
-        self._pinned_view = pinned_view
+        self._table = table
         self._partition_filter = partition_filter
         self._split = split
         self._schema = schema
@@ -339,13 +282,7 @@ class _PaimonPKSplitTask(DataSourceTask):
         return self._schema
 
     async def read(self) -> AsyncIterator[RecordBatch]:
-        table = _load_table(
-            self._table_catalog_options,
-            self._table_identifier,
-            self._table_path,
-            self._table_options,
-            self._pinned_view,
-        )
+        table = self._table
         read_builder = table.new_read_builder()
         if self._read_columns is not None:
             read_builder = read_builder.with_projection(self._read_columns)
@@ -601,10 +538,6 @@ class PaimonDataSource(DataSource):
             **_extract_catalog_options(table),
             **self._catalog_options,
         }
-        # Keep the encoded branch and system-table suffixes when restoring on workers.
-        self._table_identifier = table.identifier
-        self._table_path = table.location()
-        self._table_options = _extract_table_options(table)
         self._init_table(table)
 
     def __getstate__(self) -> dict[str, Any]:
@@ -613,27 +546,14 @@ class PaimonDataSource(DataSource):
             "_explicit_io_config_bytes": self._explicit_io_config_bytes,
             "_catalog_options": self._catalog_options,
             "_table_catalog_options": self._table_catalog_options,
-            "_table_identifier": self._table_identifier,
-            "_table_path": self._table_path,
-            "_table_options": self._table_options,
-            "_pinned_view": _pinned_view(self._table),
+            "_table": self._table,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self._explicit_io_config_bytes = state.get("_explicit_io_config_bytes")
         self._catalog_options = state["_catalog_options"]
         self._table_catalog_options = state["_table_catalog_options"]
-        self._table_identifier = state["_table_identifier"]
-        self._table_path = state["_table_path"]
-        self._table_options = state["_table_options"]
-
-        table = _load_table(
-            self._table_catalog_options,
-            self._table_identifier,
-            self._table_path,
-            self._table_options,
-            state.get("_pinned_view"),
-        )
+        table = state["_table"]
         self._storage_config = _build_storage_config(
             table,
             self._table_catalog_options,
@@ -826,9 +746,7 @@ class PaimonDataSource(DataSource):
                                 read_table, list(read_columns), set(read_table.partition_keys))
                 yield _PaimonPKSplitTask(
                     self._table_catalog_options,
-                    self._table_identifier,
-                    self._table_path,
-                    _extract_table_options(read_table),
+                    read_table,
                     split,
                     self._project_schema(task_columns),
                     read_columns,
@@ -839,7 +757,6 @@ class PaimonDataSource(DataSource):
                     self._explicit_io_config_bytes,
                     self._array_blob_column_names,
                     self._map_blob_column_names,
-                    pinned_view=_pinned_view(read_table),
                     partition_filter=partition_filter,
                 )
 

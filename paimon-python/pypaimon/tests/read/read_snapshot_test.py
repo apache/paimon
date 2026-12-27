@@ -20,6 +20,7 @@
 from contextlib import contextmanager
 from unittest.mock import patch
 
+import pickle
 import pyarrow as pa
 import pytest
 
@@ -227,7 +228,7 @@ def test_metadata_full_read_preserves_window_and_shared_table(rest_catalog):
     snapshot = table.latest_snapshot()
     window = table.copy_with_snapshot(snapshot)
     _, full = table.metadata_reader().snapshot_view(snapshot.id)
-    restored = full.metadata_reader().pinned_view().restore(table)
+    restored = pickle.loads(pickle.dumps(full))
 
     assert window._native_table() is full._native_table() is table._native_table()
     assert full.schema().options == table.schema().options

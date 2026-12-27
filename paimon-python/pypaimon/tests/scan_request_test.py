@@ -27,7 +27,8 @@ from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.read.plan import Plan
-from pypaimon.read.scan_request import ScanRequest, apply_push_down_limit
+from pypaimon.read.scan_request import ScanRequest
+from pypaimon.execution.python.read.scanner.file_scanner import apply_push_down_limit
 from pypaimon.read.table_scan import TableScan
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range

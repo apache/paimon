@@ -323,13 +323,14 @@ def test_full_text_scan_does_not_require_limit(table):
 
 
 @pytest.mark.parametrize('family', ['vector', 'batch', 'full-text'])
-def test_plan_is_query_independent_and_pickle_keeps_plain_sources(table, family):
+def test_plan_is_query_independent_and_pickle_preserves_native_sources(table, family):
     builder = _builder(table, family, limit=1)
     plan = _scan(builder, family).scan()
     captured = pickle.dumps(plan)
-    assert not hasattr(plan, '_native_plan')
-    assert not hasattr(plan, '_native_fingerprint')
-    assert pickle.dumps(pickle.loads(captured)) == captured
+    assert callable(plan._splits)
+    restored = pickle.loads(captured)
+    assert callable(restored._splits)
+    assert isinstance(restored._native_plan, type(plan._native_plan))
     if family == 'full-text':
         builder.with_query('content', text.match_query('lake'))
     elif family == 'batch':

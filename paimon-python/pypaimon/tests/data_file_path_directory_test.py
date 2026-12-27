@@ -147,7 +147,7 @@ class DataFilePathDirectoryTest(unittest.TestCase):
                     "pypaimon.execution.native.write.native_commit.create_native_commit", return_value=sentinel), \
                     mock.patch(
                         "pypaimon.execution.native.write.native_commit.to_native_commit_messages", return_value=[]):
-                prepared, messages = commit._prepare_native_commit([])
+                prepared, messages = commit._prepare([])
                 self.assertIs(prepared._native_commit, sentinel)
                 self.assertTrue(prepared._is_batch)
                 self.assertEqual(messages, [])

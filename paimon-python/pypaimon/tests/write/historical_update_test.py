@@ -32,7 +32,7 @@ from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_update import NativeShardTableUpdator
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-from pypaimon.write.row_id_plan import native_row_id_update_selected
+from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
 
 
 _OPERATIONS = ['row_id', 'incremental', 'groups', 'predicate', 'shard', 'merge']
@@ -98,7 +98,7 @@ def _update(table, operation, stream):
             return update.update_by_arrow_batches_with_row_id(iter([changed]), **kwargs)
         if operation == 'incremental':
             updater = update.new_update_by_row_id(**kwargs)
-            assert native_row_id_update_selected(updater) == isinstance(table, RustTable)
+            assert isinstance(updater, NativeTableUpdateByRowId) == isinstance(table, RustTable)
             return updater.update_columns(changed, ['value'])
         if operation == 'predicate':
             predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)

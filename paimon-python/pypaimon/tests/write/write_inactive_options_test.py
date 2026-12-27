@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.execution.native.write.native_write import create_native_write
 
@@ -83,11 +84,11 @@ def _write(table, rows, stream=False, overwrite=None):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     if overwrite is not None:
         builder.overwrite(overwrite)
-    native = table.options.native_enabled()
+    native = is_rust_table(table)
     with ExitStack() as stack:
         if native:
             stack.enter_context(patch(
-                'pypaimon.write.table_write.create_python_write',
+                'pypaimon.execution.python.write.builder.new_writer',
                 side_effect=AssertionError('Python write fallback')))
         writer, commit = builder.new_write(), builder.new_commit()
         if native:

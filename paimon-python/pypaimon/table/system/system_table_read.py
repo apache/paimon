@@ -85,17 +85,9 @@ class SystemTableRead(TableRead):
         if predicate is not None and not isinstance(predicate, Predicate):
             raise NotImplementedError(_PREDICATE_NOT_SUPPORTED)
 
-        options = getattr(getattr(self.system_table, 'base_table', None), 'options', None)
-        if options is not None and options.native_enabled():
-            if not splits:
-                return self._empty_table()
-            if len(splits) != 1 or not isinstance(splits[0], SystemSplit):
-                raise TypeError("SystemTableRead expects one SystemSplit")
-            from pypaimon.execution.native.read.system_table import read_system_table
-            return read_system_table(self)
-
-        from pypaimon.execution.python.read.system.reader import read_system_table
-        return read_system_table(self, splits)
+        if splits and (len(splits) != 1 or not isinstance(splits[0], SystemSplit)):
+            raise TypeError("SystemTableRead expects one SystemSplit")
+        return self.system_table.base_table._read_builder_type.read_system_table(self, splits)
 
     def _empty_table(self) -> pyarrow.Table:
         target_schema = PyarrowFieldParser.from_paimon_schema(self.read_type)

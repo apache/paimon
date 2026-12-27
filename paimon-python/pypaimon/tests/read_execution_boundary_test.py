@@ -183,7 +183,7 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
             closed.append(True)
 
     read = TableRead.__new__(TableRead)
-    read.table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True))
+    read.table = SimpleNamespace(options=SimpleNamespace())
     read._read_parallelism = 1
     read.limit = None
     read.include_row_kind = False
@@ -345,7 +345,7 @@ def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails():
     primary = ValueError('invalid native row batch')
     source = Mock(close=Mock(side_effect=OSError('secondary close failure')))
     read = TableRead.__new__(TableRead)
-    read.table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True))
+    read.table = SimpleNamespace(options=SimpleNamespace())
     read.read_type = [DataField(0, 'id', AtomicType('INT'))]
     read.output_projection = None
     read._output_arrow_schema = lambda splits: pa.schema([('id', pa.int32())])
@@ -397,8 +397,8 @@ def _python_read_source(primary=None, cleanup=None):
 
     source = Source()
     read = SimpleNamespace(
-        table=SimpleNamespace(is_primary_key_table=False),
-        _begin_auth_read=lambda splits: None,
+        table=SimpleNamespace(is_primary_key_table=False,
+                              options=SimpleNamespace(data_evolution_enabled=lambda: False)),
         _blob_as_descriptor=False,
         _blob_view_output_indices=(),
         _project_batch_to_output=lambda batch: batch,

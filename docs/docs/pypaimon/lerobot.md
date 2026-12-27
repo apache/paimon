@@ -365,9 +365,10 @@ If source C adds `humidity`, the append adds that column to `_frames`, keeps A
 and B, and reads their humidity values as null. New `extra_dataset_fields` columns
 are added to `_datasets` in the same way; omitted extra fields receive nulls.
 Pass `schema_evolution=False` to `append_to_lerobot` to reject new columns and
-numeric widening. Reopen existing table handles before scanning newly written
-files with widened columns. A handle opened before widening can still read
-the original snapshot or a Tag created before the append.
+numeric widening. A table handle opened before widening reads new files using
+its original column types. For example, reading a `BIGINT` as an `INT` keeps
+only the low 32 bits. Reopen the table to read the full values, or use the
+original snapshot or a Tag to read the data as it was before the append.
 
 Recovery rolls unfinished Frame and Episode commits back to the Dataset metadata
 boundary. For an empty group, only the recorded initial import can be rolled back.

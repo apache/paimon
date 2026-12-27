@@ -138,9 +138,4 @@ def build_global_index_drop(request, partition_filter):
         if constant is True:
             partition_filter = None
 
-    if request._table.options.native_enabled():
-        from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
-        from pypaimon.execution.native.write.native_index_build import native_index_messages
-        return native_index_messages('drop', build_native_global_index_drop, request, partition_filter)
-    from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as execute
-    return execute(request, partition_filter)
+    return request._table._write.build_global_index_drop(request, partition_filter)

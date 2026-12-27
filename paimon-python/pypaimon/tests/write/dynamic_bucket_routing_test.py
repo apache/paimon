@@ -138,7 +138,7 @@ def test_daft_fixed_and_dynamic_grouped_writes_skip_python_input_execution(
     with _forbid_python_input_execution(), \
             patch.object(RESTCatalogServer, '_table_query_auth_handle',
                          side_effect=AssertionError('Distributed writes must not request SELECT')) as query, \
-            patch('pypaimon.write.table_write.create_python_write', side_effect=AssertionError('Writer replay')):
+            patch('pypaimon.execution.python.write.builder.new_writer', side_effect=AssertionError('Writer replay')):
         for rows, mode in [(first, 'append'), (second, 'append'), (overwritten, 'overwrite')]:
             assert _write_table(daft.from_pydict(rows), table, mode).to_pydict()['rows']
         query.assert_not_called()

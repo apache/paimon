@@ -100,6 +100,8 @@ class _StubSchema:
 class _StubTable:
     """Minimal FileStoreTable stand-in."""
 
+    from pypaimon.execution.python.read.search import factories as _search
+
     def __init__(self, fields, entries, partition_fields=None):
         self.fields = fields
         self.primary_keys: List[str] = []

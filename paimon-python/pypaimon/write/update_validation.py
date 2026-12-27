@@ -132,8 +132,4 @@ def _normalize_rows(rows) -> List:
 
 def check_update_access(table):
     """Check access before external work such as ALTER TABLE or a Ray job."""
-    if table.options.native_enabled():
-        from pypaimon.execution.native.table import _native_table
-        _native_table(table)._authorize_update()
-        return
-    _authorize_update(table)
+    return table._write.check_update_access(table)

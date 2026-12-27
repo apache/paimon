@@ -56,13 +56,7 @@ def read_search_result(query, result, concurrency, remote_args, override_num_blo
             lookup._projection.append(row_id)
         builder = lookup._configured_read_builder()
         reader = builder.new_read()
-        if query._table.options.native_enabled():
-            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
-            selection = to_native_scored_result(result)
-            empty_result = len(selection) == 0
-        else:
-            selection = result
-            empty_result = result.is_empty()
+        selection, empty_result = query._table._search_result.selection(result)
         if query._metadata_only_result():
             dataset = ray.data.from_arrow(query._read_global_index_result(selection))
         elif empty_result:
@@ -81,7 +75,7 @@ def read_search_result(query, result, concurrency, remote_args, override_num_blo
                 finish._score_column = "_paimon_search_rank_" + uuid.uuid4().hex
 
             def finish_batch(batch):
-                return finish._finish_search_result(batch, result, False)
+                return finish._finish_search_result(batch, selection, False)
 
             dataset = dataset.map_batches(finish_batch, batch_format="pyarrow")
             empty = finish_batch(reader._output_arrow_schema().empty_table())

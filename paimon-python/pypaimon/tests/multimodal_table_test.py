@@ -3827,13 +3827,12 @@ class MultimodalTableTest(unittest.TestCase):
             data=[{"id": 7, "label": "first"}, {"id": 7, "label": "second"}], options=_PARQUET_OPTIONS)
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
-        from pypaimon.write.table_update import prepare_native
-        prepare = Mock(wraps=prepare_native)
-        with patch("pypaimon.write.table_update.prepare_native", prepare):
+        from pypaimon.execution.native.write import native_update
+        with patch.object(native_update, "create_native_predicate_update",
+                          wraps=native_update.create_native_predicate_update) as prepare:
             users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "updated"})
         prepare.assert_called_once()
-        self.assertEqual("predicate_update", prepare.call_args[0][0])
-        predicate = prepare.call_args[0][4]
+        predicate = prepare.call_args[0][2]
         self.assertEqual("_ROW_ID", predicate.field)
         self.assertEqual([row_ids["second"]], predicate.literals)
         expected = {row_ids["first"]: "first", row_ids["second"]: "updated"}
@@ -3844,7 +3843,7 @@ class MultimodalTableTest(unittest.TestCase):
         backend = Mock()
         error = OSError("native execution failed")
         backend.update.side_effect = error
-        with patch("pypaimon.write.table_update.prepare_native", return_value=backend), patch(
+        with patch.object(native_update, "create_native_predicate_update", return_value=backend), patch(
                 "pypaimon.execution.python.write.table_update.PythonTableUpdate",
                 side_effect=AssertionError("must not replay a failed Native update")):
             with self.assertRaises(OSError) as failure:

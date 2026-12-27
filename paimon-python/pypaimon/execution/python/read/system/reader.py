@@ -28,7 +28,6 @@ from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_fie
 from pypaimon.read.push_down_utils import (
     predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
-from pypaimon.table.system.system_table_scan import SystemSplit
 
 
 _STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like", "notLike")
@@ -54,30 +53,20 @@ def read_system_table(read, splits):
         row_predicate = rewrite_predicate_indices(predicate, filter_fields)
 
     projected_names = [f.name for f in read.read_type]
-    slices: List[pyarrow.Table] = []
-    for split in splits:
-        if not isinstance(split, SystemSplit):
-            raise TypeError(
-                "SystemTableRead expects SystemSplit but received "
-                + type(split).__name__
-            )
-        arrow_table = split.arrow_table()
-        # Filter on the full schema before projection so a predicate may
-        # reference columns that are not part of the projection.
-        if row_predicate is not None:
-            arrow_table = _filter_rows(arrow_table, row_predicate, filter_fields)
-        elif predicate is not None:
-            arrow_predicate = predicate.to_arrow(arrow_table.schema)
-            # PyArrow 6 accepts expressions in Dataset scans, not Table.filter.
-            arrow_table = pyarrow_dataset.dataset(arrow_table).to_table(filter=arrow_predicate)
-        if projected_names:
-            arrow_table = arrow_table.select(projected_names)
-        slices.append(arrow_table)
-
-    combined = pyarrow.concat_tables(slices)
-    if read.limit is not None and combined.num_rows > read.limit:
-        combined = combined.slice(0, read.limit)
-    return combined.cast(PyarrowFieldParser.from_paimon_schema(read.read_type))
+    table = read.system_table
+    if predicate is not None:
+        table = table._with_scan_filter(predicate)
+    rows = table._build_arrow_table()
+    # Filter on the full schema before projecting the requested fields.
+    if row_predicate is not None:
+        rows = _filter_rows(rows, row_predicate, filter_fields)
+    elif predicate is not None:
+        rows = pyarrow_dataset.dataset(rows).to_table(filter=predicate.to_arrow(rows.schema))
+    if projected_names:
+        rows = rows.select(projected_names)
+    if read.limit is not None:
+        rows = rows.slice(0, read.limit)
+    return rows.cast(PyarrowFieldParser.from_paimon_schema(read.read_type))
 
 
 def _filter_rows(

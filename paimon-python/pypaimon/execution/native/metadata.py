@@ -40,6 +40,18 @@ def _schema(value):
 
 
 class RustTableMetadata(TableMetadataReader):
+    def bind_split_stats(self, splits, snapshot_id):
+        """Bind retained stats by field ID without reading another manifest."""
+        from pypaimon.execution.native.manifest import bind_stats
+        schema = self._table.schema()
+        schemas = {schema.id: schema}
+        for split in splits:
+            for file in split.files:
+                if file.schema_id not in schemas:
+                    schemas[file.schema_id] = self.schema(file.schema_id)
+                bind_stats(file, schemas[file.schema_id])
+        return ()
+
     def snapshot_manager(self):
         return RustSnapshotManager(self._table)
 

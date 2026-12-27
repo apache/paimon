@@ -72,7 +72,7 @@ def test_truncate_publication_error_never_retries_or_aborts(tmp_path, operation,
     cause = RuntimeError('snapshot may have published before response failed')
     getattr(native_commit, operation).side_effect = cause
     try:
-        with patch.object(commit, '_prepare_native_commit', return_value=(native_commit, [])), \
+        with patch.object(commit, '_prepare', return_value=(native_commit, [])), \
                 patch('pypaimon.execution.python.write.file_store_commit.'
                       'FileStoreCommit.truncate_table') as truncate, \
                 patch('pypaimon.execution.python.write.file_store_commit.'
@@ -159,6 +159,7 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
 
     original = _table(tmp_path, rest_client)
     _bind_fuse(original, tmp_path / 'fuse', cached)
+    original.branch_manager().create_branch('dev')
     table = original.copy_without_time_travel({'branch': 'dev'})
     assert table.catalog_environment.uuid is None
     assert _rest_catalog_supported(table)
@@ -194,6 +195,7 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
 def test_copied_fuse_write_requires_original_table(tmp_path, rest_client):
     table = _table(tmp_path, rest_client)
     _bind_fuse(table, tmp_path / 'fuse')
+    table.branch_manager().create_branch('dev')
     table = table.copy_without_time_travel({'branch': 'dev'})
     table._native = None
     assert not _rest_catalog_supported(table)

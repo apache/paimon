@@ -38,6 +38,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 import pypaimon.multimodal as pmm
@@ -4881,7 +4882,7 @@ class LeRobotImportTest(unittest.TestCase):
             last, first = dataset.__getitems__([4, 0])
         # Rust plans one filtered lookup for the whole batch. The Python
         # reader reuses the file index captured when the dataset was opened.
-        if table.raw_table.options.native_enabled():
+        if is_rust_table(table.raw_table):
             self.assertEqual(1, len(scan_calls))
             self.assertIsNotNone(scan_calls[0].predicate)
             self.assertIsNone(dataset.reader._frame_locator)

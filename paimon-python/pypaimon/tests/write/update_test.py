@@ -31,7 +31,7 @@ from pypaimon.execution.native.write.native_update import create_native_delete, 
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.read.table_read import TableRead
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.write.row_id_plan import native_row_id_update_selected
+from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -63,7 +63,7 @@ def test_incremental_row_id_updater_uses_core_and_accumulates_columns(tmp_path, 
                       side_effect=AssertionError('Python loaded the file index')):
         updater = update.new_update_by_row_id(commit_id) if stream else update.new_update_by_row_id()
         assert isinstance(updater, TableUpdateByRowId)
-        assert native_row_id_update_selected(updater)
+        assert isinstance(updater, NativeTableUpdateByRowId)
         assert updater.commit_user == builder.commit_user
         assert updater.commit_identifier == commit_id
         assert updater.commit_messages == []
@@ -133,7 +133,7 @@ def test_partitioned_upsert_and_incremental_update_use_core(tmp_path, stream):
     selected = current.filter(pa.compute.equal(current['p'], 'a'))
     updater = update.new_update_by_row_id(3) if stream else update.new_update_by_row_id()
     assert isinstance(updater, TableUpdateByRowId)
-    assert native_row_id_update_selected(updater)
+    assert isinstance(updater, NativeTableUpdateByRowId)
     messages = updater.update_columns(selected.select(['p', '_ROW_ID']), ['p'])
     commit = builder.new_commit()
     commit.commit(messages, 3) if stream else commit.commit(messages)

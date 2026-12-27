@@ -47,7 +47,8 @@ core = Mock()
 core.prepare_commit.return_value = ['prepared']
 core.update_by_arrow_batch.side_effect = failure if sys.argv[1] == 'True' else None
 with patch('pypaimon.execution.native.write.native_update.create_native_shard_updator', return_value=core) as prepare:
-    table = SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True), identifier=object(),
+    from pypaimon.execution.native.write import builder
+    table = SimpleNamespace(_write=builder, identifier=object(),
                             catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
     shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 2)
     prepare.assert_called_once_with(table, 'writer', ['value'], ['value'], 0, 2, plan=None)
@@ -110,7 +111,7 @@ def test_python_update_keeps_selected_backend_for_nested_work(tmp_path, operatio
     # Nested target-file writing
     # must use the selected Python backend without reopening Native resources.
     prepare = Mock(return_value=None)
-    with patch('pypaimon.write.table_update.prepare_native', prepare), \
+    with patch('pypaimon.execution.native.write.builder.prepare_native', prepare), \
             patch('pypaimon.common.native_support.prepare_native', prepare):
         if operation == 'direct':
             messages = update.update_by_arrow_with_row_id(row_ids)

@@ -26,7 +26,7 @@ from unittest.mock import Mock
 import pytest
 
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.table_commit import BatchTableCommit, TableCommit
+from pypaimon.write.table_commit import BatchTableCommit
 
 
 @pytest.fixture
@@ -96,12 +96,13 @@ def test_commit_tracking_forwards_batch_truncate(monkeypatch, instrumentation, o
         calls.append(messages)
         return backend, []
 
-    monkeypatch.setattr(TableCommit, '_prepare_native_commit', prepare)
+    from pypaimon.execution.native.write import builder
+    monkeypatch.setattr(builder, 'prepare_commit', prepare)
     instrumentation._track_operations()
     commit = object.__new__(BatchTableCommit)
+    commit.table = SimpleNamespace(_write=builder)
     commit._batch_committed = False
     commit.overwrite_partition = None
-    commit._native = True
     commit._execution = Mock()
     error = RuntimeError('snapshot may already have published')
     if fail:

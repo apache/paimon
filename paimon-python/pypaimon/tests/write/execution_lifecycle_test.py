@@ -24,15 +24,17 @@ import pytest
 
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 
 
 def _table():
     options = Mock()
-    options.native_enabled.return_value = True
     options.snapshot_ignore_empty_commit.return_value = False
-    return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock())
+    from pypaimon.execution.native.write import builder
+    return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock(),
+                           _table_type_name=Table._table_type_name, _write=builder)
 
 
 def _message():
@@ -299,7 +301,8 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
 
 def test_failed_python_construction_closes_snapshot_and_preserves_original_error():
     table = _table()
-    table.options.native_enabled.return_value = False
+    from pypaimon.execution.python.write import builder
+    table._write = builder
     snapshot = table.new_snapshot_commit.return_value
     snapshot.close.side_effect = OSError('cleanup failed')
     callback = Mock()
@@ -320,7 +323,8 @@ def test_failed_python_construction_closes_snapshot_and_preserves_original_error
 
 def test_python_close_failure_still_closes_callbacks_once():
     table = _table()
-    table.options.native_enabled.return_value = False
+    from pypaimon.execution.python.write import builder
+    table._write = builder
     pure = Mock()
     pure.close.side_effect = OSError('Python close failed')
     callback = Mock()

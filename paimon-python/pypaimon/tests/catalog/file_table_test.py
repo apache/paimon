@@ -129,7 +129,7 @@ def test_table_types_share_builders(tmp_path):
         assert pickle.loads(pickle.dumps(view)).table_type is kind
         with pytest.raises(ValueError, match="table type"):
             table.copy_without_time_travel({'type': 'iceberg-table'})
-        assert type(table.new_read_builder()) is ReadBuilder
+        assert isinstance(table.new_read_builder(), ReadBuilder)
         if kind in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             assert view.latest_snapshot() is None
             assert view.list_tags() == []
@@ -151,7 +151,7 @@ def test_table_types_share_builders(tmp_path):
             with pytest.raises(NotImplementedError):
                 table.new_batch_write_builder()
         else:
-            assert type(table.new_batch_write_builder()) is BatchWriteBuilder
+            assert isinstance(table.new_batch_write_builder(), BatchWriteBuilder)
 
 
 def test_filesystem_format_table_uses_native_splits(tmp_path):

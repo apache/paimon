@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.native.runtime import native_runtime_available
 
 
@@ -62,7 +63,7 @@ def test_decimal256_backend_and_merge(catalog, primary_key):
         options={'bucket': '1'} if primary_key else {}), False)
     table = catalog.get_table('default.t')
     native = isinstance(table, RustTable)
-    assert table.options.native_enabled() == native
+    assert is_rust_table(table) == native
     value = Decimal('9' * 38 + '.' + '9' * 38)
     data = pa.table({'id': [1], 'amount': [value]}, schema=schema)
     _append(table, data)

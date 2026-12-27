@@ -106,7 +106,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             DataField(0, 'id', AtomicType('INT')),
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
-        table.options.native_enabled.return_value = False
+        table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         table.options.row_tracking_enabled.return_value = False
         expressions = {
             'identifier': 'id',
@@ -126,7 +126,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
 
         pre_resolved = PreResolvedSplitProvider(table, [], expected)
         self.assertIs(expected, pre_resolved.read_type())
-        table.new_read_builder.side_effect = lambda: ReadBuilder(table)
+        table.new_read_builder.reset_mock()
         catalog = CatalogSplitProvider('default.t', {}, projection=expressions)
         with patch.object(catalog, '_ensure_table', return_value=table), \
                 patch('pypaimon.read.read_builder.ReadBuilder.new_scan') as scan:
@@ -214,6 +214,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         ]
         table.options.row_tracking_enabled.return_value = False
 
+        table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         for projection, column, sources in (
             ({'x': 'try_variant_get("payload.dot", "$.ratio", "float")'},
              'payload.dot', ['payload.dot']),

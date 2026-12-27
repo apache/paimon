@@ -117,7 +117,9 @@ def test_search_result_hands_core_selection_directly_to_scan(source, pk_vector_t
     search = text._builder(table) if family == 'full-text' else vectors._single(table, [1, 0, 0, 0], 2)
     result = search.execute_local()
     from pypaimon_rust.datafusion import GlobalIndexResult
+    result = pickle.loads(pickle.dumps(result))
     assert isinstance(result._native_result, GlobalIndexResult)
+    assert 'splits' not in vars(result)
     expected = sorted(position.row_position for position in result.positions)
     with patch('pypaimon.read.split_serializer.serialize_split_v1',
                side_effect=AssertionError('Native result round-tripped through Python')), \

@@ -25,6 +25,7 @@ import pyarrow
 import pytest
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import NativeTableScan
+from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
 from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader
@@ -72,11 +73,11 @@ def _rust_plan_table():
     return table
 
 
-def _scan(native_enabled, file_scanner):
+def _scan(planner, file_scanner):
     """Build a TableScan without running its heavy __init__."""
     scan = TableScan.__new__(TableScan)
     scan.table = Mock()
-    scan.table.options.native_enabled.return_value = native_enabled
+    scan._planner_type = planner
     scan.table.options.options.contains_key.return_value = False   # no time-travel
     scan.table.options.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
@@ -115,11 +116,11 @@ def _scan(native_enabled, file_scanner):
 
 def test_injected_scanner_keeps_its_partition_filter():
     scanner = Mock(partition_key_predicate=Mock())
-    scan = _scan(native_enabled=True, file_scanner=scanner)
+    scan = _scan(NativeTableScan.prepare, file_scanner=scanner)
     with pytest.raises(NotImplementedError, match='native.enabled=false'):
         scan.plan()
     scanner.scan.assert_not_called()
-    scan = _scan(native_enabled=False, file_scanner=scanner)
+    scan = _scan(PythonTableScan, file_scanner=scanner)
     with patch('pypaimon.execution.native.read.plan.native_plan') as native:
         assert scan.plan() is scanner.scan.return_value
     native.assert_not_called()
@@ -351,12 +352,9 @@ class PlanTest(unittest.TestCase):
 
     @pytest.mark.execution_defaults
     def test_switch_defaults_on_and_can_be_disabled(self):
-        defaults = CoreOptions(Options({}))
-        self.assertEqual(defaults.native_enabled(), sys.version_info >= (3, 10))
-        self.assertFalse(
-            CoreOptions(Options({"native.enabled": "false"})).native_enabled())
-        self.assertFalse(
-            CoreOptions(Options({"native.enabled": "false"})).native_enabled())
+        from pypaimon.common.options.config import CatalogOptions
+        self.assertEqual(Options({}).get(CatalogOptions.NATIVE_ENABLED), sys.version_info >= (3, 10))
+        self.assertFalse(Options({"native.enabled": "false"}).get(CatalogOptions.NATIVE_ENABLED))
 
     def test_catalogless_standard_file_io_options_are_preserved(self):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
@@ -377,7 +375,7 @@ class PlanTest(unittest.TestCase):
         fs = Mock()
         sentinel = object()
         fs.scan.return_value = sentinel
-        scan = _scan(native_enabled=False, file_scanner=fs)
+        scan = _scan(PythonTableScan, file_scanner=fs)
         self.assertIs(scan.plan(), sentinel)
         fs.scan.assert_called_once_with()
 
@@ -385,7 +383,7 @@ class PlanTest(unittest.TestCase):
         keep = Mock(partition=Mock(values=[2026, 7]))
         pred = Mock()
         fs = Mock(partition_key_predicate=pred)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         scan.partition_predicate = pred
 
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([keep], 1)) as np:
@@ -399,13 +397,13 @@ class PlanTest(unittest.TestCase):
     def test_plan_native_no_partition_predicate_keeps_all(self):
         splits = [Mock(partition=Mock(values=[1])), Mock(partition=Mock(values=[2]))]
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan(splits, 1)):
             self.assertEqual(scan.plan().splits(), splits)
 
     def test_plan_forwards_filter_limit_partition_and_time_travel(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         scan.table.partition_keys = ['dt']
         scan.limit = 5
         scan._read_type = [Mock(name='k'), Mock(name='dt')]
@@ -430,7 +428,7 @@ class PlanTest(unittest.TestCase):
 
     def test_plan_forwards_global_index_result(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         fs.data_evolution = True
         fs._global_index_result = GlobalIndexResult.from_ranges([
             Range(1, 2), Range(5, 5)])
@@ -445,7 +443,7 @@ class PlanTest(unittest.TestCase):
 
     def test_empty_global_index_result_does_not_fall_back(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         fs.data_evolution = True
         fs._global_index_result = GlobalIndexResult.create_empty()
 
@@ -461,7 +459,7 @@ class PlanTest(unittest.TestCase):
         from pypaimon.read.split import DataSplit
 
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         fs.data_evolution = True
         bitmap = GlobalIndexResult.from_range(Range(1, 1)).results()
         fs._global_index_result = ScoredGlobalIndexResult.create(bitmap, lambda _: 0.75)
@@ -481,7 +479,7 @@ class PlanTest(unittest.TestCase):
             with self.subTest(
                     data_evolution=data_evolution, primary_key=primary_key):
                 fs = Mock(partition_key_predicate=None)
-                scan = _scan(native_enabled=True, file_scanner=fs)
+                scan = _scan(NativeTableScan.prepare, file_scanner=fs)
                 fs.data_evolution = data_evolution
                 fs._global_index_result = result
                 scan.table.is_primary_key_table = primary_key
@@ -498,7 +496,7 @@ class PlanTest(unittest.TestCase):
         # current Rust bindings.
         def check(setup):
             fs = Mock(partition_key_predicate=None)
-            scan = _scan(native_enabled=True, file_scanner=fs)
+            scan = _scan(NativeTableScan.prepare, file_scanner=fs)
             setup(scan, fs)
             with patch('pypaimon.execution.native.read.plan.native_plan') as np:
                 with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
@@ -521,7 +519,7 @@ class PlanTest(unittest.TestCase):
         # These context markers are not consumed by Python FileIO either.
         for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
             fs = Mock(partition_key_predicate=None)
-            scan = _scan(True, fs)
+            scan = _scan(NativeTableScan.prepare, fs)
             setattr(scan.table.catalog_environment.catalog_loader.context(), attr, object())
             self.assertTrue(NativeTableScan(scan)._native_plan_supported())
 
@@ -530,7 +528,7 @@ class PlanTest(unittest.TestCase):
                     CoreOptions.SCAN_CREATION_TIME_MILLIS.key()):
             with self.subTest(key=key):
                 fs = Mock(partition_key_predicate=None)
-                scan = _scan(native_enabled=True, file_scanner=fs)
+                scan = _scan(NativeTableScan.prepare, file_scanner=fs)
                 scan.table.options.options.contains_key.side_effect = (
                     lambda candidate, key=key: candidate == key)
 
@@ -538,7 +536,7 @@ class PlanTest(unittest.TestCase):
 
     def test_latest_delta_supports_native_planning(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         scan.table.options.startup_mode.return_value = StartupMode.LATEST_DELTA
 
         self.assertTrue(NativeTableScan(scan)._native_plan_supported())
@@ -547,7 +545,7 @@ class PlanTest(unittest.TestCase):
         for snapshot_id in (None, 7):
             with self.subTest(snapshot_id=snapshot_id):
                 fs = Mock(partition_key_predicate=None)
-                scan = _scan(native_enabled=True, file_scanner=fs)
+                scan = _scan(NativeTableScan.prepare, file_scanner=fs)
                 with patch('pypaimon.execution.native.read.plan.native_plan',
                            return_value=Plan([], snapshot_id)):
                     result = scan.plan()
@@ -557,7 +555,7 @@ class PlanTest(unittest.TestCase):
 
     def test_family_search_modes_use_native_plan(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         scan.table.options.options.contains_key.side_effect = (
             lambda key: key == 'scalar-index.search-mode')
         scan.table._applied_dynamic_options = {
@@ -574,7 +572,7 @@ class PlanTest(unittest.TestCase):
 
     def test_removing_search_mode_uses_native_plan(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         scan.table._applied_dynamic_options = {
             'scalar-index.search-mode': None,
         }
@@ -588,7 +586,7 @@ class PlanTest(unittest.TestCase):
 
     def test_dynamic_read_option_uses_native_plan(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         scan.table._applied_dynamic_options = {
             'blob-as-descriptor': 'true',
             'read.batch-size': '2048',
@@ -606,7 +604,7 @@ class PlanTest(unittest.TestCase):
 
     def test_unknown_dynamic_option_uses_native_plan(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         scan.table._applied_dynamic_options = {
             'future.scan-option': 'value',
         }
@@ -620,7 +618,7 @@ class PlanTest(unittest.TestCase):
 
     def test_plan_error_does_not_restart_python_scan(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         with patch('pypaimon.execution.native.read.plan.native_plan',
                    side_effect=RuntimeError('unsupported scheme viewfs://')):
             with self.assertRaisesRegex(RuntimeError, 'unsupported scheme'):
@@ -634,7 +632,7 @@ class PlanTest(unittest.TestCase):
         module = ModuleType('pypaimon_rust')
         module.ForkSafetyError = ForkSafetyError
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         with patch.dict(sys.modules, {'pypaimon_rust': module}), patch(
                 'pypaimon.execution.native.read.plan.native_plan',
                 side_effect=ForkSafetyError('cannot reuse Jindo after fork')):
@@ -644,7 +642,7 @@ class PlanTest(unittest.TestCase):
 
     def test_jdbc_catalog_does_not_use_native_planning(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=False, file_scanner=fs)
+        scan = _scan(PythonTableScan, file_scanner=fs)
         scan.table.catalog_environment.catalog_loader = JdbcCatalogLoader(
             CatalogContext.create_from_options(Options({})))
         with patch('pypaimon.execution.native.read.plan.native_plan') as native:
@@ -663,7 +661,7 @@ class PlanTest(unittest.TestCase):
         for loader_class in (RoutedFileSystemLoader, RoutedRESTLoader):
             with self.subTest(loader_class=loader_class.__name__):
                 fs = Mock(partition_key_predicate=None)
-                scan = _scan(native_enabled=True, file_scanner=fs)
+                scan = _scan(NativeTableScan.prepare, file_scanner=fs)
                 scan.table.catalog_environment.catalog_loader = loader_class(
                     CatalogContext.create_from_options(Options({})))
 
@@ -677,7 +675,7 @@ class PlanTest(unittest.TestCase):
     def test_scan_with_stats_preserves_native_empty_snapshot(self):
         from pypaimon.read.scan_stats import ScanStats
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(native_enabled=True, file_scanner=fs)
+        scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         counters = ScanStats.empty_native()
         native = Plan([], 7, _scan_stats=counters)
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=native) as np:
@@ -1085,7 +1083,7 @@ class PlanTest(unittest.TestCase):
     def test_plan_empty_snapshot_reports_snapshot_id(self):
         for snapshot_id in (None, 7):
             with self.subTest(snapshot_id=snapshot_id):
-                table = _scan(True, Mock()).table
+                table = _scan(NativeTableScan.prepare, Mock()).table
                 table.table_schema = Mock(fields=[], partition_keys=[])
                 rust_plan = SimpleNamespace(
                     splits=lambda: [], stats=lambda: None, snapshot_id=lambda: snapshot_id)
@@ -1144,7 +1142,7 @@ class PlanTest(unittest.TestCase):
         for ranges in ([], [Range(1, 2), Range(5, 8)]):
             with self.subTest(ranges=ranges):
                 fs = Mock(partition_key_predicate=None)
-                scan = _scan(True, fs)
+                scan = _scan(NativeTableScan.prepare, fs)
                 fs._row_ranges = ranges
                 with patch('pypaimon.execution.native.read.plan.native_plan',
                            return_value=Plan([], 3)) as native:
@@ -1158,7 +1156,7 @@ class PlanTest(unittest.TestCase):
         for selection in ('idx_of_this_subtask', 'start_pos_of_this_subtask'):
             with self.subTest(selection=selection):
                 fs = Mock(partition_key_predicate=None)
-                scan = _scan(True, fs)
+                scan = _scan(NativeTableScan.prepare, fs)
                 setattr(fs, selection, 0)
                 with patch('pypaimon.execution.native.read.plan.native_plan',
                            return_value=Plan([], 3)) as native:
@@ -1168,7 +1166,7 @@ class PlanTest(unittest.TestCase):
 
     def test_watermark_forwarding_uses_native_plan(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(True, fs)
+        scan = _scan(NativeTableScan.prepare, fs)
         scan.table.options.options = Options({'scan.watermark': '200'})
         scan.table._applied_dynamic_options = {'scan.watermark': '200'}
         scan.table.schema_manager.latest.return_value.id = 2
@@ -1184,7 +1182,7 @@ class PlanTest(unittest.TestCase):
                 with self.subTest(bucket_local=bucket_local,
                                   merge_on_read=merge_on_read):
                     fs = Mock(partition_key_predicate=None)
-                    scan = _scan(True, fs)
+                    scan = _scan(NativeTableScan.prepare, fs)
                     fs.deletion_vectors_enabled = True
                     scan.table.options.options = Options({
                         'index-file-in-data-file-dir': str(bucket_local).lower(),
@@ -1198,7 +1196,7 @@ class PlanTest(unittest.TestCase):
 
     def test_incremental_timestamp_options_are_resolved_in_core(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(True, fs)
+        scan = _scan(NativeTableScan.prepare, fs)
         scan.table.options.options = Options({'incremental-between-timestamp': '100,200'})
         scan.table._applied_dynamic_options = {'incremental-between-timestamp': '100,200'}
         with patch('pypaimon.execution.native.read.plan.native_plan',
@@ -1213,7 +1211,7 @@ class PlanTest(unittest.TestCase):
                         {'incremental-between-timestamp': '100,200', 'incremental-between-scan-mode': 'changelog'}):
             with self.subTest(options=options):
                 fs = Mock(partition_key_predicate=None)
-                scan = _scan(True, fs)
+                scan = _scan(NativeTableScan.prepare, fs)
                 scan.table.options.options = Options(options)
                 with patch('pypaimon.execution.native.read.plan.native_plan',
                            return_value=Plan([], 2)) as native:
@@ -1222,12 +1220,12 @@ class PlanTest(unittest.TestCase):
                 fs.scan.assert_not_called()
 
     def test_auto_tag_is_not_a_native_event_window(self):
-        scan = _scan(True, Mock(partition_key_predicate=None))
+        scan = _scan(NativeTableScan.prepare, Mock(partition_key_predicate=None))
         scan.table.options.options = Options({'incremental-to-auto-tag': 'tag2'})
         self.assertFalse(NativeTableScan(scan)._native_plan_supported())
 
     def test_scan_captures_the_request_once_per_plan(self):
-        scan = _scan(True, Mock(partition_key_predicate=None))
+        scan = _scan(NativeTableScan.prepare, Mock(partition_key_predicate=None))
         with patch.object(scan, '_scan_request', wraps=scan._scan_request) as capture, \
                 patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 4)) as native:
             scan.plan()
@@ -1239,7 +1237,7 @@ class PlanTest(unittest.TestCase):
 
     def test_empty_incremental_window_still_runs_core_planning(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(True, fs)
+        scan = _scan(NativeTableScan.prepare, fs)
         scan.table.options.options = Options({'incremental-between-timestamp': '100,200'})
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([])) as native:
             plan = scan.plan()
@@ -1250,7 +1248,7 @@ class PlanTest(unittest.TestCase):
 
     def test_primary_key_shard_and_limit_are_planned_in_rust(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(True, fs)
+        scan = _scan(NativeTableScan.prepare, fs)
         scan.table.is_primary_key_table = True
         scan.table.options.global_index_enabled.return_value = False
         scan.limit = 1
@@ -1268,7 +1266,7 @@ class PlanTest(unittest.TestCase):
 
     def test_primary_key_shard_uses_native_index_refinement(self):
         fs = Mock(partition_key_predicate=None)
-        scan = _scan(True, fs)
+        scan = _scan(NativeTableScan.prepare, fs)
         scan.table.is_primary_key_table = True
         scan.table.options.global_index_enabled.return_value = True
         scan.limit = 1
