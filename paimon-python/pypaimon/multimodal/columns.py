@@ -23,6 +23,7 @@ from typing import Optional, Tuple
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.table import (
     _cast_merge_on_columns, _normalize_merge_on, _target_schema,
@@ -195,7 +196,7 @@ def _normalize_output(data, schema):
             source_type = _canonical_field(pa.field(field.name, array.type)).type
             # Same-type casts can reject child NULLs hidden by a NULL parent.
             if array.type != source_type:
-                array = array.cast(source_type)
+                array = cast_arrow(array, source_type)
             # Read schemas relax nested nullability; restore it before comparing types.
             source = pa.Table.from_arrays([array], names=[field.name])
             array = normalize_arrow_write_nullability(source, pa.schema([field]))[field.name]

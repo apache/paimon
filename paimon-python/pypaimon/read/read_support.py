@@ -28,7 +28,7 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.constants import ROW_KIND_COLUMN
 from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 
 _RECORD_BATCH_READER_FROM_STREAM = getattr(pyarrow.ipc.RecordBatchReader, 'from_stream', None)
 
@@ -170,7 +170,7 @@ def _try_to_pad_batch_by_schema(
                     raise TypeError(
                         "Batch field '%s' has type %s, expected %s" % (
                             field.name, col.type, field.type))
-                col = col.cast(field.type)
+                col = cast_arrow(col, field.type)
         else:
             col = pyarrow.nulls(num_rows, type=field.type)
         columns.append(col)

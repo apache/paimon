@@ -36,6 +36,7 @@ from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, Pyarrow
 from pypaimon.table.format.format_data_split import FormatDataSplit
 from pypaimon.table.format.format_read_builder import format_arrow_field
 from pypaimon.table.format.format_table import FormatTable, Format
+from pypaimon.utils.arrow_utils import cast_arrow
 
 
 _QUOTED_INTEGER = re.compile(r'-?[0-9]+')
@@ -253,7 +254,7 @@ def _align_file_columns(tbl: pyarrow.Table, fields: List[DataField]) -> pyarrow.
         if index < 0 and field.type.nullable:
             tbl = tbl.append_column(pa_field, pyarrow.nulls(tbl.num_rows, pa_field.type))
         elif index >= 0 and tbl.schema.field(index) != pa_field:
-            column = tbl.column(index).cast(pa_field.type, safe=True)
+            column = cast_arrow(tbl.column(index), pa_field.type)
             tbl = tbl.set_column(index, pa_field, column)
     return tbl
 
