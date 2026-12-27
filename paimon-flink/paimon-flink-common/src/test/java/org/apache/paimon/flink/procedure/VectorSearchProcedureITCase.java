@@ -108,8 +108,8 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
         assertThat(search("DOCS", matrix, 2, projection, null)).isEmpty();
         List<Row> expected =
                 Arrays.asList(
-                        Row.of("{\"id\":\"4\",\"__paimon_search_score\":\"2.0\"}"),
-                        Row.of("{\"id\":\"3\",\"__paimon_search_score\":\"1.4\"}"));
+                        Row.of("{\"id\":4,\"__paimon_search_score\":2.0}"),
+                        Row.of("{\"id\":3,\"__paimon_search_score\":1.4}"));
         assertThat(search("DOCS", matrix, 2, projection, "vector-index.search-mode=detail"))
                 .isEqualTo(expected);
 
@@ -137,7 +137,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                                 1,
                                 "id",
                                 "vector-search.distribute.enabled=true;global-index.thread-num=1"))
-                .containsExactly(Row.of("{\"id\":\"1\"}"));
+                .containsExactly(Row.of("{\"id\":1}"));
     }
 
     @Test
@@ -158,8 +158,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
         sql("INSERT INTO DOCS VALUES (1, ARRAY[ARRAY[1,0]])");
         buildMultiVectorIndex(
                 "ivf-flat", "ivf-flat.dimension=2;ivf-flat.sharding=range;ivf-flat.metric=cosine");
-        assertThat(search("DOCS", "[[1,0]]", 1, "id", null))
-                .containsExactly(Row.of("{\"id\":\"1\"}"));
+        assertThat(search("DOCS", "[[1,0]]", 1, "id", null)).containsExactly(Row.of("{\"id\":1}"));
     }
 
     @Test
@@ -222,7 +221,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
 
         assertThat(result)
                 .extracting(row -> row.getField(0).toString())
-                .containsExactlyInAnyOrder("{\"id\":\"2\"}", "{\"id\":\"3\"}");
+                .containsExactlyInAnyOrder("{\"id\":2}", "{\"id\":3}");
     }
 
     @Test
@@ -238,7 +237,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
 
         assertThat(search("PK_SNAPSHOT_T", "0.0,0.0", 2, "id", "scan.snapshot-id=" + snapshotId))
                 .extracting(row -> row.getField(0).toString())
-                .containsExactly("{\"id\":\"1\"}");
+                .containsExactly("{\"id\":1}");
     }
 
     @Test
@@ -277,12 +276,11 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                         .map(row -> row.getField(0).toString())
                         .collect(Collectors.toList());
         assertThat(defaultProjection).hasSize(1);
-        assertThat(defaultProjection.get(0))
-                .contains("\"payload\":null", "\"id\":\"0\"", "\"vec\"");
+        assertThat(defaultProjection.get(0)).contains("\"payload\":null", "\"id\":0,", "\"vec\"");
 
         assertThat(search("SCHEMA_EVOLUTION_T", "0.0,0.0", 1, "payload,id", null))
                 .extracting(row -> row.getField(0).toString())
-                .containsExactly("{\"payload\":null,\"id\":\"0\"}");
+                .containsExactly("{\"payload\":null,\"id\":0}");
 
         List<String> filtered =
                 sql(
@@ -296,7 +294,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                         .stream()
                         .map(row -> row.getField(0).toString())
                         .collect(Collectors.toList());
-        assertThat(filtered).containsExactly("{\"payload\":null,\"id\":\"1\"}");
+        assertThat(filtered).containsExactly("{\"payload\":null,\"id\":1}");
     }
 
     @Test
@@ -324,9 +322,9 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                         .collect(Collectors.toList());
 
         assertThat(rows).hasSize(3);
-        assertThat(rows.get(0)).contains("\"id\":\"0\"");
-        assertThat(rows.get(1)).contains("\"id\":\"1\"");
-        assertThat(rows.get(2)).contains("\"id\":\"2\"");
+        assertThat(rows.get(0)).contains("\"id\":0,");
+        assertThat(rows.get(1)).contains("\"id\":1,");
+        assertThat(rows.get(2)).contains("\"id\":2,");
         assertThat(rows).allMatch(row -> row.contains("\"__paimon_search_score\""));
 
         List<String> scoreOnlyRows =
@@ -406,8 +404,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                                             + "top_k => 1, projection => 'id')",
                                     field))
                     .extracting(row -> row.getField(0).toString())
-                    .containsExactly(
-                            field.equals("image_vec") ? "{\"id\":\"0\"}" : "{\"id\":\"31\"}");
+                    .containsExactly(field.equals("image_vec") ? "{\"id\":0}" : "{\"id\":31}");
         }
 
         // Both fields must run the distributed search operator, not the local fallback.
@@ -454,7 +451,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                         .map(row -> row.getField(0).toString())
                         .collect(Collectors.toList());
 
-        assertThat(rows).containsExactly("{\"id\":\"2\"}", "{\"id\":\"3\"}");
+        assertThat(rows).containsExactly("{\"id\":2}", "{\"id\":3}");
     }
 
     @Test
@@ -485,7 +482,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                 .containsExactlyInAnyOrder(1, 2, 3);
         assertThat(searchPrimaryKeyVectorTable("POSTPONE_PK_T", 2, "id"))
                 .extracting(row -> row.getField(0).toString())
-                .containsExactlyInAnyOrder("{\"id\":\"2\"}", "{\"id\":\"3\"}");
+                .containsExactlyInAnyOrder("{\"id\":2}", "{\"id\":3}");
 
         sql(
                 "INSERT INTO POSTPONE_PK_T VALUES "
@@ -513,7 +510,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
         assertThat(sql("SELECT file_path FROM `POSTPONE_PK_T$files` WHERE level = 0")).isEmpty();
         assertThat(searchPrimaryKeyVectorTable("POSTPONE_PK_T", 2, "id"))
                 .extracting(row -> row.getField(0).toString())
-                .containsExactlyInAnyOrder("{\"id\":\"4\"}", "{\"id\":\"2\"}");
+                .containsExactlyInAnyOrder("{\"id\":4}", "{\"id\":2}");
     }
 
     @Test
@@ -531,14 +528,14 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
         List<Row> updated = searchPrimaryKeyVectorTable("PK_UPDATE_T", 1, "id");
         assertThat(updated)
                 .extracting(row -> row.getField(0).toString())
-                .containsExactly("{\"id\":\"1\"}");
+                .containsExactly("{\"id\":1}");
 
         sql("DELETE FROM PK_UPDATE_T WHERE id = 1");
 
         List<Row> afterDelete = searchPrimaryKeyVectorTable("PK_UPDATE_T", 1, "id");
         assertThat(afterDelete)
                 .extracting(row -> row.getField(0).toString())
-                .containsExactly("{\"id\":\"2\"}");
+                .containsExactly("{\"id\":2}");
     }
 
     @Test
@@ -557,7 +554,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
 
         assertThat(result)
                 .extracting(row -> row.getField(0).toString())
-                .containsExactly("{\"id\":\"1\",\"payload\":\"keep\"}");
+                .containsExactly("{\"id\":1,\"payload\":\"keep\"}");
     }
 
     @Test
@@ -624,7 +621,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
         assertThat(
                         procedure.call(
                                 null, "default.T", VECTOR_FIELD, "1,0", 1, "id", null, null, null))
-                .containsExactly("{\"id\":\"0\"}");
+                .containsExactly("{\"id\":0}");
     }
 
     @Test
@@ -826,7 +823,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                         .map(row -> row.getField(0).toString())
                         .collect(Collectors.toList());
 
-        assertThat(rows).containsExactly("{\"id\":\"5\"}", "{\"id\":\"6\"}");
+        assertThat(rows).containsExactly("{\"id\":5}", "{\"id\":6}");
     }
 
     @Test
@@ -876,7 +873,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                         .map(row -> row.getField(0).toString())
                         .collect(Collectors.toList());
 
-        assertThat(rows).containsExactly("{\"id\":\"8\"}", "{\"id\":\"9\"}", "{\"id\":\"10\"}");
+        assertThat(rows).containsExactly("{\"id\":8}", "{\"id\":9}", "{\"id\":10}");
     }
 
     @Test
@@ -962,7 +959,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
                         .map(row -> row.getField(0).toString())
                         .collect(Collectors.toList());
 
-        assertThat(rows).containsExactly("{\"id\":\"8\"}", "{\"id\":\"5\"}", "{\"id\":\"9\"}");
+        assertThat(rows).containsExactly("{\"id\":8}", "{\"id\":5}", "{\"id\":9}");
     }
 
     @Test
@@ -975,12 +972,12 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
 
         assertThat(result)
                 .extracting(row -> row.getField(0).toString())
-                .containsExactly("{\"id\":\"2\"}");
+                .containsExactly("{\"id\":2}");
 
         assertThat(searchWithFilters("PARTITIONED_T", 1, "pt = 'a'", "pt=b")).isEmpty();
         assertThat(searchWithFilters("PARTITIONED_T", 1, "pt = 'b'", "pt=b"))
                 .extracting(row -> row.getField(0).toString())
-                .containsExactly("{\"id\":\"2\"}");
+                .containsExactly("{\"id\":2}");
     }
 
     @Test
@@ -1013,7 +1010,7 @@ public class VectorSearchProcedureITCase extends CatalogITCaseBase {
 
         assertThat(searchWithFilters("FIRST_ROW_PK_T", 1, "pt = 'b'", null))
                 .extracting(row -> row.getField(0).toString())
-                .containsExactly("{\"id\":\"2\"}");
+                .containsExactly("{\"id\":2}");
         assertThatThrownBy(() -> searchWithFilters("FIRST_ROW_PK_T", 1, "id >= 2", null))
                 .hasStackTraceContaining(
                         "Primary-key vector where filter on non-partition columns requires")

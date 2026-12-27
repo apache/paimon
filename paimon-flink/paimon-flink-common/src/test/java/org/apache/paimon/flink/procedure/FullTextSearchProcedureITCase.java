@@ -26,6 +26,9 @@ import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.pkfulltext.PkFullTextIndexFile;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.utils.JsonSerdeUtil;
+
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 
 import org.apache.flink.table.api.config.TableConfigOptions;
 import org.apache.flink.types.Row;
@@ -115,13 +118,7 @@ public class FullTextSearchProcedureITCase extends CatalogITCaseBase {
                         .stream()
                         .map(row -> row.getField(0).toString())
                         .collect(Collectors.toList());
-        assertThat(rows)
-                .singleElement()
-                .satisfies(
-                        row ->
-                                assertThat(row)
-                                        .contains("\"id\":\"1\"")
-                                        .contains("\"content\":\"refreshed content\""));
+        assertThat(rows).containsExactly("{\"id\":1,\"content\":\"refreshed content\"}");
     }
 
     @Test
@@ -153,7 +150,7 @@ public class FullTextSearchProcedureITCase extends CatalogITCaseBase {
                                 1,
                                 "id,content",
                                 null))
-                .containsExactly("{\"id\":\"1\",\"content\":\"apache paimon\"}");
+                .containsExactly("{\"id\":1,\"content\":\"apache paimon\"}");
     }
 
     @Test
@@ -176,7 +173,7 @@ public class FullTextSearchProcedureITCase extends CatalogITCaseBase {
                                                         entry.indexFile().indexType())))
                 .isNotEmpty();
 
-        List<String> rows =
+        List<JsonNode> rows =
                 sql(
                                 "CALL sys.full_text_search("
                                         + "`table` => 'default.T', "
@@ -186,12 +183,11 @@ public class FullTextSearchProcedureITCase extends CatalogITCaseBase {
                                         + "projection => 'id,__paimon_search_score')")
                         .stream()
                         .map(row -> row.getField(0).toString())
+                        .map(json -> JsonSerdeUtil.fromJson(json, JsonNode.class))
                         .collect(Collectors.toList());
 
-        assertThat(rows).hasSize(2);
-        assertThat(rows.get(0)).contains("\"id\":\"2\"");
-        assertThat(rows.get(1)).contains("\"id\":\"1\"");
-        assertThat(rows).allMatch(row -> row.contains("\"__paimon_search_score\":\""));
+        assertThat(rows).extracting(row -> row.get("id").numberValue()).containsExactly(2, 1);
+        assertThat(rows).allMatch(row -> row.path("__paimon_search_score").isNumber());
     }
 
     @Test
