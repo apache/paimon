@@ -99,11 +99,7 @@ public class InternalRowUtils {
                 if (((InternalMap) data1).size() != ((InternalMap) data2).size()) {
                     return false;
                 }
-                MapType mapType =
-                        dataType instanceof MultisetType
-                                ? new MapType(
-                                        ((MultisetType) dataType).getElementType(), new IntType())
-                                : (MapType) dataType;
+                MapType mapType = asMapType(dataType);
                 // Decide per operand. One MapType is represented by GenericMap, BinaryMap or
                 // ColumnarMap interchangeably -- which is why the conversion below exists at all --
                 // so gating data2's cast on data1's concrete class threw ClassCastException
@@ -200,7 +196,7 @@ public class InternalRowUtils {
                 result = 37 * result + hash(v, elementType);
             }
         } else if (data instanceof InternalMap) {
-            MapType mapType = (MapType) dataType;
+            MapType mapType = asMapType(dataType);
             GenericMap map;
             if (data instanceof GenericMap) {
                 map = (GenericMap) data;
@@ -288,6 +284,12 @@ public class InternalRowUtils {
         }
 
         return copyToGenericMap(map, keyType, valueType);
+    }
+
+    private static MapType asMapType(DataType type) {
+        return type instanceof MultisetType
+                ? new MapType(((MultisetType) type).getElementType(), new IntType())
+                : (MapType) type;
     }
 
     private static GenericMap toGenericMap(InternalMap map, MapType mapType) {

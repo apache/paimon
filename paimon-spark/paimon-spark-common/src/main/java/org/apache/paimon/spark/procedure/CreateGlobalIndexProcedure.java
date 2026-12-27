@@ -23,6 +23,7 @@ import org.apache.paimon.globalindex.GlobalIndexer;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.spark.globalindex.CentroidGlobalIndexTopoBuilder;
 import org.apache.paimon.spark.globalindex.GlobalIndexTopologyBuilder;
 import org.apache.paimon.spark.globalindex.GlobalIndexTopologyBuilderUtils;
@@ -52,11 +53,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -116,8 +118,8 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
         return new Options(tableOptions, parsedOptions);
     }
 
-    static List<DataField> parseExtraFields(String json, RowType rowType, DataField vectorField)
-            throws IOException {
+    static Map<DataField, String> parseExtraFields(
+            String json, RowType rowType, DataField vectorField) throws IOException {
         JsonNode fields =
                 JsonSerdeUtil.OBJECT_MAPPER_INSTANCE
                         .reader()
@@ -128,7 +130,7 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
         checkArgument(
                 fields != null && fields.isObject(),
                 "extra_fields must be a JSON object mapping column names to index types.");
-        List<DataField> extraFields = new ArrayList<>();
+        Map<DataField, String> extraFields = new LinkedHashMap<>();
         Iterator<Map.Entry<String, JsonNode>> entries = fields.fields();
         while (entries.hasNext()) {
             Map.Entry<String, JsonNode> entry = entries.next();
@@ -137,12 +139,14 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
                     rowType.containsField(name) && !name.equals(vectorField.name()),
                     "Invalid extra field '%s'. Specify a separate column in the table.",
                     name);
+            String type = entry.getValue().textValue();
             checkArgument(
-                    BitmapGlobalIndexerFactory.IDENTIFIER.equals(entry.getValue().textValue()),
-                    "Unsupported index type %s for extra field '%s'. Supported type: bitmap.",
+                    BitmapGlobalIndexerFactory.IDENTIFIER.equals(type)
+                            || TextMatch.INDEX_TYPE.equals(type),
+                    "Unsupported index type %s for extra field '%s'. Supported types: bitmap, full-text.",
                     entry.getValue(),
                     name);
-            extraFields.add(rowType.getField(name));
+            extraFields.put(rowType.getField(name), type);
         }
         return extraFields;
     }
@@ -218,28 +222,41 @@ public class CreateGlobalIndexProcedure extends BaseProcedure {
                                         indexType,
                                         GlobalIndexer.resolveOptions(
                                                 indexType, indexFields, userOptions));
+                        Map<DataField, String> centroidFields = Collections.emptyMap();
                         if (extraFieldsJson != null) {
                             checkArgument(
                                     topoBuilder instanceof CentroidGlobalIndexTopoBuilder
                                             && indexFields.size() == 1,
                                     "extra_fields requires centroid sharding and one vector column in index_column.");
-                            indexFields.addAll(
-                                    parseExtraFields(extraFieldsJson, rowType, indexFields.get(0)));
+                            centroidFields =
+                                    parseExtraFields(extraFieldsJson, rowType, indexFields.get(0));
+                            indexFields.addAll(centroidFields.keySet());
                         }
 
                         RowType projectedRowType = new RowType(rowType.isNullable(), indexFields);
                         RowType readRowType = SpecialFields.rowTypeWithRowId(projectedRowType);
                         List<CommitMessage> indexResults =
-                                topoBuilder.buildIndex(
-                                        spark(),
-                                        relation,
-                                        partitionPredicate,
-                                        table,
-                                        indexType,
-                                        readRowType,
-                                        indexFields.get(0),
-                                        indexFields.subList(1, indexFields.size()),
-                                        userOptions);
+                                centroidFields.isEmpty()
+                                        ? topoBuilder.buildIndex(
+                                                spark(),
+                                                relation,
+                                                partitionPredicate,
+                                                table,
+                                                indexType,
+                                                readRowType,
+                                                indexFields.get(0),
+                                                indexFields.subList(1, indexFields.size()),
+                                                userOptions)
+                                        : ((CentroidGlobalIndexTopoBuilder) topoBuilder)
+                                                .buildIndex(
+                                                        spark(),
+                                                        partitionPredicate,
+                                                        table,
+                                                        indexType,
+                                                        readRowType,
+                                                        indexFields.get(0),
+                                                        centroidFields,
+                                                        userOptions);
 
                         try (TableCommitImpl commit =
                                 table.newCommit(

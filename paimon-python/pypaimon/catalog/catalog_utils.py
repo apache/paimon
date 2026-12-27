@@ -20,10 +20,54 @@
 import re
 from typing import Optional
 
-from pypaimon.api.api_response import PagedList, Partition
-from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.catalog import Catalog, _responses
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.table import Table
+
+
+def is_valid_function_name(name: str) -> bool:
+    return bool(name and re.fullmatch(r'(?=.*[A-Za-z])[A-Za-z0-9._-]+', name))
+
+
+def check_function_name(name: str) -> None:
+    if not is_valid_function_name(name):
+        from pypaimon.catalog.catalog_exception import IllegalArgumentError
+        raise IllegalArgumentError("Invalid function name: " + str(name))
+
+
+def get_table_if_exists(catalog, identifier):
+    """Return None only when the requested table or its database is missing."""
+    from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableNotExistException
+    from pypaimon.common.native_support import is_native_catalog_error
+    try:
+        return catalog.get_table(identifier)
+    except (DatabaseNotExistException, TableNotExistException):
+        return None
+    except ValueError as error:
+        if is_native_catalog_error(error, 404, 'TABLE', 'DATABASE'):
+            return None
+        raise
+
+
+def load_table(identifier, load_data_table) -> Table:
+    """Resolve a system table against the selected backend's base table and branch."""
+    if not isinstance(identifier, Identifier):
+        identifier = Identifier.from_string(identifier)
+    if not identifier.is_system_table():
+        return load_data_table(identifier)
+
+    from pypaimon.catalog.catalog_exception import TableNotExistException
+    from pypaimon.table.system import system_table_loader
+    base = load_data_table(Identifier.create(
+        identifier.get_database_name(), identifier.get_table_name(), branch=identifier.get_branch_name()))
+    try:
+        base.metadata_reader()
+    except NotImplementedError:
+        raise TableNotExistException(identifier) from None
+    table = system_table_loader.load(identifier.get_system_table_name(), base)
+    if table is None:
+        raise TableNotExistException(identifier)
+    return table
 
 
 def encoded_branch_name(identifier: Identifier) -> Optional[str]:
@@ -64,12 +108,7 @@ def check_not_system_table(identifier: Identifier, method: str) -> None:
             .format(method, identifier.get_full_name()))
 
 
-def list_partitions_from_file_system(
-        table: Table,
-        max_results: Optional[int] = None,
-        page_token: Optional[str] = None,
-        partition_name_pattern: Optional[str] = None,
-) -> PagedList[Partition]:
+def list_partitions_from_file_system(table: Table) -> '_responses.PagedList[_responses.Partition]':
     """Compute partitions from a table's own metadata (manifest entries).
 
     Mirrors Java ``CatalogUtils.listPartitionsFromFileSystem``: the aggregation
@@ -77,87 +116,7 @@ def list_partitions_from_file_system(
     back to it when the server does not implement the partition-listing
     endpoint.
     """
-    from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
-    from pypaimon.table.row.generic_row import GenericRowSerializer
+    from pypaimon.api.api_response import PagedList
+    from pypaimon.execution.python.manifest.partition_listing import list_partitions
 
-    snapshot = table.snapshot_manager().get_latest_snapshot()
-    if snapshot is None:
-        return PagedList(elements=[])
-
-    # Read all manifest entries (ADD - DELETE merged) and group by partition.
-    manifest_list_manager = ManifestListManager(table)
-    manifest_file_manager = ManifestFileManager(table)
-    manifest_files = manifest_list_manager.read_all(snapshot)
-    entries = manifest_file_manager.read_entries_parallel(manifest_files, drop_stats=True)
-
-    partition_map = {}  # serialized partition row -> aggregated stats
-    path_factory = table.path_factory()
-    for entry in entries:
-        partition_key = GenericRowSerializer.to_bytes(entry.partition)
-
-        if partition_key not in partition_map:
-            partition_map[partition_key] = {
-                'spec': dict(zip(
-                    table.partition_keys,
-                    path_factory._canonical_partition(tuple(entry.partition.values)))),
-                'record_count': 0,
-                'file_size_in_bytes': 0,
-                'file_count': 0,
-                'last_file_creation_time': 0,
-                'buckets': set(),
-            }
-        stats = partition_map[partition_key]
-        stats['record_count'] += entry.file.row_count
-        stats['file_size_in_bytes'] += entry.file.file_size
-        stats['file_count'] += 1
-        if entry.file.creation_time is not None:
-            ct = entry.file.creation_time.get_millisecond()
-            if ct > stats['last_file_creation_time']:
-                stats['last_file_creation_time'] = ct
-        stats['buckets'].add(entry.bucket)
-
-    # Break display-name ties with the raw partition key for stable pagination.
-    sorted_partitions = sorted(partition_map.items(), key=lambda item: (
-        ','.join(f'{k}={v}' for k, v in sorted(item[1]['spec'].items())), item[0]))
-    partitions = [
-        Partition(
-            spec=stats['spec'],
-            record_count=stats['record_count'],
-            file_size_in_bytes=stats['file_size_in_bytes'],
-            file_count=stats['file_count'],
-            last_file_creation_time=stats['last_file_creation_time'],
-            total_buckets=len(stats['buckets']),
-        )
-        for _, stats in sorted_partitions
-    ]
-
-    # Apply pattern filter with proper regex escaping.
-    if partition_name_pattern:
-        # Escape special regex chars except '*', then replace '*' with '.*'.
-        escaped_pattern = re.escape(partition_name_pattern).replace(r'\*', '.*')
-        regex = re.compile(escaped_pattern)
-        partitions = [
-            p for p in partitions
-            if regex.fullmatch(','.join(f'{k}={v}' for k, v in p.spec.items()))
-        ]
-
-    # Apply pagination.
-    start_index = 0
-    if page_token is not None:
-        try:
-            start_index = int(page_token)
-        except ValueError:
-            # Invalid token, start from beginning.
-            start_index = 0
-
-    end_index = len(partitions)
-    if max_results is not None and max_results > 0:
-        end_index = min(start_index + max_results, len(partitions))
-
-    result_partitions = partitions[start_index:end_index]
-    next_page_token = None
-    if max_results is not None and end_index < len(partitions):
-        next_page_token = str(end_index)
-
-    return PagedList(elements=result_partitions, next_page_token=next_page_token)
+    return PagedList(elements=list_partitions(table))

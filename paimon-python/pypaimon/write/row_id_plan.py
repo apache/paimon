@@ -43,8 +43,11 @@ class _RowIdAnchor:
 class CapturedRowIdPlan:
     table: object
     plan: Plan
-    groups: list
-    _execution: object = field(default=None, repr=False, compare=False)
+    _execution: object = field(repr=False, compare=False)
+
+    @property
+    def groups(self):
+        return self._execution.groups
 
     @property
     def snapshot_id(self):
@@ -71,21 +74,19 @@ class CapturedRowIdPlan:
 
     def route(self, row_ids):
         """Return each input row's captured logical file-group owner."""
-        return self._executor().route(_row_id_array(row_ids))
+        return self._execution.route(_row_id_array(row_ids))
 
     def route_by_bucket(self, row_ids):
         """Keep each captured partition/bucket under one deletion writer."""
-        return self._executor().route_by_bucket(_row_id_array(row_ids))
+        return self._execution.route_by_bucket(_row_id_array(row_ids))
 
     def select(self, row_ids):
         """Select absolute row IDs while retaining complete captured groups."""
-        return self._executor().select(_row_id_array(row_ids))
+        return self._execution.select(_row_id_array(row_ids))
 
-    def _executor(self):
-        if self._execution is None:
-            from pypaimon.write.backend_dispatch import create_row_id_plan_execution
-            object.__setattr__(self, '_execution', create_row_id_plan_execution(self.table, self.plan))
-        return self._execution
+    def for_group(self, group):
+        plan = self.plan._with_splits([group[2]])
+        return CapturedRowIdPlan(self.table, plan, self._execution.for_plan(plan, [group]))
 
     def for_split(self, split):
         """Keep one complete logical group and its captured snapshot metadata."""
@@ -95,8 +96,7 @@ class CapturedRowIdPlan:
                   and {file.file_name for file in group[2].files} == names]
         if len(groups) != 1:
             raise ValueError('Split is not a complete captured row-ID group')
-        plan = self.plan._with_splits([groups[0][2]])
-        return CapturedRowIdPlan(self.table, plan, groups, self._executor().for_plan(plan, groups))
+        return self.for_group(groups[0])
 
 
 def _row_id_array(row_ids):
@@ -125,14 +125,27 @@ def _mutation_routing_split(split):
 
 def capture_row_id_plan(table, plan=None):
     """Resolve one read view before planning, then retain it across Ray tasks."""
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-    snapshot = TimeTravelUtil.resolve_snapshot(table)
+    snapshot = table.resolve_snapshot()
     if plan is not None and (snapshot.id if snapshot is not None else None) != plan.snapshot_id:
         raise ValueError('Row-ID plan does not belong to the captured snapshot')
-    table = table._copy_with_snapshot(snapshot)
+    table = table.copy_with_snapshot(snapshot)
     if plan is None:
         plan = table.new_read_builder().new_scan().plan_all()
     plan = replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
-    from pypaimon.write.backend_dispatch import create_row_id_plan_execution
-    execution = create_row_id_plan_execution(table, plan)
-    return CapturedRowIdPlan(table, plan, execution.groups, execution)
+    return CapturedRowIdPlan(table, plan, create_row_id_plan_execution(table, plan))
+
+
+def create_row_id_plan_execution(table, plan):
+    """Select pure routing once; execution errors never replay another backend."""
+    return table._write.create_row_id_plan_execution(table, plan)
+
+
+def _validate_captured_row_id_plan(table, captured):
+    from pypaimon.table.table_factory import is_rust_table
+    if is_rust_table(table) != is_rust_table(captured.table):
+        raise ValueError('Captured row-ID plan and table must use the same execution backend')
+    if (table.location() != captured.table.location()
+            or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
+            or table.schema().id != captured.table.schema().id
+            or table.fields != captured.table.fields):
+        raise ValueError('Captured row-ID plan belongs to a different table, branch or schema')

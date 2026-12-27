@@ -71,4 +71,53 @@ class WriteMergeSchemaWithRestCatalogTest extends PaimonSparkTestWithRestCatalog
       }
     }
   }
+
+  test("Write merge schema with REST catalog: merge into non-CHAR table succeeds") {
+    withTable("t", "s") {
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("CREATE TABLE t (a INT, b STRING) TBLPROPERTIES ('primary-key'='a', 'bucket'='2')")
+        sql("INSERT INTO t VALUES (1, '1'), (2, '2')")
+        sql("CREATE TABLE s (a INT, b STRING, c INT)")
+        sql("INSERT INTO s VALUES (2, '22', 20), (3, '3', 30)")
+
+        sql("""
+              |MERGE INTO t
+              |USING s
+              |ON t.a = s.a
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *
+              |""".stripMargin)
+        checkAnswer(
+          sql("SELECT * FROM t ORDER BY a"),
+          Seq(Row(1, "1", null), Row(2, "22", 20), Row(3, "3", 30))
+        )
+      }
+    }
+  }
+
+  test(
+    "Write merge schema with REST catalog: merge into CHAR primary key table rejects unsupported conditional alter") {
+    withTable("t", "s") {
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql(
+          "CREATE TABLE t (k CHAR(3), v INT) TBLPROPERTIES ('primary-key'='k', 'bucket'='2', 'file.format'='parquet')")
+        sql("INSERT INTO t VALUES ('a', 1)")
+        sql("CREATE TABLE s (k CHAR(3), v INT, c INT)")
+        sql("INSERT INTO s VALUES ('a', 2, 10)")
+
+        val ex = intercept[UnsupportedOperationException] {
+          sql("""
+                |MERGE INTO t
+                |USING s
+                |ON t.k = s.k
+                |WHEN MATCHED THEN UPDATE SET *
+                |WHEN NOT MATCHED THEN INSERT *
+                |""".stripMargin)
+        }
+        assert(ex.getMessage.contains("conditional schema alteration"))
+        assert(sql("SELECT * FROM t").schema.fieldNames.toSeq == Seq("k", "v"))
+        checkAnswer(sql("SELECT rtrim(k), v FROM t"), Seq(Row("a", 1)))
+      }
+    }
+  }
 }

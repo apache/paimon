@@ -26,7 +26,7 @@ from pypaimon import CatalogFactory, Schema
 def make_table(tmp_path, options=None, partition_keys=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    settings = {'bucket': '-2', 'file.format': 'parquet', 'write.native.enabled': 'false'}
+    settings = {'bucket': '-2', 'file.format': 'parquet'}
     settings.update(options or {})
     schema = pa.schema([('id', pa.int32()), ('v', pa.int32()), ('op', pa.string())])
     catalog.create_table('default.events', Schema.from_pyarrow_schema(
@@ -67,6 +67,7 @@ def test_postpone_preserves_unsorted_duplicate_rows(tmp_path, engine):
         ({'ignore-delete': 'true', 'ignore-update-before': 'true'}, [0, 2]),
     ],
 )
+@pytest.mark.python_only
 def test_python_postpone_row_kinds_are_filtered_before_writing(tmp_path, row_input, options, expected):
     from pypaimon.table.row.generic_row import GenericRow
     table, schema = make_table(tmp_path, {'rowkind.field': 'op', **options})
@@ -87,10 +88,13 @@ def test_python_postpone_row_kinds_are_filtered_before_writing(tmp_path, row_inp
         writer.close()
 
 
-@pytest.mark.parametrize('engine', ['first-row', 'partial-update', 'aggregation'])
-def test_python_postpone_rejects_unsupported_retract_and_aborts_rolled_files(tmp_path, engine):
+@pytest.mark.parametrize('engine,extra', [
+    ('first-row', {}), ('partial-update', {}),
+    ('aggregation', {'fields.v.aggregate-function': 'min'})])
+@pytest.mark.python_only
+def test_python_postpone_rejects_unsupported_retract_and_aborts_rolled_files(tmp_path, engine, extra):
     table, schema = make_table(tmp_path, {
-        'merge-engine': engine, 'rowkind.field': 'op', 'target-file-row-num': '1'})
+        'merge-engine': engine, 'rowkind.field': 'op', 'target-file-row-num': '1', **extra})
     writer = table.new_stream_write_builder().new_write()
     try:
         writer.write_arrow(pa.table({'id': [1], 'v': [1], 'op': ['+I']}, schema=schema))
@@ -104,6 +108,20 @@ def test_python_postpone_rejects_unsupported_retract_and_aborts_rolled_files(tmp
         writer.close()
 
 
+@pytest.mark.python_only
+def test_python_postpone_accepts_aggregation_retract(tmp_path):
+    table, schema = make_table(tmp_path, {
+        'merge-engine': 'aggregation', 'rowkind.field': 'op', 'fields.v.aggregate-function': 'sum'})
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        writer.write_arrow(pa.table({'id': [1, 1], 'v': [5, 2], 'op': ['+I', '-U']}, schema=schema))
+        rows = stored_rows(table, writer.prepare_commit())
+        assert [(row['id'], row['v'], row['_VALUE_KIND']) for row in rows] == [(1, 5, 0), (1, 2, 1)]
+    finally:
+        writer.close()
+
+
+@pytest.mark.python_only
 def test_python_postpone_checkpoints_do_not_repeat_prepared_files(tmp_path):
     table, schema = make_table(tmp_path, {'target-file-row-num': '2', 'rowkind.field': 'op'})
     writer = table.new_stream_write_builder().new_write()
@@ -124,6 +142,7 @@ def test_python_postpone_checkpoints_do_not_repeat_prepared_files(tmp_path):
         writer.close()
 
 
+@pytest.mark.python_only
 def test_python_aggregation_writer_uses_field_aggregators(tmp_path):
     table, schema = make_table(tmp_path, {
         'bucket': '1', 'merge-engine': 'aggregation', 'fields.v.aggregate-function': 'sum'})
@@ -136,6 +155,7 @@ def test_python_aggregation_writer_uses_field_aggregators(tmp_path):
         writer.close()
 
 
+@pytest.mark.python_only
 def test_python_postpone_prepare_failure_keeps_earlier_partition_owned(tmp_path, monkeypatch):
     table, schema = make_table(tmp_path, partition_keys=['v'])
     writer = table.new_stream_write_builder().new_write()

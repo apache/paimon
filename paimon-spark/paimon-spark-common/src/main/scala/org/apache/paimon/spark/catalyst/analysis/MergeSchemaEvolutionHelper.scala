@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.catalyst.analysis
 
 import org.apache.paimon.spark.{SparkTable, SparkTypeUtils}
+import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.SchemaEvolutionHelper
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.{charKeyBucketColumn, charPrimaryKeysForWriteback}
@@ -27,12 +28,14 @@ import org.apache.paimon.table.FileStoreTable
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.Resolver
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, ExprId, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, Expression, ExprId, GetStructField, If, IsNull, Literal, MapKeys, MapValues, NamedLambdaVariable}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, InsertAction, MergeAction, MergeIntoTable}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, MetadataBuilder, StructField, StructType}
+
+import java.util.UUID
 
 /**
  * MERGE INTO schema evolution (merge-schema=true). Computes the evolved schema in memory and
@@ -142,20 +145,19 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
     }
     // Refresh target-side refs to the NEW dataType — `semanticEquals` checks dataType too.
     val newAttrById: Map[ExprId, AttributeReference] = newOutput.map(a => a.exprId -> a).toMap
-    val widenedStrings = oldData.flatMap {
+    val evolvedTypes: Map[ExprId, (DataType, Option[DataType])] = oldData.flatMap {
       attr =>
-        for {
-          originalType <- CharVarcharUtils.getRawType(attr.metadata).filter {
-            case _: CharType | _: VarcharType => true
-            case _ => false
-          }
-          evolved <- newAttrById.get(attr.exprId)
-          if evolved.dataType == StringType && CharVarcharUtils.getRawType(evolved.metadata).isEmpty
-        } yield attr.exprId -> originalType
+        val oldRawType = CharVarcharUtils.getRawType(attr.metadata)
+        newAttrById.get(attr.exprId).collect {
+          case evolved
+              if evolved.dataType != attr.dataType ||
+                CharVarcharUtils.getRawType(evolved.metadata) != oldRawType =>
+            attr.exprId -> (attr.dataType, oldRawType)
+        }
     }.toMap
     val refresh = refreshTargetRefs(newAttrById) _
     val transformOne =
-      transformAction(refresh, newAttrs, merge.sourceTable.output, widenedStrings, resolver) _
+      transformAction(refresh, newAttrs, merge.sourceTable.output, evolvedTypes, resolver) _
 
     val updatedMerge = SparkShimLoader.shim.createMergeIntoTable(
       updatedTargetTable,
@@ -233,7 +235,7 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       refresh: Expression => Expression,
       newAttrs: Seq[AttributeReference],
       sourceOutput: Seq[Attribute],
-      widenedStrings: Map[ExprId, DataType],
+      evolvedTypes: Map[ExprId, (DataType, Option[DataType])],
       resolver: Resolver)(action: MergeAction): MergeAction = {
     val fromStar = PaimonMergeActionTags.isFromStar(action)
     val sourceExprIds = sourceOutput.map(_.exprId).toSet
@@ -250,15 +252,18 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
                 Assignment(target, refresh(value))
             }
             .getOrElse(Assignment(refresh(key), refresh(value)))
-        case Assignment(key: Attribute, value) if widenedStrings.contains(key.exprId) =>
-          // Spark may have checked the assignment against the old width during resolution.
-          // Drop that outer check so alignment can apply the evolved type's write semantics.
-          val originalType = widenedStrings(key.exprId)
-          val unchecked = value.children.headOption
-            .filter(child => CharVarcharUtils.stringLengthCheck(child, originalType) == value)
+        case Assignment(key, value) =>
+          // When read-side padding wrapped the target relation, Spark's
+          // ResolveRowLevelCommandAssignments may have cast or length-checked the assignment
+          // against the old target type (top-level or nested struct field). Unwrap that
+          // compiler-added wrapper so alignment resolves the raw value against the evolved type.
+          val unwrapped = resolveNestedOldType(key, evolvedTypes)
+            .map {
+              case (oldDataType, oldRawType) =>
+                stripPrematureAssignmentWrap(value, oldDataType, oldRawType)
+            }
             .getOrElse(value)
-          Assignment(refresh(key), refresh(unchecked))
-        case a => Assignment(refresh(a.key), refresh(a.value))
+          Assignment(refresh(key), refresh(unwrapped))
       }
       val fill = newAttrs.filterNot(a => covered.exists(resolver(_, a.name))).map {
         attr =>
@@ -337,6 +342,88 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
     }
   }
 
+  private def resolveNestedOldType(
+      key: Expression,
+      evolvedTypes: Map[ExprId, (DataType, Option[DataType])])
+      : Option[(DataType, Option[DataType])] = {
+    def collectOrdinals(expr: Expression, acc: List[Int]): Option[(ExprId, List[Int])] =
+      expr match {
+        case attr: Attribute => Some((attr.exprId, acc))
+        case GetStructField(child, ordinal, _) => collectOrdinals(child, ordinal :: acc)
+        case _ => None
+      }
+    def descend(dt: DataType, path: List[Int]): Option[DataType] = path match {
+      case Nil => Some(dt)
+      case ord :: rest =>
+        dt match {
+          case st: StructType if ord >= 0 && ord < st.fields.length =>
+            descend(st.fields(ord).dataType, rest)
+          case _ => None
+        }
+    }
+    collectOrdinals(key, Nil).flatMap {
+      case (rootId, ordinals) =>
+        evolvedTypes.get(rootId).flatMap {
+          case (rootDataType, rootRawType) =>
+            descend(rootDataType, ordinals).map {
+              leafDataType => (leafDataType, rootRawType.flatMap(descend(_, ordinals)))
+            }
+        }
+    }
+  }
+
+  private def normalizeLambdaVars(expr: Expression): Expression = {
+    val zeroUuid = new UUID(0L, 0L)
+    val ids = scala.collection.mutable.Map.empty[ExprId, ExprId]
+    var next = 0L
+    expr.transform {
+      case v: NamedLambdaVariable =>
+        val normalizedId = ids.getOrElseUpdate(
+          v.exprId, {
+            val id = ExprId(next, zeroUuid)
+            next += 1
+            id
+          })
+        v.copy(exprId = normalizedId, value = null)
+    }
+  }
+
+  private def stripPrematureAssignmentWrap(
+      value: Expression,
+      oldDataType: DataType,
+      oldRawType: Option[DataType]): Expression = {
+    val withoutLengthCheck = oldRawType
+      .filter(CharVarcharUtils.hasCharVarchar)
+      .flatMap {
+        rawType =>
+          val normalizedValue = normalizeLambdaVars(value)
+          val candidates = (
+            value.children.headOption.toSeq ++
+              (value match {
+                case If(IsNull(child), _, _) => Seq(child)
+                case _ => Nil
+              }) ++
+              value.collect {
+                case GetStructField(child, _, _) => child
+                case MapKeys(child) => child
+                case MapValues(child) => child
+              }
+          ).distinct
+          candidates.find {
+            child =>
+              normalizeLambdaVars(CharVarcharUtils.stringLengthCheck(child, rawType)) ==
+                normalizedValue
+          }
+      }
+      .getOrElse(value)
+    withoutLengthCheck match {
+      case cast: Cast
+          if DataType.equalsStructurally(cast.dataType, oldDataType, ignoreNullability = true) &&
+            cast.getTagValue(Compatibility.castByTableInsertionTag).isDefined =>
+        cast.child
+      case other => other
+    }
+  }
   private def hasSourceBoundKey(action: MergeAction, merge: MergeIntoTable): Boolean = {
     val sourceSet = merge.sourceTable.outputSet
     val targetSet = merge.targetTable.outputSet

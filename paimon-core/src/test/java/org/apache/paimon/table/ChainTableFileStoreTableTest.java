@@ -56,6 +56,7 @@ import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableScan;
+import org.apache.paimon.table.system.FilesTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
@@ -157,6 +158,32 @@ public class ChainTableFileStoreTableTest {
                         row(1L, 1L, "snapshot", "CN", "20250810", "20"),
                         row(1L, 1L, "snapshot", "CN", "20250810", "21"),
                         row(2L, 1L, "delta", "CN", "20250810", "21"));
+    }
+
+    @Test
+    public void testFilesTableWithSnapshotOnlyPartition() throws Exception {
+        createChainTable(options -> {});
+        FileStoreTable table = loadTable();
+        FileStoreTable snapshot = table.switchToBranch(SNAPSHOT_BRANCH);
+        writeWithCommit(snapshot, row(1L, 1L, "snapshot", "CN", "20250810", "20"));
+        writeWithCommit(table, row(3L, 1L, "main", "US", "20250810", "20"));
+
+        table = loadTable();
+        FilesTable filesTable = new FilesTable(table);
+        List<Split> splits = filesTable.newScan().plan().splits();
+        assertThat(splits).isNotEmpty();
+
+        List<InternalRow> fileRows = new ArrayList<>();
+        for (Split split : splits) {
+            filesTable
+                    .newReadBuilder()
+                    .newRead()
+                    .createReader(split)
+                    .forEachRemaining(fileRows::add);
+        }
+        assertThat(fileRows).isNotEmpty();
+        assertThat(fileRows)
+                .allSatisfy(row -> assertThat(row.getString(0).toString()).contains("US"));
     }
 
     private static Stream<Arguments> filterPushdownParams() {

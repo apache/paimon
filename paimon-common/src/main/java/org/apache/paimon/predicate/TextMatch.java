@@ -18,15 +18,20 @@
 
 package org.apache.paimon.predicate;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.globalindex.GlobalIndexerFactory;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.MapMaker;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentMap;
 
 /**
@@ -52,6 +57,21 @@ public final class TextMatch extends LeafTernaryFunction {
 
     private TextMatch(boolean all) {
         this.all = all;
+    }
+
+    public static boolean isPresentIn(@Nullable Predicate predicate) {
+        if (predicate instanceof CompoundPredicate) {
+            return ((CompoundPredicate) predicate)
+                    .children().stream().anyMatch(TextMatch::isPresentIn);
+        }
+        return predicate instanceof LeafPredicate
+                && ((LeafPredicate) predicate).function() instanceof TextMatch;
+    }
+
+    public static String options(CoreOptions options, String column) {
+        return JsonSerdeUtil.toFlatJson(
+                new TreeMap<>(
+                        options.fullTextIndexOptions(column).removePrefix("full-text.").toMap()));
     }
 
     public static boolean matches(String text, String query, boolean all, String options) {

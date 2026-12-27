@@ -18,10 +18,15 @@
 
 package org.apache.paimon.hive.objectinspector;
 
+import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.types.DataTypes;
 
 import org.apache.hadoop.hive.serde2.objectinspector.ObjectInspector;
+import org.apache.hadoop.hive.serde2.objectinspector.ObjectInspectorFactory;
 import org.apache.hadoop.hive.serde2.objectinspector.StructField;
+import org.apache.hadoop.hive.serde2.objectinspector.StructObjectInspector;
+import org.apache.hadoop.hive.serde2.objectinspector.primitive.PrimitiveObjectInspectorFactory;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -122,5 +127,70 @@ public class PaimonInternalRowObjectInspectorTest {
             assertThat(oi.getStructFieldData(rowData, structFields.get(i)))
                     .isEqualTo(rowData.getField(i));
         }
+    }
+
+    @Test
+    public void testNullStruct() {
+        PaimonInternalRowObjectInspector oi =
+                new PaimonInternalRowObjectInspector(FIELD_NAMES, LOGICAL_TYPES, FIELD_COMMENTS);
+        StructObjectInspector standardOi =
+                ObjectInspectorFactory.getStandardStructObjectInspector(
+                        Arrays.asList("a", "b"),
+                        Arrays.asList(
+                                PrimitiveObjectInspectorFactory.javaIntObjectInspector,
+                                PrimitiveObjectInspectorFactory.javaStringObjectInspector));
+
+        assertThat(oi.getStructFieldData(null, oi.getAllStructFieldRefs().get(0)))
+                .isEqualTo(standardOi.getStructFieldData(null, standardOi.getStructFieldRef("a")))
+                .isNull();
+        assertThat(oi.getStructFieldsDataAsList(null))
+                .isEqualTo(standardOi.getStructFieldsDataAsList(null))
+                .isNull();
+    }
+
+    @Test
+    public void testNestedNullStruct() {
+        PaimonInternalRowObjectInspector innerOi =
+                new PaimonInternalRowObjectInspector(
+                        Arrays.asList("b"),
+                        Arrays.asList(DataTypes.INT()),
+                        Arrays.asList("comment b"));
+        PaimonInternalRowObjectInspector outerOi =
+                new PaimonInternalRowObjectInspector(
+                        Arrays.asList("a"),
+                        Arrays.asList(DataTypes.ROW(DataTypes.FIELD(0, "b", DataTypes.INT()))),
+                        Arrays.asList("comment a"));
+
+        // a NULL nested row is surfaced by the parent as null and then handed to the child
+        Object nested =
+                outerOi.getStructFieldData(
+                        GenericRow.of((Object) null), outerOi.getStructFieldRef("a"));
+        assertThat(nested).isNull();
+        assertThat(innerOi.getStructFieldData(nested, innerOi.getStructFieldRef("b"))).isNull();
+        assertThat(innerOi.getStructFieldsDataAsList(nested)).isNull();
+
+        // non-null rows are unaffected
+        GenericRow row = GenericRow.of(GenericRow.of(1));
+        Object inner = outerOi.getStructFieldData(row, outerOi.getStructFieldRef("a"));
+        assertThat(innerOi.getStructFieldData(inner, innerOi.getStructFieldRef("b"))).isEqualTo(1);
+        assertThat(innerOi.getStructFieldsDataAsList(inner)).containsExactly(1);
+
+        // a NULL row element of an array<row> is handed to the element struct inspector
+        PaimonListObjectInspector listOi =
+                new PaimonListObjectInspector(
+                        DataTypes.ROW(DataTypes.FIELD(0, "b", DataTypes.INT())));
+        StructObjectInspector elementOi =
+                (StructObjectInspector) listOi.getListElementObjectInspector();
+        StructField elementField = elementOi.getStructFieldRef("b");
+        GenericArray array = new GenericArray(new Object[] {null, GenericRow.of(2)});
+
+        Object nullElement = listOi.getListElement(array, 0);
+        assertThat(nullElement).isNull();
+        assertThat(elementOi.getStructFieldData(nullElement, elementField)).isNull();
+        assertThat(elementOi.getStructFieldsDataAsList(nullElement)).isNull();
+
+        Object element = listOi.getListElement(array, 1);
+        assertThat(elementOi.getStructFieldData(element, elementField)).isEqualTo(2);
+        assertThat(elementOi.getStructFieldsDataAsList(element)).containsExactly(2);
     }
 }

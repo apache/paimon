@@ -30,6 +30,10 @@ from pypaimon.globalindex.vindex_options import NPROBE_PARAMETER, L_SEARCH_PARAM
 class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexReader):
     """Python SDK implementation selected only when Native is unavailable."""
 
+    def __init__(self, file_io, index_path, io_metas, options=None, *, metric_only=False):
+        super().__init__(file_io, index_path, io_metas, options)
+        self._metric_only = metric_only
+
     def visit_vector_search(self, vector_search):
         results = self._run_search(
             [vector_search.vector],
@@ -110,13 +114,16 @@ class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         except ImportError as error:
             raise ImportError(
                 "paimon-vindex is required to read vindex vector indexes. "
-                "Install paimon-vindex==0.5.0 or pypaimon[vindex].") from error
+                "Install paimon-vindex==0.7.0 or pypaimon[vindex].") from error
         self._search_params_type = SearchParams
         return VectorIndexReader(index_input)
 
     def _initialize_reader(self, reader):
         self._metadata = reader.metadata()
-        reader.optimize_for_search()
+        # Preparing for ANN search can read additional index data beyond the header,
+        # such as IVF centroids, PQ codebooks, and list offsets.
+        if not self._metric_only:
+            reader.optimize_for_search()
 
 
 def _build_scores(ids, distances, metric):

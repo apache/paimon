@@ -26,10 +26,18 @@ import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
+import org.apache.paimon.globalindex.bitmap.CentroidScalarIndex;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.predicate.FullTextSearch;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 
@@ -47,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.shade.guava30.com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -171,6 +180,76 @@ public class NativeFullTextGlobalIndexTest {
                 .containsEntry("tokenizer", "ngram")
                 .containsEntry("ngram.min-gram", "2")
                 .containsEntry("ngram.max-gram", "2");
+    }
+
+    @Test
+    void testTextMatchReturnsAllMatchingSparseRowIds() throws IOException {
+        Options options = new Options();
+        options.set("full-text.tokenizer", "whitespace");
+        options.set("full-text.lower-case", "false");
+        NativeFullTextGlobalIndexWriter writer =
+                new NativeFullTextGlobalIndexWriter(
+                        createFileWriter(indexPath), indexOptions(options));
+        long sparseId = 1L << 36;
+        writer.write("orchard apple", 3L);
+        writer.write("orchard lime", sparseId);
+        writer.write("Orchard apple", sparseId + 1);
+        writer.write(null, sparseId + 2);
+
+        List<GlobalIndexIOMeta> files = toIOMetas(writer.finish());
+        String analysis = "{\"lower-case\":\"false\",\"tokenizer\":\"whitespace\"}";
+        FieldRef content = new FieldRef(0, "content", DataTypes.STRING());
+        NativeFullTextGlobalIndexerFactory factory = new NativeFullTextGlobalIndexerFactory();
+        assertThat(factory.supportsTextMatch(files.get(0), analysis)).isTrue();
+        assertThat(factory.supportsTextMatch(files.get(0), "{}")).isFalse();
+        assertThat(factory.matchesText("orchard apple", "orchard apple", true, analysis)).isTrue();
+        assertThat(factory.matchesText("Orchard apple", "orchard apple", true, analysis)).isFalse();
+        try (NativeFullTextGlobalIndexReader reader = createReader(createFileReader(), files)) {
+            assertThat(
+                            reader.visitTextMatch(content, "orchard apple", true, analysis)
+                                    .join()
+                                    .get()
+                                    .results())
+                    .containsExactly(3L);
+            assertThat(
+                            reader.visitTextMatch(content, "orchard apple", false, analysis)
+                                    .join()
+                                    .get()
+                                    .results())
+                    .containsExactly(3L, sparseId, sparseId + 1);
+            assertThat(reader.visitTextMatch(content, "orchard apple", true, "{}").join())
+                    .isEmpty();
+        }
+
+        RowType rowType = RowType.of(new DataField(0, "content", DataTypes.STRING()));
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+        Predicate terms =
+                PredicateBuilder.and(
+                        builder.textMatch(0, "apple lime", false, analysis),
+                        builder.textMatch(0, "orchard apple", true, analysis));
+        GlobalIndexFileReader fileReader = createFileReader();
+        AtomicInteger opens = new AtomicInteger();
+        GlobalIndexFileReader countingReader =
+                file -> {
+                    opens.incrementAndGet();
+                    return fileReader.getInputStream(file);
+                };
+        IOFunction<Integer, RoaringNavigableMap64> filter =
+                CentroidScalarIndex.filter(
+                        countingReader,
+                        Collections.emptyMap(),
+                        rowType,
+                        rowType,
+                        terms,
+                        sparseId,
+                        2,
+                        null,
+                        (fieldId, executor) ->
+                                new NativeFullTextGlobalIndexReader(
+                                        countingReader, files, executor));
+        assertThat(filter.apply(0)).containsExactly(3L);
+        assertThat(filter.apply(1)).isEmpty();
+        assertThat(opens).hasValue(1);
     }
 
     @Test

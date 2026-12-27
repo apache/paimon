@@ -494,11 +494,10 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
             raise Exception("makedirs is not supported for path: {}".format(path))
         elif isinstance(pvfs_identifier, PVFSDatabaseIdentifier):
             try:
-                rest_api.create_database(pvfs_identifier.catalog, {})
-            except AlreadyExistsException as e:
-                if exist_ok:
-                    pass
-                raise e
+                rest_api.create_database(pvfs_identifier.database, {})
+            except AlreadyExistsException:
+                if not exist_ok:
+                    raise
         elif isinstance(pvfs_identifier, PVFSTableIdentifier):
             if pvfs_identifier.sub_path is None:
                 try:

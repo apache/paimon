@@ -344,7 +344,7 @@ class PkReaderTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(self.pa_schema,
                                             partition_keys=['dt'],
                                             primary_keys=['user_id', 'dt'],
-                                            options={'bucket': '1'})
+                                            options={'write-only': 'true', 'bucket': '1'})
         self.catalog.create_table('default.test_pk_limit', schema, False)
         table = self.catalog.get_table('default.test_pk_limit')
 
@@ -447,7 +447,7 @@ class PkReaderTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(self.pa_schema,
                                             partition_keys=['dt'],
                                             primary_keys=['user_id', 'dt'],
-                                            options={'bucket': '2'})
+                                            options={'write-only': 'true', 'bucket': '2'})
         self.catalog.create_table('default.test_incremental_read_multi_snapshots', schema, False)
         table = self.catalog.get_table('default.test_incremental_read_multi_snapshots')
         write_builder = table.new_batch_write_builder()
@@ -571,7 +571,7 @@ class PkReaderTest(unittest.TestCase):
             schema = Schema.from_pyarrow_schema(self.pa_schema,
                                                 partition_keys=['dt'],
                                                 primary_keys=['user_id', 'dt'],
-                                                options={'bucket': '2'})
+                                                options={'write-only': 'true', 'bucket': '2'})
             self.catalog.create_table(table_name, schema, False)
             table = self.catalog.get_table(table_name)
 

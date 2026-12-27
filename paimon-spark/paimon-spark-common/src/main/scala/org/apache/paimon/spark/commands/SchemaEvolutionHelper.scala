@@ -18,7 +18,6 @@
 
 package org.apache.paimon.spark.commands
 
-import org.apache.paimon.catalog.Catalog
 import org.apache.paimon.options.Options
 import org.apache.paimon.schema.{SchemaMergingUtils, TableSchema}
 import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtils}
@@ -27,7 +26,7 @@ import org.apache.paimon.spark.schema.SparkSystemColumns
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.spark.write.SparseUpdateSparkWrite
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.types.{ArrayType => PaimonArrayType, DataType => PaimonDataType, MapType => PaimonMapType, MultisetType => PaimonMultisetType, RowType}
+import org.apache.paimon.types.{ArrayType => PaimonArrayType, DataType => PaimonDataType, DataTypeChecks, MapType => PaimonMapType, MultisetType => PaimonMultisetType, RowType, VarCharType}
 
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Attribute
@@ -135,9 +134,41 @@ private[spark] object SchemaEvolutionHelper {
       dataSchema: StructType,
       caseSensitive: Boolean): RowType = {
     val filtered = SparkSystemColumns.filterSparkSystemColumns(dataSchema)
-    val target = SparkTypeUtils.fromPaimonRowType(table.schema().logicalRowType())
+    val stored = table.schema().logicalRowType()
+    val target = SparkTypeUtils.fromPaimonRowType(stored)
     val resolved = resolveNullTypes(filtered, Some(target), Nil, caseSensitive)
-    SparkTypeUtils.toPaimonType(resolved).asInstanceOf[RowType]
+    val incoming = SparkTypeUtils.toPaimonType(resolved).asInstanceOf[RowType]
+    if (DataTypeChecks.containsDecimal256(stored)) {
+      restoreDecimalTypes(incoming, stored, caseSensitive).asInstanceOf[RowType]
+    } else {
+      incoming
+    }
+  }
+
+  // Spark exposes wide decimals as STRING. Recover the stored type for matching fields only,
+  // leaving additions and unrelated type changes to the normal schema merge.
+  private def restoreDecimalTypes(
+      source: PaimonDataType,
+      target: PaimonDataType,
+      caseSensitive: Boolean): PaimonDataType = (source, target) match {
+    case (_: VarCharType, decimal) if DataTypeChecks.isDecimal256(decimal) =>
+      decimal.copy(source.isNullable)
+    case (s: RowType, t: RowType) =>
+      s.copy(s.getFields.asScala.map {
+        field =>
+          val existing = t.getFields.asScala.find(
+            f => if (caseSensitive) f.name == field.name else f.name.equalsIgnoreCase(field.name))
+          existing
+            .map(f => field.newType(restoreDecimalTypes(field.`type`(), f.`type`(), caseSensitive)))
+            .getOrElse(field)
+      }.asJava)
+    case (s: PaimonArrayType, t: PaimonArrayType) =>
+      s.newElementType(restoreDecimalTypes(s.getElementType, t.getElementType, caseSensitive))
+    case (s: PaimonMapType, t: PaimonMapType) =>
+      s.newKeyValueType(
+        restoreDecimalTypes(s.getKeyType, t.getKeyType, caseSensitive),
+        restoreDecimalTypes(s.getValueType, t.getValueType, caseSensitive))
+    case _ => source
   }
 
   /**
@@ -233,7 +264,7 @@ private[spark] object SchemaEvolutionHelper {
           s"${latest.id()} before MERGE schema evolution; please retry.")
     }
     val schemaModification = table.catalogEnvironment().schemaModification()
-    if (schemaModification == null) {
+    val publishedByThisCall = if (schemaModification == null) {
       // Persist only the stored table options; transient runtime options (such as branch or
       // session overrides) belong only on the in-memory FileStoreTable.
       schemaManager.commit(planned.copy(latest.options()))
@@ -241,14 +272,10 @@ private[spark] object SchemaEvolutionHelper {
       try {
         val caseSensitive = sparkSession.sessionState.conf.caseSensitiveAnalysis
         val changes = SchemaMergingUtils.diffSchemaChanges(baseSchema, planned, caseSensitive)
-        if (!changes.isEmpty) {
-          try {
-            schemaModification.alterSchema(changes)
-          } catch {
-            case _: Catalog.ColumnAlreadyExistException =>
-            // A concurrent identical MERGE may have already published the exact planned schema;
-            // fall through to verify the published schema below.
-          }
+        if (changes.isEmpty) {
+          false
+        } else {
+          schemaModification.alterSchema(baseSchema, changes)
         }
       } finally {
         schemaModification.close()
@@ -257,9 +284,14 @@ private[spark] object SchemaEvolutionHelper {
     invalidateCatalogTable(relation)
     val published = schemaManager.latestOrThrow("Missing MERGE target schema.")
     if (!matchesPlannedSchema(published, planned, baseSchema)) {
-      throw new IllegalStateException(
+      val message = if (publishedByThisCall) {
         s"Published schema ${published.id()} does not match the planned MERGE writer schema " +
-          s"${planned.id()}; please retry.")
+          s"${planned.id()}; please retry."
+      } else {
+        s"Target table schema changed concurrently from schema ${baseSchema.id()} to " +
+          s"${published.id()} before MERGE schema evolution; please retry."
+      }
+      throw new IllegalStateException(message)
     }
     copyWithMergedOptions(table, published)
   }
@@ -318,18 +350,21 @@ private[spark] object SchemaEvolutionHelper {
       case (a: RowType, e: RowType) =>
         val af = a.getFields
         val ef = e.getFields
+        a.isNullable == e.isNullable &&
         af.size() == ef.size() && (0 until af.size()).forall {
           i =>
             af.get(i).name() == ef.get(i).name() &&
             sameTypeShape(af.get(i).`type`(), ef.get(i).`type`())
         }
       case (a: PaimonArrayType, e: PaimonArrayType) =>
-        sameTypeShape(a.getElementType, e.getElementType)
+        a.isNullable == e.isNullable && sameTypeShape(a.getElementType, e.getElementType)
       case (a: PaimonMapType, e: PaimonMapType) =>
-        sameTypeShape(a.getKeyType, e.getKeyType) && sameTypeShape(a.getValueType, e.getValueType)
+        a.isNullable == e.isNullable &&
+        sameTypeShape(a.getKeyType, e.getKeyType) &&
+        sameTypeShape(a.getValueType, e.getValueType)
       case (a: PaimonMultisetType, e: PaimonMultisetType) =>
-        sameTypeShape(a.getElementType, e.getElementType)
-      case _ => actual.equalsIgnoreNullable(expected)
+        a.isNullable == e.isNullable && sameTypeShape(a.getElementType, e.getElementType)
+      case _ => actual == expected
     }
 
   private def invalidateCatalogTable(relation: DataSourceV2Relation): Unit = {

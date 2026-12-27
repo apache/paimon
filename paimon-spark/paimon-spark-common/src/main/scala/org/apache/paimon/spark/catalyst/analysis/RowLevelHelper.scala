@@ -28,7 +28,7 @@ import org.apache.paimon.types.CharType
 
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, FunctionRegistry}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, BinaryExpression, Cast, EndsWith, EqualNullSafe, EqualTo, Expression, ExprId, GreaterThan, GreaterThanOrEqual, If, In, InheritAnalysisRules, IsNotNull, IsNull, Length, LessThan, LessThanOrEqual, Literal, Not, Or, OuterReference, RuntimeReplaceable, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BinaryComparison, BinaryExpression, Cast, EndsWith, EqualNullSafe, EqualTo, Expression, ExprId, GreaterThan, GreaterThanOrEqual, If, In, IsNotNull, IsNull, Length, LessThan, LessThanOrEqual, Literal, Not, Or, OuterReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, LogicalPlan, MergeIntoTable, Project, UpdateTable}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -423,23 +423,14 @@ trait RowLevelHelper extends SQLConfHelper {
           padded.contains(attr.exprId) &&
             partitionKeys.contains(attr.name))
     ) {
+      val shim = SparkShimLoader.shim
       val comparisons = condition.transform {
-        // Spark 4 keeps BETWEEN until optimization, after this pruning rule has run.
-        case between: RuntimeReplaceable with InheritAnalysisRules
-            if between.prettyName == "between" =>
-          between.replacement match {
-            // With inlining enabled, Spark has already analyzed both comparisons and
-            // may have padded their literals. Keep those bounds for pruning.
-            case range: And => range
-            case _ =>
-              between.parameters match {
-                case Seq(column, lower, upper)
-                    if rawCharPartition(column).nonEmpty &&
-                      stringLiteral(lower).isDefined && stringLiteral(upper).isDefined =>
-                  And(GreaterThanOrEqual(column, lower), LessThanOrEqual(column, upper))
-                case _ => between
-              }
-          }
+        case expr =>
+          shim.expandBetweenForPruning(
+            expr,
+            (column, lower, upper) =>
+              rawCharPartition(column).nonEmpty &&
+                stringLiteral(lower).isDefined && stringLiteral(upper).isDefined)
       }
       rawFilter(comparisons).fold(exact)(And(_, residual(exact)))
     } else {

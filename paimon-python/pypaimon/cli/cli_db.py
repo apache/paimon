@@ -79,6 +79,10 @@ def cmd_db_create(args):
     if args.properties:
         try:
             properties = json.loads(args.properties)
+            if not isinstance(properties, dict):
+                print("Error: --properties value must be a JSON object.", file=sys.stderr)
+                sys.exit(1)
+            properties = {key: str(value) for key, value in properties.items()}
         except json.JSONDecodeError as e:
             print(f"Error: Invalid JSON format for properties: {e}", file=sys.stderr)
             sys.exit(1)

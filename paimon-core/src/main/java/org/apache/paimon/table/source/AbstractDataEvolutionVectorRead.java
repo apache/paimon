@@ -56,6 +56,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
@@ -225,7 +226,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
     }
 
     private GlobalIndexer createGlobalIndexer(String indexType, GlobalIndexMeta meta) {
-        if (meta.extraFieldIds() == null || CentroidIndexMeta.hasBitmapFields(meta)) {
+        if (meta.extraFieldIds() == null || CentroidIndexMeta.hasScalarFields(meta)) {
             return createGlobalIndexer(indexType);
         }
         return GlobalIndexer.createForRead(
@@ -264,7 +265,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         List<IndexVectorSearchSplit> otherSplits = new ArrayList<>();
         for (IndexVectorSearchSplit split : indexSplits) {
             IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter =
-                    CentroidBitmapFilter.create(
+                    CentroidScalarFilter.create(
                             table, filter, split.vectorIndexFiles(), shardBuildSchemas);
             shardFilters.put(split.vectorIndexFiles(), shardFilter);
             if (shardFilter == null) {
@@ -292,7 +293,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
         if (shardBuildSchemas == null) {
             shardBuildSchemas = new HashMap<>();
         }
-        return CentroidBitmapFilter.create(table, filter, files, shardBuildSchemas);
+        return CentroidScalarFilter.create(table, filter, files, shardBuildSchemas);
     }
 
     protected List<RoaringNavigableMap64> preFilters(List<IndexVectorSearchSplit> splits) {
@@ -1034,16 +1035,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             return table;
         }
 
-        Map<String, String> pinOptions = new HashMap<>();
-        pinOptions.put(
-                CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.FROM_SNAPSHOT.toString());
-        pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(planSnapshot.id()));
-        pinOptions.put(CoreOptions.SCAN_VERSION.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TAG_NAME.key(), null);
-        pinOptions.put(CoreOptions.SCAN_WATERMARK.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP.key(), null);
-        pinOptions.put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
-        return table.copyWithoutTimeTravel(pinOptions);
+        return table.copyWithoutTimeTravel(TimeTravelUtil.snapshotOptions(planSnapshot.id()));
     }
 
     private static void splitSearchSplits(

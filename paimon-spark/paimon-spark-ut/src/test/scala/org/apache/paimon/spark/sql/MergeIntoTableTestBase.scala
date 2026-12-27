@@ -1780,6 +1780,124 @@ trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimar
     }
   }
 
+  test("Paimon MergeInto: widening INT to BIGINT on CHAR PK target preserves full 64-bit value") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      withSparkSQLConf(
+        "spark.sql.readSideCharPadding" -> "true",
+        "spark.paimon.write.merge-schema" -> "true",
+        "spark.paimon.write.merge-schema.type-widening" -> "true") {
+        spark.sql("""
+                    |CREATE TABLE char_target (k CHAR(3), v INT)
+                    |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                    |""".stripMargin)
+        writeWithJavaApi("char_target", GenericRow.of(BinaryString.fromString("a"), Int.box(10)))
+        spark.sql("CREATE TABLE char_source (sk CHAR(3), v BIGINT)")
+        spark.sql("INSERT INTO char_source VALUES ('a', 3000000000L), ('b', 4000000000L)")
+        spark.sql("""
+                    |MERGE INTO char_target t USING char_source s ON t.k = s.sk
+                    |WHEN MATCHED THEN UPDATE SET *
+                    |WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.sk, s.v)
+                    |""".stripMargin)
+
+        assertThat(loadTable("char_target").rowType().getTypeAt(1)).isEqualTo(DataTypes.BIGINT())
+        withSparkSQLConf("spark.sql.readSideCharPadding" -> "false") {
+          checkAnswer(
+            spark.sql("SELECT k, v FROM char_target ORDER BY k"),
+            Seq(Row("a", 3000000000L), Row("b  ", 4000000000L)))
+        }
+      }
+    }
+  }
+
+  test("Paimon MergeInto: adding nested struct field on CHAR PK target succeeds") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      withSparkSQLConf(
+        "spark.sql.readSideCharPadding" -> "true",
+        "spark.paimon.write.merge-schema" -> "true") {
+        spark.sql("""
+                    |CREATE TABLE char_target (k CHAR(3), st STRUCT<a: INT>)
+                    |TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                    |""".stripMargin)
+        spark.sql("INSERT INTO char_target VALUES ('a', named_struct('a', 1))")
+        spark.sql("CREATE TABLE char_source (sk CHAR(3), st STRUCT<a: INT, b: STRING>)")
+        spark.sql("INSERT INTO char_source VALUES ('a', named_struct('a', 2, 'b', 'ok'))")
+        spark.sql("""
+                    |MERGE INTO char_target t USING char_source s ON t.k = s.sk
+                    |WHEN MATCHED THEN UPDATE SET *
+                    |""".stripMargin)
+
+        checkAnswer(
+          spark.sql("SELECT rtrim(k), st.a, st.b FROM char_target"),
+          Seq(Row("a", 2, "ok")))
+      }
+    }
+  }
+
+  test(
+    "Paimon MergeInto: widening ARRAY/MAP CHAR and evolving nested STRUCT with CHAR on CHAR PK target") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      spark.sql("""
+                  |CREATE TABLE char_target (
+                  |  k CHAR(3),
+                  |  arr ARRAY<STRUCT<c: CHAR(3)>>,
+                  |  m MAP<INT, STRUCT<c: CHAR(3)>>,
+                  |  st STRUCT<a: INT NOT NULL, c: CHAR(3)>,
+                  |  s2 STRUCT<x: INT>
+                  |) TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO char_target VALUES (
+                  |  'a',
+                  |  array(named_struct('c', 'x')),
+                  |  map(1, named_struct('c', 'y')),
+                  |  named_struct('a', 1, 'c', 'z'),
+                  |  named_struct('x', 10)
+                  |)
+                  |""".stripMargin)
+      spark.sql("""
+                  |CREATE TABLE char_source (
+                  |  sk CHAR(3),
+                  |  arr ARRAY<STRUCT<c: STRING, b: STRING>>,
+                  |  m MAP<INT, STRUCT<c: STRING, b: STRING>>,
+                  |  st STRUCT<a: INT, c: CHAR(3), b: STRING>,
+                  |  s2 STRUCT<x: BIGINT>
+                  |)
+                  |""".stripMargin)
+      spark.sql("""
+                  |INSERT INTO char_source VALUES (
+                  |  'a',
+                  |  array(named_struct('c', 'widened', 'b', 'a1')),
+                  |  map(1, named_struct('c', 'widened_map', 'b', 'm1')),
+                  |  named_struct('a', 2, 'c', 'w', 'b', 'added'),
+                  |  named_struct('x', 3000000000L)
+                  |)
+                  |""".stripMargin)
+      withSparkSQLConf(
+        "spark.sql.readSideCharPadding" -> "true",
+        "spark.paimon.write.merge-schema" -> "true",
+        "spark.paimon.write.merge-schema.type-widening" -> "true") {
+        spark.sql("""
+                    |MERGE INTO char_target t USING char_source s ON t.k = s.sk
+                    |WHEN MATCHED THEN UPDATE SET
+                    |  arr = s.arr,
+                    |  m = s.m,
+                    |  st = s.st,
+                    |  s2.x = s.s2.x
+                    |WHEN NOT MATCHED THEN INSERT *
+                    |""".stripMargin)
+
+        checkAnswer(
+          spark.sql(
+            "SELECT rtrim(k), arr[0].c, arr[0].b, m[1].c, m[1].b, st.a, rtrim(st.c), st.b, s2.x FROM char_target"),
+          Seq(Row("a", "widened", "a1", "widened_map", "m1", 2, "w", "added", 3000000000L))
+        )
+      }
+    }
+  }
+
   for (readBucket <- Seq(false, true)) {
     test(s"Paimon MergeInto: schema evolution preserves metadata used by the match ($readBucket)") {
       assume(gteqSpark3_4)

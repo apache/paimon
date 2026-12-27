@@ -105,10 +105,10 @@ public class LazyFilteredBitmapIndexReaderTest {
         DataField state = new DataField(5, "state", DataTypes.INT());
         RowType fields = RowType.of(dataField, state);
         long rangeSize = 1L << 32;
-        long first = CentroidBitmapIndex.encodeRowId(0, rangeSize, 90);
-        long firstEnd = CentroidBitmapIndex.encodeRowId(0, rangeSize, rangeSize - 1);
-        long lastStart = CentroidBitmapIndex.encodeRowId(2, rangeSize, 0);
-        long last = CentroidBitmapIndex.encodeRowId(2, rangeSize, 90_000);
+        long first = CentroidScalarIndex.encodeRowId(0, rangeSize, 90);
+        long firstEnd = CentroidScalarIndex.encodeRowId(0, rangeSize, rangeSize - 1);
+        long lastStart = CentroidScalarIndex.encodeRowId(2, rangeSize, 0);
+        long last = CentroidScalarIndex.encodeRowId(2, rangeSize, 90_000);
         Map<Integer, GlobalIndexIOMeta> bitmaps = new HashMap<>();
         bitmaps.put(
                 dataField.id(),
@@ -144,8 +144,16 @@ public class LazyFilteredBitmapIndexReaderTest {
                 };
         GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
         IOFunction<Integer, RoaringNavigableMap64> filter =
-                CentroidBitmapIndex.filter(
-                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
+                CentroidScalarIndex.filter(
+                        countingReader,
+                        bitmaps,
+                        fields,
+                        fields,
+                        predicate,
+                        rangeSize,
+                        3,
+                        cache,
+                        null);
         assertThat(opens).hasValue(0);
         RoaringNavigableMap64 matched = filter.apply(2);
         assertThat(matched).containsExactly(0L, 90_000L);
@@ -156,8 +164,16 @@ public class LazyFilteredBitmapIndexReaderTest {
         assertThat(opens).hasValue(2);
 
         IOFunction<Integer, RoaringNavigableMap64> nextScan =
-                CentroidBitmapIndex.filter(
-                        countingReader, bitmaps, fields, fields, predicate, rangeSize, 3, cache);
+                CentroidScalarIndex.filter(
+                        countingReader,
+                        bitmaps,
+                        fields,
+                        fields,
+                        predicate,
+                        rangeSize,
+                        3,
+                        cache,
+                        null);
         assertThat(nextScan.apply(2)).containsExactly(0L, 90_000L);
         assertThat(opens).hasValue(2);
     }
@@ -916,6 +932,51 @@ public class LazyFilteredBitmapIndexReaderTest {
                 rows.size(),
                 null,
                 newDirectExecutorService());
+    }
+
+    @Test
+    void testEagerRangeAcrossBitmapShards() throws Exception {
+        GlobalIndexIOMeta left = writeData(Collections.singletonList(Pair.of(str("A"), 0L)));
+        GlobalIndexIOMeta middle =
+                writeData(Arrays.asList(Pair.of(str("B"), 1L), Pair.of(str("C"), 2L)));
+        GlobalIndexIOMeta right = writeData(Collections.singletonList(Pair.of(str("D"), 3L)));
+        Options options = new Options();
+        options.set(
+                BitmapGlobalIndexOptions.BITMAP_INDEX_FALLBACK_SCAN_MAX_SIZE,
+                org.apache.paimon.options.MemorySize.ofBytes(middle.fileSize()));
+        BitmapGlobalIndexer indexer = new BitmapGlobalIndexer(dataField, options);
+        CountingGlobalIndexFileReader counting = new CountingGlobalIndexFileReader();
+        List<GlobalIndexReader> shards = new ArrayList<>();
+        long boundary = 1L << 32;
+        for (long start : new long[] {boundary - 2, 0, 10}) {
+            GlobalIndexReader reader =
+                    indexer.createReader(
+                            counting,
+                            Arrays.asList(left, middle, right),
+                            4,
+                            null,
+                            newDirectExecutorService());
+            shards.add(new OffsetGlobalIndexReader(reader, start, start + 3));
+        }
+        try (GlobalIndexReader union = new UnionGlobalIndexReader(shards)) {
+            assertThat(union.visitIsNotNull(fieldRef).join().get().results().toRangeList())
+                    .containsExactly(
+                            new Range(0, 3),
+                            new Range(10, 13),
+                            new Range(boundary - 2, boundary + 1));
+            assertThat(counting.openCount()).isZero();
+
+            // Only the middle file fits each shard's budget after pruning both bounds.
+            assertRows(
+                    union.visitRange(fieldRef, str("A"), str("D"), false, false).join(),
+                    1L,
+                    2L,
+                    11L,
+                    12L,
+                    boundary - 1,
+                    boundary);
+            assertThat(counting.openCount()).isEqualTo(3);
+        }
     }
 
     @Test

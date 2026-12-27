@@ -525,6 +525,35 @@ public abstract class AbstractCatalog implements Catalog {
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException;
 
     @Override
+    public boolean alterTable(
+            Identifier identifier,
+            TableSchema expectedBaseSchema,
+            List<SchemaChange> changes,
+            boolean ignoreIfNotExists)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        checkNotSystemTable(identifier, "alterTable");
+
+        try {
+            // Validate the resulting schema, rather than the old runtime options.
+            loadTableSchema(identifier);
+        } catch (TableNotExistException e) {
+            if (ignoreIfNotExists) {
+                return false;
+            }
+            throw new TableNotExistException(identifier);
+        }
+
+        return alterTableImpl(identifier, expectedBaseSchema, changes);
+    }
+
+    protected boolean alterTableImpl(
+            Identifier identifier, TableSchema expectedBaseSchema, List<SchemaChange> changes)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        throw new UnsupportedOperationException(
+                getClass().getSimpleName() + " does not support conditional schema alteration.");
+    }
+
+    @Override
     public void replaceTable(Identifier identifier, Schema newSchema, boolean ignoreIfNotExists)
             throws TableNotExistException {
         checkNotBranch(identifier, "replaceTable");

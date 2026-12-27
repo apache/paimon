@@ -54,7 +54,7 @@ def inner_catalog_with_table(inner_catalog):
             ]
         ),
         partition_keys=["dt"],
-        options={"bucket": "1", "file.format": "parquet"},
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
     )
     catalog.create_table("test_db.test_table", schema, ignore_if_exists=True)
 

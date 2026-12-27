@@ -33,6 +33,7 @@ import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.CompoundPredicate;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.predicate.TopN;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
@@ -50,6 +51,7 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -447,8 +449,14 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
             Predicate predicate,
             @Nullable RoaringNavigableMap64 eligibleRows,
             @Nullable GlobalIndexQuery query) {
-        // Preserve column-reader optimizations when an array child is only a residual filter.
-        if (query != null && (query.hasArrayFieldQuery() || query.hasCompositeQuery())) {
+        boolean textQuery = requiresTextQuery(predicate);
+        if (textQuery && query == null) {
+            return Optional.empty();
+        }
+        // Preserve column-reader optimizations for uniform full-text indexes and residual
+        // predicates on array children.
+        if (query != null
+                && (textQuery || query.hasArrayFieldQuery() || query.hasCompositeQuery())) {
             return evaluateQuery(query, eligibleRows);
         }
         if (eligibleRows == null) {
@@ -463,6 +471,10 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
     private GlobalIndexQuery planQuery(@Nullable Predicate predicate) {
         if (predicate == null) {
             return null;
+        }
+        if (requiresTextQuery(predicate)) {
+            return GlobalIndexQuery.create(
+                    rowType, predicate, indexFiles, indexPathFactory, options);
         }
         boolean arrayField = hasArrayFieldPredicate(predicate);
         for (IndexFileMeta file : indexFiles) {
@@ -487,6 +499,24 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         } catch (IOException e) {
             throw new RuntimeException("Failed to evaluate global index query", e);
         }
+    }
+
+    private boolean requiresTextQuery(@Nullable Predicate predicate) {
+        return TextMatch.isPresentIn(predicate) && !uniformFullTextIndex();
+    }
+
+    private boolean uniformFullTextIndex() {
+        if (indexFiles.isEmpty()) {
+            return false;
+        }
+        // A union lookup is safe when all readers use the same build options.
+        byte[] first = indexFiles.get(0).globalIndexMeta().indexMeta();
+        return indexFiles.stream()
+                .allMatch(
+                        file ->
+                                TextMatch.INDEX_TYPE.equals(file.indexType())
+                                        && Arrays.equals(
+                                                first, file.globalIndexMeta().indexMeta()));
     }
 
     public Optional<GlobalIndexResult> scan(TopN topN) {
@@ -517,6 +547,7 @@ public class DataEvolutionGlobalIndexScanner implements Closeable {
         RoaringNavigableMap64 rows = new RoaringNavigableMap64();
         GlobalIndexQuery query = planQuery(predicate);
         if (hasArrayFieldPredicate(predicate)
+                || TextMatch.isPresentIn(predicate)
                 || (query != null && query.hasCompositeQuery() && query.hasScalarQuery())) {
             // Scalar shards can decline a predicate at runtime, so the legacy API must use
             // evaluated coverage as well. Internal callers retain the evaluation directly.

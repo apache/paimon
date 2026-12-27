@@ -342,6 +342,23 @@ public interface Catalog extends AutoCloseable {
             throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException;
 
     /**
+     * Atomically apply {@code changes} only if the latest schema still matches {@code
+     * expectedBaseSchema}.
+     *
+     * @return {@code true} if applied, or {@code false} if the schema changed concurrently (or the
+     *     table did not exist with {@code ignoreIfNotExists} enabled).
+     */
+    default boolean alterTable(
+            Identifier identifier,
+            TableSchema expectedBaseSchema,
+            List<SchemaChange> changes,
+            boolean ignoreIfNotExists)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        throw new UnsupportedOperationException(
+                getClass().getSimpleName() + " does not support conditional schema alteration.");
+    }
+
+    /**
      * Invalidate cached table metadata for an {@link Identifier identifier}.
      *
      * <p>If the table is already loaded or cached, drop cached data. If the table does not exist or

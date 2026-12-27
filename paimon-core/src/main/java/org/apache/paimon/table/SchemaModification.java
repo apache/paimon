@@ -21,6 +21,7 @@ package org.apache.paimon.table;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 
 import java.util.List;
 
@@ -29,12 +30,30 @@ public interface SchemaModification extends AutoCloseable {
 
     void alterSchema(List<SchemaChange> changes) throws Exception;
 
+    /**
+     * Atomically apply {@code changes} only if the latest schema still matches {@code
+     * expectedBaseSchema}.
+     *
+     * @return {@code true} if applied, or {@code false} if the schema changed concurrently.
+     */
+    default boolean alterSchema(TableSchema expectedBaseSchema, List<SchemaChange> changes)
+            throws Exception {
+        throw new UnsupportedOperationException(
+                getClass().getSimpleName() + " does not support conditional schema alteration.");
+    }
+
     static SchemaModification create(Catalog catalog, Identifier identifier) {
         return new SchemaModification() {
 
             @Override
             public void alterSchema(List<SchemaChange> changes) throws Exception {
                 catalog.alterTable(identifier, changes, false);
+            }
+
+            @Override
+            public boolean alterSchema(TableSchema expectedBaseSchema, List<SchemaChange> changes)
+                    throws Exception {
+                return catalog.alterTable(identifier, expectedBaseSchema, changes, false);
             }
 
             @Override

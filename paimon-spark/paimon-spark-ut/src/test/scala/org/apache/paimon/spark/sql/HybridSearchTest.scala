@@ -66,7 +66,7 @@ class HybridSearchTest extends PaimonSparkTestBase {
                |  array(
                |    named_struct(
                |      'column', 'content',
-               |      'query', '{"match":{"column":"content","terms":"paimon"}}',
+               |      'query', '{"match":{"query":"paimon"}}',
                |      'limit', 2,
                |      'weight', 1.0f,
                |      'options', map())),

@@ -365,12 +365,18 @@ class FieldPrimaryKeyAgg(FieldAggregator):
     def agg(self, accumulator: Any, input_field: Any) -> Any:
         return input_field
 
+    def retract(self, accumulator: Any, retract_field: Any) -> Any:
+        return retract_field
+
 
 class FieldLastValueAgg(FieldAggregator):
     """Latest value wins, including ``None``."""
 
     def agg(self, accumulator: Any, input_field: Any) -> Any:
         return input_field
+
+    def retract(self, accumulator: Any, retract_field: Any) -> Any:
+        return None
 
 
 class FieldLastNonNullValueAgg(FieldAggregator):
@@ -382,6 +388,9 @@ class FieldLastNonNullValueAgg(FieldAggregator):
 
     def agg(self, accumulator: Any, input_field: Any) -> Any:
         return accumulator if input_field is None else input_field
+
+    def retract(self, accumulator: Any, retract_field: Any) -> Any:
+        return None if retract_field is not None else accumulator
 
 
 class FieldFirstValueAgg(FieldAggregator):
@@ -985,7 +994,11 @@ class FieldNestedUpdateAgg(FieldAggregator):
             for retract_row in retract_field:
                 if retract_row is None:
                     continue
-                rows = [row for row in rows if not _row_equals(row, retract_row)]
+                # Rows are appended without a nested key, so one retracted row removes one copy.
+                for i, row in enumerate(rows):
+                    if _row_equals(row, retract_row):
+                        del rows[i]
+                        break
             return rows
         else:
             row_map: Dict[Tuple[Any, ...], Record] = {}
