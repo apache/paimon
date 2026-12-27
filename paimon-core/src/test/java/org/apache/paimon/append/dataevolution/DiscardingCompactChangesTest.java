@@ -33,10 +33,12 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
+import org.apache.paimon.operation.AppendOnlyFileStoreScan;
 import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
@@ -734,8 +736,11 @@ public class DiscardingCompactChangesTest extends TableTestBase {
     }
 
     @ParameterizedTest
-    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
-    void testBlobReplay(boolean expire, boolean recovery) throws Exception {
+    @CsvSource({
+        "false,false,true", "false,true,true", "true,false,true", "true,true,true",
+        "false,false,false", "false,true,false", "true,false,false", "true,true,false"
+    })
+    void testBlobReplay(boolean expire, boolean recovery, boolean compactBlob) throws Exception {
         catalog.createTable(
                 identifier(),
                 Schema.newBuilder()
@@ -767,14 +772,15 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                                         false)
                                 .doCompact(table, "worker")),
                 false);
-        commit(
-                table,
-                Collections.singletonList(
-                        new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, files.get(true))
-                                .doCompact(table, "worker")),
-                false);
+        if (compactBlob) {
+            commit(
+                    table,
+                    Collections.singletonList(
+                            new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, files.get(true))
+                                    .doCompact(table, "worker")),
+                    false);
+        }
 
-        // The tag keeps both files on disk, but only the BLOB deletion survives expiration.
         if (expire) {
             assertThat(
                             table.newExpireSnapshots()
@@ -782,14 +788,27 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                                     .expire())
                     .isPositive();
         }
+        List<String> beforeReplay = liveFiles(table);
+        AppendOnlyFileStore store = spy((AppendOnlyFileStore) table.store());
+        AppendOnlyFileStoreScan scan = spy(store.newScan());
+        doReturn(scan).when(store).newScan();
+        AppendOnlyFileStoreTable replayTable = spy((AppendOnlyFileStoreTable) table);
+        doReturn(store).when(replayTable).store();
         long before = table.snapshotManager().latestSnapshotId();
-        if (expire) {
-            assertThatThrownBy(() -> replay(table, original, recovery))
+        if (expire && compactBlob) {
+            // Only the tag still references the original Parquet file.
+            assertThatThrownBy(() -> replay(replayTable, original, recovery))
                     .hasMessageContaining("partial append");
             assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before);
         } else {
-            replay(table, original, recovery);
+            replay(replayTable, original, recovery);
         }
+        if (!compactBlob) {
+            // The original BLOB is still live. Reuse the normal file-name lookup.
+            verify(scan).withDataFileNameFilter(any());
+            verify(scan).readSimpleEntries();
+        }
+        assertThat(liveFiles(table)).containsExactlyInAnyOrderElementsOf(beforeReplay);
         assertThat(read(table)).hasSize(3);
     }
 
@@ -800,7 +819,9 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                 committer.filterAndCommit(Collections.singletonMap(42L, messages));
             }
         } else {
-            commit(table, messages, false);
+            try (BatchTableCommit committer = table.newBatchWriteBuilder().newCommit()) {
+                committer.commit(messages);
+            }
         }
     }
 

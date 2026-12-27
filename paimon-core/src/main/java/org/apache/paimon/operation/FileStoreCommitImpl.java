@@ -394,7 +394,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 changes.appendTableFiles, changes.appendIndexFiles)) {
             return committable;
         }
-        return appendChangesProvider(appendChanges(changes), messages)
+        return appendChangesProvider(appendChanges(changes), committable)
                 .filterForRecovery(committable);
     }
 
@@ -409,10 +409,10 @@ public class FileStoreCommitImpl implements FileStoreCommit {
     }
 
     private AppendChangesProvider appendChangesProvider(
-            CommitChanges append, List<CommitMessage> messages) {
+            CommitChanges append, ManifestCommittable committable) {
         return new AppendChangesProvider(
                 append,
-                messages,
+                committable,
                 options.bucket(),
                 partitionType,
                 pathFactory,
@@ -492,7 +492,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 if (commitKind == CommitKind.APPEND
                         && discardDuplicateAppends()
                         && !append.tableFiles.isEmpty()) {
-                    provider = appendChangesProvider(append, commitMessages);
+                    provider = appendChangesProvider(append, committable);
                 } else {
                     provider =
                             dataEvolutionChangesProvider(
@@ -1614,6 +1614,9 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 }
                 throw exception.get();
             }
+        }
+        if (changesProvider instanceof AppendChangesProvider) {
+            ((AppendChangesProvider) changesProvider).checkPartialAppends(deltaFiles);
         }
         if (latestSnapshot != null) {
             conflictDetection.checkRetainedGlobalIndexes(
