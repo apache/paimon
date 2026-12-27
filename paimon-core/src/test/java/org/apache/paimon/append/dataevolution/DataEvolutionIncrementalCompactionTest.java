@@ -37,6 +37,8 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.operation.LocalOrphanFilesClean;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -50,6 +52,8 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.tag.Tag;
+import org.apache.paimon.tag.TagRepacker;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.TraceableFileIO;
@@ -59,6 +63,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -799,6 +804,70 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         } else {
             assertThat(files(table)).containsExactly(output);
         }
+    }
+
+    @Test
+    public void testRepackExpiredTag() throws Exception {
+        FileStoreTable table = writeVersions(false);
+        List<InternalRow> expected = read(table);
+        table.createTag("release", Duration.ofDays(7));
+        Tag before = table.tagManager().getOrThrow("release");
+        TagRepacker repacker = new TagRepacker(table);
+        assertThat(repacker.repack(null, false)).isZero();
+
+        update(table, "c", 400);
+        compact(table, plan(table));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.compactManifests();
+        }
+        List<InternalRow> current = read(table);
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(before.id())).isFalse();
+        assertThat(repacker.repack("other", false)).isZero();
+        assertThat(repacker.repack("release", true)).isEqualTo(1);
+        assertThat(table.tagManager().getOrThrow("release").toJson()).isEqualTo(before.toJson());
+        assertThat(
+                        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000, true)
+                                .clean()
+                                .getDeletedFilesPath())
+                .filteredOn(path -> path.getName().endsWith(".parquet"))
+                .isEmpty();
+        assertThat(repacker.repack("release", false)).isEqualTo(1);
+        Tag after = table.tagManager().getOrThrow("release");
+        assertThat(after.id()).isEqualTo(before.id());
+        assertThat(after.baseManifestList()).isNotEqualTo(before.baseManifestList());
+        assertThat(after.deltaManifestList()).isEqualTo(before.deltaManifestList());
+        assertThat(after.getTagCreateTime()).isEqualTo(before.getTagCreateTime());
+        assertThat(after.getTagTimeRetained()).isEqualTo(before.getTagTimeRetained());
+        FileStoreTable tagged = table.copy(Collections.singletonMap("scan.tag-name", "release"));
+        assertThat(read(tagged)).containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(read(table)).containsExactlyInAnyOrderElementsOf(current);
+        assertThat(
+                        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000)
+                                .clean()
+                                .getDeletedFilesPath())
+                .filteredOn(path -> path.getName().endsWith(".parquet"))
+                .hasSize(1);
+        assertThat(read(tagged)).containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(read(table)).containsExactlyInAnyOrderElementsOf(current);
+        assertThat(repacker.repack(null, false)).isZero();
+    }
+
+    @Test
+    public void testRepackSkipsAliases() throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("first");
+        table.createTag("second");
+        update(table, "c", 400);
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+        TagRepacker repacker = new TagRepacker(table);
+        assertThat(repacker.repack(null, false)).isZero();
+        table.deleteTag("second");
+        assertThat(repacker.repack(null, true)).isEqualTo(1);
     }
 
     private FileStoreTable writeVersions(boolean incremental) throws Exception {
