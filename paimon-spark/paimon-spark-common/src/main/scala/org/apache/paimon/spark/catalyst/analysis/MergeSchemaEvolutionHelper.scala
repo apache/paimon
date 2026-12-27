@@ -25,6 +25,7 @@ import org.apache.paimon.spark.commands.SchemaEvolutionHelper
 import org.apache.paimon.spark.schema.PaimonMetadataColumn.{charKeyBucketColumn, charPrimaryKeysForWriteback}
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.table.FileStoreTable
+import org.apache.paimon.types.DataTypes
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.Resolver
@@ -336,14 +337,16 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
             StringType
           case (Some(StringType), StringType, _: VarcharType) =>
             StringType
-          case (Some(VarcharType(targetLen)), StringType, VarcharType(sourceLen)) =>
-            VarcharType(math.max(targetLen, sourceLen))
-          case (Some(VarcharType(targetLen)), StringType, CharType(sourceLen)) =>
-            VarcharType(math.max(targetLen, sourceLen))
-          case (Some(CharType(targetLen)), StringType, CharType(sourceLen)) =>
-            CharType(math.max(targetLen, sourceLen))
-          case (Some(CharType(targetLen)), StringType, VarcharType(sourceLen)) =>
-            VarcharType(math.max(targetLen, sourceLen))
+          case (Some(t: VarcharType), StringType, s: VarcharType) =>
+            if (t.length >= s.length) t else s
+          case (Some(t: VarcharType), StringType, s: CharType) =>
+            if (t.length >= s.length) t
+            else SparkTypeUtils.fromPaimonType(DataTypes.VARCHAR(s.length))
+          case (Some(t: CharType), StringType, s: CharType) =>
+            if (t.length >= s.length) t else s
+          case (Some(t: CharType), StringType, s: VarcharType) =>
+            if (s.length >= t.length) s
+            else SparkTypeUtils.fromPaimonType(DataTypes.VARCHAR(t.length))
           case (_, StringType, raw) =>
             raw
           case _ =>
