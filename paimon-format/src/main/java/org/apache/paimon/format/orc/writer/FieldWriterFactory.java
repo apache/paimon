@@ -18,12 +18,14 @@
 
 package org.apache.paimon.format.orc.writer;
 
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.LocalZoneTimestamp;
+import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BinaryType;
@@ -70,9 +72,17 @@ public class FieldWriterFactory implements DataTypeVisitor<FieldWriter> {
     private static final FieldWriter STRING_WRITER =
             (rowId, column, getters, columnId) -> {
                 BytesColumnVector vector = (BytesColumnVector) column;
-                byte[] bytes = getters.getString(columnId).toBytes();
-                vector.setVal(rowId, bytes, 0, bytes.length);
-                return bytes.length;
+                BinaryString string = getters.getString(columnId);
+                MemorySegment[] segments = string.getSegments();
+                int length = string.getSizeInBytes();
+                byte[] heapMemory = segments.length == 1 ? segments[0].getHeapMemory() : null;
+                // setVal copies the bytes, so they need no copy here
+                if (heapMemory == null) {
+                    vector.setVal(rowId, string.toBytes(), 0, length);
+                } else {
+                    vector.setVal(rowId, heapMemory, string.getOffset(), length);
+                }
+                return length;
             };
 
     private static final FieldWriter BYTES_WRITER =
