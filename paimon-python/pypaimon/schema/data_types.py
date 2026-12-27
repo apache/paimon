@@ -547,6 +547,10 @@ class DataTypeParser:
                 type_upper = type_upper[: -len(suffix)].rstrip()
                 break
 
+        # Keep the zone qualifier when the precision is omitted.
+        if " ".join(type_upper.split()) == "TIMESTAMP WITH LOCAL TIME ZONE":
+            return AtomicType("TIMESTAMP WITH LOCAL TIME ZONE", nullable)
+
         if "(" in type_upper:
             base_type = type_upper.split("(")[0]
         elif " " in type_upper:
