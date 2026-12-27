@@ -193,8 +193,11 @@ rows and columns under the same schema.
 The procedure preserves tagged data and retention. It removes references without deleting
 files. `obsolete_file_references` may count the same file across multiple tags.
 
-Apply changes only on storage with atomic tag overwrites. Pause tag reads and changes,
-snapshot expiration and orphan cleanup. Verify tagged reads before resuming cleanup.
+Use `dry_run => false` only for file-based tags on storage that supports atomic overwrites.
+The procedure updates tag files directly and does not notify a REST catalog that manages tags.
+
+Pause tag reads and changes, snapshot expiration and orphan cleanup. Verify tagged reads
+before resuming cleanup.
 
 ## Delete Tags
 

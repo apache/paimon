@@ -83,28 +83,42 @@ public final class TagRepacker {
         if (earliest == null) {
             return 0;
         }
-        long removed = 0;
         TagManager tags = table.tagManager();
         SortedMap<Snapshot, List<String>> groups = tags.tags();
         // Expiration checks only the nearest preceding tag. A rollback can reintroduce
         // files from any earlier tag, so keep their references in intervening tags.
         Set<String> retained = new HashSet<>();
+        if (tagName != null) {
+            // Check the requested tag before reading any earlier manifests.
+            Snapshot target =
+                    groups.entrySet().stream()
+                            .filter(e -> e.getValue().size() == 1 && e.getValue().contains(tagName))
+                            .map(Map.Entry::getKey)
+                            .findFirst()
+                            .orElse(null);
+            if (target == null
+                    || target.id() >= earliest
+                    || snapshots.snapshotExists(target.id())) {
+                return 0;
+            }
+            for (Snapshot earlier : groups.headMap(target).keySet()) {
+                retained.addAll(retainedFiles(earlier));
+            }
+            return repack(target, tags.tagPath(tagName), dryRun, retained);
+        }
+
+        long removed = 0;
         for (Map.Entry<Snapshot, List<String>> group : groups.entrySet()) {
             Snapshot snapshot = group.getKey();
             // Cleanup groups tags by snapshot ID. Never publish different manifests for aliases.
             if (snapshot.id() >= earliest) {
                 break;
             }
-            if (group.getValue().size() != 1
-                    || (tagName != null && !group.getValue().contains(tagName))
-                    || snapshots.snapshotExists(snapshot.id())) {
+            if (group.getValue().size() != 1 || snapshots.snapshotExists(snapshot.id())) {
                 retained.addAll(retainedFiles(snapshot));
                 continue;
             }
             removed += repack(snapshot, tags.tagPath(group.getValue().get(0)), dryRun, retained);
-            if (tagName != null) {
-                break;
-            }
         }
         return removed;
     }

@@ -953,6 +953,30 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         assertThat(repacker.repack(null, false)).isZero();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "current", "alias"})
+    public void testIneligibleTagSkipsManifests(String tag) throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("older");
+        update(table, "c", 400);
+        table.createTag("first");
+        table.createTag("alias");
+        update(table, "c", 500);
+        table.createTag("current");
+        expireOldSnapshots(table);
+
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        assertThat(path.getName()).doesNotStartWith("manifest-");
+                        return super.newInputStream(path);
+                    }
+                };
+        TagRepacker repacker = new TagRepacker(FileStoreTableFactory.create(io, table.location()));
+        assertThat(repacker.repack(tag, true)).isZero();
+    }
+
     @Test
     public void testRepackSkipsAliases() throws Exception {
         FileStoreTable table = writeVersions(false);
