@@ -31,7 +31,6 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.ScanResult;
@@ -1001,22 +1000,17 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         LocalFileIO io =
                 new LocalFileIO() {
                     @Override
-                    public PositionOutputStream newOutputStream(Path target, boolean overwrite)
-                            throws IOException {
-                        if (target.getParent().equals(path.getParent())) {
-                            try (PositionOutputStream out =
-                                    super.newOutputStream(target, overwrite)) {
-                                out.write('{');
-                            }
-                            throw new IOException("Interrupted tag write");
+                    public void overwriteFileUtf8(Path target, String content) throws IOException {
+                        if (target.equals(path)) {
+                            throw new IOException("Failed to overwrite tag");
                         }
-                        return super.newOutputStream(target, overwrite);
+                        super.overwriteFileUtf8(target, content);
                     }
                 };
         FileStoreTable failing = FileStoreTableFactory.create(io, table.location());
         assertThatThrownBy(() -> new TagRepacker(failing).repack(null, false))
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("Interrupted tag write");
+                .hasMessageContaining("Failed to overwrite tag");
         assertThat(io.readFileUtf8(path)).isEqualTo(before);
         assertThat(io.listStatus(path.getParent())).hasSize(1);
         assertThat(new TagRepacker(reopen(table)).repack(null, false)).isOne();
