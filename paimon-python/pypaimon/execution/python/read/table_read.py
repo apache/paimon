@@ -41,7 +41,7 @@ from pypaimon.execution.python.read.reader.limited_record_reader import LimitedR
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import adapter_output_paths
-from pypaimon.read.read_support import close_read_source
+from pypaimon.read.read_support import _batches_to_arrow, close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_map_blob_type
@@ -92,6 +92,9 @@ class PythonTableRead:
     """Read splits through Python readers with the facade's live configuration."""
 
     def __init__(self, read):
+        from pypaimon.read.variant_read_type import has_variant_extractions
+        if has_variant_extractions(getattr(read, "read_type", ())):
+            raise RuntimeError("Variant extraction requires a compatible native reader: native.enabled is false")
         self._read = read
 
     @staticmethod
@@ -843,26 +846,15 @@ class PythonTableRead:
         return names
 
     def _materialize(self, splits, schema, parallelism=None, blob_parallelism=1):
+        blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))
         if read._should_run_parallel(splits, effective):
             return self._to_arrow_parallel(splits, schema, effective, blob_parallelism)
 
-        batch_iterator = self._arrow_batch_generator(
-            splits, schema, blob_parallelism)
-        batch_reader = pyarrow.ipc.RecordBatchReader.from_batches(
-            schema, batch_iterator)
-
-        table_list = []
-        for batch in iter(batch_reader.read_next_batch, None):
-            if batch.num_rows == 0:
-                continue
-            table_list.append(read._try_to_pad_batch_by_schema(
-                batch, schema, allow_type_cast=True))
-
-        return read._batches_to_arrow(
-            table_list, schema, allow_type_cast=True)
+        batches = self._arrow_batch_generator(splits, schema, blob_parallelism)
+        return _batches_to_arrow(batches, schema)
 
     def read_batches(
             self,
@@ -871,7 +863,8 @@ class PythonTableRead:
             parallelism: Optional[int] = None,
             blob_parallelism=1,
             ordered: bool = False):
-        """Read lazily in split order; Python fallback readers remain serial."""
+        """Read lazily in split order."""
+        blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))

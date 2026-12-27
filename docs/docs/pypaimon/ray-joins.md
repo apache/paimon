@@ -165,9 +165,10 @@ ds = range_join(
 Use `on="url"` when key names match. Multiple keys are supported; the first
 defines ranges. Only inner join is supported.
 
-Manifest/key stats are preferred; Parquet footers are the fallback. Missing
-stats safely reduce parallelism, possibly to one task. Unclustered files may be
-read repeatedly. Float/double and local-time-zone timestamp range keys are not
+The planner uses key and value statistics from the manifests. It does not
+open data files to look up missing bounds. A split with missing bounds is
+read in every range. If neither side has usable bounds, one Ray task reads
+both inputs and joins them in memory. Float/double and local-time-zone timestamp range keys are not
 supported.
 
 ## Merge Into

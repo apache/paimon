@@ -182,6 +182,8 @@ def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Seq
 
 def scan_partition_predicate(table, predicate, partition_predicate):
     """Bind the public partition selection without constructing a scanner."""
+    if isinstance(partition_predicate, dict):
+        return partition_predicate
     if partition_predicate is None:
         physical = predicate_for_physical_fields(predicate, table.fields)
         return trim_and_transform_predicate(physical, table.field_names, table.partition_keys)

@@ -304,7 +304,7 @@ class ScanQuery:
         if self._result_factory is not None:
             raise TypeError("to_ray is only supported on scan(), not search queries.")
 
-        read_builder, file_io, visible_columns = self._blob_descriptor_query_read_builder()
+        read_builder, read_table, visible_columns = self._blob_descriptor_query_read_builder()
         plan = read_builder.new_scan().plan()
         ds = read_builder.new_read().to_ray(
             plan.splits(),
@@ -317,7 +317,7 @@ class ScanQuery:
                 _select_arrow_columns,
                 fn_kwargs={"columns": visible_columns},
                 batch_format="pyarrow")
-        setattr(ds, "_paimon_blob_file_io", file_io)
+        setattr(ds, "_paimon_blob_table", read_table)
         setattr(ds, "_paimon_blob_columns", self._readable_blob_columns())
         map_blob_cols, array_blob_cols = self._nested_blob_columns()
         setattr(ds, "_paimon_map_blob_columns", map_blob_cols)
@@ -350,7 +350,7 @@ class ScanQuery:
         return shape per Arrow batch and one-batch peak memory.
         """
         # Validate eagerly so a bad column raises here, not on the first next().
-        read_builder, materialize = self._prepare_blob_read(columns, parallelism)
+        read_builder, materialize = self._prepare_blob_read(columns, parallelism, stream=True)
         return self._iter_blobs(read_builder, materialize)
 
     @staticmethod
@@ -378,19 +378,19 @@ class ScanQuery:
         if self._limit is not None:
             read_builder = read_builder.with_limit(self._limit)
         if projection is None:
-            return read_builder, read_table.file_io, None
+            return read_builder, read_table, None
         internal_column_names = [field.name for field in read_builder._output_fields()]
         visible_columns = self._projected_output_columns(read_table, projection)
         if visible_columns == internal_column_names:
             visible_columns = None
-        return read_builder, read_table.file_io, visible_columns
+        return read_builder, read_table, visible_columns
 
     @staticmethod
     def _projected_output_columns(table, projection):
         builder = table.new_read_builder().with_projection(projection)
         return [field.name for field in builder._output_fields()]
 
-    def _prepare_blob_read(self, columns, parallelism):
+    def _prepare_blob_read(self, columns, parallelism, *, stream=False):
         """Plan the descriptor scan and bind its output positions once for all batches."""
         from pypaimon.common.options.core_options import CoreOptions
         blob_cols = self._resolve_blob_columns(columns)
@@ -409,24 +409,11 @@ class ScanQuery:
 
         def materialize(batch):
             data = {name: batch.column(blob_indices[name]).to_pylist() for name in blob_cols}
-            bodies = self._fetch_bodies(
-                read_table.file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
+            bodies = fetch_blob_bodies(
+                read_table, data, blob_cols, parallelism, map_blob_cols, array_blob_cols, stream=stream)
             return _select_arrow_columns(batch, scalar_indices), bodies
 
         return read_builder, materialize
-
-    @staticmethod
-    def _fetch_bodies(
-            file_io, data, blob_cols, parallelism, map_blob_cols=(), array_blob_cols=()):
-        # Decode each descriptor to a (uri, offset, length) range and read them all in
-        # one coalesced pass on ``file_io`` -- the read table's FileIO, which already
-        # carries the merged DLF/OSS token. Going through Blob.from_bytes here would
-        # build a BlobRef whose uri_reader re-resolves the URI via
-        # ``FileIO.get(uri, catalog_options)`` off the raw options (no merged token),
-        # failing with "endpoint should be non-empty" / "Init credential failed" unless
-        # the caller also passes fs.oss.* -- which users should not have to.
-        return fetch_blob_bodies(
-            file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
 
     def _nested_blob_columns(self):
         return (
@@ -509,9 +496,8 @@ class ScanQuery:
 class _PreFilterQuery(ScanQuery):
 
     def _for_execution(self):
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
         query = copy(self)
-        query._table = self._table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(self._table))
+        query._table = self._table.copy_with_snapshot(self._table.resolve_snapshot())
         return query
 
     def to_arrow(self):
@@ -560,18 +546,27 @@ class _PreFilterQuery(ScanQuery):
                 and all(name == SpecialFields.ROW_ID.name for name in projection))
 
     def _read_global_index_result(self, result):
-        metadata_only = self._metadata_only_result()
-        if not (metadata_only or self._score_column or self._sort_by_score):
+        if not (self._score_column or self._sort_by_score):
             return super()._read_global_index_result(result)
+
+        native = self._table.options.native_enabled()
+        if native:
+            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
+            result = to_native_scored_result(result)
 
         row_id_name = SpecialFields.ROW_ID.name
         projection = self._effective_projection()
         added_row_id = projection is None or row_id_name not in projection
-        if metadata_only:
-            row_ids = pa.array(list(result.results()), type=pa.int64())
+        if self._metadata_only_result():
+            if native:
+                row_ids, scores = result.scored_rows(sort_by_score=self._sort_by_score)
+            else:
+                row_ids = pa.array(list(result.results()), type=pa.int64())
             fields = [read_arrow_schema([SpecialFields.ROW_ID]).field(row_id_name)] * (len(projection) or 1)
             table = pa.Table.from_arrays(
                 [row_ids] * len(fields), schema=pa.schema(fields))
+            if native:
+                return self._with_scores(table, scores, added_row_id)
         else:
             lookup = copy(self)
             lookup._projection = (list(projection) if projection is not None
@@ -593,30 +588,35 @@ class _PreFilterQuery(ScanQuery):
         table = ScanQuery._read_global_index_result(lookup, result)
         return table.select([table.column_names.index(field.name) for field in fields])
 
-    def _finish_search_result(self, table, result, added_row_id):
-        if self._score_column or self._sort_by_score:
-            row_ids = table.column(table.column_names.index(SpecialFields.ROW_ID.name)).to_pylist()
-            scores = []
-            if row_ids:
-                getter = result.score_getter()
-                scores = [getter(row_id) for row_id in row_ids]
-                if any(score is None for score in scores):
-                    raise ValueError("Missing score for a selected search row.")
-            if self._score_column:
-                if self._score_column in table.column_names:
-                    raise ValueError("Score column name conflicts with a projected column: %s" % self._score_column)
-                table = table.append_column(self._score_column, pa.array(scores, type=pa.float64()))
-            if self._sort_by_score:
-                if isinstance(self, VectorQuery):
-                    from pypaimon.globalindex.vector_search_result import vector_score_order
-
-                    order = sorted(range(len(row_ids)), key=lambda i: vector_score_order((row_ids[i], scores[i])))
-                else:
-                    order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
-                table = table.take(pa.array(order, type=pa.int64()))
+    def _with_scores(self, table, scores, added_row_id):
+        if self._score_column:
+            if self._score_column in table.column_names:
+                raise ValueError("Score column name conflicts with a projected column: %s" % self._score_column)
+            table = table.append_column(self._score_column, scores)
         if added_row_id:
             table = table.select([i for i, name in enumerate(table.column_names) if name != SpecialFields.ROW_ID.name])
         return table
+
+    def _finish_search_result(self, table, result, added_row_id):
+        if not (self._score_column or self._sort_by_score):
+            return self._with_scores(table, None, added_row_id)
+        ids = table.column(table.column_names.index(SpecialFields.ROW_ID.name))
+        if self._table.options.native_enabled():
+            from pypaimon_rust import GlobalIndexResult
+            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
+
+            (indices, scores), = GlobalIndexResult.select_rows(
+                [to_native_scored_result(result)], ids.combine_chunks(), sort_by_score=self._sort_by_score)
+            if len(indices) != len(ids):
+                raise ValueError("Missing score for a selected search row.")
+        else:
+            from pypaimon.execution.python.read.search.result import score_rows
+
+            indices, scores = score_rows(
+                result, ids, sort_by_score=self._sort_by_score, vector=isinstance(self, VectorQuery))
+        if self._sort_by_score:
+            table = table.take(indices)
+        return self._with_scores(table, scores, added_row_id)
 
     def pre_filter(self, predicate):
         predicate = self._coerce_predicate(predicate, "pre_filter()")
@@ -1001,13 +1001,12 @@ class BatchVectorQuery(_PreFilterQuery):
                 for result in results]
 
     def _read_batch_results(self, results):
-        from pypaimon.globalindex.global_index_result import GlobalIndexResult
         from pypaimon.table.source.global_index_split_result import GlobalIndexSplitResult
-        from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
         projection = self._effective_projection()
-        if len(results) > 1 and self._table.is_primary_key_table:
-            from pypaimon.multimodal.primary_key_batch_lookup import read_primary_key_batch
+        native = self._table.options.native_enabled()
+        if len(results) > 1 and self._table.is_primary_key_table and not native:
+            from pypaimon.execution.python.read.search.primary_key_batch_lookup import read_primary_key_batch
             shared = read_primary_key_batch(self, results)
             if shared is not None:
                 return shared
@@ -1016,9 +1015,14 @@ class BatchVectorQuery(_PreFilterQuery):
                 or (projection and not self._configured_read_builder()._output_fields())):
             return [self._read_global_index_result(result) for result in results]
 
-        row_ids = RoaringBitmap64()
-        for result in results:
-            row_ids = RoaringBitmap64.or_(row_ids, result.results())
+        if native:
+            from pypaimon_rust import GlobalIndexResult
+            from pypaimon.execution.native.read.native_search_plan import to_native_scored_result
+            results = [to_native_scored_result(result) for result in results]
+            selection = GlobalIndexResult.union_row_ids(results)
+        else:
+            from pypaimon.execution.python.read.search.result import union_row_ids
+            selection = union_row_ids(results)
 
         lookup = copy(self)
         # Each result is already top-k. A shared read must not apply that limit
@@ -1031,17 +1035,16 @@ class BatchVectorQuery(_PreFilterQuery):
             lookup._projection.append(SpecialFields.ROW_ID.name)
         fields = lookup._configured_read_builder()._output_fields()
         row_id_column = next(i for i, field in enumerate(fields) if field.id == SpecialFields.ROW_ID.id)
-        table = lookup._read_search_rows(GlobalIndexResult.create(row_ids))
-        positions = {row_id: i for i, row_id in enumerate(table.column(row_id_column).to_pylist())}
-        output = []
-        for result in results:
-            # Keep the physical read order, rather than imposing score or row-id order.
-            selected = sorted(positions[row_id] for row_id in result.results() if row_id in positions)
-            if self._limit is not None:
-                selected = selected[:self._limit]
-            selected_table = table.take(pa.array(selected, type=pa.int64()))
-            output.append(self._finish_search_result(selected_table, result, added_row_id))
-        return output
+        table = lookup._read_search_rows(selection)
+        if native:
+            matches = GlobalIndexResult.select_rows(
+                results, table.column(row_id_column).combine_chunks(), limit=self._limit,
+                sort_by_score=self._sort_by_score)
+            return [self._with_scores(table.take(indices), scores, added_row_id) for indices, scores in matches]
+        from pypaimon.execution.python.read.search.result import select_rows
+        matches = select_rows(results, table.column(row_id_column), self._limit)
+        return [self._finish_search_result(table.take(indices), result, added_row_id)
+                for result, indices in matches]
 
     def to_pandas(self, *, execution="local", concurrency=None, ray_remote_args=None):
         """Return one DataFrame per query, using the same options as to_arrow."""

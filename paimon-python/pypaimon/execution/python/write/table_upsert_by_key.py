@@ -34,7 +34,7 @@ from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import require_columns
 from pypaimon.write.update_validation import _authorize_update
-from pypaimon.write.backend_dispatch import create_python_write
+from pypaimon.write.table_write import create_python_write
 
 # Composite key is represented as a tuple of values
 _KeyTuple = Tuple[Any, ...]

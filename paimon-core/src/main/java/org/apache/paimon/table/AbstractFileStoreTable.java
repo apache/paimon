@@ -498,6 +498,11 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
         // set dynamic options with default values
         CoreOptions.setDefaultValues(newOptions);
 
+        // Keep the current schema, but resolve the version for the starting scanner.
+        if (!tryTimeTravel && newOptions.contains(CoreOptions.SCAN_VERSION)) {
+            TimeTravelUtil.adaptScanVersion(newOptions, tagManager());
+        }
+
         // copy a new table schema to contain dynamic options
         TableSchema newTableSchema = tableSchema.copy(newOptions.toMap());
 
@@ -506,8 +511,7 @@ abstract class AbstractFileStoreTable implements FileStoreTable {
             mergedDynamicOptionKeys.addAll(appliedDynamicOptionKeys);
         }
 
-        if (tryTimeTravel) {
-            // see if merged options contain time travel option
+        if (tryTimeTravel && TimeTravelUtil.hasTimeTravelOptions(newOptions)) {
             newTableSchema =
                     tryTimeTravel(newOptions, mergedDynamicOptionKeys).orElse(newTableSchema);
         }

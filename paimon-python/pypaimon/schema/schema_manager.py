@@ -17,7 +17,7 @@
 
 import re
 from collections import Counter
-from typing import List, Optional
+from typing import List, Optional, Union
 
 from pypaimon.catalog.catalog_exception import (ColumnAlreadyExistException,
                                                 ColumnNotExistException)
@@ -57,34 +57,17 @@ def _find_field_index(fields: List[DataField], field_name: str) -> Optional[int]
     return None
 
 
-def _extract_row_data_fields(data_type, out_fields: List[DataField],
-                             field_names: List[str], token_pos: int) -> int:
-    """Collect the immediate sub-fields reachable from *data_type* into
-    *out_fields* and return the path depth consumed. A ROW contributes its
-    fields (depth 1); an ARRAY/MAP is transparent and descends into its
-    element/value, consuming the ``element``/``value`` path token -- the
-    consumed token is validated so an unknown step cannot silently mutate
-    the schema; anything else contributes nothing (depth 1)."""
+def _extract_row_data_fields(data_type, out_fields: List[DataField]) -> int:
+    """Match SchemaManagerUtils.extractRowDataFields. Each ARRAY or MAP
+    consumes a placeholder in the path, independent of its spelling.
+    """
     if isinstance(data_type, RowType):
         out_fields.extend(data_type.fields)
-        return 1
-    if isinstance(data_type, ArrayType):
-        _assert_wrapper_token(field_names, token_pos, 'element')
-        return _extract_row_data_fields(
-            data_type.element, out_fields, field_names, token_pos + 1) + 1
-    if isinstance(data_type, MapType):
-        _assert_wrapper_token(field_names, token_pos, 'value')
-        return _extract_row_data_fields(
-            data_type.value, out_fields, field_names, token_pos + 1) + 1
+    elif isinstance(data_type, ArrayType):
+        return _extract_row_data_fields(data_type.element, out_fields) + 1
+    elif isinstance(data_type, MapType):
+        return _extract_row_data_fields(data_type.value, out_fields) + 1
     return 1
-
-
-def _assert_wrapper_token(field_names: List[str], token_pos: int, expected: str):
-    # A path that ends inside the wrappers (token_pos out of range) is the
-    # update-the-wrapped-type-itself case, handled by the caller's overflow
-    # branch; only a present-but-wrong token is rejected.
-    if token_pos < len(field_names) and field_names[token_pos] != expected:
-        raise ColumnNotExistException('.'.join(field_names))
 
 
 def _wrap_new_row_type(data_type, nested_fields: List[DataField]):
@@ -148,8 +131,7 @@ def _update_intermediate_column(new_fields, previous_fields, depth, prev_depth,
         if field.name != field_names[depth]:
             continue
         nested_fields: List[DataField] = []
-        new_depth = depth + _extract_row_data_fields(
-            field.type, nested_fields, field_names, depth + 1)
+        new_depth = depth + _extract_row_data_fields(field.type, nested_fields)
         _update_intermediate_column(
             nested_fields, new_fields, new_depth, depth, field_names, update_last_fn)
         field = new_fields[i]
@@ -803,7 +785,7 @@ def _duplicates(names: List[str]) -> List[str]:
     return sorted(name for name, count in Counter(names).items() if count > 1)
 
 
-def _validate_decimal_formats(schema: TableSchema):
+def validate_decimal_formats(schema: Union[Schema, TableSchema]):
     if not any(contains_decimal256(field.type) for field in schema.fields):
         return
     options = CoreOptions.from_dict(schema.options)
@@ -839,6 +821,10 @@ def _validate_columns_and_keys(schema: Schema):
             raise ValueError(
                 f"Table column {names} should include all {included} {keys}")
 
+    for field in schema.fields:
+        if field.name in schema.primary_keys and isinstance(field.type, AtomicType) and field.type.type == 'VARIANT':
+            raise ValueError(f"The VARIANT type of primary key field '{field.name}' is unsupported.")
+
 
 def _validate_sequence_field_option(value: Optional[str]) -> None:
     if value == "":
@@ -850,6 +836,9 @@ def _validate_sequence_field_option(value: Optional[str]) -> None:
 
 def _validate_options(options: dict, previous_options: Optional[dict] = None):
     from pypaimon.common.options.core_options import MergeEngine
+
+    for key in options:
+        CoreOptions.validate_schema_option(key)
 
     key = CoreOptions.MERGE_ENGINE.key()
     # Older schemas may contain an enum member name. Allow unrelated schema changes on those tables.
@@ -929,7 +918,11 @@ def _contains_blob_type(data_type: DataType) -> bool:
 
 
 def _handle_rename_column(change: RenameColumn, new_fields: List[DataField]):
+    from pypaimon.utils.file_store_path_factory import _is_null_or_whitespace_only
+
     new_name = change.new_name
+    if _is_null_or_whitespace_only(new_name):
+        raise ValueError("Field names must contain at least one non-whitespace character.")
 
     def update_last(depth, fields, field_name):
         field_index = _find_field_index(fields, field_name)
@@ -1124,7 +1117,7 @@ class SchemaManager:
         except Exception as e:
             raise RuntimeError(f"Failed to load schema from path: {self.schema_path}") from e
 
-    def list_all(self) -> List['TableSchema']:
+    def list_all(self, limit: Optional[int] = None) -> List['TableSchema']:
         """Return every committed schema in ascending ID order.
 
         Missing IDs (deleted on disk after expiry, for instance) are
@@ -1133,6 +1126,8 @@ class SchemaManager:
         ids = sorted(self._list_versioned_files())
         schemas: List['TableSchema'] = []
         for schema_id in ids:
+            if limit is not None and len(schemas) >= limit:
+                break
             schema = self.get_schema(schema_id)
             if schema is not None:
                 schemas.append(schema)
@@ -1184,7 +1179,7 @@ class SchemaManager:
                 and any(field.name == SpecialFields.SPARSE_UPDATE.name for field in new_schema.fields)
                 and CoreOptions.from_dict(new_schema.options).merge_engine() == MergeEngine.SPARSE_UPDATE):
             raise ValueError("Column '_SPARSE_UPDATE' is reserved for sparse-update metadata.")
-        _validate_decimal_formats(new_schema)
+        validate_decimal_formats(new_schema)
         _validate_sequence_group_sort_order(new_schema)
         _validate_blob_fields(
             new_schema.fields,
@@ -1214,6 +1209,16 @@ class SchemaManager:
             schema = TableSchema.from_path(self.file_io, schema_path)
             self.schema_cache[schema_id] = schema
         return self.schema_cache[schema_id]
+
+    def earliest_creation_time(self) -> int:
+        """Modification time of the earliest retained schema, in milliseconds."""
+        path = self._to_schema_path(0)
+        if not self.file_io.exists(path):
+            versions = self._list_versioned_files()
+            if not versions:
+                raise FileNotFoundError(f"No schema found at {self.schema_path}")
+            path = self._to_schema_path(min(versions))
+        return self.file_io.get_file_status(path).mtime_ns // 1_000_000
 
     def _list_versioned_files(self) -> List[int]:
         # OSS FileSelector allows missing directories except in legacy mode.
@@ -1303,9 +1308,8 @@ class SchemaManager:
 
         for change in changes:
             if isinstance(change, SetOption):
-                # compare against the accumulated options so repeated changes to
-                # the same key in one batch apply in order
-                old_value = new_options.get(change.key)
+                # SchemaManagerUtils compares each SET with the schema before this batch.
+                old_value = old_options.get(change.key)
                 unchanged = (_option_text(old_value) == _option_text(change.value)
                              or _is_unchanged_normalized_key(
                                  change.key, old_value, change.value, old_table_schema))

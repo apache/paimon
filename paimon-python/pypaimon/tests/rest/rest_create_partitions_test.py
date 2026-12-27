@@ -21,6 +21,7 @@ from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import IllegalStateError, TableNotExistException
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.format.format_table import FormatTable
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -70,7 +71,7 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         specs = [{"dt": "20260807", "hh": "01"}]
         self.rest_catalog.create_partitions(table_name, specs)
 
-        with self.assertRaises(IllegalStateError):
+        with raises_catalog_error(self.rest_catalog, IllegalStateError, 409):
             self.rest_catalog.create_partitions(table_name, specs, ignore_if_exists=False)
 
     def test_rejected_request_creates_nothing(self):
@@ -78,7 +79,7 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         self.rest_catalog.create_partitions(table_name, [{"dt": "20260807", "hh": "01"}])
         before = self._listed_specs(table_name)
 
-        with self.assertRaises(IllegalStateError):
+        with raises_catalog_error(self.rest_catalog, IllegalStateError, 409):
             self.rest_catalog.create_partitions(
                 table_name,
                 [{"dt": "20260808", "hh": "00"}, {"dt": "20260807", "hh": "01"}],
@@ -94,18 +95,18 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         self.assertEqual(self._listed_specs(table_name), before)
 
     def test_unknown_table_raises_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.create_partitions(
                 "default.create_partitions_no_such_table", [{"dt": "20260807"}])
 
     def test_unknown_table_raises_on_an_empty_list_too(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.create_partitions(
                 "default.create_partitions_no_such_table", [])
 
     def test_registers_partitions_of_a_format_table(self):
         table_name = self._create_table("default.create_partitions_format_table")
-        self.assertIsInstance(self.rest_catalog.get_table(table_name), FormatTable)
+        self.assertTableType(self.rest_catalog.get_table(table_name), FormatTable)
 
         self.rest_catalog.create_partitions(table_name, [{"dt": "20260807", "hh": "01"}])
 
@@ -117,7 +118,10 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         new = {"dt": "20260807", "hh": "02"}
         self.rest_catalog.create_partitions(table_name, [old])
 
-        response = self.rest_catalog.rest_api.create_partitions(
+        # Only the REST wire API returns the created and existing specs.
+        from pypaimon.api.rest_api import RESTApi
+        api = RESTApi(self.rest_catalog.context.options, config_required=False)
+        response = api.create_partitions(
             Identifier.from_string(table_name), [old, new], True)
 
         self.assertIsNotNone(response)

@@ -6016,7 +6016,7 @@ class BlobParallelismTest(unittest.TestCase):
         for i in range(20):
             self.assertEqual(got[i], self.payloads[i])
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_blob_fallback_parallelism_end_to_end(self):
         t = self.catalog.get_table('default.bp_test')
 

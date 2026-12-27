@@ -56,7 +56,7 @@ class BucketsTableTest(unittest.TestCase):
             Schema(
                 fields=fields,
                 partition_keys=["dt"],
-                options={"bucket": str(num_buckets)},
+                options={"bucket": str(num_buckets), "bucket-key": "id"},
             ),
             False,
         )

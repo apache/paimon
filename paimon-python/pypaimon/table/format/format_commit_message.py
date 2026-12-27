@@ -15,13 +15,26 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
-from typing import List
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+from pypaimon.table.sink import BatchCommitMessage, WrittenFile
+
+# TEXT files omit partition columns, so only the writer can disambiguate a
+# null directory from an old literal value equal to partition.default-name.
+NULL_TEXT_FILE_PREFIX = "data-null-"
 
 
 @dataclass
-class FormatTableCommitMessage:
+class FormatTableCommitMessage(BatchCommitMessage):
     written_paths: List[str]
+    file_stats: List[WrittenFile] = field(default_factory=list)
+    overwrite_partition: Optional[dict] = None
+    staged: bool = False
+    _native_messages: Optional[list] = field(default=None, repr=False, compare=False)
+
+    def written_files(self) -> List[WrittenFile]:
+        return self.file_stats
 
     def is_empty(self) -> bool:
         return not self.written_paths

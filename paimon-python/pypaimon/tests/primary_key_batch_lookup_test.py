@@ -37,9 +37,8 @@ from pypaimon.tests.primary_key_global_index_golden_test import GOLDEN_ARCHIVE
 def table(tmp_path, request):
     with tarfile.open(GOLDEN_ARCHIVE, "r:gz") as archive:
         archive.extractall(tmp_path)
-    return CatalogFactory.create({"warehouse": str(tmp_path)}).get_table(
+    return CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": "false"}).get_table(
         "default.test_pk_vector_golden").copy({
-            "read.native.enabled": "false", "scan.native-plan.enabled": "false",
             "read.parallelism": str(request.param), "read.batch-size": "2",
         })
 

@@ -91,7 +91,8 @@ class ArrowSchemaTest(unittest.TestCase):
             catalog.create_database('default', False)
             catalog.create_table('default.strings', Schema.from_pyarrow_schema(
                 source_schema, primary_keys=['id'] if entry.startswith('postpone') else [],
-                options={'bucket': '-2' if entry.startswith('postpone') else '1', 'file.format': 'parquet'},
+                options={'bucket': '-2' if entry.startswith('postpone') else '1',
+                         'bucket-key': 'id', 'file.format': 'parquet'},
             ), False)
             table = catalog.get_table('default.strings')
             builder = (table.new_postpone_fixed_bucket_write_builder()

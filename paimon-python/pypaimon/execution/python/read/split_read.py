@@ -148,7 +148,7 @@ class SplitRead(ABC):
             row_tracking_enabled: bool,
             nested_name_paths: Optional[List[List[str]]] = None,
             limit: Optional[int] = None):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.predicate = predicate

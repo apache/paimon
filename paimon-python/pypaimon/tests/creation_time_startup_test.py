@@ -32,7 +32,7 @@ SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 _CREATION_STEP_MILLIS = 3_600_000
 
 
-@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)])
+@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.execution_defaults)])
 def native_plan(request):
     if request.param:
         pytest.importorskip('pypaimon_rust.datafusion')
@@ -41,12 +41,9 @@ def native_plan(request):
 
 @pytest.fixture(params=['append', 'pk'])
 def catalog(tmp_path, request, native_plan):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native_plan})
     catalog.create_database('default', True)
     options = {
-        'write.native.enabled': 'false',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': str(native_plan).lower(),
         'source.split.target-size': '1 b',
         'source.split.open-file-cost': '1 b',
     }
@@ -96,7 +93,7 @@ def _read(catalog, options):
     builder = table.new_read_builder()
     scan = builder.new_scan()
     plan = scan.plan()
-    if table.options.native_plan_enabled():
+    if table.options.native_enabled():
         assert scan._execution._is_native
         files = scan._execution.plan_files(False, False)
         assert files is not None
@@ -129,6 +126,40 @@ def staged(catalog):
     }
 
 
+def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
+    table = catalog.get_table('default.t')
+    first = staged['first_snapshot_time']
+    second = staged['second_snapshot_time']
+    windows = [
+        {'scan.file-creation-time-millis': str(staged['second_epoch'])},
+        {'scan.creation-time-millis': str(staged['second_epoch'])},
+        {'scan.mode': 'latest-delta'},
+        {'incremental-between': f"{staged['first_id']},{staged['second_id']}"},
+        {'incremental-between-timestamp': f'{first},{second + 10_000_000}'},
+    ]
+
+    def read_ids(view):
+        builder = view.new_read_builder()
+        return builder.new_read().to_arrow(builder.new_scan().plan().splits())['id'].to_pylist()
+
+    pinned = []
+    for options in windows:
+        view = table.copy(options)
+        assert read_ids(view) == [2]
+        pinned.extend([view.pin_read_view(), view.copy_with_snapshot(view.resolve_snapshot())])
+    future = table.copy({'scan.creation-time-millis': str(second + 100)})
+    before_append = future.resolve_snapshot()
+    assert read_ids(future) == []
+    snapshot_id, _ = _write(catalog, [{'id': 3, 'v': 'third'}], second + 1000)
+    _set_snapshot_time(catalog, snapshot_id, second + 2000)
+
+    assert read_ids(future.copy_with_snapshot(before_append)) == []
+    for view in pinned:
+        assert read_ids(view) == [2]
+        assert read_ids(view.copy({'read.parallelism': '1'}).pin_read_view()) == [2]
+        assert read_ids(view.metadata_reader().pinned_view().restore(catalog.get_table('default.t'))) == [2]
+
+
 def test_from_file_creation_time_reads_only_new_files(catalog, staged):
     threshold = (staged['first_epoch'] + staged['second_epoch']) // 2
 
@@ -145,7 +176,7 @@ def test_from_file_creation_time_reads_only_new_files(catalog, staged):
 def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_plan, key, monkeypatch):
     from pypaimon.utils.data_evolution_utils import is_dedicated
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native_plan})
     catalog.create_database('default', True)
     data = pa.table({
         'id': [10, 11],
@@ -156,8 +187,6 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
         'vector.file.format': 'parquet',
-        'scan.native-plan.enabled': str(native_plan).lower(),
-        'read.native.enabled': str(native_plan).lower(),
     }), False)
     table = catalog.get_table('default.t')
     builder = table.new_batch_write_builder()
@@ -183,9 +212,9 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
     splits = scan.plan().splits()
     assert all(is_dedicated(f) for split in splits for f in split.files)
     if native_plan:
-        from pypaimon.execution.native.read.table_read import NativeTableRead
+        from pypaimon.execution.python.read import table_read
         assert scan._execution._is_native
-        monkeypatch.setattr(NativeTableRead, '_fallback', lambda self, reason, *a, **kw: pytest.fail(reason))
+        monkeypatch.setattr(table_read, 'PythonTableRead', lambda *_: pytest.fail('Python reader ran'))
     assert reader.new_read().to_arrow(splits).to_pydict() == {
         'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
         '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [1, 1],
@@ -194,14 +223,12 @@ def test_creation_time_keeps_only_new_data_evolution_columns(tmp_path, native_pl
 
 @pytest.mark.parametrize('delete', [False, True])
 def test_creation_time_uses_partial_columns_and_snapshot_deletions(tmp_path, native_plan, delete):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native_plan})
     catalog.create_database('default', True)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(SCHEMA, options={
         'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true',
         'deletion-vectors.enabled': str(delete).lower(),
-        'scan.native-plan.enabled': str(native_plan).lower(),
-        'read.native.enabled': str(native_plan).lower(),
     }), False)
     _write(catalog, [{'id': 10, 'v': 'a'}, {'id': 11, 'v': 'b'}], 1_000_000_000_000)
     table = catalog.get_table('default.t')

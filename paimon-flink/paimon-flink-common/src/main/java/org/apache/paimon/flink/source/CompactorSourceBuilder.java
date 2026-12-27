@@ -24,6 +24,7 @@ import org.apache.paimon.flink.FlinkConnectorOptions;
 import org.apache.paimon.flink.FlinkConnectorOptions.CompactionBucketDistributionStrategy;
 import org.apache.paimon.flink.FlinkConnectorOptions.SplitAssignMode;
 import org.apache.paimon.flink.LogicalTypeConversion;
+import org.apache.paimon.flink.utils.MultiTablesCompactorUtil;
 import org.apache.paimon.manifest.PartitionEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
@@ -49,7 +50,6 @@ import javax.annotation.Nullable;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -95,9 +95,7 @@ public class CompactorSourceBuilder {
     }
 
     private Source<RowData, ?, ?> buildSource(CompactBucketsTable compactBucketsTable) {
-        compactBucketsTable =
-                compactBucketsTable.copy(
-                        isContinuous ? streamingCompactOptions() : batchCompactOptions());
+        compactBucketsTable = compactBucketsTable.copy(compactOptions());
         ReadBuilder readBuilder = compactBucketsTable.newReadBuilder();
         if (partitionPredicate != null) {
             readBuilder.withPartitionFilter(partitionPredicate);
@@ -206,32 +204,14 @@ public class CompactorSourceBuilder {
         return dataStream;
     }
 
-    private Map<String, String> streamingCompactOptions() {
-        // set 'streaming-compact' and remove 'scan.bounded.watermark'
-        return new HashMap<String, String>() {
-            {
-                put(
-                        CoreOptions.STREAM_SCAN_MODE.key(),
-                        CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE.getValue());
-                put(CoreOptions.SCAN_BOUNDED_WATERMARK.key(), null);
-            }
-        };
-    }
-
-    private Map<String, String> batchCompactOptions() {
-        // batch compactor source will compact all current files
-        return new HashMap<String, String>() {
-            {
-                put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
-                put(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(), null);
-                put(CoreOptions.SCAN_TIMESTAMP.key(), null);
-                put(CoreOptions.SCAN_SNAPSHOT_ID.key(), null);
-                put(CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.LATEST_FULL.toString());
-                put(
-                        CoreOptions.BATCH_SCAN_MODE.key(),
-                        CoreOptions.BatchScanMode.COMPACT.getValue());
-            }
-        };
+    private Map<String, String> compactOptions() {
+        Map<String, String> options = MultiTablesCompactorUtil.sourceOptions(isContinuous);
+        if (!isContinuous) {
+            options.put(
+                    CoreOptions.BATCH_SCAN_MODE.key(),
+                    CoreOptions.BatchScanMode.COMPACT.getValue());
+        }
+        return options;
     }
 
     public CompactorSourceBuilder withPartitionPredicate(

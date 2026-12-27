@@ -10,9 +10,20 @@
   row ID. Do not add fallback logic to reconcile misaligned versions at read time.
 - A vector column uses one distance metric for indexing, exact search, and reranking.
   Do not propose or implement support for mixing metrics within a vector search.
-- Operators must manually restart affected processes after a table rollback. Do not add
-  cache validation checks or bypass the cache solely because a later commit could reuse
-  a snapshot ID with different snapshot file contents.
+- Time travel options (`scan.snapshot-id`, `scan.tag-name`, `scan.watermark`, `scan.timestamp`,
+  `scan.timestamp-millis`, and `scan.version`) are dynamic only. Reject them when writing a
+  schema. Assume persisted schemas never contain these keys. Do not add compatibility checks
+  for stored selectors on tables or branches.
+- An in-memory `TableSchema` can carry dynamic options from a previous table copy.
+  Preserve the selected snapshot when rebuilding a table or reading across branches.
+  Operations that require the branch head must reject historical views.
+- Assume a tag keeps pointing to the same snapshot throughout a read, including planning,
+  retries and worker execution. Do not add checks, fallback paths or extra state to handle
+  concurrent tag replacement or recreation. Keep explicit tag management operations supported.
+- Operators must manually restart affected processes after a table rollback or a branch
+  fast-forward. A commit after rollback can reuse a snapshot ID, and a fast-forward can
+  replace a snapshot file at the same path. Do not propose or add extra cache invalidation,
+  validation, or bypass logic solely to handle these cases.
 - Keep shared code compatible with Java 8 and Scala 2.12.
 
 ## Code Navigation

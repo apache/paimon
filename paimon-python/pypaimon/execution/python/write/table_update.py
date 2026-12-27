@@ -33,8 +33,8 @@ from pypaimon.common.predicate_builder import _fold_constants
 from pypaimon.globalindex import Range
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
@@ -536,7 +536,7 @@ class ShardTableUpdator:
             *,
             splits: Optional[List[DataSplit]] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
         snapshot = TimeTravelUtil.resolve_snapshot(table)
         self.table: FileStoreTable = table.copy_without_time_travel({
             CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(): GlobalIndexSearchMode.FULL.value,

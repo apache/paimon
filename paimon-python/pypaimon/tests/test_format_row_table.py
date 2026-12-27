@@ -501,8 +501,7 @@ class RowFormatVectorTableTest(unittest.TestCase):
         self.assertEqual(sorted(result.column('id').to_pylist()), [1, 2, 3])
 
 
-@pytest.mark.python_read
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize('table_kind', [
     'append', 'primary-key', 'primary-key-high-id', 'data-evolution',
 ])
@@ -535,7 +534,7 @@ def test_row_table_preserves_variant_values(tmp_path, table_kind):
         ], type=pa.map_(pa.string(), variants.type)),
     })
     options = {
-        'file.format': 'row', 'write.native.enabled': 'false', 'read.native.enabled': 'false',
+        'file.format': 'row',
     }
     primary_keys = []
     if table_kind.startswith('primary-key'):

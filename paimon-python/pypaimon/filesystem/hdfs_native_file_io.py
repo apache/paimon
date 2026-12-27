@@ -38,13 +38,14 @@ from pypaimon.schema.data_types import PyarrowFieldParser
 
 class _HdfsFileInfo:
     """pafs.FileInfo-shaped adapter built from hdfs_native.FileStatus."""
-    __slots__ = ('path', 'size', 'type', 'mtime', 'base_name')
+    __slots__ = ('path', 'size', 'type', 'mtime', 'mtime_ns', 'base_name')
 
-    def __init__(self, path: str, size: Optional[int], file_type, mtime):
+    def __init__(self, path: str, size: Optional[int], file_type, mtime_ms):
         self.path = path
         self.size = size
         self.type = file_type
-        self.mtime = mtime
+        self.mtime = datetime.fromtimestamp(mtime_ms / 1000.0, tz=timezone.utc) if mtime_ms else None
+        self.mtime_ns = mtime_ms * 1_000_000 if mtime_ms is not None else None
         self.base_name = path.rsplit('/', 1)[-1] if path else ''
 
 
@@ -112,6 +113,12 @@ class _HdfsReaderAdapter:
 
     def read(self, size: int = -1) -> bytes:
         return self._fr.read(-1 if size is None else size)
+
+    def readinto(self, buffer):
+        buffer = memoryview(buffer).cast("B")
+        data = self.read(len(buffer))
+        buffer[:len(data)] = data
+        return len(data)
 
     def read1(self, size: int = -1) -> bytes:
         return self.read(size)
@@ -448,13 +455,9 @@ class HdfsNativeFileIO(FileIO):
         is_dir = bool(getattr(status, 'isdir', False))
         length = getattr(status, 'length', 0)
         mtime_ms = getattr(status, 'modification_time', None)
-        mtime = (
-            datetime.fromtimestamp(mtime_ms / 1000.0, tz=timezone.utc)
-            if mtime_ms else None
-        )
         size = None if is_dir else int(length or 0)
         ftype = pafs.FileType.Directory if is_dir else pafs.FileType.File
-        return _HdfsFileInfo(path, size, ftype, mtime)
+        return _HdfsFileInfo(path, size, ftype, mtime_ms)
 
     def new_input_stream(self, path: str):
         path_str = self.to_filesystem_path(path)

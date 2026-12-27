@@ -251,8 +251,7 @@ read_builder = table.new_read_builder().with_projection({
 })
 ```
 
-This requires `read.native.enabled=true` and a compatible `pypaimon-rust`; it
-does not fall back to Python. `try_variant_get` returns NULL on cast errors,
+This requires a catalog with `native.enabled=true` and a compatible `pypaimon-rust`. `try_variant_get` returns NULL on cast errors,
 while `variant_get` raises. Row iterators, Torch row format, and paths containing
 `;` are unsupported.
 

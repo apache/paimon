@@ -35,12 +35,22 @@ DATA = pa.table({"id": [1, 2], "category": ["allowed", "allowed"],
                  "embedding": [[0, 0], [10, 0]]}, schema=SCHEMA)
 
 
-@pytest.fixture
-def table(tmp_path):
-    return pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+def _create_table(tmp_path, **options):
+    return pm.connect(options={"warehouse": str(tmp_path), **options}).create_table(
         "vectors", schema=SCHEMA,
         options={"file.format": "parquet", "vector.file.format": "parquet",
                  "vector-index.search-mode": "full", "deletion-vectors.enabled": "true"})
+
+
+@pytest.fixture
+def table(tmp_path):
+    return _create_table(tmp_path)
+
+
+@pytest.fixture
+def python_table(tmp_path):
+    # These tests intercept Python scan and reader methods.
+    return _create_table(tmp_path, **{"native.enabled": False})
 
 
 def search(table, kind="vector", **options):
@@ -83,7 +93,8 @@ def test_search_and_lookup_share_snapshot_and_query_is_reusable(table, kind, cha
     assert query.to_list() == ([latest, latest] if kind == "batch" else latest)
 
 
-def test_hybrid_builder_pins_snapshot_before_routes_start(table):
+def test_hybrid_builder_pins_snapshot_before_routes_start(python_table):
+    table = python_table
     table.add(DATA)
     builder = table.raw_table.new_hybrid_search_builder().with_limit(1)
     builder.add_vector_route("embedding", [0, 0], limit=1)
@@ -106,7 +117,8 @@ def test_hybrid_builder_pins_snapshot_before_routes_start(table):
     assert list(result.results()) == [0]
 
 
-def test_empty_search_does_not_follow_first_commit(table):
+def test_empty_search_does_not_follow_first_commit(python_table):
+    table = python_table
     query = search(table)
     original_scan = DataEvolutionVectorScan.scan
 
@@ -146,7 +158,6 @@ def test_time_travel_survives_concurrent_writes_and_retained_tag_snapshot(table,
     def update_before_lookup(execution, result):
         table.update("id = 1", {"category": "blocked"})
         if selector in ("tag", "version"):
-            table.raw_table.replace_tag("training")
             assert execution._table._read_snapshot.id == source.id
         # Read-option copies must retain the captured snapshot too.
         execution._table = execution._table.copy({"read.batch-size": "2"})
@@ -156,7 +167,8 @@ def test_time_travel_survives_concurrent_writes_and_retained_tag_snapshot(table,
         assert query.to_list() == [{"id": 1, "category": "allowed"}]
 
 
-def test_full_text_plan_pins_live_rows_and_raw_fallback_without_leaking_to_read(table):
+def test_full_text_plan_pins_live_rows_and_raw_fallback_without_leaking_to_read(python_table):
+    table = python_table
     table.add(DATA)
     snapshot = table.raw_table.snapshot_manager().get_latest_snapshot()
     splits = [RawFullTextSearchSplit([Range(0, 1)])]

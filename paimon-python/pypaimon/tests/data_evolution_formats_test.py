@@ -198,7 +198,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         for file_meta in all_files:
             self.assertEqual([], self._row_sidecar_files(file_meta))
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_row_sidecar_serves_sparse_row_id_read(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -444,7 +444,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             {'k': [10, 20], 'v': ['new1', 'new2']}, schema=pa_schema)
         self.assertEqual(actual, expect)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_parquet_append_new_rows(self):
         """Append new rows (new first_row_id) with column subsets, merge-read all."""
         pa_schema = pa.schema([
@@ -541,7 +541,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         self.assertEqual(actual.column('id').to_pylist(), [1, 2, 3])
         self.assertEqual(actual.column('payload').to_pylist(), blobs)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_blob_abort_preserves_prepared_files_until_committer_aborts(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -911,7 +911,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
     # Vector (vortex) file format for embedding columns
     # ------------------------------------------------------------------
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_abort_preserves_prepared_files_until_committer_aborts(self):
         pa_schema = pa.schema([
             ('id', pa.int64()),
@@ -960,7 +960,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                 f"Expected abort to delete {file_meta.file_name}",
             )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_close_failure_preserves_prepared_files(self):
         from unittest.mock import patch
 
@@ -1384,8 +1384,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             'row-tracking.enabled': 'true',
             'data-evolution.enabled': 'true',
             'vector.file.format': vector_format,
-            # Keep each Vortex file within a single RC2 native batch.
-            'read.batch-size': '2' if vector_format == 'vortex' else '1',
+            'read.batch-size': '1',
         })
         name = 'default.incremental_vector_blob_' + vector_format
         if partitioned:
@@ -1419,12 +1418,12 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.read.split import DataSplit
 
-        native = table.options.native_read_enabled() and native_runtime_available()
+        native = table.options.native_enabled() and native_runtime_available()
 
         def read_splits(reader, splits):
             if not native:
                 return reader.new_read().to_arrow(splits)
-            with patch('pypaimon.execution.native.read.table_read.NativeTableRead._fallback',
+            with patch('pypaimon.execution.python.read.table_read.PythonTableRead',
                        side_effect=AssertionError('unexpected Python column merge')):
                 return reader.new_read().to_arrow(splits)
 
@@ -1463,7 +1462,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         check('3,5', {'_ROW_ID': [0, 2], 'embedding': [[1., 2.], None], 'v2': [None, [7., 8.]]})
         for window, count in [({}, 3), ({'incremental-between': '3,5'}, 2)]:
             with self.subTest(empty_projection=window):
-                rb = table.copy({'read.native.enabled': 'false', **window}).new_read_builder().with_projection([])
+                rb = table.copy(window).new_read_builder().with_projection([])
                 self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (count, 0))
         rb = table.copy({'incremental-between': '3,5'}).new_read_builder().with_projection(['_ROW_ID', 'embedding'])
         splits = rb.new_scan().with_row_ranges([Range(2, 2)]).plan().splits()

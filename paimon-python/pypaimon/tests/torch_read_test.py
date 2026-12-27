@@ -648,6 +648,7 @@ class TorchReadTest(unittest.TestCase):
                 self.assertEqual(list(read.to_torch([], streaming=True, batch_format='row')), [])
 
     def test_torch_streaming_named_map_keeps_authorization_boundary(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         table, _ = self._create_named_projection_table('default.named_map_auth', 'append')
         auth = TableQueryAuthResult(filter=None, column_masking={'attributes': '{"name":"NULL"}'})
         with patch.object(table.catalog_environment, 'table_query_auth', return_value=lambda select: auth):
@@ -786,6 +787,7 @@ class TorchReadTest(unittest.TestCase):
         self.assertIs(session, dataset._range_session())
 
     def test_map_demand_reads_requested_blobs_only(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         from pypaimon.common.file_io import pread
         from pypaimon.data.generic_variant import GenericVariant
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
@@ -797,8 +799,7 @@ class TorchReadTest(unittest.TestCase):
             DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB')),
             DataField(2, 'info', AtomicType('VARIANT'))
         ], options={'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-                    'file.format': 'parquet', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+                    'file.format': 'parquet'})
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier).copy({"source.split.target-size": "1 b"})
         variant = GenericVariant.from_python(1)
@@ -865,6 +866,23 @@ class TorchReadTest(unittest.TestCase):
         restored.__dict__.update(pickle.loads(pickle.dumps(legacy_state)))
         self.addCleanup(restored.close)
         self.assertEqual(expected[1], restored[1])
+
+        # Exercise the OSS scheduling policy using the same local payloads.
+        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(io)), \
+                patch('os.sched_getaffinity', return_value={0, 1}, create=True), \
+                patch.object(io, 'read_blobs_concurrent', wraps=io.read_blobs_concurrent) as fetch:
+            auto = read.to_torch(splits)
+            self.addCleanup(auto.close)
+            self.assertEqual([expected[i] for i in positions], auto.__getitems__(positions))
+            self.assertEqual(1, fetch.call_count)
+            self.assertEqual(16, fetch.call_args.args[1])
+            self.assertTrue(auto._io_session.auto_oss)
+            for limit in (1, 3):
+                tuned = read.to_torch(splits, blob_parallelism=limit)
+                self.addCleanup(tuned.close)
+                self.assertEqual(expected[0], tuned[0])
+                self.assertEqual(limit, fetch.call_args.args[1])
+                self.assertFalse(tuned._io_session.auto_oss)
 
         # Instance-level wrappers can still use the original two arguments.
         for method in ("read_blobs_concurrent", "read_ranges_coalesced"):
@@ -954,9 +972,7 @@ class TorchReadTest(unittest.TestCase):
         schema = Schema(fields=[
             DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB'))
         ], options={'bucket': '-1', 'data-evolution.enabled': 'true',
-                    'row-tracking.enabled': 'true', 'file.format': 'parquet',
-                    'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+                    'row-tracking.enabled': 'true', 'file.format': 'parquet'})
         identifier = 'default.test_torch_blob_budget_' + name
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
@@ -1123,6 +1139,7 @@ class TorchReadTest(unittest.TestCase):
             self.assertEqual(expected, dataset[:])
 
     def test_non_streaming_row_id_masking_materializes(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             options={
@@ -2549,8 +2566,7 @@ class TorchReadTest(unittest.TestCase):
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(
             schema, primary_keys=['id'] if mode == 'pk' else None,
             partition_keys=['id'] if mode == 'append' else [],
-            options={'bucket': '1' if mode == 'pk' else '-1', 'read.native.enabled': 'false',
-                     'scan.native-plan.enabled': 'false', 'write.native.enabled': 'false'}), False)
+            options={'bucket': '1' if mode == 'pk' else '-1'}), False)
         table = self.catalog.get_table(identifier)
         rows = [
             {'id': 1, 'v': 10, 'profile': {'city': 'Hangzhou'},

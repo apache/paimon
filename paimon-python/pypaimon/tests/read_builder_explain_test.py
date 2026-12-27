@@ -52,7 +52,7 @@ class ReadBuilderExplainTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.warehouse = os.path.join(cls.tempdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse})
+        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse, 'native.enabled': False})
         cls.catalog.create_database('default', False)
 
     @classmethod
@@ -137,7 +137,7 @@ class ReadBuilderExplainTest(unittest.TestCase):
 
     # ---- 2. PK + partition + bucket pruning ----------------------------
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_explain_pk_table_with_partition_and_bucket_predicate(self):
         table, pa_schema = self._pk_partitioned_bucketed_table(
             'explain_pk_pruning', num_buckets=4)

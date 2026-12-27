@@ -23,6 +23,8 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.table_utils import rust_table
+from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.read.search import hybrid_search
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl, HybridSearchRouteBuilder
 from pypaimon.table.source.search_execution import SearchTaskExecutor
@@ -33,8 +35,7 @@ from pypaimon.read.plan import Plan
 search_table = retention.search_table
 _forbid_native = retention._forbid_native
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 class _InlineExecutor(SearchTaskExecutor):
@@ -55,10 +56,9 @@ def _hybrid(table, routes):
 
 @pytest.mark.parametrize('routes', [1, 2])
 @pytest.mark.parametrize('distributed', [False, True])
-def test_python_hybrid_fallback_keeps_routes_and_fusion_in_python(search_table, routes, distributed):
+def test_python_hybrid_keeps_routes_and_fusion_in_python(search_table, routes, distributed):
     table = search_table._copy_with_snapshot(search_table.snapshot_manager().get_latest_snapshot())
-    python_table = table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    python_table = table.copy_without_time_travel({})
     executor = _InlineExecutor() if distributed else None
     expected = _hybrid(python_table, routes).execute(executor)
     original_execute = hybrid_search.execute
@@ -67,15 +67,13 @@ def test_python_hybrid_fallback_keeps_routes_and_fusion_in_python(search_table, 
         with _forbid_native():
             return original_execute(builder, executor)
 
-    with patch('pypaimon.execution.native.read.native_hybrid_search.native_runtime_available', return_value=True), \
-            patch.object(hybrid_search, 'execute', side_effect=python_only) as selected:
+    with patch.object(hybrid_search, 'execute', side_effect=python_only) as selected:
         actual = _hybrid(table, routes).execute(executor)
     assert selected.call_count == 1
     assert actual.results().to_list() == expected.results().to_list() == [0, 1]
     assert {row: actual.score_getter()(row) for row in actual.results()} == pytest.approx({
         row: expected.score_getter()(row) for row in expected.results()})
-    assert table.options.native_read_enabled()
-    assert table.options.native_plan_enabled()
+    assert not table.options.native_enabled()
     assert table._read_snapshot is python_table._read_snapshot
 
 
@@ -118,8 +116,7 @@ def test_custom_hybrid_hooks_keep_the_original_instance(search_table, subclass):
 
 
 def test_shard_state_stays_in_the_executor_through_a_real_update(search_table):
-    table = search_table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    table = search_table.copy_without_time_travel({})
     with _forbid_native():
         updater = ShardTableUpdator(table, ['id'], ['id'], 'shard', 0, 1)
         try:
@@ -166,14 +163,13 @@ def test_partial_hybrid_hook_does_not_reenable_default_native_phases(search_tabl
         result = builder.execute_local()
     assert result.results().to_list() == [0, 1]
     assert calls == [builder]
-    assert search_table.options.native_read_enabled()
+    assert not search_table.options.native_enabled()
 
 
 @pytest.mark.parametrize('hook', ['rank', 'route_builders'])
 @pytest.mark.parametrize('distributed', [False, True])
 def test_hybrid_bound_hook_keeps_its_own_builder_configuration(search_table, hook, distributed):
-    table = search_table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    table = search_table.copy_without_time_travel({})
     builder = _hybrid(table, 1)
     owner = _hybrid(table, 1)
     if hook == 'rank':
@@ -195,8 +191,7 @@ def test_hybrid_bound_hook_keeps_its_own_builder_configuration(search_table, hoo
 
 
 def test_hybrid_route_bound_execution_hook_keeps_its_own_builder(search_table):
-    table = search_table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    table = search_table.copy_without_time_travel({})
     builder = _hybrid(table, 1)
     other = table.new_hybrid_search_builder().with_limit(2)
     other.add_vector_route('embedding', [1., 0.], 2, options={
@@ -210,15 +205,19 @@ def test_hybrid_route_bound_execution_hook_keeps_its_own_builder(search_table):
     assert result.score_getter()(1) > result.score_getter()(0)
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('initial_plan', [False, True])
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats', 'plan_files'])
-def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, native, initial_plan, method):
-    table = search_table.copy_without_time_travel({
-        'scan.native-plan.enabled': str(native).lower(), 'read.native.enabled': 'false'})
+def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, initial_plan, method):
+    table = search_table
+    native = isinstance(table, RustTable)
     scan = table.new_read_builder().new_scan()
     if initial_plan:
-        with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=False):
+        if native:
+            with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
+                       return_value=False):
+                with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                    scan.plan()
+        else:
             scan.plan()
     scanner = scan.file_scanner
     expected = Plan([], 91)
@@ -226,10 +225,16 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, nat
     hook_value = (expected, None) if method == 'scan_with_stats' else ([] if method == 'plan_files' else expected)
     hook = Mock(return_value=hook_value)
     setattr(scanner, hook_name, hook)
+    if native:
+        from pypaimon.read.file_scanner import plan_files
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            plan_files(scanner) if method == 'plan_files' else getattr(scan, method)()
+        hook.assert_not_called()
+        return
     with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported',
                side_effect=AssertionError('Native bypassed a scanner hook')):
         if method == 'plan_files':
-            from pypaimon.read.read_dispatch import plan_files
+            from pypaimon.read.file_scanner import plan_files
             actual = plan_files(scanner)
         else:
             actual = getattr(scan, method)()
@@ -240,10 +245,13 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, nat
 
 
 def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table):
-    scan = search_table.new_read_builder().new_scan()
+    table = rust_table(search_table)
+    scan = table.new_read_builder().new_scan()
     scanner = scan.file_scanner
     scanner.scan = Mock(return_value=Plan([], 91))
-    assert scan.plan().snapshot_id == 91
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        scan.plan()
+    scanner.scan.assert_not_called()
     del scanner.scan
     expected = Plan([], 42)
     with patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True), \
@@ -253,13 +261,12 @@ def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table)
 
 
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):
-    from pypaimon.write.backend_dispatch import validate_row_id_update_rows, native_row_id_update_selected
+    from pypaimon.write.row_id_plan import validate_row_id_update_rows, native_row_id_update_selected
     from pypaimon.write.row_id_plan import capture_row_id_plan
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 
-    table = search_table.copy_without_time_travel({
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
+    table = search_table.copy_without_time_travel({})
     row_ids = pa.array([0, 1], type=pa.int64())
     with _forbid_native():
         captured = capture_row_id_plan(table)
@@ -273,7 +280,7 @@ def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(sea
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats', 'plan_files'])
 def test_subclass_scanner_hook_keeps_original_owner(search_table, method):
     from pypaimon.read.file_scanner import FileScanner
-    from pypaimon.read.read_dispatch import plan_files
+    from pypaimon.read.file_scanner import plan_files
 
     scan = search_table.new_read_builder().new_scan()
     expected = Plan([], 123)
@@ -298,7 +305,7 @@ def test_subclass_scanner_hook_keeps_original_owner(search_table, method):
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats', 'plan_files'])
 def test_scanner_hook_never_bypasses_authorization(search_table, method):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
-    from pypaimon.read.read_dispatch import plan_files
+    from pypaimon.read.file_scanner import plan_files
 
     scan = search_table.new_read_builder().new_scan()
     scan._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))
@@ -321,7 +328,7 @@ def test_scanner_hook_never_bypasses_authorization(search_table, method):
 def test_python_plan_refreshes_mutable_ranges_without_selecting_native(search_table, method, mutation):
     from pypaimon.utils.range import Range
 
-    table = search_table.copy_without_time_travel({'read.native.enabled': 'false'})
+    table = search_table.copy_without_time_travel({})
     builder = table.new_read_builder().with_projection(['id'])
     scan = builder.new_scan().with_row_ranges([Range(0, 0 if mutation == 'append' else 1)])
 

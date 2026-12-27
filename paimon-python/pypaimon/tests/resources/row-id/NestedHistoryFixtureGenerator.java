@@ -75,10 +75,6 @@ public final class NestedHistoryFixtureGenerator {
                             .option("data-evolution.nested-field.enabled", "true")
                             .option("compaction.min.file-num", "2")
                             .option("write-only", "true")
-                            .option("write.native.enabled", "false")
-                            .option("commit.native.enabled", "false")
-                            .option("scan.native-plan.enabled", "false")
-                            .option("read.native.enabled", "false")
                             .build();
             catalog.createTable(identifier, schema, false);
             FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);

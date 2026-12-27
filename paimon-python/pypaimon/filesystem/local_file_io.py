@@ -140,6 +140,7 @@ class LocalFileIO(FileIO):
                     else pafs.FileType.NotFound
                 )
                 self.mtime = stat_info.st_mtime
+                self.mtime_ns = stat_info.st_mtime_ns
         
         return LocalFileStatus(file_path, path)
     
