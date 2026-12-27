@@ -45,6 +45,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
@@ -407,11 +408,13 @@ public class JindoFileIOTest {
         JindoHadoopSystem fs = mock(JindoHadoopSystem.class);
         Path path = new Path("dls://bucket/table/snapshot/LATEST");
         org.apache.hadoop.fs.Path target = new org.apache.hadoop.fs.Path(path.toUri());
-        FSDataOutputStream stream = mock(FSDataOutputStream.class);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        FSDataOutputStream stream = spy(new FSDataOutputStream(bytes, null));
         when(fs.create(target, true)).thenReturn(stream);
 
         new TestingJindoFileIO(fs, target).overwriteFileUtf8(path, "42");
 
+        assertThat(bytes.toByteArray()).isEqualTo("42".getBytes(StandardCharsets.UTF_8));
         verify(stream).close();
     }
 
