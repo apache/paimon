@@ -23,7 +23,9 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.RenamingSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
@@ -703,16 +705,81 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                 serializer.deserialize(
                         serializer.getVersion(), serializer.serialize(original.get(0))));
         replay.addAll(delayed);
-        if (recovery) {
-            try (StreamTableCommit committer = table.newCommit("recovery-user")) {
-                committer.filterAndCommit(Collections.singletonMap(42L, replay));
-            }
-        } else {
-            commit(table, replay, false);
-        }
+        replay(table, replay, recovery);
         assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
                 .isPositive();
         assertRows(table, 1, 2, 3);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void testBlobReplay(boolean expire, boolean recovery) throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("video", DataTypes.BLOB())
+                        .option("data-evolution.enabled", "true")
+                        .option("row-tracking.enabled", "true")
+                        .build(),
+                false);
+        FileStoreTable table = replayTable();
+        List<CommitMessage> original =
+                prepareAppend(table, GenericRow.of(1, Blob.fromData(new byte[] {1})));
+        commit(table, original, false);
+        table.createTag("keep");
+        write(table, GenericRow.of(2, Blob.fromData(new byte[] {2})));
+        write(table, GenericRow.of(3, Blob.fromData(new byte[] {3})));
+        Map<Boolean, List<DataFileMeta>> files =
+                table.store().newScan().plan().files().stream()
+                        .map(ManifestEntry::file)
+                        .sorted(Comparator.comparingLong(DataFileMeta::firstRowId))
+                        .collect(Collectors.partitioningBy(f -> f.fileName().endsWith(".blob")));
+        commit(
+                table,
+                Collections.singletonList(
+                        new DataEvolutionNormalCompactTask(
+                                        BinaryRow.EMPTY_ROW,
+                                        files.get(false),
+                                        Collections.emptyList(),
+                                        false)
+                                .doCompact(table, "worker")),
+                false);
+        commit(
+                table,
+                Collections.singletonList(
+                        new DataEvolutionBlobCompactTask(BinaryRow.EMPTY_ROW, files.get(true))
+                                .doCompact(table, "worker")),
+                false);
+
+        // The tag keeps both files on disk, but only the BLOB deletion survives expiration.
+        if (expire) {
+            assertThat(
+                            table.newExpireSnapshots()
+                                    .config(table.coreOptions().expireConfig())
+                                    .expire())
+                    .isPositive();
+        }
+        long before = table.snapshotManager().latestSnapshotId();
+        if (expire) {
+            assertThatThrownBy(() -> replay(table, original, recovery))
+                    .hasMessageContaining("partial append");
+            assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(before);
+        } else {
+            replay(table, original, recovery);
+        }
+        assertThat(read(table)).hasSize(3);
+    }
+
+    private void replay(FileStoreTable table, List<CommitMessage> messages, boolean recovery)
+            throws Exception {
+        if (recovery) {
+            try (StreamTableCommit committer = table.newCommit("recovery-user")) {
+                committer.filterAndCommit(Collections.singletonMap(42L, messages));
+            }
+        } else {
+            commit(table, messages, false);
+        }
     }
 
     @Test

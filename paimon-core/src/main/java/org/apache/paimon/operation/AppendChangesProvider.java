@@ -57,7 +57,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
+import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Filters replayed appends whose files were removed after writer preparation. */
 final class AppendChangesProvider implements CommitChangesProvider {
@@ -247,11 +250,43 @@ final class AppendChangesProvider implements CommitChangesProvider {
                         tableName,
                         base,
                         end);
+                checkPartialAppends(id);
                 return id;
             }
         }
         checkedThrough = end;
         return null;
+    }
+
+    // Column files can be compacted separately. After a history gap, even an existing
+    // file may have been replaced and kept alive only by a tag.
+    private void checkPartialAppends(long missingSnapshot) {
+        if (removed.isEmpty()) {
+            return;
+        }
+        for (CommitMessage message : appends) {
+            if (message.checkFromSnapshot() >= missingSnapshot) {
+                continue;
+            }
+            ManifestEntryChanges entries = new ManifestEntryChanges(bucket);
+            entries.collect(message);
+            boolean columnFiles = false;
+            boolean replaced = false;
+            boolean pending = false;
+            for (ManifestEntry entry : entries.appendTableFiles) {
+                columnFiles |= isBlobFile(entry.fileName()) || isVectorStoreFile(entry.fileName());
+                if (removed.contains(entry.identifier())) {
+                    replaced = true;
+                } else {
+                    pending = true;
+                }
+            }
+            checkState(
+                    !(columnFiles && replaced && pending),
+                    "Cannot verify a partial append to %s because snapshot %s is missing.",
+                    tableName,
+                    missingSnapshot);
+        }
     }
 
     private void validatePendingFiles(long missingSnapshot) {
