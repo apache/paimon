@@ -55,6 +55,7 @@ import org.apache.paimon.spark.procedure.MaterializeDeletionVectorsProcedure;
 import org.apache.paimon.spark.procedure.MergeBranchProcedure;
 import org.apache.paimon.spark.procedure.MigrateDatabaseProcedure;
 import org.apache.paimon.spark.procedure.MigrateTableProcedure;
+import org.apache.paimon.spark.procedure.PlanCompactionProcedure;
 import org.apache.paimon.spark.procedure.Procedure;
 import org.apache.paimon.spark.procedure.ProcedureBuilder;
 import org.apache.paimon.spark.procedure.PurgeFilesProcedure;
@@ -128,6 +129,7 @@ public class SparkProcedures {
         procedureBuilders.put("delete_branch", DeleteBranchProcedure::builder);
         procedureBuilders.put("rename_branch", RenameBranchProcedure::builder);
         procedureBuilders.put("compact", CompactProcedure::builder);
+        procedureBuilders.put("plan_compaction", PlanCompactionProcedure::builder);
         procedureBuilders.put(
                 "materialize_deletion_vectors", MaterializeDeletionVectorsProcedure::builder);
         procedureBuilders.put("sort_data_evolution", SortDataEvolutionProcedure::builder);
