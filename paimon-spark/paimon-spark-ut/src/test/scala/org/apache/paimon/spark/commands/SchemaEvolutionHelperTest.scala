@@ -19,12 +19,12 @@
 package org.apache.paimon.spark.commands
 
 import org.apache.paimon.schema.{SchemaChange, TableSchema}
-import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable}
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable, SparkTypeUtils}
 import org.apache.paimon.table.{CatalogEnvironment, DelegatedFileStoreTable, FileStoreTable, SchemaModification}
 import org.apache.paimon.types.{DataField, DataTypes}
 
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.types.{CharType, IntegerType, LongType, StructField, StructType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StructField, StructType}
 import org.assertj.core.api.Assertions.{assertThat, assertThatThrownBy}
 
 import java.util.{Arrays, Collections, List => JList}
@@ -33,6 +33,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.JavaConverters._
 
 class SchemaEvolutionHelperTest extends PaimonSparkTestBase {
+
+  private val char3Type = SparkTypeUtils.fromPaimonType(DataTypes.CHAR(3))
 
   private def withWrappedSchemaModification(
       table: FileStoreTable,
@@ -91,7 +93,7 @@ class SchemaEvolutionHelperTest extends PaimonSparkTestBase {
         val baseSchema = baseTable.schema()
         val widenedDataSchema = StructType(
           Seq(
-            StructField("k", CharType(3)),
+            StructField("k", char3Type),
             StructField("v", LongType),
             StructField("other", IntegerType)))
         val plannedTable =
@@ -165,7 +167,7 @@ class SchemaEvolutionHelperTest extends PaimonSparkTestBase {
         val baseSchema = baseTable.schema()
         val widenedDataSchema = StructType(
           Seq(
-            StructField("k", CharType(3)),
+            StructField("k", char3Type),
             StructField("v", LongType),
             StructField("other", IntegerType)))
         val plannedTable =
@@ -224,7 +226,7 @@ class SchemaEvolutionHelperTest extends PaimonSparkTestBase {
         val baseSchema = baseTable.schema()
         val evolvedDataSchema = StructType(
           Seq(
-            StructField("k", CharType(3)),
+            StructField("k", char3Type),
             StructField("v", IntegerType),
             StructField("s", StructType(Seq(StructField("x", IntegerType, nullable = true))))))
         val plannedTable =
@@ -293,7 +295,7 @@ class SchemaEvolutionHelperTest extends PaimonSparkTestBase {
         val baseSchema = baseTable.schema()
         val widenedDataSchema = StructType(
           Seq(
-            StructField("k", CharType(3)),
+            StructField("k", char3Type),
             StructField("v", LongType),
             StructField("other", IntegerType)))
         val plannedTable =
