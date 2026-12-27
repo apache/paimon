@@ -43,7 +43,9 @@ import java.util.Optional;
 
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.BIGINT_UNSIGNED_TO_BIGINT;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.CHAR_TO_STRING;
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.DATE_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.LONGTEXT_TO_BYTES;
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TIMESTAMP_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TINYINT1_NOT_BOOL;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TO_STRING;
 
@@ -261,11 +263,16 @@ public class MySqlTypeUtils {
                         ? DataTypes.DECIMAL(length, scale != null && scale >= 0 ? scale : 0)
                         : DataTypes.STRING();
             case DATE:
-                return DataTypes.DATE();
+                return typeMapping.containsMode(DATE_TO_STRING)
+                        ? DataTypes.STRING()
+                        : DataTypes.DATE();
             case TIME:
                 return DataTypes.TIME();
             case DATETIME:
             case TIMESTAMP:
+                if (typeMapping.containsMode(TIMESTAMP_TO_STRING)) {
+                    return DataTypes.STRING();
+                }
                 if (length == null || length <= 0) {
                     // default precision is 0
                     // see https://dev.mysql.com/doc/refman/8.0/en/date-and-time-type-syntax.html

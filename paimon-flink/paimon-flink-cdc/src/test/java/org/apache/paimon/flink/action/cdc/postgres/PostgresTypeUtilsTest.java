@@ -20,8 +20,8 @@ package org.apache.paimon.flink.action.cdc.postgres;
 
 import org.apache.paimon.flink.action.cdc.TypeMapping;
 import org.apache.paimon.types.DataTypes;
-import org.apache.paimon.types.DecimalType;
 
+import org.apache.flink.table.types.logical.DecimalType;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -32,7 +32,7 @@ public class PostgresTypeUtilsTest {
     private static final TypeMapping EMPTY = TypeMapping.defaultMapping();
 
     /**
-     * Postgres {@code numeric} allows precision up to 1000, which exceeds Paimon {@link
+     * Postgres {@code numeric} allows precision up to 1000, which exceeds Flink {@link
      * DecimalType#MAX_PRECISION} (38). Out-of-range precision must fall back to {@code STRING}
      * instead of throwing, mirroring {@code MySqlTypeUtils}.
      */

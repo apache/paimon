@@ -1730,43 +1730,24 @@ object MergeIntoPaimonDataEvolutionTable {
                       CoreOptions.StartupMode.FROM_SNAPSHOT_FULL
                     )
                       .contains(source.coreOptions().startupMode()) =>
-                val timestampMillis = CoreOptions.SCAN_TIMESTAMP_MILLIS
-                val (readTable, resolvedSnapshot) = source.coreOptions().startupMode() match {
+                val resolvedSnapshot = source.coreOptions().startupMode() match {
                   case CoreOptions.StartupMode.LATEST_FULL | CoreOptions.StartupMode.LATEST =>
                     // Batch scans in these modes ignore time-travel selectors.
-                    (source, source.latestSnapshot().orElse(null))
-                  case _ =>
-                    // Resolving scan.version can mutate options; work on a private copy.
-                    val copied = source.copy(new JHashMap[String, String]())
-                    val scanOptions = copied.coreOptions().toConfiguration()
-                    if (!scanOptions.containsKey(timestampMillis.key())) {
-                      // TimeTravelUtil only resolves canonical keys.
-                      Option(copied.coreOptions().scanTimestampMills())
-                        .foreach(value => scanOptions.set(timestampMillis, value))
-                    }
-                    (copied, TimeTravelUtil.tryTravelOrLatest(copied))
+                    source.latestSnapshot().orElse(null)
+                  case _ => TimeTravelUtil.tryTravelOrLatest(source)
                 }
                 Option(resolvedSnapshot)
-                  .filter(snapshot => readTable.snapshotManager().snapshotExists(snapshot.id()))
+                  .filter(snapshot => source.snapshotManager().snapshotExists(snapshot.id()))
                   .flatMap {
                     snapshot =>
-                      val options = new JHashMap[String, String]()
-                      timeTravelOptionKeys.foreach(options.put(_, null))
-                      timestampMillis
-                        .fallbackKeys()
-                        .asScala
-                        .foreach(key => options.put(key.getKey(), null))
-                      options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshot.id().toString)
-                      options.put(
-                        CoreOptions.SCAN_MODE.key(),
-                        CoreOptions.StartupMode.FROM_SNAPSHOT.toString)
                       // A schema-only change is newer than the data snapshot's read schema.
                       if (snapshot.schemaId() != source.schema().id()) {
                         None
                       } else {
                         // Rollback can reuse a snapshot ID. Keep the resolved snapshot private to
                         // this MERGE so both scans plan from the same manifest lists.
-                        val pinned = readTable.copyWithoutTimeTravel(options)
+                        val pinned = source.copyWithoutTimeTravel(
+                          TimeTravelUtil.snapshotOptions(snapshot.id()))
                         val cache = Caffeine.newBuilder().build[Path, Snapshot]()
                         cache.put(pinned.snapshotManager().snapshotPath(snapshot.id()), snapshot)
                         pinned.setSnapshotCache(cache)
@@ -1806,7 +1787,7 @@ object MergeIntoPaimonDataEvolutionTable {
           (v2Table, relation)
         } else {
           val dynamicOptions = new JHashMap[String, String]()
-          timeTravelOptionKeys.foreach(dynamicOptions.put(_, null))
+          CoreOptions.TIME_TRAVEL_KEYS.asScala.foreach(dynamicOptions.put(_, null))
           dynamicOptions.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), fullSearchMode)
           dynamicOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), snapshotId)
 
@@ -1818,15 +1799,6 @@ object MergeIntoPaimonDataEvolutionTable {
         }
     }
   }
-
-  private def timeTravelOptionKeys: Seq[String] = Seq(
-    CoreOptions.SCAN_SNAPSHOT_ID.key(),
-    CoreOptions.SCAN_TAG_NAME.key(),
-    CoreOptions.SCAN_WATERMARK.key(),
-    CoreOptions.SCAN_TIMESTAMP.key(),
-    CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
-    CoreOptions.SCAN_VERSION.key()
-  )
 
   private[commands] def isModifiedAssignment(assignment: Assignment): Boolean = {
     !sameAttributeReference(assignment.key, assignment.value)

@@ -95,8 +95,16 @@ public interface DeletionVector extends DeletionVectorJudger {
     /** @return the number of distinct integers added to the DeletionVector. */
     long getCardinality();
 
+    /** Estimates the retained heap bytes of this decoded deletion vector for bounded caches. */
+    default long estimatedMemoryBytes() {
+        return 0L;
+    }
+
     /** Returns whether every position in the given non-negative, half-open range is deleted. */
     boolean isRangeDeleted(long startInclusive, long endExclusive);
+
+    /** Returns the number of deleted positions in the given non-negative, half-open range. */
+    long rangeCardinality(long startInclusive, long endExclusive);
 
     /** Iterates over all deleted positions in this deletion vector. */
     void forEachDeletedPosition(LongConsumer consumer);

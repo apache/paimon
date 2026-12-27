@@ -39,7 +39,9 @@ import java.util.stream.IntStream;
 import static org.apache.paimon.flink.action.MultiTablesSinkMode.COMBINED;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.BIGINT_UNSIGNED_TO_BIGINT;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.CHAR_TO_STRING;
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.DATE_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.LONGTEXT_TO_BYTES;
+import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TIMESTAMP_TO_STRING;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TINYINT1_NOT_BOOL;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TO_NULLABLE;
 import static org.apache.paimon.flink.action.cdc.TypeMapping.TypeMappingMode.TO_STRING;
@@ -674,6 +676,85 @@ public class MySqlCdcTypeMappingITCase extends MySqlActionITCaseBase {
                     RowType.of(
                             new DataType[] {DataTypes.INT().notNull(), DataTypes.BIGINT()},
                             new String[] {"pk", "v"}),
+                    Collections.singletonList("pk"));
+        }
+    }
+
+    // ------------------------------ date-to-string / timestamp-to-string ------------------------
+
+    @Test
+    @Timeout(60)
+    public void testDateAndTimestampToString() throws Exception {
+        Map<String, String> mySqlConfig = getBasicMySqlConfig();
+        mySqlConfig.put("database-name", "all_date_to_string_test");
+
+        MySqlSyncDatabaseAction action =
+                syncDatabaseActionBuilder(mySqlConfig)
+                        .withMode(COMBINED.configString())
+                        .withTypeMappingModes(
+                                DATE_TO_STRING.configString(), TIMESTAMP_TO_STRING.configString())
+                        .withTableConfig(getBasicTableConfig())
+                        .build();
+        runActionWithDefaultEnv(action);
+
+        FileStoreTable table = getFileStoreTable("t1");
+        RowType rowType =
+                RowType.of(
+                        new DataType[] {
+                            DataTypes.INT().notNull(),
+                            DataTypes.STRING(),
+                            DataTypes.STRING(),
+                            DataTypes.STRING(),
+                            DataTypes.STRING()
+                        },
+                        new String[] {"pk", "_date", "_datetime", "_datetime3", "_timestamp"});
+        waitForResult(
+                Collections.singletonList(
+                        "+I[1, 2023-03-23, 2023-03-24 14:30:00.000, 2023-03-24 14:30:05.120, NULL]"),
+                table,
+                rowType,
+                Collections.singletonList("pk"));
+
+        try (Statement statement = getStatement()) {
+            statement.executeUpdate("USE all_date_to_string_test");
+
+            // test schema evolution
+            statement.executeUpdate("ALTER TABLE t1 ADD COLUMN _new_date DATE");
+            statement.executeUpdate(
+                    "INSERT INTO t1 VALUES (2, '2024-01-02', NULL, NULL, NULL, '2024-02-03')");
+
+            rowType =
+                    RowType.of(
+                            new DataType[] {
+                                DataTypes.INT().notNull(),
+                                DataTypes.STRING(),
+                                DataTypes.STRING(),
+                                DataTypes.STRING(),
+                                DataTypes.STRING(),
+                                DataTypes.STRING()
+                            },
+                            new String[] {
+                                "pk", "_date", "_datetime", "_datetime3", "_timestamp", "_new_date"
+                            });
+            waitForResult(
+                    Arrays.asList(
+                            "+I[1, 2023-03-23, 2023-03-24 14:30:00.000, 2023-03-24 14:30:05.120, NULL, NULL]",
+                            "+I[2, 2024-01-02, NULL, NULL, NULL, 2024-02-03]"),
+                    table,
+                    rowType,
+                    Collections.singletonList("pk"));
+
+            // test newly created table
+            statement.executeUpdate("CREATE TABLE _new_table (pk INT, d DATE, PRIMARY KEY (pk))");
+            statement.executeUpdate("INSERT INTO _new_table VALUES (1, '2024-01-02')");
+
+            waitingTables("_new_table");
+            waitForResult(
+                    Collections.singletonList("+I[1, 2024-01-02]"),
+                    getFileStoreTable("_new_table"),
+                    RowType.of(
+                            new DataType[] {DataTypes.INT().notNull(), DataTypes.STRING()},
+                            new String[] {"pk", "d"}),
                     Collections.singletonList("pk"));
         }
     }

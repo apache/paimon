@@ -30,8 +30,7 @@ class Plan:
     snapshot_id: Optional[int] = field(default=None)
     _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
     _native_stats: Any = field(default=None, repr=False, compare=False)
-    # A LIMIT hint deferred until after Native row-position selection.
-    _stats_limit: Optional[int] = field(default=None, repr=False, compare=False)
+    _splits_replaced: bool = field(default=False, repr=False, compare=False)
 
     def splits(self) -> List[Split]:
         return self._splits
@@ -41,7 +40,9 @@ class Plan:
         native_stats = self._native_stats
         if native_stats is not None:
             self._scan_stats = ScanStats.from_native(native_stats)
-            self._update_split_counters()
+            # Rust already counted the final files after partition pruning and LIMIT.
+            if self._splits_replaced:
+                self._update_split_counters()
             self._native_stats = None
         return self._scan_stats
 
@@ -57,15 +58,13 @@ class Plan:
         counters = self._scan_stats.planning_counters
         counters.update(final_splits=len(self._splits), splits_after_limit=len(self._splits),
                         final_files=files, planned_data_file_bytes=min(data_bytes, 2 ** 64 - 1))
-        if self._stats_limit is not None:
-            counters['limit'] = self._stats_limit
 
     def _with_splits(self, splits):
         stats = self._scan_stats
         if stats is not None:
             counters = stats.planning_counters
             stats = replace(stats, planning_counters=None if counters is None else dict(counters))
-        selected = replace(self, _splits=list(splits), _scan_stats=stats)
+        selected = replace(self, _splits=list(splits), _scan_stats=stats, _splits_replaced=True)
         selected._update_split_counters()
         return selected
 

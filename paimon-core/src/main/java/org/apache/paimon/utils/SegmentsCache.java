@@ -27,6 +27,7 @@ import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caff
 import javax.annotation.Nullable;
 
 import java.time.Duration;
+import java.util.function.Function;
 
 import static org.apache.paimon.CoreOptions.PAGE_SIZE;
 
@@ -100,6 +101,10 @@ public class SegmentsCache<T> {
     @Nullable
     public Segments getIfPresents(T key) {
         return cache.getIfPresent(key);
+    }
+
+    public Segments get(T key, Function<T, Segments> loader) {
+        return cache.get(key, loader);
     }
 
     public void put(T key, Segments segments) {

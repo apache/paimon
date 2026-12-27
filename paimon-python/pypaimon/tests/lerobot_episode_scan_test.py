@@ -189,7 +189,7 @@ def test_full_scan_after_adding_variant_column(tmp_path):
 
 def test_scan_preserves_null_mask_on_required_variant(group, monkeypatch):
     _, opts, _, _, _, dataset_id = group
-    conn = connect(options=opts)
+    conn = connect(options={**opts, "native.enabled": False})
     get_table = conn.catalog.get_table
     mask = TableQueryAuthResult(None, {"stats": json.dumps({"name": "NULL"})})
 

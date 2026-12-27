@@ -257,8 +257,7 @@ class RayRangeJoinTest(unittest.TestCase):
                        left_on="lid", right_on="rid")
 
     def test_date_to_timestamp_schema_evolution(self):
-        # A DATE->TIMESTAMP evolved key yields date footers in old files and datetime in
-        # new ones; the planner must coerce both to the key type, not compare them raw.
+        # Old DATE bounds cannot be compared with the new TIMESTAMP bounds.
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange
 
@@ -302,9 +301,7 @@ class RayRangeJoinTest(unittest.TestCase):
                                ("2020-06-01 00:00:00", "jun1")])
 
     def test_int_to_string_schema_evolution_no_dropped_rows(self):
-        # INT->STRING isn't order-preserving ('10' < '2'), so an old INT file's footer
-        # bounds are invalid under the new string order. Such files must be treated as
-        # unknown (join every range), not pruned, or rows are silently dropped.
+        # INT to STRING changes the ordering, so pruning by the old bounds could drop rows.
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange
 
@@ -364,19 +361,15 @@ class RayRangeJoinTest(unittest.TestCase):
         self.assertGreaterEqual(len(rjmod._bounded_ranges(clustered, clustered, 4)),
                                 len(rjmod._bounded_ranges(wide, wide, 4)))
 
-    def test_split_key_range_reads_stats(self):
-        # Without manifest stats the planner falls back to the footer.
-        loc = pa.schema([("k", pa.int64()), ("row_id", pa.int64())])
-        self._table("default.rj_stats", loc, [
-            pa.Table.from_pydict({"k": [10, 20, 15], "row_id": [1, 2, 3]}, schema=loc)],
+    def test_missing_stats_leave_bounds_unknown_without_reading_data_files(self):
+        schema = pa.schema([("k", pa.int64())])
+        name = self._table("default.rj_no_bounds", schema, [
+            pa.Table.from_pydict({"k": [10, 20, 15]}, schema=schema)],
             options={"metadata.stats-mode": "none"})
-        ranged, _ = rjmod._plan_ranged_splits(
-            "default.rj_stats", self.catalog_options, None, "k")
-        self.assertTrue(ranged)
-        los = [lo for _, lo, _ in ranged if lo is not None]
-        his = [hi for _, _, hi in ranged if hi is not None]
-        self.assertEqual(min(los), 10)
-        self.assertEqual(max(his), 20)
+        with mock.patch("pyarrow.parquet.read_metadata") as read_metadata:
+            ranged, _ = rjmod._plan_ranged_splits(name, self.catalog_options, None, "k")
+        read_metadata.assert_not_called()
+        self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(None, None)])
 
     def test_manifest_stats_avoid_footer_reads(self):
         schema = pa.schema([("k", pa.int64()), ("v", pa.string())])
@@ -419,26 +412,7 @@ class RayRangeJoinTest(unittest.TestCase):
                 name, self.catalog_options, None, "renamed")
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(3, 9)])
 
-    @pytest.mark.python_plan
-    @pytest.mark.python_write
-    def test_footer_failure_degrades_to_unknown(self):
-        schema = pa.schema([("k", pa.int64())])
-        self._table("default.rj_footer_failure", schema, [
-            pa.Table.from_pydict({"k": [1, 2, 3]}, schema=schema)],
-            options={"metadata.stats-mode": "none"})
-
-        with self.assertLogs(rjmod._LOG, level="WARNING"):
-            with mock.patch("pyarrow.parquet.read_metadata",
-                            side_effect=OSError("not seekable")):
-                ranged, _ = rjmod._plan_ranged_splits(
-                    "default.rj_footer_failure", self.catalog_options, None, "k")
-        self.assertTrue(ranged)
-        self.assertTrue(all(lo is None and hi is None for _, lo, hi in ranged))
-
     def test_stats_mode_none_still_correct(self):
-        # metadata.stats-mode=none only drops manifest stats; the parquet footer still
-        # carries min/max (range_join's actual source), so ranges still work. The
-        # unknown-split fallback itself is covered by the planning-logic tests.
         no_stats = {"metadata.stats-mode": "none"}
         loc = pa.schema([("k", pa.int64()), ("row_id", pa.int64())])
         ins = pa.schema([("k", pa.int64())])
@@ -475,7 +449,7 @@ class RayRangeJoinTest(unittest.TestCase):
 
     def test_pk_nonkey_range_col_untrusted(self):
         # A PK table's non-PK column may be rewritten by merge (aggregation/partial-update)
-        # beyond the footer min/max, so its bounds are untrusted -> every split unknown.
+        # beyond the stored min/max, so its bounds are untrusted -> every split unknown.
         schema = pa.schema([("id", pa.int64()), ("g", pa.int64())])
         self._table("default.rj_agg", schema, [
             pa.Table.from_pydict({"id": [1, 2], "g": [10, 20]}, schema=schema)],

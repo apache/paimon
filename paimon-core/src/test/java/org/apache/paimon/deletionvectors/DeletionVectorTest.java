@@ -202,6 +202,31 @@ public class DeletionVectorTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    public void testRangeCardinalityAcrossBitmapBoundary(boolean bitmap64) {
+        DeletionVector vector =
+                bitmap64 ? new Bitmap64DeletionVector() : new BitmapDeletionVector();
+        assertThat(vector.rangeCardinality(0L, 100L)).isZero();
+
+        long boundary = bitmap64 ? 1L << Integer.SIZE : 1L << Short.SIZE;
+        vector.delete(0L);
+        vector.delete(boundary - 1L);
+        vector.delete(boundary);
+        vector.delete(boundary + 2L);
+        vector.delete(boundary + 10L);
+
+        assertThat(vector.rangeCardinality(0L, 0L)).isZero();
+        assertThat(vector.rangeCardinality(10L, 5L)).isZero();
+        assertThat(vector.rangeCardinality(0L, 1L)).isEqualTo(1L);
+        assertThat(vector.rangeCardinality(boundary - 1L, boundary + 1L)).isEqualTo(2L);
+        assertThat(vector.rangeCardinality(boundary - 1L, boundary + 3L)).isEqualTo(3L);
+        assertThat(vector.rangeCardinality(boundary, boundary + 11L)).isEqualTo(3L);
+        assertThat(vector.rangeCardinality(0L, boundary + 11L)).isEqualTo(5L);
+        assertThat(vector.rangeCardinality(0L, Long.MAX_VALUE)).isEqualTo(5L);
+        assertThat(vector.rangeCardinality(boundary + 11L, Long.MAX_VALUE)).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     public void testRejectCorruptedChecksum(boolean bitmap64) {
         byte[] serialized = serializeDeletionVector(bitmap64);
         serialized[serialized.length - 1] ^= 1;

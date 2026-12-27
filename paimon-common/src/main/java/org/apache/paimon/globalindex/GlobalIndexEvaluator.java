@@ -20,6 +20,10 @@ package org.apache.paimon.globalindex;
 
 import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader.RangeScan;
 import org.apache.paimon.predicate.And;
+import org.apache.paimon.predicate.ArrayContains;
+import org.apache.paimon.predicate.ArrayContainsAll;
+import org.apache.paimon.predicate.ArrayFieldTransform;
+import org.apache.paimon.predicate.ArraysOverlap;
 import org.apache.paimon.predicate.BBoxIntersects;
 import org.apache.paimon.predicate.CompoundFunction;
 import org.apache.paimon.predicate.CompoundPredicate;
@@ -188,7 +192,7 @@ public class GlobalIndexEvaluator implements Closeable {
 
     private CompletableFuture<Optional<Evaluation>> visitLeafAsync(LeafPredicate predicate) {
         LeafPredicate lookup = indexLookup(predicate);
-        Optional<FieldRef> fieldRefOptional = lookup.fieldRefOptional();
+        Optional<FieldRef> fieldRefOptional = indexField(lookup);
         if (!fieldRefOptional.isPresent()) {
             return CompletableFuture.completedFuture(Optional.empty());
         }
@@ -199,9 +203,15 @@ public class GlobalIndexEvaluator implements Closeable {
         List<CompletableFuture<Optional<GlobalIndexResult>>> futures =
                 new ArrayList<>(readers.size());
         for (GlobalIndexReader reader : readers) {
-            futures.add(lookup.function().visit(reader, fieldRef, lookup.literals()));
+            futures.add(lookup.visit(reader));
         }
         return combineFieldResults(predicate, fieldId, futures);
+    }
+
+    static Optional<FieldRef> indexField(LeafPredicate leaf) {
+        return leaf.transform() instanceof ArrayFieldTransform
+                ? Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef())
+                : leaf.fieldRefOptional();
     }
 
     static LeafPredicate indexLookup(LeafPredicate leaf) {
@@ -272,7 +282,7 @@ public class GlobalIndexEvaluator implements Closeable {
 
     /** Recover a run of same-field comparisons expanded from IN or NOT IN by PredicateBuilder. */
     @Nullable
-    private static LeafPredicate sameColumnIn(
+    public static LeafPredicate sameColumnIn(
             CompoundFunction function, List<Predicate> children, int start) {
         if (start + 1 >= children.size() || !(children.get(start) instanceof LeafPredicate)) {
             return null;
@@ -440,7 +450,7 @@ public class GlobalIndexEvaluator implements Closeable {
                                 fallback.combineResults(Arrays.asList(left, right), range));
     }
 
-    static boolean isRangeBound(Predicate predicate) {
+    public static boolean isRangeBound(Predicate predicate) {
         if (!(predicate instanceof LeafPredicate)) {
             return false;
         }
@@ -452,7 +462,7 @@ public class GlobalIndexEvaluator implements Closeable {
                 && leaf.literals().get(0) != null;
     }
 
-    static boolean isLowerBound(LeafPredicate leaf) {
+    public static boolean isLowerBound(LeafPredicate leaf) {
         return leaf.function() instanceof GreaterThan || leaf.function() instanceof GreaterOrEqual;
     }
 
@@ -597,37 +607,62 @@ public class GlobalIndexEvaluator implements Closeable {
 
     private static List<Predicate> pruneRedundantIsNotNullForAnd(
             List<Predicate> children, CompoundPredicate predicate) {
-        if (predicate.function() instanceof Or) {
+        if (predicate.function() instanceof Or
+                || children.stream().noneMatch(GlobalIndexEvaluator::isIsNotNull)) {
             return children;
         }
 
-        // Only a null-rejecting sibling makes "f IS NOT NULL" redundant. A predicate such as
-        // "f IS NULL" must NOT count here: pruning IS NOT NULL from "f IS NULL AND f IS NOT NULL"
-        // would turn the empty result into the set of null rows. So we whitelist explicitly
-        // null-rejecting predicates instead of treating every non-IsNotNull leaf as constraining.
-        Set<String> constrainedFields = new HashSet<>();
+        Set<String> required = new HashSet<>();
         for (Predicate child : children) {
-            if (!isNullRejecting(child)) {
-                continue;
-            }
-            Optional<FieldRef> fieldRef = ((LeafPredicate) child).fieldRefOptional();
-            fieldRef.ifPresent(ref -> constrainedFields.add(ref.name()));
+            required.addAll(requiredNonNullFields(child));
         }
-        if (constrainedFields.isEmpty()) {
-            return children;
-        }
+        children.removeIf(
+                child ->
+                        isIsNotNull(child)
+                                && nullCheckField((LeafPredicate) child)
+                                        .map(required::contains)
+                                        .orElse(false));
+        return children;
+    }
 
-        List<Predicate> pruned = new ArrayList<>(children.size());
-        for (Predicate child : children) {
-            if (isIsNotNull(child)) {
-                Optional<FieldRef> fieldRef = ((LeafPredicate) child).fieldRefOptional();
-                if (fieldRef.isPresent() && constrainedFields.contains(fieldRef.get().name())) {
-                    continue;
+    // A matching AND requires every term. An OR only guarantees fields required by every arm.
+    private static Set<String> requiredNonNullFields(Predicate predicate) {
+        if (predicate instanceof CompoundPredicate) {
+            CompoundPredicate compound = (CompoundPredicate) predicate;
+            boolean isOr = compound.function() instanceof Or;
+            Set<String> fields = new HashSet<>();
+            boolean first = true;
+            for (Predicate child : flattenChildren(compound)) {
+                Set<String> required = requiredNonNullFields(child);
+                if (isOr && !first) {
+                    fields.retainAll(required);
+                } else {
+                    fields.addAll(required);
                 }
+                if (isOr && fields.isEmpty()) {
+                    break;
+                }
+                first = false;
             }
-            pruned.add(child);
+            return fields;
         }
-        return pruned;
+        // IS NULL must never justify removing IS NOT NULL, nor can a guard justify itself.
+        return isNullRejecting(predicate)
+                ? nullCheckField((LeafPredicate) predicate)
+                        .map(Collections::singleton)
+                        .orElse(Collections.emptySet())
+                : Collections.emptySet();
+    }
+
+    private static Optional<String> nullCheckField(LeafPredicate leaf) {
+        if (leaf.transform() instanceof ArrayFieldTransform
+                && (leaf.function() instanceof IsNotNull
+                        || leaf.function() instanceof ArrayContains
+                        || leaf.function() instanceof ArraysOverlap
+                        || leaf.function() instanceof ArrayContainsAll)) {
+            return Optional.of(((ArrayFieldTransform) leaf.transform()).fieldRef().name());
+        }
+        return leaf.fieldRefOptional().map(FieldRef::name);
     }
 
     private static boolean isIsNotNull(Predicate predicate) {

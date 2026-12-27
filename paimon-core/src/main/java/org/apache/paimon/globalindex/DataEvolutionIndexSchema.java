@@ -49,17 +49,18 @@ public final class DataEvolutionIndexSchema {
         this.readType = table.rowType();
     }
 
-    boolean isReadable(IndexFileMeta file) {
-        if (!isCompatible(file)) {
-            return false;
-        }
-        // Child keys are build-only. Never resolve their build selector during a scan.
-        if (MultiValueGlobalIndexerFactory.IDENTIFIER.equals(file.indexType())) {
-            DataType type = readType.getField(file.globalIndexMeta().indexFieldId()).type();
-            return !(type instanceof ArrayType
-                    && ((ArrayType) type).getElementType() instanceof RowType);
-        }
-        return true;
+    boolean supportsColumnFilter(IndexFileMeta file) {
+        // Column-level coverage and search pre-filters cannot distinguish array children.
+        return isCompatible(file)
+                && !isArrayFieldIndex(
+                        file.indexType(),
+                        readType.getField(file.globalIndexMeta().indexFieldId()).type());
+    }
+
+    static boolean isArrayFieldIndex(String indexType, DataType type) {
+        return MultiValueGlobalIndexerFactory.IDENTIFIER.equals(indexType)
+                && type instanceof ArrayType
+                && ((ArrayType) type).getElementType() instanceof RowType;
     }
 
     public boolean isCompatible(IndexFileMeta file) {

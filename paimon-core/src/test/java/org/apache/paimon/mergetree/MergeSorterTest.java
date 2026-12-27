@@ -28,6 +28,7 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.SizedReaderSupplier;
 import org.apache.paimon.testutils.junit.parameterized.ParameterizedTestExtension;
@@ -120,6 +121,31 @@ public class MergeSorterTest {
         } finally {
             ioManager.close();
         }
+    }
+
+    @TestTemplate
+    public void testCloseReadersOnUncheckedIOException() {
+        AtomicInteger closeCount = new AtomicInteger();
+        RecordReader<KeyValue> first =
+                new IteratorRecordReader<KeyValue>(Collections.emptyIterator()) {
+                    @Override
+                    public void close() {
+                        closeCount.incrementAndGet();
+                    }
+                };
+        UncheckedIOException failure =
+                new UncheckedIOException(new IOException("Failed to read schema"));
+        ReaderSupplier<KeyValue> second =
+                () -> {
+                    throw failure;
+                };
+
+        assertThatThrownBy(
+                        () ->
+                                sorter.mergeSortNoSpill(
+                                        Arrays.asList(() -> first, second), null, null, null))
+                .isSameAs(failure);
+        assertThat(closeCount.get()).isEqualTo(1);
     }
 
     @TestTemplate

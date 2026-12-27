@@ -18,6 +18,7 @@
 
 package org.apache.paimon.flink.action;
 
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
@@ -30,6 +31,7 @@ import org.apache.paimon.operation.AppendOnlyFileStoreScan;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -37,12 +39,15 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -50,6 +55,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
 
 /** Order Rewrite Action tests for {@link SortCompactAction}. */
 public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
@@ -388,6 +395,174 @@ public class SortCompactActionForAppendTableITCase extends ActionITCaseBase {
                         .withOrderColumns(Collections.singletonList("f0"));
 
         sortCompactAction.run();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testConcurrentAppendToSamePartitionFailsInsteadOfLosingData(boolean strictMode)
+            throws Exception {
+        prepareData(10, 1);
+        // Strict mode is forced for sort compact, so the table setting does not matter.
+        SortCompactAction action =
+                createAction(
+                        "order",
+                        "size",
+                        Collections.singletonList("f1"),
+                        Lists.newArrayList(
+                                "--table_conf", "commit.strict-mode.enabled=" + strictMode));
+        // Plan the job, which pins the snapshot to read.
+        action.build();
+
+        // Another writer appends to the same partition before the sort compact commits.
+        commit(writeOnce(getTable(), 0, 2));
+        long snapshotBeforeCompact = getTable().latestSnapshot().get().id();
+
+        // Overwriting the partition would drop the appended rows, so the commit must fail.
+        Assertions.assertThatThrownBy(() -> action.execute("Sort Compact Job"))
+                .satisfies(
+                        anyCauseMatches(
+                                RuntimeException.class,
+                                "Giving up committing as commit.strict-mode.enabled is true."));
+        Assertions.assertThat(getTable().latestSnapshot().get().id())
+                .isEqualTo(snapshotBeforeCompact);
+        Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10 + 2 * 2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSortCompactAfterColumnReorder(boolean legacyScanMode) throws Exception {
+        catalog.createDatabase(database, true);
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .option("bucket", "-1")
+                        .build(),
+                false);
+        for (int i = 1; i <= 2; i++) {
+            BatchWriteBuilder builder = getTable().newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(i, i * 10));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        // Move b to the first position without writing a new snapshot.
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.updateColumnPosition(SchemaChange.Move.first("b")),
+                false);
+
+        // A single sink writes both rows into one file.
+        List<String> extraConfigs = Lists.newArrayList("--table_conf", "sink.parallelism=1");
+        if (legacyScanMode) {
+            // log.scan is the legacy spelling of scan.mode.
+            extraConfigs.addAll(Arrays.asList("--table_conf", "log.scan=latest-full"));
+        }
+        createAction("order", "size", Collections.singletonList("a"), extraConfigs).run();
+
+        // The reader reuses its row object, so convert each row inside the callback.
+        FileStoreTable table = getTable();
+        ReadBuilder readBuilder = table.newReadBuilder();
+        List<String> rows =
+                getResult(
+                        readBuilder.newRead(),
+                        readBuilder.newScan().plan().splits(),
+                        table.rowType());
+        // Rows are (b, a) in the current schema.
+        Assertions.assertThat(rows).containsExactlyInAnyOrder("+I[10, 1]", "+I[20, 2]");
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "snapshot-id",
+                "snapshot-full",
+                "legacy-snapshot-full",
+                "tag",
+                "timestamp",
+                "legacy-timestamp"
+            })
+    public void testTimeTravelToOlderSnapshotFailsInsteadOfLosingData(String selector)
+            throws Exception {
+        prepareData(10, 1);
+        Snapshot snapshot = getTable().latestSnapshot().get();
+        getTable().createTag("before-append", snapshot.id());
+        // Make sure the append gets a later commit time, so the timestamp resolves to the snapshot.
+        Thread.sleep(10);
+        // Rows appended after the snapshot the sort compact reads.
+        commit(writeOnce(getTable(), 0, 2));
+        long snapshotBeforeCompact = getTable().latestSnapshot().get().id();
+
+        List<String> timeTravel;
+        switch (selector) {
+            case "snapshot-id":
+                timeTravel = Lists.newArrayList("scan.snapshot-id=" + snapshot.id());
+                break;
+            case "snapshot-full":
+                timeTravel =
+                        Lists.newArrayList(
+                                "scan.mode=from-snapshot-full",
+                                "scan.snapshot-id=" + snapshot.id());
+                break;
+            case "legacy-snapshot-full":
+                timeTravel =
+                        Lists.newArrayList(
+                                "log.scan=from-snapshot-full", "scan.snapshot-id=" + snapshot.id());
+                break;
+            case "tag":
+                timeTravel = Lists.newArrayList("scan.tag-name=before-append");
+                break;
+            case "legacy-timestamp":
+                timeTravel =
+                        Lists.newArrayList("log.scan.timestamp-millis=" + snapshot.timeMillis());
+                break;
+            default:
+                timeTravel = Lists.newArrayList("scan.timestamp-millis=" + snapshot.timeMillis());
+        }
+        List<String> extraConfigs = new ArrayList<>();
+        for (String conf : timeTravel) {
+            extraConfigs.add("--table_conf");
+            extraConfigs.add(conf);
+        }
+
+        Assertions.assertThatThrownBy(
+                        () ->
+                                createAction(
+                                                "order",
+                                                "size",
+                                                Collections.singletonList("f1"),
+                                                extraConfigs)
+                                        .run())
+                .satisfies(
+                        anyCauseMatches(
+                                RuntimeException.class,
+                                "Giving up committing as commit.strict-mode.enabled is true."));
+        Assertions.assertThat(getTable().latestSnapshot().get().id())
+                .isEqualTo(snapshotBeforeCompact);
+        Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10 + 2 * 2);
+    }
+
+    @Test
+    public void testScanModeWithoutKnownSnapshotFails() throws Exception {
+        prepareData(10, 1);
+        long snapshotBeforeCompact = getTable().latestSnapshot().get().id();
+
+        Assertions.assertThatThrownBy(
+                        () ->
+                                createAction(
+                                                "order",
+                                                "size",
+                                                Collections.singletonList("f1"),
+                                                Lists.newArrayList(
+                                                        "--table_conf", "scan.mode=compacted-full"))
+                                        .run())
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("cannot determine the snapshot it reads");
+        Assertions.assertThat(getTable().latestSnapshot().get().id())
+                .isEqualTo(snapshotBeforeCompact);
+        Assertions.assertThat(getData(tableName)).hasSize(2 * 10 * 10);
     }
 
     private void zorder(List<String> columns) throws Exception {

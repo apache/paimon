@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -95,6 +96,11 @@ public class BucketsTable implements ReadonlyTable {
     @Override
     public String name() {
         return storeTable.name() + SYSTEM_TABLE_SPLITTER + BUCKETS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(storeTable, BUCKETS);
     }
 
     @Override

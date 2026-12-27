@@ -95,6 +95,11 @@ public class Bitmap64DeletionVector implements DeletionVector {
     }
 
     @Override
+    public long rangeCardinality(long startInclusive, long endExclusive) {
+        return roaringBitmap.rangeCardinality(startInclusive, endExclusive);
+    }
+
+    @Override
     public boolean isEmpty() {
         return roaringBitmap.isEmpty();
     }
@@ -102,6 +107,11 @@ public class Bitmap64DeletionVector implements DeletionVector {
     @Override
     public long getCardinality() {
         return roaringBitmap.cardinality();
+    }
+
+    @Override
+    public long estimatedMemoryBytes() {
+        return roaringBitmap.estimatedMemoryBytes();
     }
 
     @Override

@@ -22,8 +22,39 @@ from pypaimon.execution.python.read.search.distributed_vector_search import _loa
 from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
 from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead, _top_k
 from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
+from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.table.source.search_execution import SearchTask
 from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+
+
+def _may_have_indexed_rows(split):
+    """Rule out empty buckets on the driver without reading deletion vectors."""
+    if not split.payloads:
+        return False
+    deletions = split.data_split.data_deletion_files or ()
+    if not split.row_ranges_by_file and not deletions:
+        return True
+
+    candidate_files = set()
+    for i, data_file in enumerate(split.data_split.files):
+        ranges = split.row_ranges_by_file.get(data_file.file_name)
+        if ranges is not None and not ranges:
+            continue
+        deletion = deletions[i] if i < len(deletions) else None
+        if deletion is not None and deletion.cardinality == data_file.row_count:
+            continue
+        candidate_files.add(data_file.file_name)
+
+    if not candidate_files:
+        return False
+
+    # A promoted APPEND file can be absent from both the index and uncovered_data_files.
+    # Use the same source files as the worker, even when file_source is missing.
+    return any(
+        source.file_name in candidate_files
+        for payload in split.payloads
+        for source in PrimaryKeyIndexSourceMeta.from_index_file(payload).source_files
+    )
 
 
 class DistributedPrimaryKeyVectorRead(PrimaryKeyVectorRead):
@@ -45,7 +76,7 @@ class DistributedPrimaryKeyVectorRead(PrimaryKeyVectorRead):
         context = self._context(plan)
         work = [SearchTask(_search_index_bucket, context,
                            (plan.snapshot_id, split, indexed_limit))
-                for split in plan.splits() if split.payloads]
+                for split in plan.splits() if _may_have_indexed_rows(split)]
         if not work:
             return []
 
@@ -120,7 +151,7 @@ class DistributedBatchPrimaryKeyVectorRead(BatchPrimaryKeyVectorRead):
                    self._vector_column, self._query_vectors, self._options)
         work = [SearchTask(operation, context, (
             plan.snapshot_id, split, limit if indexed else self._index_metric))
-            for split in plan.splits() if (split.payloads if indexed else split.uncovered_data_files)]
+            for split in plan.splits() if (_may_have_indexed_rows(split) if indexed else split.uncovered_data_files)]
         candidates = [[] for _ in self._query_vectors]
         if not work:
             return candidates

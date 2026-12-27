@@ -43,7 +43,6 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
-import org.apache.paimon.types.DataTypeCasts;
 import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.MapType;
@@ -903,7 +902,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                 }
                 if (!blobCompatible
                         && !structCompatible
-                        && !DataTypeCasts.supportsCompatibleCast(paimonType, targetField.type())) {
+                        && !supportsFlinkInput(paimonType, targetField.type())) {
                     throw new IllegalStateException(
                             String.format(
                                     "DataType incompatible of field %s: %s is not compatible with %s",
@@ -951,8 +950,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
             }
             MapType sourceMap = (MapType) source;
             MapType targetMap = (MapType) target;
-            return DataTypeCasts.supportsCompatibleCast(
-                            sourceMap.getKeyType(), targetMap.getKeyType())
+            return supportsFlinkInput(sourceMap.getKeyType(), targetMap.getKeyType())
                     && isBinaryType(sourceMap.getValueType());
         }
         return false;
@@ -972,7 +970,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                 if (!isCompatiblePartialStruct((RowType) partField.type(), (RowType) fullSubType)) {
                     return false;
                 }
-            } else if (!DataTypeCasts.supportsCompatibleCast(partField.type(), fullSubType)) {
+            } else if (!supportsFlinkInput(partField.type(), fullSubType)) {
                 return false;
             }
         }
@@ -1006,7 +1004,7 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                 if (!isFullyCompatibleStruct((RowType) sourceSubType, (RowType) targetSubType)) {
                     return false;
                 }
-            } else if (!DataTypeCasts.supportsCompatibleCast(sourceSubType, targetSubType)) {
+            } else if (!supportsFlinkInput(sourceSubType, targetSubType)) {
                 return false;
             }
         }

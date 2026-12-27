@@ -314,3 +314,21 @@ CREATE TABLE t1 (
 );
 
 INSERT INTO t1 VALUES (1, 12345, 56789, 123456789);
+
+-- ################################################################################
+--  testAllDateToString
+-- ################################################################################
+
+CREATE DATABASE all_date_to_string_test;
+USE all_date_to_string_test;
+
+CREATE TABLE t1 (
+    pk INT,
+    _date DATE,
+    _datetime DATETIME,
+    _datetime3 DATETIME(3),
+    _timestamp TIMESTAMP(6) NULL,
+    PRIMARY KEY (pk)
+);
+
+INSERT INTO t1 VALUES (1, '2023-03-23', '2023-03-24 14:30:00', '2023-03-24 14:30:05.120', NULL);

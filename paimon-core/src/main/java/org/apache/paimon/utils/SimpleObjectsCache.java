@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.ObjLongConsumer;
 
 /** Cache records to {@link SegmentsCache} by compacted serializer. */
 @ThreadSafe
@@ -68,6 +69,11 @@ public class SimpleObjectsCache<K, V> extends ObjectsCache<K, V, Segments> {
 
     @Override
     protected Segments createSegments(K key, @Nullable Long fileSize) {
+        return createSegments(key, fileSize, null);
+    }
+
+    protected Segments createSegments(
+            K key, @Nullable Long fileSize, @Nullable ObjLongConsumer<InternalRow> index) {
         InternalRowSerializer formatSerializer = this.formatSerializer.get();
         try (CloseableIterator<InternalRow> iterator = reader.apply(key, fileSize)) {
             ArrayList<MemorySegment> segments = new ArrayList<>();
@@ -77,7 +83,11 @@ public class SimpleObjectsCache<K, V> extends ObjectsCache<K, V, Segments> {
                     new SimpleCollectingOutputView(segments, segmentSource, cache.pageSize());
             while (iterator.hasNext()) {
                 InternalRow row = iterator.next();
-                formatSerializer.serializeToPages(row, output);
+                long offset = output.getCurrentOffset();
+                int padding = formatSerializer.serializeToPages(row, output);
+                if (index != null) {
+                    index.accept(row, offset + padding);
+                }
             }
             return Segments.create(segments, output.getCurrentPositionInSegment());
         } catch (Exception e) {
@@ -127,7 +137,7 @@ public class SimpleObjectsCache<K, V> extends ObjectsCache<K, V, Segments> {
         }
     }
 
-    private static RandomAccessInputView createInputView(Segments segments) {
+    protected static RandomAccessInputView createInputView(Segments segments) {
         if (segments instanceof MultiSegments) {
             MultiSegments memorySegments = (MultiSegments) segments;
             return new RandomAccessInputView(

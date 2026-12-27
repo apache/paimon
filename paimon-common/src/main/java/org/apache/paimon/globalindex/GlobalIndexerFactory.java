@@ -34,6 +34,17 @@ public interface GlobalIndexerFactory {
         return false;
     }
 
+    /** Evaluate a term predicate on a row with the same analyzer as the full-text writer. */
+    default boolean matchesText(String text, String query, boolean all, String options) {
+        throw new UnsupportedOperationException(
+                "Index type '" + identifier() + "' does not support text matching.");
+    }
+
+    /** Whether a file can answer term predicates exactly with the given analysis options. */
+    default boolean supportsTextMatch(GlobalIndexIOMeta file, String options) {
+        return false;
+    }
+
     /**
      * Select index files using metadata only. Implementations must retain every file that may
      * match; the default keeps all files when no safe pruning is available.

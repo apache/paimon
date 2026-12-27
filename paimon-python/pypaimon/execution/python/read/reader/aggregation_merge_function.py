@@ -25,14 +25,11 @@ per-field :class:`FieldAggregator` configured in table options.
 earlier writes left null; ``AggregateMergeFunction`` runs an actual
 aggregation (sum / max / min / last_value / ...) per column.
 
-This is the **core merge semantics only**. Retract on DELETE /
-UPDATE_BEFORE rows (with ``aggregation.remove-record-on-delete`` and
-``fields.<field>.ignore-retract`` opt-ins) and 1 additional
-aggregator (``rbm64``)
-are intentionally deferred. Non-INSERT row
-kinds raise ``NotImplementedError`` at :meth:`add` time so we never
-silently corrupt data with a half-implemented contract, and
-out-of-scope aggregator identifiers / options are rejected up-front in
+DELETE / UPDATE_BEFORE rows are retracted from each field through
+:meth:`FieldAggregator.retract`, like Java; aggregators without retract
+support raise unless ``fields.<field>.ignore-retract`` is set.
+``aggregation.remove-record-on-delete`` and the ``rbm64`` aggregator
+are not supported yet and are rejected up-front in
 :mod:`pypaimon.execution.python.read.merge_engine_support`.
 """
 
@@ -159,23 +156,13 @@ class AggregateMergeFunction:
         self._latest_kv = None
 
     def add(self, kv: KeyValue) -> None:
-        row_kind_byte = kv.value_row_kind_byte
-        if not RowKind.is_add_byte(row_kind_byte):
-            # DELETE / UPDATE_BEFORE rows are not supported by this
-            # merge engine. Refuse them rather than silently swallow
-            # rows, which would let aggregations diverge from the
-            # underlying data.
-            raise NotImplementedError(
-                "AggregateMergeFunction received a {} row; the "
-                "aggregation merge engine does not yet implement "
-                "retract (DELETE / UPDATE_BEFORE) handling. Tables "
-                "producing such rows are not yet supported."
-                .format(RowKind(row_kind_byte).to_string())
-            )
-
+        is_retract = not RowKind.is_add_byte(kv.value_row_kind_byte)
         for i, agg in enumerate(self._field_aggregators):
             input_val = kv.value.get_field(i)
-            self._accumulators[i] = agg.agg(self._accumulators[i], input_val)
+            if is_retract:
+                self._accumulators[i] = agg.retract(self._accumulators[i], input_val)
+            else:
+                self._accumulators[i] = agg.agg(self._accumulators[i], input_val)
         self._latest_kv = kv
 
     def get_result(self) -> Optional[KeyValue]:

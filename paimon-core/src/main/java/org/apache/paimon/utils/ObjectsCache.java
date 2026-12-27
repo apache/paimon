@@ -76,33 +76,39 @@ public abstract class ObjectsCache<K, V, S extends Segments> {
     public <R> List<R> read(
             K key, @Nullable Long fileSize, Filters<V> filters, Function<V, R> convertor)
             throws IOException {
-        @SuppressWarnings("unchecked")
-        S segments = (S) cache.getIfPresents(key);
-        if (segments != null) {
-            if (cacheMetrics != null) {
-                cacheMetrics.increaseHitObject();
-            }
-            return readFromSegments(segments, filters, convertor);
-        } else {
-            if (cacheMetrics != null) {
-                cacheMetrics.increaseMissedObject();
-            }
-            if (fileSize == null) {
-                fileSize = fileSizeFunction.apply(key);
-            }
-            if (fileSize <= cache.maxElementSize()) {
-                segments = createSegments(key, fileSize);
-                cache.put(key, segments);
-                return readFromSegments(segments, filters, convertor);
-            } else {
+        S segments = getCachedSegments(key);
+        if (segments == null) {
+            long size = fileSize == null ? fileSizeFunction.apply(key) : fileSize;
+            if (size > cache.maxElementSize()) {
                 return readFromIterator(
-                        createFilteredIterator(key, fileSize, filters),
+                        createFilteredIterator(key, size, filters),
                         projectedSerializer,
                         filters.readFilter(),
                         filters.readVFilter(),
                         convertor);
             }
+            segments = loadSegments(key, size);
         }
+        return readFromSegments(segments, filters, convertor);
+    }
+
+    @Nullable
+    @SuppressWarnings("unchecked")
+    protected S getCachedSegments(K key) {
+        S segments = (S) cache.getIfPresents(key);
+        if (cacheMetrics != null) {
+            if (segments == null) {
+                cacheMetrics.increaseMissedObject();
+            } else {
+                cacheMetrics.increaseHitObject();
+            }
+        }
+        return segments;
+    }
+
+    @SuppressWarnings("unchecked")
+    protected S loadSegments(K key, long fileSize) {
+        return (S) cache.get(key, k -> createSegments(k, fileSize));
     }
 
     /** Iterator for a file too large to cache; subclasses may push {@code filters} into it. */

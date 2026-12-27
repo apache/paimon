@@ -18,6 +18,8 @@
 
 package org.apache.paimon.rest;
 
+import org.apache.paimon.catalog.Identifier;
+
 import java.util.HashMap;
 import java.util.Map;
 
@@ -25,30 +27,30 @@ import java.util.Map;
 public class DataTokenStore {
 
     // as warehouse means one catalog instance, so we use warehouse as key to store data token
-    private static final Map<String, Map<String, RESTToken>> warehouse2DataTokenStore =
+    private static final Map<String, Map<Identifier, RESTToken>> warehouse2DataTokenStore =
             new HashMap<>();
 
-    public static void putDataToken(String warehouse, String tableFullName, RESTToken dataToken) {
-        Map<String, RESTToken> dataTokenStore = warehouse2DataTokenStore.get(warehouse);
+    public static void putDataToken(String warehouse, Identifier table, RESTToken dataToken) {
+        Map<Identifier, RESTToken> dataTokenStore = warehouse2DataTokenStore.get(warehouse);
         if (dataTokenStore == null) {
             dataTokenStore = new HashMap<>();
             warehouse2DataTokenStore.put(warehouse, dataTokenStore);
         }
-        dataTokenStore.put(tableFullName, dataToken);
+        dataTokenStore.put(table, dataToken);
     }
 
-    public static RESTToken getDataToken(String warehouse, String tableFullName) {
-        Map<String, RESTToken> dataTokenStore = warehouse2DataTokenStore.get(warehouse);
+    public static RESTToken getDataToken(String warehouse, Identifier table) {
+        Map<Identifier, RESTToken> dataTokenStore = warehouse2DataTokenStore.get(warehouse);
         if (dataTokenStore == null) {
             return null;
         }
-        return dataTokenStore.get(tableFullName);
+        return dataTokenStore.get(table);
     }
 
-    public static void removeDataToken(String warehouse, String tableFullName) {
-        Map<String, RESTToken> dataTokenStore = warehouse2DataTokenStore.get(warehouse);
-        if (dataTokenStore != null && dataTokenStore.containsKey(tableFullName)) {
-            dataTokenStore.remove(tableFullName);
+    public static void removeDataToken(String warehouse, Identifier table) {
+        Map<Identifier, RESTToken> dataTokenStore = warehouse2DataTokenStore.get(warehouse);
+        if (dataTokenStore != null && dataTokenStore.containsKey(table)) {
+            dataTokenStore.remove(table);
             warehouse2DataTokenStore.put(warehouse, dataTokenStore);
         }
     }

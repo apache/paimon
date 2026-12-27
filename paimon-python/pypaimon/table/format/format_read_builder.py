@@ -17,16 +17,37 @@
 
 from typing import List, Optional
 
+from pypaimon.table.source import ReadBuilder, TableRead
 from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.read.push_down_utils import extract_partition_spec_from_predicate
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import ArrayType, DataField, MapType, RowType
 from pypaimon.table.format.format_table import FormatTable
 from pypaimon.table.format.format_table_scan import FormatTableScan
 from pypaimon.table.format.format_table_read import FormatTableRead
 
 
-class FormatReadBuilder:
+def format_arrow_field(field, data_type):
+    """Keep sub-millisecond TIME values in text files and distributed read schemas."""
+    import pyarrow
+    if pyarrow.types.is_time(field.type):
+        from pypaimon.table.row.generic_row import _parse_type_precision_scale
+        precision, _ = _parse_type_precision_scale(data_type)
+        # Schemas inferred from Arrow use TIME(0) even for fractional values.
+        if 1 <= precision <= 3:
+            return field
+        return field.with_type(pyarrow.time64('us' if 4 <= precision <= 6 else 'ns'))
+    if isinstance(data_type, ArrayType):
+        return field.with_type(pyarrow.list_(format_arrow_field(field.type.value_field, data_type.element)))
+    if isinstance(data_type, MapType):
+        return field.with_type(pyarrow.map_(format_arrow_field(field.type.key_field, data_type.key),
+                                            format_arrow_field(field.type.item_field, data_type.value)))
+    if isinstance(data_type, RowType):
+        return field.with_type(pyarrow.struct([format_arrow_field(child, f.type)
+                                               for child, f in zip(field.type, data_type.fields)]))
+    return field
+
+
+class FormatReadBuilder(ReadBuilder):
     def __init__(self, table: FormatTable):
         self.table = table
         self._projection: Optional[List[str]] = None
@@ -38,9 +59,11 @@ class FormatReadBuilder:
         self._predicate = predicate
         return self
 
-    def with_projection(self, projection: List[str]) -> "FormatReadBuilder":
-        self._projection = projection
-        return self
+    def arrow_schema(self):
+        import pyarrow
+        from pypaimon.schema.data_types import PyarrowFieldParser
+        return pyarrow.schema([format_arrow_field(PyarrowFieldParser.from_paimon_field(f), f.type)
+                               for f in self.read_type()])
 
     def with_limit(self, limit: int) -> "FormatReadBuilder":
         self._limit = limit
@@ -58,20 +81,20 @@ class FormatReadBuilder:
             partition_filter = extract_partition_spec_from_predicate(
                 self._predicate, self.table.partition_keys
             )
-        return FormatTableScan(self.table, partition_filter=partition_filter)
+        return FormatTableScan(self.table, partition_filter=partition_filter,
+                               include_unknown_partitions=True)
 
-    def new_read(self) -> FormatTableRead:
-        return FormatTableRead(
+    def new_read(self) -> TableRead:
+        return self._project_reader(FormatTableRead(
             table=self.table,
             projection=self._projection,
             limit=self._limit,
             predicate=self._predicate,
-        )
-
-    def new_predicate_builder(self) -> PredicateBuilder:
-        return PredicateBuilder(self.read_type())
+            partition_filter=self._partition_filter,
+        ))
 
     def read_type(self) -> List[DataField]:
         if self._projection:
-            return [f for f in self.table.fields if f.name in self._projection]
+            fields = {field.name: field for field in self.table.fields}
+            return [fields[name] for name in self._projection if name in fields]
         return list(self.table.fields)

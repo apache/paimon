@@ -134,24 +134,23 @@ def test_catalog_provider_plan_cache_preserves_overridden_table_hook():
 
     provider = HookedProvider('default.data', {}, predicate=object(), projection=['id'], limit=4)
     provider.table_calls = 0
-    provider.overridden_table = object()
-    builder = Mock()
+    provider.overridden_table = Mock()
+    builder = provider.overridden_table.new_read_builder.return_value
     builder.with_filter.return_value = builder
     builder.with_projection.return_value = builder
     builder.with_limit.return_value = builder
-    builder._output_projection = object()
+    builder.output_projection.return_value = object()
     fields, splits = [object()], [object()]
     builder.read_type.return_value = fields
     builder.new_scan.return_value.plan.return_value.splits.return_value = splits
 
-    with patch('pypaimon.read.read_builder.ReadBuilder', return_value=builder) as construct:
-        assert provider.splits() is splits
-        assert provider.read_type() is fields
-        assert provider.output_projection() is builder._output_projection
-        assert provider.splits() is splits
+    assert provider.splits() is splits
+    assert provider.read_type() is fields
+    assert provider.output_projection() is builder.output_projection.return_value
+    assert provider.splits() is splits
 
     assert provider.table_calls == 1
-    construct.assert_called_once_with(provider.overridden_table)
+    provider.overridden_table.new_read_builder.assert_called_once_with()
     builder.with_filter.assert_called_once_with(provider._predicate)
     builder.with_projection.assert_called_once_with(['id'])
     builder.with_limit.assert_called_once_with(4)

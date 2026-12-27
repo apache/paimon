@@ -20,6 +20,7 @@ package org.apache.paimon.utils;
 
 import org.apache.paimon.annotation.VisibleForTesting;
 
+import org.roaringbitmap.ContainerPointer;
 import org.roaringbitmap.RoaringBitmap;
 
 import java.io.DataInput;
@@ -81,6 +82,22 @@ public class RoaringBitmap32 {
     public boolean containsRange(long startInclusive, long endExclusive) {
         return roaringBitmap.rangeCardinality(startInclusive, endExclusive)
                 == endExclusive - startInclusive;
+    }
+
+    /** Returns the number of set positions in the given non-negative, half-open range. */
+    public long rangeCardinality(long startInclusive, long endExclusive) {
+        if (startInclusive >= endExclusive) {
+            return 0L;
+        }
+        long clampedStart = Math.max(0L, startInclusive);
+        long maxExclusive = (long) MAX_VALUE + 1L;
+        if (clampedStart >= maxExclusive) {
+            return 0L;
+        }
+        long clampedEnd = Math.min(endExclusive, maxExclusive);
+        return clampedStart >= clampedEnd
+                ? 0L
+                : roaringBitmap.rangeCardinality(clampedStart, clampedEnd);
     }
 
     public boolean isEmpty() {
@@ -157,6 +174,24 @@ public class RoaringBitmap32 {
 
     public void clear() {
         roaringBitmap.clear();
+    }
+
+    /**
+     * Estimates the retained heap size of this bitmap, including per-container object and array
+     * overhead for sparse bitmaps.
+     */
+    public long estimatedMemoryBytes() {
+        return estimatedMemoryBytes(roaringBitmap);
+    }
+
+    static long estimatedMemoryBytes(RoaringBitmap bitmap) {
+        long size = 128L + bitmap.getLongSizeInBytes();
+        ContainerPointer pointer = bitmap.getContainerPointer();
+        while (pointer.getContainer() != null) {
+            size += 64L;
+            pointer.advance();
+        }
+        return size;
     }
 
     public void flip(final long rangeStart, final long rangeEnd) {

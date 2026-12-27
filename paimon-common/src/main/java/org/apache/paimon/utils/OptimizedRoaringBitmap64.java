@@ -135,6 +135,30 @@ public class OptimizedRoaringBitmap64 {
         return true;
     }
 
+    /** Returns the number of set positions in the given non-negative, half-open range. */
+    public long rangeCardinality(long startInclusive, long endExclusive) {
+        if (startInclusive >= endExclusive || bitmaps.length == 0) {
+            return 0L;
+        }
+        long clampedStart = Math.max(0L, startInclusive);
+        if (clampedStart >= endExclusive) {
+            return 0L;
+        }
+        int firstKey = key(clampedStart);
+        if (firstKey >= bitmaps.length) {
+            return 0L;
+        }
+        int lastKey = Math.min(key(endExclusive - 1L), bitmaps.length - 1);
+        long count = 0L;
+        for (int key = firstKey; key <= lastKey; key++) {
+            long bitmapStart = toPosition(key, 0);
+            long start = Math.max(0L, clampedStart - bitmapStart);
+            long end = Math.min(1L << Integer.SIZE, endExclusive - bitmapStart);
+            count += bitmaps[key].rangeCardinality(start, end);
+        }
+        return count;
+    }
+
     /**
      * Indicates whether the bitmap has any positions set.
      *
@@ -210,6 +234,20 @@ public class OptimizedRoaringBitmap64 {
         long size = BITMAP_COUNT_SIZE_BYTES;
         for (RoaringBitmap bitmap : bitmaps) {
             size += BITMAP_KEY_SIZE_BYTES + bitmap.serializedSizeInBytes();
+        }
+        return size;
+    }
+
+    /**
+     * Estimates the retained heap size of this 64-bit bitmap, including per-bitmap and
+     * per-container overhead for sparse bitmaps.
+     */
+    public long estimatedMemoryBytes() {
+        long size = 64L + (long) bitmaps.length * 64L;
+        for (RoaringBitmap bitmap : bitmaps) {
+            if (bitmap != null) {
+                size += RoaringBitmap32.estimatedMemoryBytes(bitmap);
+            }
         }
         return size;
     }

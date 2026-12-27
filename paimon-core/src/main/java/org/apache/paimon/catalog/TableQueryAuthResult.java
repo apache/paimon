@@ -113,13 +113,17 @@ public class TableQueryAuthResult implements Serializable {
             return false;
         }
         TableQueryAuthResult that = (TableQueryAuthResult) o;
-        return parsedFilterConjuncts().equals(that.parsedFilterConjuncts())
-                && extractColumnMasking().equals(that.extractColumnMasking());
+        return hasSameRowFilter(that) && extractColumnMasking().equals(that.extractColumnMasking());
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(parsedFilterConjuncts(), extractColumnMasking());
+    }
+
+    /** Compare row filters independently of catalog ordering and column masks. */
+    public boolean hasSameRowFilter(TableQueryAuthResult other) {
+        return parsedFilterConjuncts().equals(other.parsedFilterConjuncts());
     }
 
     private Set<Predicate> parsedFilterConjuncts() {

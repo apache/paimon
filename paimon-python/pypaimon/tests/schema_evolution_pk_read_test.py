@@ -229,7 +229,7 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
     def test_pk_first_row_add_column(self):
         s0 = pa.schema([self._pk('id', pa.int64(), nullable=False),
                         ('v', pa.string())])
-        table = self._create('pk_first_row', s0, 'first-row')
+        table = self._create('pk_first_row', s0, 'first-row', extra={'write-only': 'true'})
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 'v': ['first']}, schema=s0))
 
@@ -341,10 +341,6 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                             ('ts', pa.int64()), ('v', pa.string())])
         table = self._create('pk_rename_trailing_sequence', schema, 'partial-update', extra={
             'sequence.field': 'ts,',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
         })
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 'ts': [10], 'v': ['early']}, schema=schema))
@@ -356,10 +352,10 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         ])
         table = self.catalog.get_table('default.pk_rename_trailing_sequence')
         self.assertEqual(self._read_sorted(table), [{'id': 1, 'stamp': 10, 'v': 'early'}])
-        self.assertEqual(table.table_schema.options['sequence.field'], 'stamp,')
+        self.assertEqual(table.table_schema.options['sequence.field'], 'stamp')
         self.assertEqual(table.options.sequence_field(), ['stamp'])
 
-    def test_pk_rename_rejects_conflicting_sequence_field_bindings(self):
+    def test_pk_rename_preserves_java_sequence_field_binding(self):
         nbsp_ts = '\u00a0ts'
         schema = pa.schema([self._pk('id', pa.int64(), nullable=False),
                             ('t0', pa.int64()), (nbsp_ts, pa.int64()),
@@ -370,25 +366,22 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                 name = 'pk_rename_conflicting_sequence_' + case
                 table = self._create(name, schema, 'partial-update', extra={
                     'sequence.field': sequence_field,
-                    'scan.native-plan.enabled': 'false',
-                    'read.native.enabled': 'false',
-                    'write.native.enabled': 'false',
-                    'commit.native.enabled': 'false',
                 })
                 for java_ts, python_ts, amount in [(10, 1, 100), (9, 99, 900)]:
                     self._write(table, pa.Table.from_pydict({
                         'id': [1], 't0': [5], nbsp_ts: [java_ts], 'ts': [python_ts], 'amount': [amount],
                     }, schema=schema))
 
-                expected = [{'id': 1, 't0': 5, nbsp_ts: 9, 'ts': 99, 'amount': 900}]
+                # Java's String.trim keeps NBSP, so the first row has the greater sequence.
+                expected = [{'id': 1, 't0': 5, nbsp_ts: 10, 'ts': 1, 'amount': 100}]
                 self.assertEqual(self._read_sorted(table), expected)
                 schema_id = table.table_schema.id
-                with self.assertRaisesRegex(RuntimeError, 'Ambiguous sequence.field rename'):
-                    self.catalog.alter_table('default.' + name, [SchemaChange.rename_column(nbsp_ts, new_name)])
+                self.catalog.alter_table('default.' + name, [SchemaChange.rename_column(nbsp_ts, new_name)])
 
                 table = self.catalog.get_table('default.' + name)
-                self.assertEqual(table.table_schema.id, schema_id)
-                self.assertEqual(table.table_schema.options['sequence.field'], sequence_field)
+                self.assertEqual(table.table_schema.id, schema_id + 1)
+                self.assertEqual(table.options.sequence_field(), ['t0', new_name])
+                expected[0][new_name] = expected[0].pop(nbsp_ts)
                 self.assertEqual(self._read_sorted(table), expected)
 
     def test_pk_rename_to_empty_sequence_field_name(self):
@@ -396,23 +389,20 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                             ('ts', pa.int64()), ('v', pa.string())])
         table = self._create('pk_rename_empty_sequence', schema, 'partial-update', extra={
             'sequence.field': 't0,ts',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
         })
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 't0': [5], 'ts': [10], 'v': ['high']}, schema=schema))
         self._write(table, pa.Table.from_pydict(
             {'id': [1], 't0': [5], 'ts': [9], 'v': ['low']}, schema=schema))
 
-        self.catalog.alter_table('default.pk_rename_empty_sequence', [
-            SchemaChange.rename_column('ts', ' ,'),
-            SchemaChange.rename_column(' ,', ''),
-        ])
+        with self.assertRaisesRegex((RuntimeError, ValueError), "non-whitespace character"):
+            self.catalog.alter_table('default.pk_rename_empty_sequence', [
+                SchemaChange.rename_column('ts', ' ,'),
+                SchemaChange.rename_column(' ,', ''),
+            ])
         table = self.catalog.get_table('default.pk_rename_empty_sequence')
-        self.assertEqual(self._read_sorted(table), [{'id': 1, 't0': 5, '': 10, 'v': 'high'}])
-        self.assertEqual(table.options.sequence_field(), ['t0', ''])
+        self.assertEqual(self._read_sorted(table), [{'id': 1, 't0': 5, 'ts': 10, 'v': 'high'}])
+        self.assertEqual(table.options.sequence_field(), ['t0', 'ts'])
 
     def test_pk_rename_non_trailing_sequence_field_to_empty(self):
         name = 'non_trailing_empty_sequence'
@@ -420,10 +410,6 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
                             ('t0', pa.int64()), ('other_ts', pa.int64())])
         table = self._create(name, schema, 'partial-update', extra={
             'sequence.field': ' ts,t0',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
         })
         for ts, other_ts in [(10, 1), (9, 99)]:
             self._write(table, pa.Table.from_pydict(
@@ -432,10 +418,11 @@ class SchemaEvolutionPkReadTest(unittest.TestCase):
         changes = [SchemaChange.rename_column('ts', ' ts'),
                    SchemaChange.rename_column(' ts', ''),
                    SchemaChange.rename_column('other_ts', 'ts')]
-        self.catalog.alter_table('default.' + name, changes)
+        with self.assertRaisesRegex((RuntimeError, ValueError), "non-whitespace character"):
+            self.catalog.alter_table('default.' + name, changes)
         table = self.catalog.get_table('default.' + name)
-        self.assertEqual([row[''] for row in self._read_sorted(table)], [10])
-        self.assertEqual(table.options.sequence_field(), ['', 't0'])
+        self.assertEqual([row['ts'] for row in self._read_sorted(table)], [10])
+        self.assertEqual(table.options.sequence_field(), ['ts', 't0'])
 
     # -- B11: drop a value column then re-add the same name --------------
 

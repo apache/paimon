@@ -24,6 +24,9 @@ import org.apache.paimon.flink.sink.state.StateStore;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionTimeExtractor;
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.StringUtils;
 
 import org.apache.flink.api.common.state.ListState;
@@ -36,16 +39,20 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.apache.paimon.CoreOptions.PARTITION_MARK_DONE_WHEN_END_INPUT;
 import static org.apache.paimon.flink.FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE;
@@ -63,6 +70,9 @@ public class PartitionMarkDoneTrigger {
 
     private final State state;
     private final PartitionTimeExtractor timeExtractor;
+    private final Set<String> datePartitionKeys;
+    private final String defaultPartitionName;
+    private final boolean legacyPartitionName;
     // can be null when markDoneWhenEndInput is true
     @Nullable private final Long timeInterval;
     // can be null when markDoneWhenEndInput is true
@@ -80,6 +90,70 @@ public class PartitionMarkDoneTrigger {
         this(
                 state,
                 timeExtractor,
+                null,
+                timeInterval,
+                idleTime,
+                System.currentTimeMillis(),
+                markDoneWhenEndInput);
+    }
+
+    public PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            boolean markDoneWhenEndInput)
+            throws Exception {
+        this(
+                state,
+                timeExtractor,
+                partitionType,
+                CoreOptions.PARTITION_DEFAULT_NAME.defaultValue(),
+                true,
+                timeInterval,
+                idleTime,
+                System.currentTimeMillis(),
+                markDoneWhenEndInput);
+    }
+
+    public PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            String defaultPartitionName,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            boolean markDoneWhenEndInput)
+            throws Exception {
+        this(
+                state,
+                timeExtractor,
+                partitionType,
+                defaultPartitionName,
+                true,
+                timeInterval,
+                idleTime,
+                System.currentTimeMillis(),
+                markDoneWhenEndInput);
+    }
+
+    public PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            String defaultPartitionName,
+            boolean legacyPartitionName,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            boolean markDoneWhenEndInput)
+            throws Exception {
+        this(
+                state,
+                timeExtractor,
+                partitionType,
+                defaultPartitionName,
+                legacyPartitionName,
                 timeInterval,
                 idleTime,
                 System.currentTimeMillis(),
@@ -94,9 +168,78 @@ public class PartitionMarkDoneTrigger {
             long currentTimeMillis,
             boolean markDoneWhenEndInput)
             throws Exception {
+        this(
+                state,
+                timeExtractor,
+                null,
+                CoreOptions.PARTITION_DEFAULT_NAME.defaultValue(),
+                true,
+                timeInterval,
+                idleTime,
+                currentTimeMillis,
+                markDoneWhenEndInput);
+    }
+
+    public PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            long currentTimeMillis,
+            boolean markDoneWhenEndInput)
+            throws Exception {
+        this(
+                state,
+                timeExtractor,
+                partitionType,
+                CoreOptions.PARTITION_DEFAULT_NAME.defaultValue(),
+                true,
+                timeInterval,
+                idleTime,
+                currentTimeMillis,
+                markDoneWhenEndInput);
+    }
+
+    public PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            String defaultPartitionName,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            long currentTimeMillis,
+            boolean markDoneWhenEndInput)
+            throws Exception {
+        this(
+                state,
+                timeExtractor,
+                partitionType,
+                defaultPartitionName,
+                true,
+                timeInterval,
+                idleTime,
+                currentTimeMillis,
+                markDoneWhenEndInput);
+    }
+
+    public PartitionMarkDoneTrigger(
+            State state,
+            PartitionTimeExtractor timeExtractor,
+            @Nullable RowType partitionType,
+            String defaultPartitionName,
+            boolean legacyPartitionName,
+            @Nullable Duration timeInterval,
+            @Nullable Duration idleTime,
+            long currentTimeMillis,
+            boolean markDoneWhenEndInput)
+            throws Exception {
         this.pendingPartitions = new HashMap<>();
         this.state = state;
         this.timeExtractor = timeExtractor;
+        this.datePartitionKeys = extractDatePartitionKeys(partitionType);
+        this.defaultPartitionName = defaultPartitionName;
+        this.legacyPartitionName = legacyPartitionName;
         this.timeInterval = timeInterval == null ? null : timeInterval.toMillis();
         this.idleTime = idleTime == null ? null : idleTime.toMillis();
         this.markDoneWhenEndInput = markDoneWhenEndInput;
@@ -207,15 +350,65 @@ public class PartitionMarkDoneTrigger {
 
     @VisibleForTesting
     Optional<LocalDateTime> extractDateTime(String partition) {
+        LinkedHashMap<String, String> spec = extractPartitionSpecFromPath(new Path(partition));
+        boolean hasNullDateKey = !datePartitionKeys.isEmpty() && normalizeDatePartitionValues(spec);
+        if (timeExtractor == null) {
+            throw new NullPointerException("timeExtractor must not be null");
+        }
         try {
-            return Optional.of(
-                    timeExtractor.extract(extractPartitionSpecFromPath(new Path(partition))));
+            return Optional.of(timeExtractor.extract(spec));
         } catch (DateTimeParseException e) {
             LOG.warn(
                     "Can't extract datetime from partition {}, please check configuration items 'partition.timestamp-formatter' and 'partition.timestamp-pattern'.",
                     partition);
             return Optional.empty();
+        } catch (NullPointerException e) {
+            if (hasNullDateKey) {
+                LOG.debug(
+                        "Can't extract datetime from partition {} because a DATE partition key used for time extraction has default/null value.",
+                        partition);
+                return Optional.empty();
+            }
+            throw e;
         }
+    }
+
+    private static Set<String> extractDatePartitionKeys(@Nullable RowType partitionType) {
+        if (partitionType == null) {
+            return Collections.emptySet();
+        }
+        Set<String> dateKeys = new HashSet<>();
+        for (DataField field : partitionType.getFields()) {
+            if (field.type().getTypeRoot() == DataTypeRoot.DATE) {
+                dateKeys.add(field.name());
+            }
+        }
+        return dateKeys.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(dateKeys);
+    }
+
+    private boolean normalizeDatePartitionValues(LinkedHashMap<String, String> spec) {
+        boolean hasNullDateKey = false;
+        for (String dateKey : datePartitionKeys) {
+            if (!spec.containsKey(dateKey)) {
+                continue;
+            }
+            String value = spec.get(dateKey);
+            if (value == null || value.equals(defaultPartitionName)) {
+                spec.put(dateKey, null);
+                hasNullDateKey = true;
+                continue;
+            }
+            if (!legacyPartitionName) {
+                continue;
+            }
+            try {
+                spec.put(dateKey, LocalDate.ofEpochDay(Integer.parseInt(value)).toString());
+            } catch (NumberFormatException ignored) {
+                // Leave non-numeric values (e.g. yyyy-MM-dd from non-legacy partition paths)
+                // untouched.
+            }
+        }
+        return hasNullDateKey;
     }
 
     public void snapshotState() throws Exception {
@@ -261,12 +454,24 @@ public class PartitionMarkDoneTrigger {
 
     public static PartitionMarkDoneTrigger create(
             CoreOptions coreOptions, boolean isRestored, StateStore stateStore) throws Exception {
+        return create(coreOptions, null, isRestored, stateStore);
+    }
+
+    public static PartitionMarkDoneTrigger create(
+            CoreOptions coreOptions,
+            @Nullable RowType partitionType,
+            boolean isRestored,
+            StateStore stateStore)
+            throws Exception {
         Options options = coreOptions.toConfiguration();
         return new PartitionMarkDoneTrigger(
                 new PartitionMarkDoneTrigger.PartitionMarkDoneTriggerState(isRestored, stateStore),
                 new PartitionTimeExtractor(
                         coreOptions.partitionTimestampPattern(),
                         coreOptions.partitionTimestampFormatter()),
+                partitionType,
+                coreOptions.partitionDefaultName(),
+                coreOptions.legacyPartitionName(),
                 options.get(PARTITION_TIME_INTERVAL),
                 options.get(PARTITION_IDLE_TIME_TO_DONE),
                 options.get(PARTITION_MARK_DONE_WHEN_END_INPUT));

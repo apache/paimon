@@ -20,14 +20,23 @@ package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
+import org.apache.paimon.append.dataevolution.DataEvolutionRowIdReassigner;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.BlobData;
+import org.apache.paimon.data.BlobDescriptor;
+import org.apache.paimon.data.BlobViewStruct;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.VideoFrameDescriptor;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
@@ -50,35 +59,52 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.metrics.Gauge;
 import org.apache.paimon.metrics.MetricGroupImpl;
+import org.apache.paimon.operation.FileStoreCommit;
 import org.apache.paimon.operation.metrics.ScanMetrics;
+import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.predicate.CastTransform;
+import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.FieldTransform;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.ScoreRecordIterator;
 import org.apache.paimon.reader.ScoreRecordReader;
+import org.apache.paimon.rest.TestHttpWebServer;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.SplitSerializer;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
+import org.apache.paimon.tag.BatchReadTagCreator;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RangeHelper;
 import org.apache.paimon.utils.RowRangeIndex;
+import org.apache.paimon.utils.UriReader;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -106,6 +132,10 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
 
     @Override
     protected Schema schemaDefault() {
+        return schemaDefault(true);
+    }
+
+    private Schema schemaDefault(boolean deletionVectors) {
         return Schema.newBuilder()
                 .column("f0", DataTypes.INT())
                 .column("f1", DataTypes.STRING())
@@ -114,7 +144,9 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .option(CoreOptions.BUCKET.key(), "-1")
                 .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
                 .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
-                .option(CoreOptions.DELETION_VECTORS_ENABLED.key(), "true")
+                .option(
+                        CoreOptions.DELETION_VECTORS_ENABLED.key(),
+                        Boolean.toString(deletionVectors))
                 .option(CoreOptions.WRITE_ONLY.key(), "true")
                 .option(CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "1 b")
                 .build();
@@ -599,11 +631,12 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         write(table, row(0, "a", "old"));
         deleteRows(table, 0);
         assertThat(collect(diff(table, "1,2"))).isEmpty();
-        assertThat(collect(diff(table, "2,2"))).isEmpty();
+        TableScan empty = diff(table, "2,2").newScan();
+        assertThat(empty.plan().splits()).isEmpty();
+        assertThatThrownBy(empty::plan).isInstanceOf(EndOfScanException.class);
     }
 
-    @Test
-    void testDiffPrunesPartitionedFilesWithFullStatistics() throws Exception {
+    private FileStoreTable createPartitionedTable() throws Exception {
         catalog.createTable(
                 identifier("partitioned_stats"),
                 Schema.newBuilder()
@@ -618,7 +651,31 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         .option(CoreOptions.METADATA_STATS_MODE.key(), "full")
                         .build(),
                 false);
-        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier("partitioned_stats"));
+        return (FileStoreTable) catalog.getTable(identifier("partitioned_stats"));
+    }
+
+    @Test
+    void testDiffRejectsRowIdReassignment() throws Exception {
+        FileStoreTable table = createPartitionedTable();
+        write(table, GenericRow.of(10, 7));
+        write(table, GenericRow.of(20, 9));
+        write(table, GenericRow.of(11, 7));
+        assertThat(new DataEvolutionRowIdReassigner(table).reassign().reassigned).isTrue();
+        long reassigned = table.latestSnapshot().get().id();
+        write(table, GenericRow.of(21, 9));
+        ReadBuilder builder = diff(table, "3," + table.latestSnapshot().get().id());
+        assertThatThrownBy(() -> builder.newScan().plan())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("row ID reassignment");
+        table.snapshotManager().deleteSnapshot(reassigned);
+        assertThatThrownBy(() -> builder.newScan().plan())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("row ID reassignment");
+    }
+
+    @Test
+    void testDiffPrunesPartitionedFilesWithFullStatistics() throws Exception {
+        FileStoreTable table = createPartitionedTable();
         write(table, GenericRow.of(1, 1), GenericRow.of(2, 2));
         write(table, GenericRow.of(3, 1), GenericRow.of(4, 2));
 
@@ -678,7 +735,21 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         .plan()
                         .splits();
         assertThat(projectedSplits).hasSize(1);
-        assertThat(((IndexedSplit) projectedSplits.get(0)).dataSplit().dataFiles()).hasSize(1);
+        Split restored =
+                SplitSerializer.deserialize(SplitSerializer.serialize(projectedSplits.get(0)));
+        assertThat(((IndexedSplit) restored).dataSplit().dataFiles()).hasSize(2);
+        try (RecordReader<InternalRow> reader =
+                diff(table, "1,3").withProjection(new int[] {0}).newRead().createReader(restored)) {
+            RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
+            try {
+                assertThat(batch).isInstanceOf(FileRecordIterator.class);
+                assertThat(batch.next().getInt(0)).isEqualTo(1);
+                assertThat(((FileRecordIterator<?>) batch).returnedPosition()).isEqualTo(1L);
+                assertThat(batch.next()).isNull();
+            } finally {
+                batch.releaseBatch();
+            }
+        }
         assertThat(
                         ((Gauge<?>)
                                         metrics.getMetrics()
@@ -718,9 +789,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
         table = table.copy(options);
         List<Split> splits = diff(table, "2,5").newScan().plan().splits();
         assertThat(splits).hasSize(2);
-        assertThat(splits)
-                .anySatisfy(split -> assertThat(split.mergedRowCount()).isEmpty())
-                .anySatisfy(split -> assertThat(split.mergedRowCount()).hasValue(1));
+        assertThat(splits).allSatisfy(split -> assertThat(split.mergedRowCount()).isEmpty());
         assertThat(collect(diff(table, "2,5").withLimit(1))).containsExactly(row(1, "b", "new"));
     }
 
@@ -743,6 +812,881 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
             assertThat(rows).hasSize(1);
             assertThat(rows.get(0).getString(1).toString()).isEqualTo("new");
         }
+    }
+
+    @Test
+    void testDiffProtectsBothSnapshotsUntilRead() throws Exception {
+        FileStoreTable table =
+                create().copy(
+                                Collections.singletonMap(
+                                        CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(),
+                                        "1 h"));
+        write(table, row(0, "a", "old"), row(1, "b", "old"), row(2, "c", "old"));
+        deleteRows(table, 1);
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")),
+                GenericRow.of(text("old")));
+        deleteRows(table, 1, 2);
+
+        ReadBuilder builder = diff(table, "2,4");
+        DataEvolutionBatchScan scan = (DataEvolutionBatchScan) builder.newScan();
+        List<Split> splits = scan.plan().splits();
+        assertThatThrownBy(scan::plan).isInstanceOf(EndOfScanException.class);
+        assertThat(collect(builder, splits)).containsExactly(row(0, "a", "new"));
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(2)).isFalse();
+        assertThat(collect(builder, splits)).containsExactly(row(0, "a", "new"));
+
+        List<String> tags = scan.readProtectionTagNames();
+        assertThat(tags)
+                .extracting(name -> table.tagManager().getOrThrow(name).id())
+                .containsExactlyInAnyOrder(2L, 4L);
+        BatchReadTagCreator creator =
+                new BatchReadTagCreator(
+                        table.tagManager(),
+                        table.snapshotManager(),
+                        table.coreOptions().scanPlanAutoTagTimeRetained());
+        tags.forEach(creator::deleteReadTag);
+        assertThat(table.tagManager().tagCount()).isZero();
+    }
+
+    @Test
+    void testDiffUsesRetainedTagsAfterSnapshotExpiry() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        table.createTag("base", 1);
+        write(table, row(1, "b", "before"));
+        table.createTag("start", 2);
+        write(table, row(2, "c", "new"));
+        table.createTag("end", 3);
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(2)).isFalse();
+        assertThat(collect(diff(table, "start,end"))).containsExactly(row(2, "c", "new"));
+
+        deleteRows(table, 0);
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(3)).isFalse();
+        assertThat(collect(diff(table, "start,end"))).containsExactly(row(2, "c", "new"));
+
+        assertThat(collect(diff(table, "base,end")))
+                .containsExactlyInAnyOrder(row(1, "b", "before"), row(2, "c", "new"));
+    }
+
+    @Test
+    void testDiffWithoutIntermediateSnapshot() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        table.createTag("start", 1);
+        long start = table.snapshotManager().snapshot(1).timeMillis();
+        while (System.currentTimeMillis() <= start) {
+            Thread.sleep(1);
+        }
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")));
+        write(table, row(2, "c", "new"));
+        table.createTag("end", 3);
+        Map<String, String> options = new HashMap<>();
+        options.put(
+                "incremental-between-timestamp",
+                start + "," + table.snapshotManager().snapshot(3).timeMillis());
+        options.put("incremental-between-scan-mode", "diff");
+        assertThat(collect(table.copy(options).newReadBuilder()))
+                .containsExactlyInAnyOrder(row(0, "a", "new"), row(2, "c", "new"));
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        assertThat(table.snapshotManager().snapshotExists(2)).isFalse();
+        assertThat(collect(diff(table, "start,end")))
+                .containsExactlyInAnyOrder(row(0, "a", "new"), row(2, "c", "new"));
+    }
+
+    @Test
+    void testDiffRejectsConflictingTags() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        write(table, row(1, "b", "old"));
+        Snapshot old = table.snapshotManager().snapshot(2);
+        table.rollbackTo(1);
+        write(table, row(1, "c", "new"));
+        table.tagManager().createTag(old, "old", null, Collections.emptyList(), false);
+        table.createTag("current", 2);
+        assertThatThrownBy(() -> diff(table, "old,current").newScan().plan())
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void testDiffSkipsCopiedRowsInPartialUpdate() throws Exception {
+        FileStoreTable table = create();
+        InternalRow[] original = new InternalRow[1000];
+        InternalRow[] updates = new InternalRow[1000];
+        for (int i = 0; i < original.length; i++) {
+            original[i] = row(i, "same", "old");
+            updates[i] = GenericRow.of(text(i % 100 == 0 ? "new" : "old"));
+        }
+        write(table, original);
+        update(table, new String[] {"f2"}, 0, updates);
+        ReadBuilder builder = diff(table, "1,2").withProjection(new int[] {0});
+        List<Split> splits = new ArrayList<>();
+        for (Split split : builder.newScan().plan().splits()) {
+            Split restored = SplitSerializer.deserialize(SplitSerializer.serialize(split));
+            assertThat(restored).isEqualTo(split).hasSameHashCodeAs(split);
+            splits.add(restored);
+        }
+        assertThat(collect(builder, splits))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(0, 100, 200, 300, 400, 500, 600, 700, 800, 900);
+        assertThat(collect(diff(table, "1,2").withProjection(new int[0]))).hasSize(10);
+
+        List<Range> ranges =
+                Arrays.asList(new Range(0, 1), new Range(300, 301), new Range(900, 901));
+        ReadBuilder sparse = diff(table, "1,2").withProjection(new int[] {0}).withRowRanges(ranges);
+        List<Split> selected = sparse.newScan().plan().splits();
+        assertThat(selected).hasSize(1);
+        // Each extra range adds only its bounds in the start and end splits.
+        assertThat(SplitSerializer.serialize(selected.get(0)))
+                .hasSize(
+                        SplitSerializer.serialize(splits.get(0)).length
+                                + (ranges.size() - 1) * 4 * Long.BYTES);
+        assertThat(collect(sparse, selected))
+                .extracting(r -> r.getInt(0))
+                .containsExactly(0, 300, 900);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"drop", "recreate", "index", "blob"})
+    void testDiffUsesEndSchemaAfterLaterChanges(String change) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")));
+        if (change.equals("index")) {
+            table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
+            table.schemaManager()
+                    .commitChanges(
+                            SchemaChange.setOption("fields.extra.stats-mode", "full"),
+                            SchemaChange.setOption("file-index.bitmap.columns", "extra"),
+                            SchemaChange.setOption("file-index.bitmap.extra.test", "true"));
+        } else if (change.equals("blob")) {
+            table.schemaManager()
+                    .commitChanges(
+                            SchemaChange.addColumn("extra", DataTypes.BYTES(), "__BLOB_FIELD"));
+        } else {
+            table.schemaManager().commitChanges(SchemaChange.dropColumn("f2"));
+            if (change.equals("recreate")) {
+                table.schemaManager().commitChanges(SchemaChange.addColumn("f2", DataTypes.INT()));
+            }
+        }
+        assertThat(collect(diff(table.copyWithLatestSchema(), "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(0));
+    }
+
+    @Test
+    void testDiffComparesEndpoints() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", null), row(2, "c", "same"));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("new")),
+                GenericRow.of(text("same")));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("old")),
+                GenericRow.of(text("new")),
+                GenericRow.of(text("same")));
+        assertThat(collect(diff(table, "1,3"))).containsExactly(row(1, "b", "new"));
+        assertThat(collect(diff(table, "2,3"))).containsExactly(row(0, "a", "old"));
+    }
+
+    @Test
+    void testDiffAcrossFilesAndDeletes() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        write(table, row(2, "c", "old"), row(3, "d", "old"));
+        deleteRows(table, 1);
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("old")),
+                GenericRow.of(text("new")));
+        update(
+                table,
+                new String[] {"f1"},
+                2,
+                GenericRow.of(text("changed")),
+                GenericRow.of(text("d")));
+        write(table, row(4, "added", "new"));
+        assertThat(collect(diff(table, "2,6").withProjection(new int[] {0})))
+                .containsExactlyInAnyOrder(GenericRow.of(2), GenericRow.of(4));
+        assertThat(
+                        collect(
+                                diff(table, "2,6")
+                                        .withRowRanges(
+                                                Arrays.asList(new Range(0, 0), new Range(3, 3)))))
+                .isEmpty();
+    }
+
+    private static Schema.Builder payloadSchema(DataType type) {
+        return Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("payload", type)
+                .option(CoreOptions.BUCKET.key(), "-1")
+                .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                .option(CoreOptions.WRITE_ONLY.key(), "true");
+    }
+
+    private FileStoreTable checkPayloadDiff(Schema.Builder schema, Object original, Object changed)
+            throws Exception {
+        catalog.createTable(identifier(), schema.build(), false);
+        FileStoreTable table = getTableDefault();
+        write(table, GenericRow.of(0, original), GenericRow.of(1, original));
+        update(table, new String[] {"payload"}, 0, GenericRow.of(original), GenericRow.of(changed));
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+        return table;
+    }
+
+    @Test
+    void testDiffComparesUnprojectedMultisetCounts() throws Exception {
+        checkPayloadDiff(
+                payloadSchema(DataTypes.MULTISET(DataTypes.STRING())),
+                new GenericMap(Collections.singletonMap(text("a"), 1)),
+                new GenericMap(Collections.singletonMap(text("a"), 2)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDiffComparesVideoFramesAndUnresolvedViews(boolean video) throws Exception {
+        Schema.Builder schema = payloadSchema(DataTypes.BLOB());
+        if (video) {
+            schema.option(CoreOptions.VIDEO_FRAME_FIELD.key(), "payload");
+        } else {
+            schema.option(CoreOptions.BLOB_FIELD.key(), "payload")
+                    .option(CoreOptions.BLOB_VIEW_FIELD.key(), "payload")
+                    .option(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED.key(), "false");
+        }
+        catalog.createTable(identifier(), schema.build(), false);
+        FileStoreTable table = getTableDefault();
+        Blob first;
+        Blob second;
+        if (video) {
+            String uri =
+                    Files.write(tempPath.resolve("source.mp4"), new byte[] {1, 2, 3})
+                            .toUri()
+                            .toString();
+            UriReader reader = UriReader.fromFile(table.fileIO());
+            first = Blob.fromDescriptor(reader, new VideoFrameDescriptor(uri, 0, 3, 0));
+            second = Blob.fromDescriptor(reader, new VideoFrameDescriptor(uri, 0, 3, 1));
+        } else {
+            first = Blob.fromView(new BlobViewStruct(identifier("upstream"), 1, 0L));
+            second = Blob.fromView(new BlobViewStruct(identifier("upstream"), 1, 1L));
+        }
+        write(table, GenericRow.of(0, first), GenericRow.of(1, second));
+        update(table, new String[] {"payload"}, 0, GenericRow.of(second), GenericRow.of(second));
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(0));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,true", "true,false", "true,true"})
+    void testDiffResolvesUnprojectedHttpDescriptors(boolean dropColumn, boolean changed)
+            throws Exception {
+        TestHttpWebServer server = new TestHttpWebServer("/image");
+        server.start();
+        try {
+            server.enqueueResponse("a", 200);
+            server.enqueueResponse(changed ? "b" : "a", 200);
+            FileStoreTable table = create();
+            table.schemaManager()
+                    .commitChanges(
+                            SchemaChange.setOption(CoreOptions.BLOB_FIELD.key(), "f3"),
+                            SchemaChange.setOption(CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), "f3"));
+            table = table.copyWithLatestSchema();
+            String root = server.getBaseUrl();
+            UriReader local = UriReader.fromFile(table.fileIO());
+            Blob a = Blob.fromDescriptor(local, new BlobDescriptor(root + "/a", 0, -1));
+            Blob b = Blob.fromDescriptor(local, new BlobDescriptor(root + "/b", 0, -1));
+            write(table, GenericRow.of(0, text("a"), null, a));
+            update(table, new String[] {"f3"}, 0, GenericRow.of(b));
+            if (dropColumn) {
+                table.schemaManager().commitChanges(SchemaChange.dropColumn("f3"));
+                table = getTableDefault();
+            }
+            assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
+                    .containsExactlyElementsOf(
+                            changed
+                                    ? Collections.singletonList(GenericRow.of(0))
+                                    : Collections.emptyList());
+        } finally {
+            server.stop();
+        }
+    }
+
+    @Test
+    void testDiffComparesBlobContents() throws Exception {
+        FileStoreTable table =
+                create().copy(
+                                Collections.singletonMap(
+                                        CoreOptions.BLOB_TARGET_FILE_SIZE.key(), "128 mb"));
+        write(
+                table,
+                GenericRow.of(0, text("a"), null, new BlobData(new byte[] {1})),
+                GenericRow.of(1, text("b"), null, new BlobData(new byte[] {2})));
+        update(
+                table,
+                new String[] {"f3"},
+                0,
+                GenericRow.of(new BlobData(new byte[] {1})),
+                GenericRow.of(new BlobData(new byte[] {3})));
+        assertThat(collect(diff(table, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDiffNestedBlobContents(boolean map) throws Exception {
+        DataType type =
+                map
+                        ? DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB())
+                        : DataTypes.ARRAY(DataTypes.BLOB());
+        BlobData first = new BlobData(new byte[] {1});
+        BlobData second = new BlobData(new byte[] {2});
+        Object original =
+                map
+                        ? new GenericMap(Collections.singletonMap(text("k"), first))
+                        : new GenericArray(new Object[] {first, null});
+        Object changed =
+                map
+                        ? new GenericMap(Collections.singletonMap(text("k"), second))
+                        : new GenericArray(new Object[] {second, null});
+        FileStoreTable table =
+                checkPayloadDiff(
+                        payloadSchema(type).option(CoreOptions.BLOB_FIELD.key(), "payload"),
+                        original,
+                        changed);
+        table.schemaManager().commitChanges(SchemaChange.dropColumn("payload"));
+        assertThat(collect(diff(getTableDefault(), "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+    }
+
+    @Test
+    void testDiffComparesNestedValues() throws Exception {
+        checkPayloadDiff(
+                payloadSchema(DataTypes.MAP(DataTypes.STRING(), DataTypes.ARRAY(DataTypes.INT()))),
+                new GenericMap(
+                        Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 2}))),
+                new GenericMap(
+                        Collections.singletonMap(text("k"), new GenericArray(new int[] {1, 3}))));
+    }
+
+    @Test
+    void testDiffNetChanges() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        write(table, row(1, "b", "base"));
+        table.createTag("start", 2);
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("first")));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("last")));
+        write(table, row(2, "c", "new"), row(3, "d", "new"));
+        deleteRows(table, 1, 3);
+        table.createTag("end", 6);
+        write(table, row(4, "e", "later"));
+
+        assertThat(collect(diff(table, "2,6")))
+                .containsExactlyInAnyOrder(row(0, "a", "last"), row(2, "c", "new"));
+        assertThat(collect(diff(table, "start,end").withProjection(new int[] {0})))
+                .containsExactlyInAnyOrder(GenericRow.of(0), GenericRow.of(2));
+        assertThat(
+                        collect(
+                                diff(table, "2,6")
+                                        .withRowRanges(Collections.singletonList(new Range(1, 3)))))
+                .containsExactly(row(2, "c", "new"));
+        assertThat(collect(diff(table, "5,6"))).isEmpty();
+        assertThat(collect(diff(table, "6,6"))).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDiffRestoresRowsAfterRollback(boolean deleted) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        Snapshot original = table.latestSnapshot().get();
+        if (deleted) {
+            deleteRows(table, 0);
+        } else {
+            update(
+                    table,
+                    new String[] {"f2"},
+                    0,
+                    GenericRow.of(text("new")),
+                    GenericRow.of(text("old")));
+        }
+        try (FileStoreCommit commit = table.store().newCommit("restore", table)) {
+            assertThat(commit.rollbackToAsLatest(original)).isTrue();
+        }
+        assertThat(collect(diff(table, "2,3").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(0));
+        assertThat(collect(diff(table, "1,3"))).isEmpty();
+        write(table, row(2, "c", "new"));
+        assertThat(collect(diff(table, "2,4")))
+                .containsExactlyInAnyOrder(row(0, "a", "old"), row(2, "c", "new"));
+    }
+
+    @Test
+    void testDiffRollbackAfterReplacingBaseFile() throws Exception {
+        FileStoreTable table = create();
+        RowType baseType = table.rowType().project(Arrays.asList("f0", "f1"));
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite writer = builder.newWrite().withWriteType(baseType);
+                BatchTableCommit commit = builder.newCommit()) {
+            writer.write(GenericRow.of(0, text("a")));
+            commit.commit(writer.prepareCommit());
+        }
+        Snapshot original = table.latestSnapshot().get();
+        compactRows(table, baseType, GenericRow.of(0, text("a")));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("changed")));
+        try (FileStoreCommit commit = table.store().newCommit("restore", table)) {
+            assertThat(commit.rollbackToAsLatest(original)).isTrue();
+        }
+        assertThat(collect(diff(table, "3,4").withProjection(new int[] {0, 2})))
+                .containsExactly(GenericRow.of(0, null));
+    }
+
+    private void compactRows(FileStoreTable table, RowType baseType, InternalRow... rows)
+            throws Exception {
+        List<DataFileMeta> old =
+                table.store().newScan().plan().files(FileKind.ADD).stream()
+                        .map(ManifestEntry::file)
+                        .collect(Collectors.toList());
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite writer = builder.newWrite().withWriteType(baseType);
+                BatchTableCommit commit = builder.newCommit()) {
+            for (InternalRow row : rows) {
+                writer.write(row);
+            }
+            List<CommitMessage> messages = writer.prepareCommit();
+            setFirstRowId(messages, 0);
+            List<DataFileMeta> rewritten =
+                    ((CommitMessageImpl) messages.get(0)).newFilesIncrement().newFiles();
+            commit.commit(
+                    Collections.singletonList(
+                            new CommitMessageImpl(
+                                    BinaryRow.EMPTY_ROW,
+                                    0,
+                                    null,
+                                    DataIncrement.emptyIncrement(),
+                                    new CompactIncrement(
+                                            old, rewritten, Collections.emptyList()))));
+        }
+    }
+
+    @Test
+    void testDiffAcrossCompaction() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        write(table, row(1, "b", "same"));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("new")));
+        DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        DataEvolutionNormalCompactTask task =
+                new DataEvolutionNormalCompactTask(
+                        split.partition(),
+                        new ArrayList<>(split.dataFiles()),
+                        Collections.emptyList(),
+                        false);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(Collections.singletonList(task.doCompact(table, "compact")));
+        }
+        assertThat(collect(diff(table, "3,4"))).isEmpty();
+        assertThat(collect(diff(table, "2,4"))).containsExactly(row(0, "a", "new"));
+    }
+
+    @Test
+    void testDiffOnlyNewRowsInCompactedFile() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
+        FileStoreTable latest = table.copyWithLatestSchema();
+        InternalRow added = GenericRow.of(1, text("b"), text("new"), null, 42);
+        write(latest, added);
+        compactRows(
+                latest,
+                latest.rowType(),
+                GenericRow.of(0, text("a"), text("old"), null, null),
+                added);
+        assertThat(
+                        collect(
+                                diff(latest, "1,3")
+                                        .withRowRanges(Collections.singletonList(new Range(1, 1)))))
+                .containsExactly(added);
+    }
+
+    @Test
+    void testDiffAcrossNullableColumnAdditions() throws Exception {
+        FileStoreTable table = create();
+        write(
+                table,
+                row(0, "a", "old"),
+                row(1, "b", "old"),
+                row(2, "c", "old"),
+                row(3, "d", "old"),
+                row(4, "e", "old"));
+        RowType item = DataTypes.ROW(DataTypes.FIELD(0, "name", DataTypes.STRING()));
+        table.schemaManager()
+                .commitChanges(
+                        SchemaChange.addColumn("items", DataTypes.ARRAY(item)),
+                        SchemaChange.addColumn(
+                                "attrs", DataTypes.MAP(DataTypes.STRING(), DataTypes.STRING())),
+                        SchemaChange.addColumn("item", item),
+                        SchemaChange.addColumn("count", DataTypes.INT()));
+        FileStoreTable latest = table.copyWithLatestSchema();
+        GenericRow value = GenericRow.of(text("a"));
+        update(
+                latest,
+                new String[] {"items", "attrs", "item", "count"},
+                0,
+                GenericRow.of(new GenericArray(new Object[] {value}), null, null, null),
+                GenericRow.of(
+                        null,
+                        new GenericMap(Collections.singletonMap(text("k"), text("v"))),
+                        null,
+                        null),
+                GenericRow.of(null, null, value, null),
+                GenericRow.of(null, null, null, 0),
+                GenericRow.of(null, null, null, null));
+        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {0})))
+                .containsExactly(
+                        GenericRow.of(0), GenericRow.of(1), GenericRow.of(2), GenericRow.of(3));
+    }
+
+    @Test
+    void testDiffAcrossOptionChange() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        table.schemaManager().commitChanges(SchemaChange.setOption("read.batch-size", "128"));
+        FileStoreTable latest = table.copyWithLatestSchema();
+        update(
+                latest,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("old")),
+                GenericRow.of(text("new")));
+        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {0})))
+                .containsExactly(GenericRow.of(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"drop", "recreate", "widen"})
+    void testDiffRejectsIncompatibleSchemas(String change) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        if (change.equals("widen")) {
+            table.schemaManager()
+                    .commitChanges(SchemaChange.updateColumnType("f0", DataTypes.BIGINT()));
+        } else {
+            table.schemaManager().commitChanges(SchemaChange.dropColumn("f1"));
+            if (change.equals("recreate")) {
+                table.schemaManager()
+                        .commitChanges(SchemaChange.addColumn("f1", DataTypes.STRING()));
+            }
+        }
+        FileStoreTable latest = table.copyWithLatestSchema();
+        update(latest, new String[] {"f2"}, 0, GenericRow.of(text("new")));
+        assertThatThrownBy(() -> collect(diff(latest, "1,2")))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("incompatible schemas");
+    }
+
+    @Test
+    void testDiffVisibilityAcrossSchemas() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"));
+        deleteRows(table, 0);
+        table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
+        FileStoreTable latest = table.copyWithLatestSchema();
+        deleteRows(latest, 0, 1);
+        assertThat(collect(diff(latest, "2,3").withProjection(new int[] {0}))).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDiffRetainsOutputAnchorWithoutDeletionVectors(boolean blob) throws Exception {
+        catalog.createTable(identifier(), schemaDefault(false), false);
+        FileStoreTable table = getTableDefault();
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite writer =
+                        builder.newWrite().withWriteType(table.rowType().project(new int[] {0}));
+                BatchTableCommit commit = builder.newCommit()) {
+            writer.write(GenericRow.of(0));
+            writer.write(GenericRow.of(1));
+            commit.commit(writer.prepareCommit());
+        }
+        if (blob) {
+            update(table, new String[] {"f3"}, 0, GenericRow.of(new BlobData(new byte[] {1})));
+        } else {
+            update(
+                    table,
+                    new String[] {"f1"},
+                    0,
+                    GenericRow.of((Object) null),
+                    GenericRow.of(text("new")));
+        }
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of((Object) null),
+                GenericRow.of(text("new")));
+        if (!blob) {
+            table.schemaManager().commitChanges(SchemaChange.addColumn("extra", DataTypes.INT()));
+            table = table.copyWithLatestSchema();
+        }
+        ReadBuilder query =
+                diff(table, blob ? "2,3" : "1,3").withProjection(new int[] {blob ? 3 : 4});
+        assertThat(collect(query)).containsExactly(GenericRow.of((Object) null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"widened", "bigintFilter", "bigintMask"})
+    void testDiffQueryAuthWithWidenedColumn(String rule) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "5000000000", "old"), row(1, "1", "old"));
+        update(table, new String[] {"f0"}, 0, GenericRow.of(2), GenericRow.of(1));
+        table.schemaManager()
+                .commitChanges(SchemaChange.updateColumnType("f0", DataTypes.BIGINT()));
+        if (rule.equals("widened")) {
+            table.schemaManager()
+                    .commitChanges(
+                            SchemaChange.addColumn(
+                                    "tenant",
+                                    DataTypes.STRING(),
+                                    null,
+                                    SchemaChange.Move.first("tenant")));
+        }
+        FileStoreTable latest = authorizedTable(table.copyWithLatestSchema(), rule);
+        int output = latest.rowType().getFieldIndex("f1");
+        List<InternalRow> rows = collect(diff(latest, "1,2").withProjection(new int[] {output}));
+        if (rule.equals("bigintMask")) {
+            assertThat(rows).isEmpty();
+        } else {
+            assertThat(rows).containsExactly(GenericRow.of(text("5000000000")));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"tenant", "widened"})
+    void testHistoricalDiffPreservesUnmaskedIntegers(String rule) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(16777216, "a", "old"));
+        update(table, new String[] {"f0"}, 0, GenericRow.of(16777217));
+        table.schemaManager()
+                .commitChanges(
+                        SchemaChange.updateColumnType("f0", DataTypes.FLOAT()),
+                        SchemaChange.addColumn("tenant", DataTypes.STRING()));
+        FileStoreTable latest = authorizedTable(table.copyWithLatestSchema(), rule);
+        assertThat(collect(diff(latest, "1,2").withProjection(new int[] {1})))
+                .containsExactly(GenericRow.of(text("a")));
+    }
+
+    @Test
+    void testDiffQueryAuthDropStats() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("changed")));
+        ReadBuilder builder =
+                diff(authorizedTable(table, "allow"), "1,2")
+                        .withFilter(new PredicateBuilder(table.rowType()).equal(0, 0))
+                        .withProjection(new int[] {0})
+                        .dropStats();
+        List<Split> splits = builder.newScan().plan().splits();
+        assertThat(((IndexedSplit) splits.get(0)).dataSplit().dataFiles())
+                .allSatisfy(file -> assertThat(file.valueStatsCols()).isEmpty());
+        assertThat(collect(builder, splits)).containsExactly(GenericRow.of(0));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"tenant", "tenantMask"})
+    void testDiffQueryAuthWithAddedColumn(String rule) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("changed")));
+        table.schemaManager().commitChanges(SchemaChange.addColumn("tenant", DataTypes.STRING()));
+        FileStoreTable latest = authorizedTable(table.copyWithLatestSchema(), rule);
+        List<InternalRow> result = collect(diff(latest, "1,2").withProjection(new int[] {0}));
+        if (rule.equals("tenantMask")) {
+            assertThat(result).isEmpty();
+        } else {
+            assertThat(result).containsExactly(GenericRow.of(0));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"allow", "filter", "mask", "deny", "reordered"})
+    void testDiffQueryAuth(String rule) throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"), row(1, "b", "old"), row(2, "c", "old"));
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("new")),
+                GenericRow.of(text("new")),
+                GenericRow.of(text("old")));
+        FileStoreTable authorized = authorizedTable(table, rule);
+        if (rule.equals("deny")) {
+            FileStoreTable protectedTable =
+                    authorized.copy(
+                            Collections.singletonMap(
+                                    CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(),
+                                    "1 h"));
+            assertThatThrownBy(
+                            () ->
+                                    collect(
+                                            diff(protectedTable, "1,2")
+                                                    .withProjection(new int[] {0})))
+                    .hasRootCauseMessage("Denied f2");
+            assertThat(table.tagManager().tagCount()).isZero();
+            return;
+        }
+        List<InternalRow> rows = collect(diff(authorized, "1,2").withProjection(new int[] {0}));
+        if (rule.equals("mask")) {
+            assertThat(rows).isEmpty();
+        } else if (rule.equals("filter")) {
+            assertThat(rows).containsExactly(GenericRow.of(1));
+        } else {
+            assertThat(rows).containsExactly(GenericRow.of(0), GenericRow.of(1));
+        }
+    }
+
+    @Test
+    void testDiffQueryAuthAfterRollbackWithRowRanges() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "old"));
+        write(table, row(1, "b", "old"));
+        Snapshot original = table.latestSnapshot().get();
+        update(table, new String[] {"f1"}, 0, GenericRow.of(text("changed")));
+        update(table, new String[] {"f2"}, 1, GenericRow.of(text("changed")));
+        try (FileStoreCommit commit = table.store().newCommit("restore", table)) {
+            assertThat(commit.rollbackToAsLatest(original)).isTrue();
+        }
+
+        FileStoreTable authorized = authorizedTable(table, "deny");
+        ReadBuilder first = diff(authorized, "4,5").withProjection(new int[] {0});
+        ReadBuilder second = diff(authorized, "4,5").withProjection(new int[] {0});
+        assertThat(collect(first.withRowRanges(Collections.singletonList(new Range(0, 0)))))
+                .containsExactly(GenericRow.of(0));
+        assertThatThrownBy(
+                        () ->
+                                collect(
+                                        second.withRowRanges(
+                                                Collections.singletonList(new Range(1, 1)))))
+                .hasRootCauseMessage("Denied f2");
+    }
+
+    private FileStoreTable authorizedTable(FileStoreTable table, String rule) throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        List<String> filters = null;
+        Map<String, String> masks = null;
+        if (rule.equals("widened")) {
+            filters =
+                    Arrays.asList(
+                            JsonSerdeUtil.toFlatJson(
+                                    builder.isNull(table.rowType().getFieldIndex("tenant"))),
+                            JsonSerdeUtil.toFlatJson(
+                                    builder.isNotNull(table.rowType().getFieldIndex("f0"))));
+        } else if (rule.equals("bigintFilter")) {
+            filters =
+                    Collections.singletonList(
+                            JsonSerdeUtil.toFlatJson(builder.greaterOrEqual(0, 0L)));
+        } else if (rule.equals("bigintMask")) {
+            masks =
+                    Collections.singletonMap(
+                            "f0",
+                            JsonSerdeUtil.toFlatJson(
+                                    new CastTransform(
+                                            new FieldRef(
+                                                    table.rowType().getField("f1").id(),
+                                                    "f1",
+                                                    DataTypes.STRING()),
+                                            DataTypes.BIGINT())));
+        } else if (rule.equals("filter") || rule.equals("tenant")) {
+            filters =
+                    Collections.singletonList(
+                            JsonSerdeUtil.toFlatJson(
+                                    rule.equals("filter")
+                                            ? builder.equal(0, 1)
+                                            : builder.isNull(
+                                                    table.rowType().getFieldIndex("tenant"))));
+        }
+        if (rule.equals("mask") || rule.equals("tenantMask")) {
+            String source = rule.equals("mask") ? "f1" : "tenant";
+            masks =
+                    Collections.singletonMap(
+                            "f2",
+                            JsonSerdeUtil.toFlatJson(
+                                    new FieldTransform(
+                                            new FieldRef(
+                                                    table.rowType().getField(source).id(),
+                                                    source,
+                                                    DataTypes.STRING()))));
+        }
+        TableQueryAuthResult result = new TableQueryAuthResult(filters, masks);
+        Catalog authCatalog = Mockito.mock(Catalog.class);
+        Mockito.when(authCatalog.authTableQuery(Mockito.any(), Mockito.any()))
+                .thenAnswer(
+                        call -> {
+                            List<String> selected = call.getArgument(1);
+                            if (rule.equals("reordered")) {
+                                String a = JsonSerdeUtil.toFlatJson(builder.isNotNull(0));
+                                String b = JsonSerdeUtil.toFlatJson(builder.isNotNull(1));
+                                return new TableQueryAuthResult(
+                                        selected.contains("f2")
+                                                ? Arrays.asList(b, a)
+                                                : Arrays.asList(a, b),
+                                        null);
+                            }
+                            if (rule.equals("deny")
+                                    && (selected == null || selected.contains("f2"))) {
+                                throw new IllegalArgumentException("Denied f2");
+                            }
+                            return rule.equals("mask")
+                                            && selected != null
+                                            && !selected.contains("f2")
+                                    ? new TableQueryAuthResult(null, null)
+                                    : result;
+                        });
+        Mockito.when(authCatalog.loadSnapshot(Mockito.any()))
+                .thenThrow(new UnsupportedOperationException());
+        CatalogEnvironment environment =
+                new CatalogEnvironment(
+                        identifier(), null, () -> authCatalog, null, null, null, false, false);
+        Map<String, String> options = new HashMap<>(table.options());
+        options.put("query-auth.enabled", "true");
+        return FileStoreTableFactory.create(
+                table.fileIO(), table.location(), table.schema().copy(options), environment);
     }
 
     private FileStoreTable create() throws Exception {

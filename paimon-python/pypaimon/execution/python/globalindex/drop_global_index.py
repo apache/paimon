@@ -40,7 +40,7 @@ def build_global_index_drop(self, partition_filter):
             return False
         if (_indexed_field_ids(global_meta) != target_field_ids
                 and not (target_field_ids == [global_meta.index_field_id]
-                         and global_meta.has_centroid_bitmap_fields())):
+                         and global_meta.has_centroid_scalar_fields())):
             return False
         return partition_filter is None or partition_filter.test(entry.partition)
 

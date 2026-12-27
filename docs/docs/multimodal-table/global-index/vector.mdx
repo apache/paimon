@@ -41,7 +41,7 @@ or the primary-key index lifecycle, see [Global Index](../global-index#prerequis
 ## Build Vector Index
 
 Load the embeddings before building the index. For Python builds and queries,
-install `pypaimon[vindex]` or the matching `paimon-vindex==0.6.0` dependency.
+install `pypaimon[vindex]` or the matching `paimon-vindex==0.7.0` dependency.
 
 ### Supported Columns
 
@@ -266,6 +266,45 @@ print(pa_table)
 Vector search selects the top-K row IDs and their scores. To return table
 rows in score order, see [Read Scored Results](./manage-indexes#read-scored-results).
 
+### Distribute Batched Spark Queries by Centroid
+
+Spark can batch queries for the same centroid across input partitions:
+
+```sql
+SET spark.paimon.vector-search.lateral-join.centroid-shuffle.enabled = true;
+```
+
+This opt-in path requires a `LATERAL vector_search` with explicit `centroid.nprobe`
+and non-overlapping centroid index ranges of one index type. The centroid ID determines
+the shuffle partition. Each search opens the shard for its indexed row-ID range.
+
+For a table partitioned by `dt`, restrict the search to a partition inside the lateral subquery.
+
+```sql
+SELECT q.id, r._ROW_ID, r.title, r.__paimon_search_score
+FROM queries q,
+LATERAL (
+    SELECT _ROW_ID, title, __paimon_search_score
+    FROM vector_search('db.documents', 'embedding', q.embedding, 10,
+                       map('centroid.nprobe', '16'))
+    WHERE dt = '2026-12-01'
+) r;
+```
+
+Partition predicates prune index ranges before routing. If the search projects only
+`_ROW_ID` and `__paimon_search_score`, no table lookup is needed. To return other columns
+such as `title` or the document embedding, Spark reads the final top-K row IDs in batches.
+The search, deletion filtering and row lookup use the same snapshot.
+
+Predicates on non-partition columns of the searched table, refinement, unindexed rows
+requiring a raw scan and missing explicit probe counts cause an error. Keep the option
+disabled to use the existing search path. Spark's `spark.sql.shuffle.partitions`
+controls the exchanges. The existing lateral join parallelism option continues to
+apply to streamed `LIMIT` input only.
+
+Distance bounds (`min_distance` or `max_distance`) are not supported by centroid shuffle.
+For lateral queries with distance bounds, keep centroid shuffle disabled.
+
 ### Search a List of Vectors
 
 Spark SQL, Flink SQL, Java, and PyPaimon can search columns that store multiple
@@ -353,10 +392,9 @@ The coordinator merges the filtered results from the shards.
 The candidate count is `max(original Top-K * factor, required reranking limit)`,
 capped by the shard size and the backend integer limit. Top-K 10 normally requests
 100 candidates. Batch execution can split large inputs into memory-bounded chunks.
-On single-vector columns, each query runs ANN once per shard. Post-filtering
-can return fewer than `top_k` rows, even zero, when matches fall outside the
-candidates. Increasing the factor adds candidates and increases ANN and scalar
-filter work.
+Post-filtering can return fewer than `top_k` rows, even zero, when matches fall
+outside the candidates. Increasing the factor adds candidates and increases
+ANN and scalar filter work.
 
 Raw searches outside vector index coverage follow the configured index search
 modes. When a scalar index can evaluate the predicate and covers only some
@@ -428,7 +466,8 @@ snapshot selected during planning, so engines can distribute tasks to workers. `
 back with the zero-based index of the input query and a chunk of up to 4,096 row IDs and scores.
 Use `createBatchReader` when the query also needs table columns.
 
-Range search uses compatible centroid bitmaps for scalar predicates where available.
+Range search uses compatible [centroid Bitmap and Full Text indexes](./centroid-vector#scalar-index-files)
+for scalar predicates where available.
 Other scalar predicates are evaluated from table data at the task's snapshot, including
 predicates on columns that have standalone scalar global indexes.
 

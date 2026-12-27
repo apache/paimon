@@ -46,8 +46,8 @@ _PARTIAL_UPDATE_UNSUPPORTED_BOOLEAN_OPTIONS = (
     "partial-update.remove-record-on-sequence-group",
 )
 # Boolean-valued options that, when truthy, opt the table into the
-# retract / delete-removal behaviour the Python
-# ``AggregateMergeFunction`` does not implement.
+# delete-removal behaviour the Python ``AggregateMergeFunction`` does
+# not implement.
 _AGGREGATION_UNSUPPORTED_BOOLEAN_OPTIONS = (
     "aggregation.remove-record-on-delete",
 )
@@ -75,7 +75,6 @@ _AGGREGATION_SUPPORTED_AGG_FUNCS = frozenset([
 _FIELDS_PREFIX = "fields."
 _FIELD_SEQUENCE_GROUP_SUFFIX = ".sequence-group"
 _FIELD_AGGREGATE_FUNCTION_SUFFIX = ".aggregate-function"
-_FIELD_IGNORE_RETRACT_SUFFIX = ".ignore-retract"
 _DEFAULT_AGGREGATE_FUNCTION_KEY = "fields.default-aggregate-function"
 
 
@@ -125,9 +124,8 @@ def check_supported(table) -> None:
                 "merge-engine 'aggregation' is enabled together with "
                 "options that pypaimon does not yet implement: {}. The "
                 "supported subset is per-key field aggregation with the "
-                "built-in aggregators ({}); retract opt-ins "
-                "(aggregation.remove-record-on-delete, "
-                "fields.<f>.ignore-retract) "
+                "built-in aggregators ({}); "
+                "aggregation.remove-record-on-delete "
                 "and other aggregators (rbm64) "
                 "are not yet supported. "
                 "Open an issue to track support.".format(
@@ -176,10 +174,8 @@ def aggregation_unsupported_options(table) -> Set[str]:
 
     Three families of options are rejected:
 
-    1. Retract opt-ins: ``aggregation.remove-record-on-delete`` and
-       ``fields.<f>.ignore-retract`` only make sense in conjunction
-       with DELETE / UPDATE_BEFORE handling, which the engine does not
-       implement.
+    1. ``aggregation.remove-record-on-delete``: removing the whole
+       record on DELETE is not implemented.
     2. Sequence-group configuration: ``fields.<f>.sequence-group`` is not
        supported (top-level ``sequence.field`` is honored, see
        ``builtin_seq_comparator``).
@@ -197,10 +193,7 @@ def aggregation_unsupported_options(table) -> Set[str]:
             if value not in _AGGREGATION_SUPPORTED_AGG_FUNCS:
                 flagged.add(key)
         elif key.startswith(_FIELDS_PREFIX):
-            if key.endswith(_FIELD_IGNORE_RETRACT_SUFFIX):
-                if _option_is_truthy(value):
-                    flagged.add(key)
-            elif key.endswith(_FIELD_SEQUENCE_GROUP_SUFFIX):
+            if key.endswith(_FIELD_SEQUENCE_GROUP_SUFFIX):
                 flagged.add(key)
             elif key.endswith(_FIELD_AGGREGATE_FUNCTION_SUFFIX):
                 if value not in _AGGREGATION_SUPPORTED_AGG_FUNCS:

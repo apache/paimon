@@ -54,7 +54,50 @@ Choose a type family:
 | <code>BIGINT</code> | Data type of an 8-byte signed integer with values from -9,223,372,036,854,775,808 to 9,223,372,036,854,775,807. |
 | <code>FLOAT</code> | Data type of a 4-byte single precision floating point number.<br><br> Compared to the SQL standard, the type does not take parameters. |
 | <code>DOUBLE</code> | Data type of an 8-byte double precision floating point number. |
-| <code>DECIMAL</code><br> <code>DECIMAL(p)</code><br> <code>DECIMAL(p, s)</code> | Data type of a decimal number with fixed precision and scale.<br><br> The type can be declared using DECIMAL(p, s) where p is the number of digits in a number (precision) and s is the number of digits to the right of the decimal point in a number (scale). p must have a value between 1 and 38 (both inclusive). s must have a value between 0 and p (both inclusive). The default value for p is 10. The default value for s is 0. |
+| <code>DECIMAL</code><br> <code>DECIMAL(p)</code><br> <code>DECIMAL(p, s)</code> | A fixed-precision decimal number. Precision <code>p</code> is the total number of digits, from 1 to 76. Scale <code>s</code> is the number of digits to the right of the decimal point, from 0 to <code>p</code>. The defaults are <code>p = 10</code> and <code>s = 0</code>. |
+
+`DECIMAL(76, 38)` holds up to 38 digits on each side of the decimal point.
+For precision above 38, use a file format such as Parquet, Avro, or ROW. ORC limits decimal
+precision to 38. Flink SQL and Spark SQL read decimals with precision above 38 as `STRING`,
+preserving the full value and trailing fractional zeros. Comparisons and sorting in these
+engines use string order.
+
+### High-precision decimals in Flink SQL and Spark SQL
+
+In a Paimon catalog, declare a top-level `STRING` column with the comment directive
+`__DECIMAL_FIELD;precision,scale`. Use a precision from 39 to 76 and a scale from 0 to the
+precision. You can append a semicolon and a column description.
+
+```sql
+CREATE TABLE orders (
+    id BIGINT,
+    amount STRING NOT NULL COMMENT '__DECIMAL_FIELD;76,38; order amount',
+    balance STRING COMMENT '__DECIMAL_FIELD;50,20'
+);
+```
+
+Paimon stores `amount` as `DECIMAL(76, 38) NOT NULL` with the description `order amount`.
+`SHOW CREATE TABLE` restores the directive so you can reuse the column definitions. When
+creating a new table in a filesystem catalog, omit the original table's path.
+
+You can also add a column to an existing table. Changing an existing column's comment cannot
+change its type.
+
+```sql
+-- Flink SQL
+ALTER TABLE orders ADD tax STRING COMMENT '__DECIMAL_FIELD;76,38';
+
+-- Spark SQL
+ALTER TABLE orders ADD COLUMN tax STRING COMMENT '__DECIMAL_FIELD;76,38';
+```
+
+To write to a high-precision decimal column from Flink SQL or Spark SQL, supply
+a `STRING` value. Paimon converts the string directly to the column's declared precision and
+scale, rounding excess fractional digits with `HALF_UP`. Invalid decimal strings and values
+that overflow after rounding fail the write. SQL `NULL` stays null.
+
+Hive bucket hashing does not support high-precision decimal keys. Iceberg metadata publishing requires all
+decimal precisions in the current schema and its history to be at most 38.
 
 ## Character and Binary Types
 

@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pypaimon.common.file_io import FileIO
 
@@ -30,3 +30,4 @@ class ObjectSplit:
 
     file_io: FileIO
     location: str
+    _native_split: object = field(default=None, repr=False, compare=False)

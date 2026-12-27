@@ -25,6 +25,16 @@ import static org.apache.paimon.options.ConfigOptions.key;
 /** Options for spark connector. */
 public class SparkConnectorOptions {
 
+    public static final ConfigOption<Integer> SCAN_PARALLELISM =
+            key("scan.parallelism")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "For regular batch scans, a positive value sets the target number of input partitions. "
+                                    + "If the option is unset, Paimon uses size-based split packing. "
+                                    + "Zero and negative values are invalid. The actual partition count cannot exceed the "
+                                    + "number of independently readable files or whole splits.");
+
     public static final ConfigOption<Boolean> SCAN_PRESERVE_DATA_GROUPING =
             key("scan.preserve-data-grouping")
                     .booleanType()
@@ -91,6 +101,15 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Parallelism used to repartition a single-partition LIMIT input before "
                                     + "executing a lateral vector search.");
+
+    public static final ConfigOption<Boolean> VECTOR_SEARCH_LATERAL_JOIN_CENTROID_SHUFFLE_ENABLED =
+            key("vector-search.lateral-join.centroid-shuffle.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to partition lateral vector queries by routed centroid ID "
+                                    + "before searching index shards. Unsupported queries fail "
+                                    + "when this option is enabled.");
 
     public static final ConfigOption<Boolean> MERGE_SCHEMA =
             key("write.merge-schema")
