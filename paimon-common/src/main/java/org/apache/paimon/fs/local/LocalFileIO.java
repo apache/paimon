@@ -263,7 +263,16 @@ public class LocalFileIO implements FileIO {
             view.setGroup(original.group());
         }
         if (!current.owner().equals(original.owner())) {
-            view.setOwner(original.owner());
+            try {
+                view.setOwner(original.owner());
+            } catch (IOException e) {
+                throw new IOException(
+                        "Cannot atomically overwrite "
+                                + source
+                                + ": failed to preserve file owner "
+                                + original.owner(),
+                        e);
+            }
         }
         view.setPermissions(original.permissions());
     }
