@@ -44,9 +44,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -69,6 +69,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -349,37 +350,55 @@ public class JindoFileIOTest {
     }
 
     @Test
-    public void testOverwriteFileUtf8UsesSinglePut() throws IOException {
+    public void testOverwriteFileUtf8PreservesTagOnFailure(@TempDir java.nio.file.Path dir)
+            throws IOException {
         JindoHadoopSystem fs = mock(JindoHadoopSystem.class);
         JindoMpuStore store = mock(JindoMpuStore.class);
         Path path = new Path("oss://bucket/table/tag/tag-release");
         org.apache.hadoop.fs.Path target = new org.apache.hadoop.fs.Path(path.toUri());
         when(fs.getMpuStore(target)).thenReturn(store);
-        when(fs.create(target, true)).thenReturn(mock(FSDataOutputStream.class));
+        JindoFileIO io = new TestingJindoFileIO(fs, target);
+        java.nio.file.Path tag =
+                Files.write(dir.resolve("tag-release"), "old".getBytes(StandardCharsets.UTF_8));
+        IOException failure = new IOException("Injected write failure");
+
+        // The stream accepts one byte before failing and publishes it on close.
+        OutputStream stream =
+                new OutputStream() {
+                    private byte first;
+
+                    @Override
+                    public void write(int b) throws IOException {
+                        first = (byte) b;
+                        throw failure;
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        Files.write(tag, new byte[] {first});
+                    }
+                };
+        when(fs.create(target, true)).thenReturn(new FSDataOutputStream(stream, null));
+        doThrow(failure)
+                .doAnswer(
+                        call -> {
+                            ByteBuffer buffer = call.getArgument(1);
+                            assertThat(buffer.isDirect()).isTrue();
+                            byte[] bytes = new byte[buffer.remaining()];
+                            buffer.get(bytes);
+                            Files.write(tag, bytes);
+                            return null;
+                        })
+                .when(store)
+                .putObject(eq(target), any(ByteBuffer.class));
 
         String content = "release-✓";
-        new TestingJindoFileIO(fs, target).overwriteFileUtf8(path, content);
+        assertThatThrownBy(() -> io.overwriteFileUtf8(path, content)).isSameAs(failure);
+        assertThat(Files.readAllBytes(tag)).isEqualTo("old".getBytes(StandardCharsets.UTF_8));
 
-        ArgumentCaptor<ByteBuffer> buffer = ArgumentCaptor.forClass(ByteBuffer.class);
-        verify(store).putObject(eq(target), buffer.capture());
-        assertThat(buffer.getValue().isDirect()).isTrue();
-        assertThat(StandardCharsets.UTF_8.decode(buffer.getValue()).toString()).isEqualTo(content);
-        verify(fs, never()).create(any(), eq(true));
-    }
-
-    @Test
-    public void testFailedPutDoesNotFallBackToOverwriteStream() throws IOException {
-        JindoHadoopSystem fs = mock(JindoHadoopSystem.class);
-        JindoMpuStore store = mock(JindoMpuStore.class);
-        Path path = new Path("oss://bucket/table/tag/tag-release");
-        org.apache.hadoop.fs.Path target = new org.apache.hadoop.fs.Path(path.toUri());
-        when(fs.getMpuStore(target)).thenReturn(store);
-        when(fs.create(target, true)).thenReturn(mock(FSDataOutputStream.class));
-        IOException failure = new IOException("Failed to put object");
-        doThrow(failure).when(store).putObject(eq(target), any(ByteBuffer.class));
-
-        JindoFileIO io = new TestingJindoFileIO(fs, target);
-        assertThatThrownBy(() -> io.overwriteFileUtf8(path, "release")).isSameAs(failure);
+        io.overwriteFileUtf8(path, content);
+        assertThat(Files.readAllBytes(tag)).isEqualTo(content.getBytes(StandardCharsets.UTF_8));
+        verify(store, times(2)).putObject(eq(target), any(ByteBuffer.class));
         verify(fs, never()).create(any(), eq(true));
     }
 
