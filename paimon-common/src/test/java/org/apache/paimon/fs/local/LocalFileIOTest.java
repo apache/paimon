@@ -33,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Collections;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -48,6 +49,16 @@ public class LocalFileIOTest {
     public void testAtomicOverwrite() throws Exception {
         FileIOTest.testOverwriteFileUtf8(
                 new Path(tempDir.resolve("nested/tag").toUri()), LocalFileIO.create());
+    }
+
+    @Test
+    public void testOverwriteWithLongFileName() throws IOException {
+        assumeThat(OperatingSystem.isWindows()).isFalse();
+        String name = String.join("", Collections.nCopies(220, "a"));
+        Path target = new Path(tempDir.resolve(name).toUri());
+        LocalFileIO io = LocalFileIO.create();
+        io.overwriteFileUtf8(target, "content");
+        assertThat(io.readFileUtf8(target)).isEqualTo("content");
     }
 
     @Test

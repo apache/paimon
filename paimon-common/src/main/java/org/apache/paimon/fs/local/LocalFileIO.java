@@ -47,6 +47,7 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static org.apache.paimon.fs.local.LocalFileIOLoader.SCHEME;
@@ -229,7 +230,7 @@ public class LocalFileIO implements FileIO {
         } else {
             // Use the normal creation mode and umask for a new file.
             Files.createDirectories(target.getParent());
-            tmp = path.createTempPath();
+            tmp = new Path(path.getParent(), ".paimon-" + UUID.randomUUID() + ".tmp");
             staged = Files.createFile(toPath(tmp));
         }
 
