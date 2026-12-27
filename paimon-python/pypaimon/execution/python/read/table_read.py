@@ -92,8 +92,33 @@ class PythonTableRead:
     """Read splits through Python readers with the facade's live configuration."""
 
     @staticmethod
+    def configure(read):
+        from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
+        validate_read(read)
+        read._parquet_row_group_cache = None
+        # Output positions in ``read_type``, not ``_scan_read_type``. Predicate
+        # extras are appended for the inner scan and projected away before
+        # ``_serialize_blob_view_row_tuple``; prepending them would make these
+        # indices rewrite the wrong columns.
+        blob_view_fields = read.table.options.blob_view_fields()
+        read._blob_view_output_indices = tuple(
+            i for i, field in enumerate(read._adapter_read_type)
+            if field.name in blob_view_fields
+        )
+        read._blob_as_descriptor = bool(read.table.options.blob_as_descriptor())
+        read._deferred_blob_fields = (
+            deferred_blob_field_names(
+                read.table,
+                read._scan_read_type,
+                read.predicate,
+                read.limit,
+            )
+            if read.table.options.data_evolution_enabled() else set()
+        )
+
+    @staticmethod
     def read_torch_rows(dataset, splits, row_ids):
-        from pypaimon.read.datasource.torch_dataset import _RowIdRangeIndex
+        from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
         if isinstance(dataset._row_ids, _RowIdRangeIndex):
             from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
             rows = try_read_blob_batch(dataset, splits, row_ids)

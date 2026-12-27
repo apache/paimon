@@ -59,6 +59,14 @@ def _native_read_builder(table):
     return builder
 
 
+def configure_search_filters(native, builder):
+    if builder._partition_filter is not None:
+        native.with_partition_filter(_predicate_to_native(builder._partition_filter))
+    if builder._filter is not None:
+        native.with_filter(_predicate_to_native(builder._filter))
+    return native
+
+
 def _with_snapshot(table, builder, *, search=None):
     """Attach a captured head to this read only. None captures an empty table."""
     if search is not None and '_native_snapshot' in vars(search):

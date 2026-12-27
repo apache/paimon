@@ -17,11 +17,9 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from pypaimon.common.identifier import UNKNOWN_DATABASE
 from pypaimon.common.native_support import require_native, unsupported_native
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native import runtime
-from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
@@ -116,12 +114,9 @@ class NativeTableScan:
     def prepare(cls, scan):
         if scan._has_scanner_hooks():
             unsupported_native('custom Python scanner hooks')
-        execution = cls(scan)
-        if not execution._native_plan_supported():
-            if scan.table.options.options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
-                unsupported_native('incremental-to-auto-tag')
-            unsupported_native('this scan configuration')
-        return execution
+        if scan.table.options.options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
+            unsupported_native('incremental-to-auto-tag')
+        return cls(scan)
 
     def plan(self, *, base=False):
         # Core requests and captures query authorization with its own plan.
@@ -160,26 +155,6 @@ class NativeTableScan:
         # Core records counters in the same planning pass.
         plan = self.plan()
         return plan, plan.stats()
-
-    def _native_plan_supported(self) -> bool:
-        """Check whether Rust can represent this scan and its authorization context."""
-        table = self._scan.table
-        loader = table.catalog_environment.catalog_loader
-        if loader is None:
-            if native_table._resolved_schema_file_io_options(table) is None:
-                return False
-        else:
-            metastore = native_table._catalog_metastore(loader)
-            if metastore is None or loader.context().options is None:
-                return False
-            if metastore == 'rest' and table.identifier.get_database_name() in ('', None, UNKNOWN_DATABASE):
-                return False
-        # Rust rejects schemas whose primary keys are all partition keys.
-        if getattr(table, 'is_primary_key_table', False) \
-                and not table.trimmed_primary_keys:
-            return False
-        options = table.options.options
-        return not options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG)
 
     def _request(self) -> ScanRequest:
         request = self._scan._scan_request()

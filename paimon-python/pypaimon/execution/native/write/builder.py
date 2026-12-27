@@ -17,13 +17,21 @@
 
 """Construct writers and mutation operations for RustTable."""
 
-from pypaimon.common.native_support import prepare_native, require_native, unsupported_native
+from pypaimon.common.native_support import propagate_fork_safety_error, require_native, unsupported_native
 from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class NativeBatchWriteBuilder(BatchWriteBuilder):
     def validate_input_columns(self, names):
         self.table.validate_write_columns(names)
+
+
+def prepare_native(operation, factory, *args, **kwargs):
+    try:
+        return require_native(factory(*args, **kwargs), operation)
+    except Exception as error:
+        propagate_fork_safety_error(error)
+        raise
 
 
 def new_writer(table, commit_user, static_partition=None, stream=False, *,
@@ -136,10 +144,6 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
     native = create_native_dynamic_bucket_assigner(
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
     return require_native(native, 'dynamic bucket assignment')
-
-
-def load_postpone_bucket_metadata(table):
-    return create_postpone_bucket_planner(table).current_plan().as_dict()
 
 
 def create_row_id_plan_execution(table, plan):

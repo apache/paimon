@@ -913,17 +913,17 @@ def test_search_adapters_use_only_sdk_execute(search_table, family, failure):
             stack.enter_context(patch.object(native_vector_search, '_native_vector_builder', return_value=core))
             builder = _builder(search_table, family)
             queries = builder._query_vectors if family == 'batch' else builder._query_vector
-            operation = lambda: native_vector_search.try_native_vector_search(builder, queries, family == 'batch')
+            operation = lambda: native_vector_search.native_vector_search(builder, queries, family == 'batch')
         elif family == 'text':
             stack.enter_context(patch.object(native_full_text_search, '_native_full_text_builder', return_value=core))
-            operation = lambda: native_full_text_search.try_native_full_text_search(_builder(search_table, 'text'))
+            operation = lambda: native_full_text_search.native_full_text_search(_builder(search_table, 'text'))
         else:
             stack.enter_context(patch.object(native_hybrid_search, '_native_table', return_value=SimpleNamespace(
                 new_hybrid_search_builder=Mock(return_value=core))))
             builder = search_table.new_hybrid_search_builder().with_limit(2)
             builder.add_vector_route('embedding', [1.0, 0.0], 2)
             builder.add_full_text_route('body', '{"match":{"query":"needle"}}', 2)
-            operation = lambda: native_hybrid_search.try_native_hybrid_search(builder)
+            operation = lambda: native_hybrid_search.native_hybrid_search(builder)
         if failure:
             with pytest.raises(OSError) as caught:
                 operation()

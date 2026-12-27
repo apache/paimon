@@ -350,7 +350,7 @@ class ScanQuery:
         return shape per Arrow batch and one-batch peak memory.
         """
         # Validate eagerly so a bad column raises here, not on the first next().
-        read_builder, materialize = self._prepare_blob_read(columns, parallelism, stream=True)
+        read_builder, materialize = self._prepare_blob_read(columns, parallelism)
         return self._iter_blobs(read_builder, materialize)
 
     @staticmethod
@@ -390,7 +390,7 @@ class ScanQuery:
         builder = table.new_read_builder().with_projection(projection)
         return [field.name for field in builder._output_fields()]
 
-    def _prepare_blob_read(self, columns, parallelism, *, stream=False):
+    def _prepare_blob_read(self, columns, parallelism):
         """Plan the descriptor scan and bind its output positions once for all batches."""
         from pypaimon.common.options.core_options import CoreOptions
         blob_cols = self._resolve_blob_columns(columns)
@@ -410,7 +410,7 @@ class ScanQuery:
         def materialize(batch):
             data = {name: batch.column(blob_indices[name]).to_pylist() for name in blob_cols}
             bodies = fetch_blob_bodies(
-                read_table, data, blob_cols, parallelism, map_blob_cols, array_blob_cols, stream=stream)
+                read_table, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
             return _select_arrow_columns(batch, scalar_indices), bodies
 
         return read_builder, materialize

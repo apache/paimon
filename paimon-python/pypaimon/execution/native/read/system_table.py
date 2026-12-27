@@ -25,9 +25,9 @@ from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import PyarrowFieldParser
 
 
-def read_system_table(read):
+def read_system_table(read, split):
     table = read.system_table
-    base = table.base_table
+    base = read._base_table(split)
     reader = _with_snapshot(base, _native_table(base).new_system_read(table.system_table_name()))
     if read.predicate is not None:
         schema = PyarrowFieldParser.from_paimon_schema(table.row_type().fields)

@@ -99,7 +99,7 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
 @pytest.mark.parametrize('selection', ['explicit-python', 'unsupported-table'])
 def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selection):
     from pypaimon.execution.python.write.table_write import PythonTableWrite
-    from pypaimon.common import native_support
+    from pypaimon.execution.native.write import builder as native_builder
     from pypaimon.execution.python.write import builder as table_write
     from pypaimon.write.table_write import BatchTableWrite
 
@@ -122,8 +122,8 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot is not None
 
-    with patch.object(native_support, 'try_prepare_native',
-                      wraps=native_support.try_prepare_native) as native_preparation, \
+    with patch.object(native_builder, 'prepare_native',
+                      wraps=native_builder.prepare_native) as native_preparation, \
             patch('pypaimon.execution.native.write.native_write.create_native_write',
                   return_value=None) as native_writer, \
             patch('pypaimon.execution.native.read.plan.native_plan',

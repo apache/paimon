@@ -141,11 +141,6 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
 
 
-def load_postpone_bucket_metadata(table):
-    from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
-    return PythonPostponeBucketPlanner._load_bucket_metadata(table)
-
-
 def create_row_id_plan_execution(table, plan):
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
     return PythonRowIdPlan(plan)

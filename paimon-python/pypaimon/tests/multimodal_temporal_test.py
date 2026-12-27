@@ -50,8 +50,9 @@ class MultimodalTemporalTest(unittest.TestCase):
     def test_row_id_fetch_keeps_exact_ranges(self):
         fetcher = self._row_id_fetcher([1, 2, 4, 5, 9])
         fetcher.fetch([9, 1, 2, 4, 5, 1])
-        fetcher._find_splits.assert_called_once_with([
-            temporal.Range(1, 2), temporal.Range(4, 5), temporal.Range(9, 9)])
+        from pypaimon.utils.range import Range
+        fetcher._row_id_index.index.find.assert_called_once_with([
+            Range(1, 2), Range(4, 5), Range(9, 9)])
 
     def test_row_id_fetch_rejects_missing_and_duplicate_ids(self):
         for found, requested, error in (
@@ -71,7 +72,9 @@ class MultimodalTemporalTest(unittest.TestCase):
         fetcher._schema = pa.schema([("value", pa.int64())])
         fetcher._row_id_name = temporal._ROW_ID
         fetcher._name_paths = None
-        fetcher._find_splits = mock.Mock(return_value=[])
+        from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+        fetcher._row_id_index = PythonRowIdReadIndex([])
+        fetcher._row_id_index.index.find = mock.Mock(return_value=[])
         fetcher._read = mock.Mock()
         fetcher._read.to_arrow.return_value = pa.table({
             "value": pa.array(ids, type=pa.int64()),

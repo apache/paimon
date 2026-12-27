@@ -505,23 +505,12 @@ class PlanTest(unittest.TestCase):
             fs.scan.assert_not_called()
 
         check(lambda s, fs: setattr(fs, '_global_index_result', object()))
-        check(lambda s, fs: (setattr(s.table, 'is_primary_key_table', True),
-                             setattr(s.table, 'trimmed_primary_keys', [])))
-
-        def unknown_rest_database(scan, fs):
-            scan.table.catalog_environment.catalog_loader = _rust_loader(
-                CatalogContext.create_from_options(Options({'metastore': 'rest'})))
-            scan.table.identifier.get_database_name.return_value = 'unknown'
-
-        check(unknown_rest_database)
-        check(lambda s, fs: setattr(
-            s.table.catalog_environment, 'catalog_loader', object()))   # no context()
         # These context markers are not consumed by Python FileIO either.
         for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
             fs = Mock(partition_key_predicate=None)
             scan = _scan(NativeTableScan.prepare, fs)
             setattr(scan.table.catalog_environment.catalog_loader.context(), attr, object())
-            self.assertTrue(NativeTableScan(scan)._native_plan_supported())
+            self.assertIsInstance(NativeTableScan.prepare(scan), NativeTableScan)
 
     def test_planning_supports_creation_time_scans(self):
         for key in (CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
@@ -532,14 +521,14 @@ class PlanTest(unittest.TestCase):
                 scan.table.options.options.contains_key.side_effect = (
                     lambda candidate, key=key: candidate == key)
 
-                self.assertTrue(NativeTableScan(scan)._native_plan_supported())
+                self.assertIsInstance(NativeTableScan.prepare(scan), NativeTableScan)
 
     def test_latest_delta_supports_native_planning(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan.prepare, file_scanner=fs)
         scan.table.options.startup_mode.return_value = StartupMode.LATEST_DELTA
 
-        self.assertTrue(NativeTableScan(scan)._native_plan_supported())
+        self.assertIsInstance(NativeTableScan.prepare(scan), NativeTableScan)
 
     def test_plan_native_empty_preserves_snapshot_without_fallback(self):
         for snapshot_id in (None, 7):
@@ -665,11 +654,8 @@ class PlanTest(unittest.TestCase):
                 scan.table.catalog_environment.catalog_loader = loader_class(
                     CatalogContext.create_from_options(Options({})))
 
-                with patch('pypaimon.execution.native.read.plan.native_plan') as np:
-                    with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
-                        scan.plan()
-
-                np.assert_not_called()
+                with self.assertRaisesRegex(ValueError, 'built-in catalog loader'):
+                    _catalog_options(scan.table)
                 fs.scan.assert_not_called()
 
     def test_scan_with_stats_preserves_native_empty_snapshot(self):
@@ -1222,7 +1208,8 @@ class PlanTest(unittest.TestCase):
     def test_auto_tag_is_not_a_native_event_window(self):
         scan = _scan(NativeTableScan.prepare, Mock(partition_key_predicate=None))
         scan.table.options.options = Options({'incremental-to-auto-tag': 'tag2'})
-        self.assertFalse(NativeTableScan(scan)._native_plan_supported())
+        with self.assertRaisesRegex(NotImplementedError, 'incremental-to-auto-tag'):
+            NativeTableScan.prepare(scan)
 
     def test_scan_captures_the_request_once_per_plan(self):
         scan = _scan(NativeTableScan.prepare, Mock(partition_key_predicate=None))

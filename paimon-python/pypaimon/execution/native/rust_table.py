@@ -32,6 +32,11 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
+    @staticmethod
+    def row_id_index(splits):
+        from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
+        return NativeRowIdReadIndex(splits)
+
     def plan_for_merge(self):
         from pypaimon.execution.native.read.plan import plan_for_merge
         return plan_for_merge(self)
@@ -49,7 +54,7 @@ class NativeReadBuilder(ReadBuilder):
     @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.native.read.system_table import read_system_table
-        return read_system_table(read) if splits else read._empty_table()
+        return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
     def frame_locator(table, snapshot, splits):
@@ -250,11 +255,15 @@ class RustTable(Table):
     def _open_blob(self, descriptor):
         return self._native_table().open_blob(descriptor.serialize())
 
+    def _read_blob_columns(self, data, columns, parallelism, map_columns, array_columns):
+        return self._native_table().read_blob_columns(
+            {name: data[name] for name in columns}, map_columns=list(map_columns), parallelism=parallelism)
+
     def _read_blob_ranges(self, ranges, parallelism):
-        from pypaimon.execution.native.read.blob_batch import read_descriptors
         from pypaimon.table.row.blob import BlobDescriptor
         descriptors = [None if r is None or None in r else BlobDescriptor(*r).serialize() for r in ranges]
-        return read_descriptors(self, descriptors, parallelism)
+        return self._native_table().read_blob_columns(
+            {'payload': descriptors}, parallelism=parallelism)['payload']
 
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()

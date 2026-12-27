@@ -27,7 +27,8 @@ from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
-from pypaimon.write.postpone_bucket import PostponeBucketPlan, PostponeBucketPlanner
+from pypaimon.write.postpone_bucket import PostponeBucketPlan
+from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -305,7 +306,7 @@ def test_distributed_worker_uses_pickled_plan_without_python_routing(tmp_path):
     table = _table(tmp_path)
     plan = pickle.loads(pickle.dumps(PostponeBucketPlan({('a',): 3})))
     sink = PaimonDatasink(table, postpone_bucket_plan=plan)
-    with patch.object(PostponeBucketPlanner, '_load_bucket_metadata',
+    with patch.object(NativePostponeBucketPlanner, '_load_bucket_metadata',
                       side_effect=AssertionError('worker planner scan')), \
             patch.object(PostponeFixedBucketRowKeyExtractor, 'extract',
                          side_effect=AssertionError('Python routing'), create=True):

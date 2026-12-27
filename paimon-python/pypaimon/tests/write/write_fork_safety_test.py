@@ -128,7 +128,7 @@ def test_preparation_propagates_fork_errors_without_python_mutations(tmp_path, o
 def test_permission_wrapper_preserves_fork_error_priority(chain):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
     from pypaimon.common.identifier import Identifier
-    from pypaimon.common.native_support import try_prepare_native
+    from pypaimon.execution.native.write.builder import prepare_native
 
     fork = _ForkSafetyError('The inherited SDK cannot be used after fork')
     permission = TableNoPermissionException(Identifier('default', 't'))
@@ -136,7 +136,7 @@ def test_permission_wrapper_preserves_fork_error_priority(chain):
     prepare = Mock(side_effect=permission)
     with patch('pypaimon_rust.ForkSafetyError', _ForkSafetyError):
         with pytest.raises(_ForkSafetyError) as raised:
-            try_prepare_native(prepare)
+            prepare_native('write', prepare)
     assert raised.value is fork
     prepare.assert_called_once()
 

@@ -89,6 +89,12 @@ class SystemTableRead(TableRead):
             raise TypeError("SystemTableRead expects one SystemSplit")
         return self.system_table.base_table._read_builder_type.read_system_table(self, splits)
 
+    def _base_table(self, split):
+        table = self.system_table.base_table
+        if split.snapshot is None:
+            return table
+        return table._copy_with_snapshot(split.snapshot)
+
     def _empty_table(self) -> pyarrow.Table:
         target_schema = PyarrowFieldParser.from_paimon_schema(self.read_type)
         return pyarrow.Table.from_arrays(

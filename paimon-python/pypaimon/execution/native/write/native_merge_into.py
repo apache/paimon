@@ -17,14 +17,11 @@
 
 """Transport existing MERGE inputs into the core operation."""
 
-import pyarrow as pa
-
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.read.builder import _native_read_builder, _with_snapshot
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.native.write.native_update import (
-    _dictionary_value_type, _native_row_id_table, _native_update_columns_supported,
-    _supported_upsert_key_type,
+    _native_row_id_table, _native_update_columns_supported,
 )
 from pypaimon.execution.native.write.merge_transform import encode_merge_clause
 
@@ -56,15 +53,10 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
         source_fields = source.new_read_builder().with_projection(projection).read_type()
         source_schema = PyarrowFieldParser.from_paimon_schema(source_fields)
         native_source = _native_read_builder(source)
-    source, matched, not_matched, context = _prepare(
+    source, matched, not_matched, _ = _prepare(
         table, source, list(matched), list(not_matched), on, source_schema=source_schema)
     if not _native_update_columns_supported(table, _union_update_cols(matched)):
         return None
-    for target, origin in zip(target_keys, source_keys):
-        target_type = pa.int64() if target == '_ROW_ID' else context.full_pa_schema.field(target).type
-        source_type = target_type if self_merge else _dictionary_value_type(source.schema.field(origin).type)
-        if source_type != target_type or not _supported_upsert_key_type(target_type):
-            return None
 
     on_pairs = list(zip(source_keys, target_keys))
     encoded_matched = [encode_merge_clause(clause, on_pairs) for clause in matched]

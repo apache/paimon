@@ -20,7 +20,6 @@
 from copy import copy, deepcopy
 from functools import cached_property, partial
 
-from pypaimon.common.native_support import require_native
 from pypaimon.common.json_util import JSON
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.execution.native.read.split_adapter import from_native_split, plan_split
@@ -379,20 +378,20 @@ class _BatchSearchRead(NativeSearchRead):
 def _builder_to_native(builder, full_text, batch=False, scan=False):
     if full_text:
         from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
-        native = _native_full_text_builder(builder, require_limit=not scan)
+        native = _native_full_text_builder(builder)
     else:
         from pypaimon.execution.native.read.native_vector_search import _native_vector_builder, _set_native_query
         native = _native_vector_builder(builder, batch)
-        if native is not None and not scan:
+        if not scan:
             queries = builder._query_vectors if batch else builder._query_vector
             _set_native_query(native, builder, queries, batch)
-    return require_native(native, 'the captured search configuration')
+    return native
 
 
 def native_vector_scan(builder, batch=False):
     from pypaimon.execution.native.read.native_vector_search import _native_vector_builder
     native = _native_vector_builder(builder, batch)
-    return None if native is None else NativeSearchScan(
+    return NativeSearchScan(
         builder._table, native.new_vector_search_scan(), False,
         builder._is_primary_key_vector_search(), _capture_builder(builder), batch)
 
@@ -400,8 +399,6 @@ def native_vector_scan(builder, batch=False):
 def native_vector_read(builder, batch=False):
     from pypaimon.execution.native.read.native_vector_search import _native_vector_builder, _set_native_query
     native = _native_vector_builder(builder, batch)
-    if native is None:
-        return None
     queries = builder._query_vectors if batch else builder._query_vector
     _set_native_query(native, builder, queries, batch)
     reader = native.new_batch_vector_search_read() if batch else native.new_vector_search_read()
@@ -413,8 +410,8 @@ def native_vector_read(builder, batch=False):
 
 def native_full_text_scan(builder):
     from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
-    native = _native_full_text_builder(builder, require_limit=False)
-    return None if native is None else NativeSearchScan(
+    native = _native_full_text_builder(builder)
+    return NativeSearchScan(
         builder._table, native.new_full_text_scan(), True,
         builder._primary_key_full_text_definition() is not None, _capture_builder(builder))
 
@@ -422,59 +419,57 @@ def native_full_text_scan(builder):
 def native_full_text_read(builder):
     from pypaimon.execution.native.read.native_full_text_search import _native_full_text_builder
     native = _native_full_text_builder(builder)
-    return None if native is None else _SingleSearchRead(
+    return _SingleSearchRead(
         builder._table, native.new_full_text_read(),
         builder._primary_key_full_text_definition() is not None, True, _capture_builder(builder))
 
 
 def new_vector_scan(request):
-    return require_native(native_vector_scan(request, request._native_batch_search), 'this vector search scan')
+    return native_vector_scan(request, request._native_batch_search)
 
 
 def execute_vector(request):
-    from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
-    return require_native(try_native_vector_search(request, request._query_vector), 'this vector search')
+    from pypaimon.execution.native.read.native_vector_search import native_vector_search
+    return native_vector_search(request, request._query_vector)
 
 
 def new_vector_read(request):
-    return require_native(native_vector_read(_capture_builder(request)), 'this vector search read')
+    return native_vector_read(_capture_builder(request))
 
 
 def execute_batch_vector(request):
-    from pypaimon.execution.native.read.native_vector_search import try_native_vector_search
-    return require_native(try_native_vector_search(request, request._query_vectors, batch=True), 'this vector search')
+    from pypaimon.execution.native.read.native_vector_search import native_vector_search
+    return native_vector_search(request, request._query_vectors, batch=True)
 
 
 def new_batch_vector_read(request):
-    return require_native(native_vector_read(_capture_builder(request), batch=True), 'this vector search read')
+    return native_vector_read(_capture_builder(request), batch=True)
 
 
 def execute_full_text(request):
-    from pypaimon.execution.native.read.native_full_text_search import try_native_full_text_search
-    return require_native(try_native_full_text_search(request), 'this full-text search')
+    from pypaimon.execution.native.read.native_full_text_search import native_full_text_search
+    return native_full_text_search(request)
 
 
 def new_full_text_scan(request):
-    return require_native(native_full_text_scan(request), 'this full-text search scan')
+    return native_full_text_scan(request)
 
 
 def new_full_text_read(request):
-    return require_native(native_full_text_read(request), 'this full-text search read')
+    return native_full_text_read(request)
 
 
 def execute_hybrid(builder, executor):
     from pypaimon.common.native_support import unsupported_native
-    from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_search
+    from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_search
     if not _standard_hybrid_builder(builder):
         unsupported_native('custom hybrid search hooks')
-    result = (try_native_hybrid_search(builder) if executor is None else
-              try_native_hybrid_search(builder, executor=executor))
-    return require_native(result, 'this hybrid search')
+    return native_hybrid_search(builder, executor=executor)
 
 
 def route_builders(builder):
-    from pypaimon.execution.native.read.native_hybrid_search import try_native_hybrid_routes
-    return require_native(try_native_hybrid_routes(builder), 'these hybrid search routes')
+    from pypaimon.execution.native.read.native_hybrid_search import native_hybrid_routes
+    return native_hybrid_routes(builder)
 
 
 def rank(builder, results):

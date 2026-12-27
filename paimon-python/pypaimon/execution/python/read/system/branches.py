@@ -26,7 +26,7 @@ from pypaimon.execution.python.read.system.timestamps import metadata_local_mill
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
 
 
-def build_branches(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     names = table.list_branches()
     create_times: List[int] = []
     for name in names:
