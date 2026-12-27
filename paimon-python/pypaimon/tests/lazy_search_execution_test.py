@@ -734,23 +734,25 @@ def test_python_source_metadata_round_trips_through_public_native_plan_construct
 
 
 @pytest.mark.parametrize('full_text', [False, True])
-def test_primary_key_plan_with_only_snapshot_id_resolves_that_exact_snapshot(full_text):
+def test_primary_key_plan_with_only_snapshot_id_resolves_that_exact_snapshot(tmp_path, full_text):
     from pypaimon.execution.native.read.native_search_plan import NativeSearchRead
     from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan, PrimaryKeyVectorScanPlan
+    from pypaimon.tests.index.index_options_test import _table
 
+    table = _adapter_table(_table(tmp_path, primary_key=True))
     snapshot = SimpleNamespace(id=7)
     manager = SimpleNamespace(
         snapshot=Mock(return_value=snapshot),
         get_latest_snapshot=Mock(side_effect=AssertionError('Resolved latest instead of the requested snapshot')))
-    table = SimpleNamespace(metadata_reader=Mock(return_value=manager))
     core_result = SimpleNamespace(snapshot_id=lambda: 7, positions=lambda: [], data_splits=lambda: [])
     core = SimpleNamespace(read_plan=Mock(return_value=core_result))
     reader = NativeSearchRead(table, core, True, full_text=full_text)
     sources = [object()]
     requested = (PrimaryKeyFullTextScanPlan if full_text else PrimaryKeyVectorScanPlan)(7, sources)
     native_plan = object()
-    with patch('pypaimon.execution.native.read.native_search_plan._plan_to_native',
-               return_value=native_plan) as convert, patch(
+    with patch.object(table, 'metadata_reader', return_value=manager), \
+            patch('pypaimon.execution.native.read.native_search_plan._plan_to_native',
+                  return_value=native_plan) as convert, patch(
             'pypaimon.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
             side_effect=AssertionError('Resolved table time travel instead of the explicit plan snapshot')):
         result = reader.read_plan(requested)
@@ -761,6 +763,7 @@ def test_primary_key_plan_with_only_snapshot_id_resolves_that_exact_snapshot(ful
     assert converted.splits() is sources
     assert requested.snapshot() is None
     assert result.snapshot_id == 7
+    assert result.splits == ()
     core.read_plan.assert_called_once_with(native_plan)
 
 

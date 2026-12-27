@@ -24,6 +24,7 @@ import pytest
 
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 
@@ -32,7 +33,8 @@ def _table():
     options = Mock()
     options.snapshot_ignore_empty_commit.return_value = False
     from pypaimon.execution.native.write import builder
-    return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock(), _write=builder)
+    return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock(),
+                           _table_type_name=Table._table_type_name, _write=builder)
 
 
 def _message():
