@@ -448,9 +448,17 @@ public class FileStoreCommitImpl implements FileStoreCommit {
         try {
             List<SimpleFileEntry> appendSimpleEntries =
                     SimpleFileEntry.from(changes.appendTableFiles);
+            boolean hasCompaction =
+                    !changes.compactTableFiles.isEmpty()
+                            || !changes.compactChangelog.isEmpty()
+                            || !changes.compactIndexFiles.isEmpty();
+            // After replay filtering, a pending compaction can record the checkpoint itself.
+            boolean commitEmptyAppend =
+                    committable instanceof AppendChangesProvider.RecoveredAppend
+                            ? !hasCompaction
+                            : !ignoreEmptyCommit;
             if (refreshState != null
-                    || !ignoreEmptyCommit
-                    || committable instanceof AppendChangesProvider.RecoveredAppend
+                    || commitEmptyAppend
                     || !changes.appendTableFiles.isEmpty()
                     || !changes.appendChangelog.isEmpty()
                     || !changes.appendIndexFiles.isEmpty()) {
@@ -505,9 +513,7 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 generatedSnapshot += 1;
             }
 
-            if (!changes.compactTableFiles.isEmpty()
-                    || !changes.compactChangelog.isEmpty()
-                    || !changes.compactIndexFiles.isEmpty()) {
+            if (hasCompaction) {
                 CommitChangesProvider compactProvider =
                         compactChangesProvider(changes, materializedBuckets, commitMessages);
                 attempts +=

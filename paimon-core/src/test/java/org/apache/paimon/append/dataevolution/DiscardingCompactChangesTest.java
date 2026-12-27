@@ -831,8 +831,9 @@ public class DiscardingCompactChangesTest extends TableTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testReplayWithUnrelatedCompaction(boolean recovery) throws Exception {
+    @CsvSource({"false, true", "true, true", "true, false"})
+    void testReplayWithUnrelatedCompaction(boolean recovery, boolean ignoreEmptyCommit)
+            throws Exception {
         FileStoreTable table = replayTable();
         BinaryString a = BinaryString.fromString("a");
         BinaryString b = BinaryString.fromString("b");
@@ -851,7 +852,8 @@ public class DiscardingCompactChangesTest extends TableTestBase {
         if (recovery) {
             long before = table.snapshotManager().latestSnapshotId();
             Map<Long, List<CommitMessage>> checkpoint = Collections.singletonMap(42L, replay);
-            try (StreamTableCommit committer = table.newCommit("recovery-user")) {
+            try (StreamTableCommit committer =
+                    table.newCommit("recovery-user").ignoreEmptyCommit(ignoreEmptyCommit)) {
                 assertThat(committer.filterAndCommit(checkpoint)).isEqualTo(1);
                 Snapshot snapshot = table.snapshotManager().latestSnapshot();
                 assertThat(snapshot.id()).isEqualTo(before + 1);

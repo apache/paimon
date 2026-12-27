@@ -170,8 +170,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
                                 checked));
             }
         }
-        // A pending compaction can record the checkpoint identifier itself.
-        if (pending.stream().allMatch(m -> ((CommitMessageImpl) m).isEmpty())) {
+        if (!removed.isEmpty()) {
             return new RecoveredAppend(committable, pending);
         }
         return new ManifestCommittable(
@@ -181,7 +180,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
                 committable.properties());
     }
 
-    /** Preserve checkpoint progress even when recovery filters out every append file. */
+    /** Marks a recovery that filtered out replaced append files. */
     static final class RecoveredAppend extends ManifestCommittable {
         private RecoveredAppend(ManifestCommittable original, List<CommitMessage> pending) {
             super(original.identifier(), original.watermark(), pending, original.properties());
