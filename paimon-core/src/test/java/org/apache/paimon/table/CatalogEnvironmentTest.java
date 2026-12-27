@@ -469,7 +469,7 @@ class CatalogEnvironmentTest {
         when(manager.fileIO()).thenReturn(fileIO);
         when(manager.branch()).thenReturn("main");
         when(manager.snapshotPath(1L)).thenReturn(snapshotPath);
-        when(fileIO.tryToWriteAtomic(snapshotPath, "{}")).thenReturn(true);
+        when(fileIO.tryToWriteSnapshot(snapshotPath, "{}")).thenReturn(true);
         Snapshot snapshot = mock(Snapshot.class);
         when(snapshot.id()).thenReturn(1L);
         when(snapshot.toJson())

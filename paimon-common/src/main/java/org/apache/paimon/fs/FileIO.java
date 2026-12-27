@@ -418,6 +418,15 @@ public interface FileIO extends Serializable, Closeable {
         return success;
     }
 
+    /**
+     * Publish a snapshot through the backend's atomic write path.
+     *
+     * @return false if the target already exists
+     */
+    default boolean tryToWriteSnapshot(Path path, String content) throws IOException {
+        return tryToWriteAtomic(path, content);
+    }
+
     default void writeFile(Path path, String content, boolean overwrite) throws IOException {
         FileIOUtils.writeUtf8AndClose(newOutputStream(path, overwrite), content);
     }

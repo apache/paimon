@@ -120,6 +120,11 @@ public abstract class PluginFileIO implements FileIO, HadoopOptionsProvider {
     }
 
     @Override
+    public boolean tryToWriteSnapshot(Path path, String content) throws IOException {
+        return wrap(() -> fileIO(path).tryToWriteSnapshot(path, content));
+    }
+
+    @Override
     public RemoteIterator<FileStatus> listFilesIterative(Path path, boolean recursive)
             throws IOException {
         // the interface default would hide the plugin FileIO's iterative listing override and

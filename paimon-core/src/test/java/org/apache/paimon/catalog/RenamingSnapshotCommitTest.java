@@ -54,6 +54,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -94,6 +95,32 @@ public class RenamingSnapshotCommitTest {
         Path latestHint = new Path(snapshotManager.snapshotDirectory(), HintFileUtils.LATEST);
         assertThat(fileIO.readOverwrittenFileUtf8(latestHint).orElse(null))
                 .isEqualTo(String.valueOf(snapshot.id()));
+    }
+
+    @Test
+    public void testCommitRejectsSnapshotPublishedByAnotherWriter(@TempDir java.nio.file.Path tmp)
+            throws Exception {
+        Snapshot attempted = createSnapshot(1L);
+        String winningSnapshot = createSnapshot(attempted.id()).toJson();
+        FileIO fileIO =
+                new LocalFileIO() {
+                    @Override
+                    public boolean tryToWriteSnapshot(Path path, String content)
+                            throws IOException {
+                        writeFile(path, winningSnapshot, false);
+                        return false;
+                    }
+                };
+        Path tablePath = new Path(tmp.toUri());
+        SnapshotManager snapshotManager = new SnapshotManager(fileIO, tablePath, null, null, null);
+        RenamingSnapshotCommit commit = new RenamingSnapshotCommit(snapshotManager, Lock.empty());
+
+        assertThat(commit.commit(null, attempted, "main", Collections.emptyList())).isFalse();
+        Path snapshotPath = snapshotManager.snapshotPath(attempted.id());
+        assertThat(Files.readAllBytes(java.nio.file.Paths.get(snapshotPath.toUri())))
+                .containsExactly(winningSnapshot.getBytes(UTF_8));
+        Path latestHint = new Path(snapshotManager.snapshotDirectory(), HintFileUtils.LATEST);
+        assertThat(fileIO.exists(latestHint)).isFalse();
     }
 
     /**
@@ -303,7 +330,7 @@ public class RenamingSnapshotCommitTest {
         String commitUser = "user";
         long commitIdentifier = id;
         Snapshot.CommitKind commitKind = Snapshot.CommitKind.APPEND;
-        long timeMillis = System.currentTimeMillis();
+        long timeMillis = 1L;
         Long totalRecordCount = 100L;
         Long deltaRecordCount = 100L;
 

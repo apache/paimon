@@ -208,6 +208,11 @@ public class CachingFileIO implements FileIO {
     }
 
     @Override
+    public boolean tryToWriteSnapshot(Path path, String content) throws IOException {
+        return delegate.tryToWriteSnapshot(path, content);
+    }
+
+    @Override
     public RemoteIterator<FileStatus> listFilesIterative(Path path, boolean recursive)
             throws IOException {
         // the interface default would hide the delegate's iterative listing override and list

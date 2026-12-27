@@ -3213,6 +3213,7 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         }
 
         Snapshot latestSnapshot = checkNotNull(store.snapshotManager().latestSnapshot());
+        assertThat(latestSnapshot.id()).isEqualTo(Snapshot.FIRST_SNAPSHOT_ID + 1);
         List<ManifestFileMeta> finalBaseManifests =
                 store.manifestListFactory()
                         .create()

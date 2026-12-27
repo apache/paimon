@@ -175,7 +175,7 @@ class CachingFileIOTest {
     }
 
     @Test
-    void testTryToWriteAtomicReachesDelegateOverride() throws IOException {
+    void testAtomicWritesReachDelegateOverride() throws IOException {
         FileIO delegate = mock(FileIO.class);
         CachingFileIO cachingIO =
                 newCachingFileIO(
@@ -183,11 +183,14 @@ class CachingFileIOTest {
                         new LocalMemoryCacheManager(1024, 64),
                         EnumSet.of(FileType.DATA),
                         64);
-        Path target = new Path("oss://bucket/table/snapshot/LATEST");
+        Path target = new Path("oss://bucket/table/snapshot/snapshot-1");
         when(delegate.tryToWriteAtomic(target, "content")).thenReturn(true);
+        when(delegate.tryToWriteSnapshot(target, "content")).thenReturn(true);
 
         assertThat(cachingIO.tryToWriteAtomic(target, "content")).isTrue();
         verify(delegate).tryToWriteAtomic(target, "content");
+        assertThat(cachingIO.tryToWriteSnapshot(target, "content")).isTrue();
+        verify(delegate).tryToWriteSnapshot(target, "content");
         // the interface default would have written a temp file and renamed it instead
         verify(delegate, never()).rename(any(), any());
     }

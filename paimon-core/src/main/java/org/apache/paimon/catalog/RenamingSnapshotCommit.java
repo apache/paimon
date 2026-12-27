@@ -32,10 +32,9 @@ import java.util.List;
 import java.util.concurrent.Callable;
 
 /**
- * A {@link SnapshotCommit} using file renaming to commit.
+ * A {@link SnapshotCommit} that publishes through the filesystem.
  *
- * <p>Note that when the file system is local or HDFS, rename is atomic. But if the file system is
- * object storage, we need additional lock protection.
+ * <p>Backends without atomic snapshot writes require a shared lock.
  */
 public class RenamingSnapshotCommit extends SnapshotCommit {
 
@@ -64,10 +63,9 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
                 () -> {
                     boolean committed;
                     try {
-                        committed = fileIO.tryToWriteAtomic(newSnapshotPath, snapshot.toJson());
+                        committed = fileIO.tryToWriteSnapshot(newSnapshotPath, snapshot.toJson());
                     } catch (IOException e) {
-                        // the rename may have succeeded even if the file system reports an
-                        // error, check the snapshot file below
+                        // The snapshot may already have been published despite the write error.
                         if (!fileIO.exists(newSnapshotPath)) {
                             throw e;
                         }

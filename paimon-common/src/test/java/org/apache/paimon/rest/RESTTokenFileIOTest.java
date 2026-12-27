@@ -257,7 +257,7 @@ class RESTTokenFileIOTest {
     }
 
     @Test
-    void testTryToWriteAtomicReachesInnerOverride() throws IOException {
+    void testAtomicWritesReachInnerOverride() throws IOException {
         Path tableRoot = new Path("oss://bucket/table");
         FileIO delegate = mock(FileIO.class);
         FileIOLoader loader = mock(FileIOLoader.class);
@@ -279,11 +279,14 @@ class RESTTokenFileIOTest {
                         identifier,
                         tableRoot);
 
-        Path target = new Path("oss://bucket/table/snapshot/LATEST");
+        Path target = new Path("oss://bucket/table/snapshot/snapshot-1");
         when(delegate.tryToWriteAtomic(target, "content")).thenReturn(true);
+        when(delegate.tryToWriteSnapshot(target, "content")).thenReturn(true);
 
         assertThat(fileIO.tryToWriteAtomic(target, "content")).isTrue();
         verify(delegate).tryToWriteAtomic(target, "content");
+        assertThat(fileIO.tryToWriteSnapshot(target, "content")).isTrue();
+        verify(delegate).tryToWriteSnapshot(target, "content");
         // the interface default would have written a temp file and renamed it instead
         verify(delegate, never()).rename(any(), any());
     }
