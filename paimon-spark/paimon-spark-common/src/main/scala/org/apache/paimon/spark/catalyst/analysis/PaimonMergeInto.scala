@@ -62,7 +62,8 @@ case class PaimonMergeInto(spark: SparkSession)
               unwrapReadSidePadding(input, inputRelation)
             case _ => None
           }
-          val (merge, relation) = unwrapped.getOrElse((input, inputRelation))
+          val (merge, relation, rebind) =
+            unwrapped.getOrElse((input, inputRelation, identity[Expression] _))
 
           checkPaimonTable(v2Table.getTable)
           checkDeleteActionValidity(v2Table.getTable, merge)
@@ -86,13 +87,15 @@ case class PaimonMergeInto(spark: SparkSession)
             padMergeReads(
               merge,
               readSidePaddedColumns(input.targetTable, inputRelation),
-              v2Table.getTable.partitionKeys().asScala.toSet)
+              v2Table.getTable.partitionKeys().asScala.toSet,
+              rebind)
           } else {
             merge
           }
           // Alignment uses the evolved schema. The merge command commits it during execution.
           val baseSchema = v2Table.getTable match {
-            case fileStore: FileStoreTable => Some(fileStore.schema())
+            case fileStore: FileStoreTable if parquetCharPrimaryKeys(fileStore).nonEmpty =>
+              Some(fileStore.schema())
             case _ => None
           }
           val (resolvedMerge, targetRelation, expectedBaseSchema) =
@@ -130,9 +133,8 @@ case class PaimonMergeInto(spark: SparkSession)
    * relation, its attributes carrying the Project's metadata, and rebind the MERGE to them. None
    * when the target has no such Project.
    */
-  private def unwrapReadSidePadding(
-      merge: MergeIntoTable,
-      relation: DataSourceV2Relation): Option[(MergeIntoTable, DataSourceV2Relation)] = {
+  private def unwrapReadSidePadding(merge: MergeIntoTable, relation: DataSourceV2Relation)
+      : Option[(MergeIntoTable, DataSourceV2Relation, Expression => Expression)] = {
     val paddedOutput = merge.targetTable.output
     if (paddedOutput.map(_.exprId) == relation.output.map(_.exprId)) {
       None
@@ -146,7 +148,7 @@ case class PaimonMergeInto(spark: SparkSession)
         .transformDown { case p: Project if p.child eq relation => restored }
         .asInstanceOf[MergeIntoTable]
       val rebind = relationAttributeRewriter(paddedOutput, unwrapped.targetTable.output)
-      Some((unwrapped.mapExpressions(rebind).asInstanceOf[MergeIntoTable], restored))
+      Some((unwrapped.mapExpressions(rebind).asInstanceOf[MergeIntoTable], restored, rebind))
     }
   }
 
@@ -154,7 +156,8 @@ case class PaimonMergeInto(spark: SparkSession)
   private def padMergeReads(
       merge: MergeIntoTable,
       padded: Map[ExprId, Expression],
-      partitions: Set[String]): MergeIntoTable = {
+      partitions: Set[String],
+      rebind: Expression => Expression): MergeIntoTable = {
     if (padded.isEmpty) {
       merge
     } else {
@@ -173,10 +176,12 @@ case class PaimonMergeInto(spark: SparkSession)
         }
         PaimonMergeActionTags.carryFromStar(action, rebuilt)
       }
+      // Rebind after padScanCondition so expressions expanded from Spark 4 BETWEEN.parameters
+      // (which are outside children during unwrapReadSidePadding) bind to the relation attributes.
       shim.createMergeIntoTable(
         merge.targetTable,
         merge.sourceTable,
-        padScanCondition(merge.mergeCondition, padded, partitions),
+        rebind(padScanCondition(merge.mergeCondition, padded, partitions)),
         merge.matchedActions.map(padAction),
         merge.notMatchedActions.map(padAction),
         resolveNotMatchedBySourceActions(merge).map(padAction),

@@ -18,7 +18,6 @@
 
 package org.apache.paimon.spark.commands
 
-import org.apache.paimon.catalog.Catalog
 import org.apache.paimon.options.Options
 import org.apache.paimon.schema.{SchemaMergingUtils, TableSchema}
 import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtils}
@@ -265,7 +264,7 @@ private[spark] object SchemaEvolutionHelper {
           s"${latest.id()} before MERGE schema evolution; please retry.")
     }
     val schemaModification = table.catalogEnvironment().schemaModification()
-    if (schemaModification == null) {
+    val publishedByThisCall = if (schemaModification == null) {
       // Persist only the stored table options; transient runtime options (such as branch or
       // session overrides) belong only on the in-memory FileStoreTable.
       schemaManager.commit(planned.copy(latest.options()))
@@ -273,14 +272,10 @@ private[spark] object SchemaEvolutionHelper {
       try {
         val caseSensitive = sparkSession.sessionState.conf.caseSensitiveAnalysis
         val changes = SchemaMergingUtils.diffSchemaChanges(baseSchema, planned, caseSensitive)
-        if (!changes.isEmpty) {
-          try {
-            schemaModification.alterSchema(changes)
-          } catch {
-            case _: Catalog.ColumnAlreadyExistException =>
-            // A concurrent identical MERGE may have already published the exact planned schema;
-            // fall through to verify the published schema below.
-          }
+        if (changes.isEmpty) {
+          false
+        } else {
+          schemaModification.alterSchema(baseSchema, changes)
         }
       } finally {
         schemaModification.close()
@@ -289,9 +284,14 @@ private[spark] object SchemaEvolutionHelper {
     invalidateCatalogTable(relation)
     val published = schemaManager.latestOrThrow("Missing MERGE target schema.")
     if (!matchesPlannedSchema(published, planned, baseSchema)) {
-      throw new IllegalStateException(
+      val message = if (publishedByThisCall) {
         s"Published schema ${published.id()} does not match the planned MERGE writer schema " +
-          s"${planned.id()}; please retry.")
+          s"${planned.id()}; please retry."
+      } else {
+        s"Target table schema changed concurrently from schema ${baseSchema.id()} to " +
+          s"${published.id()} before MERGE schema evolution; please retry."
+      }
+      throw new IllegalStateException(message)
     }
     copyWithMergedOptions(table, published)
   }
@@ -350,18 +350,21 @@ private[spark] object SchemaEvolutionHelper {
       case (a: RowType, e: RowType) =>
         val af = a.getFields
         val ef = e.getFields
+        a.isNullable == e.isNullable &&
         af.size() == ef.size() && (0 until af.size()).forall {
           i =>
             af.get(i).name() == ef.get(i).name() &&
             sameTypeShape(af.get(i).`type`(), ef.get(i).`type`())
         }
       case (a: PaimonArrayType, e: PaimonArrayType) =>
-        sameTypeShape(a.getElementType, e.getElementType)
+        a.isNullable == e.isNullable && sameTypeShape(a.getElementType, e.getElementType)
       case (a: PaimonMapType, e: PaimonMapType) =>
-        sameTypeShape(a.getKeyType, e.getKeyType) && sameTypeShape(a.getValueType, e.getValueType)
+        a.isNullable == e.isNullable &&
+        sameTypeShape(a.getKeyType, e.getKeyType) &&
+        sameTypeShape(a.getValueType, e.getValueType)
       case (a: PaimonMultisetType, e: PaimonMultisetType) =>
-        sameTypeShape(a.getElementType, e.getElementType)
-      case _ => actual.equalsIgnoreNullable(expected)
+        a.isNullable == e.isNullable && sameTypeShape(a.getElementType, e.getElementType)
+      case _ => actual == expected
     }
 
   private def invalidateCatalogTable(relation: DataSourceV2Relation): Unit = {

@@ -53,6 +53,7 @@ import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.schema.ColumnDirectiveUtils.applyDirectives;
 import static org.apache.paimon.utils.FileUtils.listVersionedFiles;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.Preconditions.checkNotNull;
 import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** File system implementation of {@link SchemaManager}. */
@@ -237,14 +238,7 @@ public class FileSystemSchemaManager implements SchemaManager {
                     SchemaManager.generateTableSchema(
                             oldTableSchema, changes, hasSnapshots, lazyIdentifier);
             // Ignore the revision ID and timestamp without normalizing the persisted content.
-            if (allowSchemaReuse
-                    && oldTableSchema.version() == newTableSchema.version()
-                    && oldTableSchema.highestFieldId() == newTableSchema.highestFieldId()
-                    && oldTableSchema.fields().equals(newTableSchema.fields())
-                    && oldTableSchema.partitionKeys().equals(newTableSchema.partitionKeys())
-                    && oldTableSchema.primaryKeys().equals(newTableSchema.primaryKeys())
-                    && oldTableSchema.options().equals(newTableSchema.options())
-                    && Objects.equals(oldTableSchema.comment(), newTableSchema.comment())) {
+            if (allowSchemaReuse && sameSchemaContent(oldTableSchema, newTableSchema)) {
                 validateSchema(newTableSchema);
                 return oldTableSchema;
             }
@@ -257,6 +251,64 @@ public class FileSystemSchemaManager implements SchemaManager {
                 throw new RuntimeException(e);
             }
         }
+    }
+
+    @Override
+    public Optional<TableSchema> commitChanges(
+            TableSchema expectedBaseSchema, List<SchemaChange> changes, boolean allowSchemaReuse)
+            throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
+                    Catalog.ColumnNotExistException {
+        checkNotNull(expectedBaseSchema, "expectedBaseSchema must not be null.");
+        SnapshotManager snapshotManager =
+                new SnapshotManager(fileIO, tableRoot, branch, null, null);
+        LazyField<Boolean> hasSnapshots =
+                new LazyField<>(() -> snapshotManager.latestSnapshot() != null);
+
+        TableSchema oldTableSchema =
+                latest().orElseThrow(
+                                () ->
+                                        new Catalog.TableNotExistException(
+                                                SchemaManager.identifierFromPath(
+                                                        tableRoot.toString(), true, branch)));
+        if (!sameExactBaseSchema(oldTableSchema, expectedBaseSchema)) {
+            return Optional.empty();
+        }
+        LazyField<Identifier> lazyIdentifier =
+                new LazyField<>(
+                        () -> SchemaManager.identifierFromPath(tableRoot.toString(), true, branch));
+        TableSchema newTableSchema =
+                SchemaManager.generateTableSchema(
+                        oldTableSchema, changes, hasSnapshots, lazyIdentifier);
+        // Ignore the revision ID and timestamp without normalizing the persisted content.
+        if (allowSchemaReuse && sameSchemaContent(oldTableSchema, newTableSchema)) {
+            validateSchema(newTableSchema);
+            return Optional.of(oldTableSchema);
+        }
+        try {
+            boolean success = commit(newTableSchema);
+            return success ? Optional.of(newTableSchema) : Optional.empty();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static boolean sameSchemaContent(
+            TableSchema oldTableSchema, TableSchema newTableSchema) {
+        return oldTableSchema.version() == newTableSchema.version()
+                && oldTableSchema.highestFieldId() == newTableSchema.highestFieldId()
+                && oldTableSchema.fields().equals(newTableSchema.fields())
+                && oldTableSchema.partitionKeys().equals(newTableSchema.partitionKeys())
+                && oldTableSchema.primaryKeys().equals(newTableSchema.primaryKeys())
+                && oldTableSchema.options().equals(newTableSchema.options())
+                && Objects.equals(oldTableSchema.comment(), newTableSchema.comment());
+    }
+
+    private static boolean sameExactBaseSchema(TableSchema actual, TableSchema expected) {
+        return actual.id() == expected.id()
+                && actual.highestFieldId() == expected.highestFieldId()
+                && actual.fields().equals(expected.fields())
+                && actual.primaryKeys().equals(expected.primaryKeys())
+                && actual.partitionKeys().equals(expected.partitionKeys());
     }
 
     /**

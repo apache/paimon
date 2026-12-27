@@ -1528,6 +1528,55 @@ public class HiveCatalog extends AbstractCatalog {
             throw new RuntimeException("Failed to alter table " + identifier.getFullName(), e);
         }
 
+        alterTableToHmsIfMainBranch(
+                table, identifier, schemaManager, schema, changes, isMainBranch);
+    }
+
+    @Override
+    protected boolean alterTableImpl(
+            Identifier identifier, TableSchema expectedBaseSchema, List<SchemaChange> changes)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        Table table = getHmsTable(identifier);
+        if (!isPaimonTable(table)) {
+            throw new UnsupportedOperationException("Only data table support alter table.");
+        }
+
+        boolean isMainBranch = DEFAULT_MAIN_BRANCH.equals(identifier.getBranchNameOrDefault());
+        FileSystemSchemaManager schemaManager =
+                schemaManager(identifier, getTableLocation(identifier));
+        Optional<TableSchema> committed;
+        try {
+            committed =
+                    runWithLock(
+                            identifier,
+                            () ->
+                                    schemaManager.commitChanges(
+                                            expectedBaseSchema, changes, !isMainBranch));
+        } catch (TableNotExistException
+                | ColumnAlreadyExistException
+                | ColumnNotExistException
+                | RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to alter table " + identifier.getFullName(), e);
+        }
+
+        if (!committed.isPresent()) {
+            return false;
+        }
+
+        alterTableToHmsIfMainBranch(
+                table, identifier, schemaManager, committed.get(), changes, isMainBranch);
+        return true;
+    }
+
+    private void alterTableToHmsIfMainBranch(
+            Table table,
+            Identifier identifier,
+            FileSystemSchemaManager schemaManager,
+            TableSchema schema,
+            List<SchemaChange> changes,
+            boolean isMainBranch) {
         // currently only changes to main branch affects metastore
         if (!isMainBranch) {
             return;

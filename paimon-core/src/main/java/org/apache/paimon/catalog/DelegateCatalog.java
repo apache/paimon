@@ -186,6 +186,16 @@ public abstract class DelegateCatalog implements Catalog {
     }
 
     @Override
+    public boolean alterTable(
+            Identifier identifier,
+            TableSchema expectedBaseSchema,
+            List<SchemaChange> changes,
+            boolean ignoreIfNotExists)
+            throws TableNotExistException, ColumnAlreadyExistException, ColumnNotExistException {
+        return wrapped.alterTable(identifier, expectedBaseSchema, changes, ignoreIfNotExists);
+    }
+
+    @Override
     public void replaceTable(Identifier identifier, Schema newSchema, boolean ignoreIfNotExists)
             throws TableNotExistException {
         wrapped.replaceTable(identifier, newSchema, ignoreIfNotExists);
