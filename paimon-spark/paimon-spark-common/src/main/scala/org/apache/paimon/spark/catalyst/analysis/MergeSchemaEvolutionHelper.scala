@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, In
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, MetadataBuilder, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 
 import java.util.UUID
 
@@ -81,15 +81,17 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
     }
 
     val fileStoreTable = v2Table.getTable.asInstanceOf[FileStoreTable]
-    // Keep declared types for new fields, including CHAR/VARCHAR types exposed as STRING by
-    // Spark. The core merge decides whether to keep or widen the types of existing fields.
-    val targetDataCols = relation.output.filterNot(_.isMetadataCol)
+    // Keep declared CHAR/VARCHAR types from source fields so new columns preserve their declared
+    // types and existing CHAR/VARCHAR columns (including keys and map keys) are not erased to
+    // unbounded STRING while still keeping wider target string types intact.
+    val targetRawSchema = SparkTypeUtils.fromPaimonRowType(fileStoreTable.schema().logicalRowType())
     val sourceSchema = StructType(
       merge.sourceTable.output
         .filter(a => scopedNames.exists(n => resolver(n, a.name)))
         .map {
           a =>
-            val targetType = targetDataCols.find(t => resolver(t.name, a.name)).map(_.dataType)
+            val targetType =
+              targetRawSchema.fields.find(t => resolver(t.name, a.name)).map(_.dataType)
             val rawType = CharVarcharUtils.getRawType(a.metadata).getOrElse(a.dataType)
             val dataType = sourceTypeForEvolution(targetType, a.dataType, rawType, resolver)
             StructField(a.name, dataType, a.nullable)
@@ -298,46 +300,54 @@ trait MergeSchemaEvolutionHelper extends ExpressionHelper {
       sourceDataType: DataType,
       sourceRawType: DataType,
       resolver: Resolver): DataType = {
-    targetType match {
-      case None => sourceRawType
-      case Some(target) =>
-        (target, sourceDataType, sourceRawType) match {
-          case (targetStruct: StructType, dataStruct: StructType, rawStruct: StructType)
-              if dataStruct.fields.length == rawStruct.fields.length =>
-            val mergedFields = dataStruct.fields.zip(rawStruct.fields).map {
-              case (df, rf) =>
-                val targetField = targetStruct.fields.find(tf => resolver(tf.name, df.name))
-                val mergedType = sourceTypeForEvolution(
-                  targetField.map(_.dataType),
-                  df.dataType,
-                  rf.dataType,
-                  resolver)
-                StructField(df.name, mergedType, df.nullable)
-            }
-            StructType(mergedFields)
-          case (targetArr: ArrayType, dataArr: ArrayType, rawArr: ArrayType) =>
-            ArrayType(
-              sourceTypeForEvolution(
-                Some(targetArr.elementType),
-                dataArr.elementType,
-                rawArr.elementType,
-                resolver),
-              dataArr.containsNull)
-          case (targetMap: MapType, dataMap: MapType, rawMap: MapType) =>
-            MapType(
-              sourceTypeForEvolution(
-                Some(targetMap.keyType),
-                dataMap.keyType,
-                rawMap.keyType,
-                resolver),
-              sourceTypeForEvolution(
-                Some(targetMap.valueType),
-                dataMap.valueType,
-                rawMap.valueType,
-                resolver),
-              dataMap.valueContainsNull
-            )
-          case _ => sourceDataType
+    (sourceDataType, sourceRawType) match {
+      case (dataStruct: StructType, rawStruct: StructType)
+          if dataStruct.fields.length == rawStruct.fields.length =>
+        val targetFields =
+          targetType.collect { case ts: StructType => ts.fields }.getOrElse(Array.empty)
+        val mergedFields = dataStruct.fields.zip(rawStruct.fields).map {
+          case (df, rf) =>
+            val targetField = targetFields.find(tf => resolver(tf.name, df.name))
+            val fieldRawType = CharVarcharUtils.getRawType(df.metadata).getOrElse(rf.dataType)
+            val mergedType = sourceTypeForEvolution(
+              targetField.map(_.dataType),
+              df.dataType,
+              fieldRawType,
+              resolver)
+            StructField(df.name, mergedType, df.nullable)
+        }
+        StructType(mergedFields)
+      case (dataArr: ArrayType, rawArr: ArrayType) =>
+        val targetElem = targetType.collect { case ta: ArrayType => ta.elementType }
+        ArrayType(
+          sourceTypeForEvolution(targetElem, dataArr.elementType, rawArr.elementType, resolver),
+          dataArr.containsNull)
+      case (dataMap: MapType, rawMap: MapType) =>
+        val targetKey = targetType.collect { case tm: MapType => tm.keyType }
+        val targetVal = targetType.collect { case tm: MapType => tm.valueType }
+        MapType(
+          sourceTypeForEvolution(targetKey, dataMap.keyType, rawMap.keyType, resolver),
+          sourceTypeForEvolution(targetVal, dataMap.valueType, rawMap.valueType, resolver),
+          dataMap.valueContainsNull
+        )
+      case _ =>
+        (targetType, sourceDataType, sourceRawType) match {
+          case (Some(StringType), StringType, _: CharType) =>
+            StringType
+          case (Some(StringType), StringType, _: VarcharType) =>
+            StringType
+          case (Some(VarcharType(targetLen)), StringType, VarcharType(sourceLen)) =>
+            VarcharType(math.max(targetLen, sourceLen))
+          case (Some(VarcharType(targetLen)), StringType, CharType(sourceLen)) =>
+            VarcharType(math.max(targetLen, sourceLen))
+          case (Some(CharType(targetLen)), StringType, CharType(sourceLen)) =>
+            CharType(math.max(targetLen, sourceLen))
+          case (Some(CharType(targetLen)), StringType, VarcharType(sourceLen)) =>
+            VarcharType(math.max(targetLen, sourceLen))
+          case (_, StringType, raw) =>
+            raw
+          case _ =>
+            sourceDataType
         }
     }
   }

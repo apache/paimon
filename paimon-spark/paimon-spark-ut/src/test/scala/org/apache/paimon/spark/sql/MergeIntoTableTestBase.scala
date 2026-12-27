@@ -1889,6 +1889,13 @@ trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimar
                     |WHEN NOT MATCHED THEN INSERT *
                     |""".stripMargin)
 
+        val stType =
+          loadTable("char_target")
+            .rowType()
+            .getField("st")
+            .`type`()
+            .asInstanceOf[org.apache.paimon.types.RowType]
+        assert(stType.getField("c").`type`().asSQLString() == "CHAR(3)")
         checkAnswer(
           spark.sql(
             "SELECT rtrim(k), arr[0].c, arr[0].b, m[1].c, m[1].b, st.a, rtrim(st.c), st.b, s2.x FROM char_target"),
@@ -2743,6 +2750,94 @@ trait MergeIntoPrimaryKeyTableTest extends PaimonSparkTestBase with PaimonPrimar
       assert(structType.getField("b").`type`().asSQLString() == "VARCHAR(4)")
       assert(structType.getField("c").`type`().asSQLString() == "CHAR(4)")
       checkAnswer(sql("SELECT id, s.a, s.b, s.c FROM target"), Seq(Row(1, 20, "v1", "c1  ")))
+    }
+  }
+
+  test(
+    "Paimon MergeInto: merge-schema with type-widening preserves matching CHAR keys and exact string lengths") {
+    assume(gteqSpark3_4)
+    withTable("char_source", "char_target") {
+      spark.sql("""
+                  |CREATE TABLE char_target (
+                  |  k CHAR(3),
+                  |  c_same CHAR(3),
+                  |  c_widen CHAR(3),
+                  |  v_widen VARCHAR(4),
+                  |  c_keep CHAR(5),
+                  |  v_keep VARCHAR(8),
+                  |  s_keep STRING,
+                  |  v INT
+                  |) TBLPROPERTIES ('primary-key'='k', 'bucket'='8', 'file.format'='parquet')
+                  |""".stripMargin)
+      spark.sql(
+        "INSERT INTO char_target VALUES ('a', 'x', 'b', 'v1', 'keep1', 'longer', 'str', 10)")
+      spark.sql("""
+                  |CREATE TABLE char_source (
+                  |  k CHAR(3),
+                  |  c_same CHAR(3),
+                  |  c_widen CHAR(5),
+                  |  v_widen VARCHAR(8),
+                  |  c_keep CHAR(3),
+                  |  v_keep VARCHAR(4),
+                  |  s_keep VARCHAR(4),
+                  |  v BIGINT,
+                  |  extra VARCHAR(5)
+                  |)
+                  |""".stripMargin)
+      spark.sql(
+        "INSERT INTO char_source VALUES ('a', 'y', 'hello', 'widened1', 'k1', 'v2', 's2', 3000000000L, 'new1')")
+      withSparkSQLConf(
+        "spark.sql.readSideCharPadding" -> "true",
+        "spark.paimon.write.merge-schema" -> "true",
+        "spark.paimon.write.merge-schema.type-widening" -> "true") {
+        spark.sql("""
+                    |MERGE INTO char_target t USING char_source s ON t.k = s.k
+                    |WHEN MATCHED THEN UPDATE SET *
+                    |WHEN NOT MATCHED THEN INSERT *
+                    |""".stripMargin)
+
+        val rowType = loadTable("char_target").rowType()
+        assert(rowType.getField("k").`type`().asSQLString() == "CHAR(3) NOT NULL")
+        assert(rowType.getField("c_same").`type`().asSQLString() == "CHAR(3)")
+        assert(rowType.getField("c_widen").`type`().asSQLString() == "CHAR(5)")
+        assert(rowType.getField("v_widen").`type`().asSQLString() == "VARCHAR(8)")
+        assert(rowType.getField("c_keep").`type`().asSQLString() == "CHAR(5)")
+        assert(rowType.getField("v_keep").`type`().asSQLString() == "VARCHAR(8)")
+        assert(rowType.getField("s_keep").`type`().asSQLString() == "STRING")
+        assert(rowType.getField("v").`type`().asSQLString() == "BIGINT")
+        assert(rowType.getField("extra").`type`().asSQLString() == "VARCHAR(5)")
+        checkAnswer(
+          spark.sql(
+            "SELECT k, c_same, c_widen, v_widen, c_keep, v_keep, s_keep, v, extra FROM char_target"),
+          Seq(Row("a  ", "y  ", "hello", "widened1", "k1   ", "v2", "s2", 3000000000L, "new1"))
+        )
+      }
+    }
+  }
+
+  test("Paimon MergeInto: merge-schema preserves existing CHAR/VARCHAR map key types") {
+    withTable("map_source", "map_target") {
+      createTable("map_target", "id INT, mv MAP<VARCHAR(5), INT>, mc MAP<CHAR(3), INT>", Seq("id"))
+      sql("INSERT INTO map_target VALUES (1, map('k1', 10), map('a', 1))")
+      sql(
+        "CREATE TABLE map_source (id INT, mv MAP<VARCHAR(5), INT>, mc MAP<CHAR(3), INT>, extra VARCHAR(4))")
+      sql("INSERT INTO map_source VALUES (1, map('k1', 20), map('a', 2), 'ok')")
+
+      withSparkSQLConf("spark.paimon.write.merge-schema" -> "true") {
+        sql("""
+              |MERGE INTO map_target t USING map_source s ON t.id = s.id
+              |WHEN MATCHED THEN UPDATE SET *
+              |WHEN NOT MATCHED THEN INSERT *
+              |""".stripMargin)
+      }
+
+      val rowType = loadTable("map_target").rowType()
+      assert(rowType.getField("mv").`type`().asSQLString() == "MAP<VARCHAR(5) NOT NULL, INT>")
+      assert(rowType.getField("mc").`type`().asSQLString() == "MAP<CHAR(3) NOT NULL, INT>")
+      assert(rowType.getField("extra").`type`().asSQLString() == "VARCHAR(4)")
+      checkAnswer(
+        sql("SELECT id, mv['k1'], mc['a  '], extra FROM map_target"),
+        Seq(Row(1, 20, 2, "ok")))
     }
   }
 
