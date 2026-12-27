@@ -44,6 +44,7 @@ import java.util.Objects;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class Tag extends Snapshot {
 
+    static final String FIELD_ORIGINAL_MTIME_MILLIS = "originalMtimeMillis";
     private static final String FIELD_TAG_CREATE_TIME = "tagCreateTime";
     private static final String FIELD_TAG_TIME_RETAINED = "tagTimeRetained";
 
@@ -56,6 +57,16 @@ public class Tag extends Snapshot {
     @JsonProperty(FIELD_TAG_TIME_RETAINED)
     @Nullable
     private final Duration tagTimeRetained;
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty(FIELD_ORIGINAL_MTIME_MILLIS)
+    @Nullable
+    private Long originalMtimeMillis;
+
+    @Nullable
+    Long originalMtimeMillis() {
+        return originalMtimeMillis;
+    }
 
     @JsonCreator
     public Tag(
@@ -190,7 +201,7 @@ public class Tag extends Snapshot {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), tagCreateTime, tagTimeRetained);
+        return Objects.hash(super.hashCode(), tagCreateTime, tagTimeRetained, originalMtimeMillis);
     }
 
     @Override
@@ -206,7 +217,8 @@ public class Tag extends Snapshot {
         }
         Tag that = (Tag) o;
         return Objects.equals(tagCreateTime, that.tagCreateTime)
-                && Objects.equals(tagTimeRetained, that.tagTimeRetained);
+                && Objects.equals(tagTimeRetained, that.tagTimeRetained)
+                && Objects.equals(originalMtimeMillis, that.originalMtimeMillis);
     }
 
     // =================== Utils for reading =========================

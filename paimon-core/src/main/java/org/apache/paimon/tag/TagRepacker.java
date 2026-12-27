@@ -31,7 +31,6 @@ import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.utils.DataEvolutionUtils;
-import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SnapshotManager;
@@ -168,15 +167,13 @@ public final class TagRepacker {
             }
         }
         Pair<String, Long> list = lists.write(rewritten);
-        // Tags without a TTL use the file modification time until the first rewrite.
         ObjectNode tag =
                 JsonSerdeUtil.fromJson(table.fileIO().readFileUtf8(path), ObjectNode.class);
-        if (!tag.hasNonNull("tagCreateTime")) {
-            long time = table.fileIO().getFileStatus(path).getModificationTime();
-            tag.set(
-                    "tagCreateTime",
-                    JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.valueToTree(
-                            DateTimeUtils.toLocalDateTime(time)));
+        // Preserve the original instant so expiration can apply its own time zone.
+        if (!tag.hasNonNull("tagCreateTime") && !tag.hasNonNull(Tag.FIELD_ORIGINAL_MTIME_MILLIS)) {
+            tag.put(
+                    Tag.FIELD_ORIGINAL_MTIME_MILLIS,
+                    table.fileIO().getFileStatus(path).getModificationTime());
         }
         tag.put("baseManifestList", list.getLeft());
         tag.put("baseManifestListSize", list.getRight());

@@ -69,6 +69,8 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -77,6 +79,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.attribute.FileTime;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -85,6 +88,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.TimeZone;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
@@ -883,7 +887,8 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    public void testNoTtlAfterRepack(boolean repack) throws Exception {
+    @ResourceLock(Resources.TIME_ZONE)
+    public void testNoTtlAfterRepack(boolean dryRun) throws Exception {
         FileStoreTable table = writeVersions(false);
         table.createTag("release");
         update(table, "c", 400);
@@ -891,18 +896,24 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         Path path = table.tagManager().tagPath("release");
         Files.setLastModifiedTime(
                 Paths.get(path.toUri().getPath()),
-                FileTime.fromMillis(System.currentTimeMillis() - Duration.ofDays(3).toMillis()));
-        if (repack) {
-            assertThat(new TagRepacker(table).repack(null, false)).isOne();
+                FileTime.from(Instant.parse("2026-10-01T00:00:00Z")));
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            assertThat(new TagRepacker(table).repack(null, dryRun)).isOne();
+
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+            TagTimeExpire expire =
+                    TagTimeExpire.create(
+                            table.snapshotManager(), table.tagManager(), Collections.emptyList());
+            // The original mtime is 08:00 in Shanghai, before and after repacking.
+            LocalDateTime cutoff = LocalDateTime.of(2026, 10, 1, 4, 0);
+            assertThat(expire.withOlderThanTime(cutoff).expire()).isEmpty();
+            assertThat(expire.withOlderThanTime(cutoff.plusHours(5)).expire())
+                    .containsExactly("release");
+        } finally {
+            TimeZone.setDefault(original);
         }
-        assertThat(
-                        TagTimeExpire.create(
-                                        table.snapshotManager(),
-                                        table.tagManager(),
-                                        Collections.emptyList())
-                                .withOlderThanTime(LocalDateTime.now().minusDays(1))
-                                .expire())
-                .containsExactly("release");
     }
 
     @Test
