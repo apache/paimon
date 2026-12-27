@@ -28,6 +28,7 @@ import org.apache.paimon.utils.UriReaderFactory;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.flink.table.data.GenericRowData;
+import org.apache.flink.table.data.StringData;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,6 +43,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link FlinkRowWrapper}. */
 public class FlinkRowWrapperTest {
@@ -64,6 +66,15 @@ public class FlinkRowWrapperTest {
         if (httpServer != null) {
             httpServer.stop(0);
         }
+    }
+
+    @Test
+    public void testWideDecimalFromString() {
+        FlinkRowWrapper row = new FlinkRowWrapper(GenericRowData.of(StringData.fromString("10")));
+        assertThat(row.getDecimal(0, 39, 2).toString()).isEqualTo("10.00");
+        assertThatThrownBy(() -> row.getDecimal(0, 39, 38))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(39, 38)");
     }
 
     @Test

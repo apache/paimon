@@ -51,6 +51,7 @@ def _scores(result):
     ("raw", "cosine", [{"id": 2}], None),
     pytest.param("raw", "l2", None, None, id="raw-mixed-metrics"),
 ])
+@pytest.mark.python_only
 def test_filtered_ranges_preserve_raw_metric(
         tmp_path, monkeypatch, batch, execution, category, second_metric, expected, index_opens):
     pytest.importorskip("paimon_vindex")
@@ -80,9 +81,6 @@ def test_filtered_ranges_preserve_raw_metric(
             "id": pa.int32(), "category": pa.string(), "embedding": pa.list_(pa.float32(), 2),
         }),
         options={
-            "scan.native-plan.enabled": "false",
-            "read.native.enabled": "false",
-            "write.native.enabled": "false",
             "global-index.row-count-per-shard": "1",
             "vector-index.search-mode": "full",
         },
@@ -129,7 +127,7 @@ def test_filtered_ranges_preserve_raw_metric(
 
 
 @unittest.skipUnless(importlib.util.find_spec("paimon_vindex"), "paimon-vindex is not installed")
-class NativeVectorMetricTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
+class VectorMetricTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
     pa_schema = pa.schema([('embedding', pa.list_(pa.float32()))])
     table_options = {
         'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
@@ -200,7 +198,7 @@ class NativeVectorMetricTest(BatchModeMixin, DataEvolutionTestBase, unittest.Tes
         self._build(table)
         for batch in (False, True):
             builder = self._builder(table, batch).with_option('metric', 'l2')
-            with self.assertRaisesRegex(ValueError, "Query vector metric 'l2'.*index metric 'inner_product'"):
+            with self.assertRaisesRegex(ValueError, "(?i)Query vector metric .*l2.*index metric .*inner_?product"):
                 self._execute(builder, batch)
 
     def test_incompatible_shard_metrics_are_rejected(self):

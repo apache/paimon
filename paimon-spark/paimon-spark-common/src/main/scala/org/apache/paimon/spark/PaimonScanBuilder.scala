@@ -27,6 +27,7 @@ import org.apache.paimon.spark.aggregate.AggregatePushDownUtils.tryPushdownAggre
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionUtils.normalizeVectorSearchFilters
 import org.apache.paimon.spark.read.{PaimonLocalScan, PaimonSupportsPushDownVariantExtractions, VectorSearchResultUtils}
 import org.apache.paimon.table.{FileStoreTable, InnerTable}
+import org.apache.paimon.types.DataTypeChecks
 
 import org.apache.spark.sql.connector.expressions
 import org.apache.spark.sql.connector.expressions.{NamedReference, SortOrder}
@@ -67,6 +68,9 @@ class PaimonScanBuilder(val table: InnerTable)
           }
 
           val field = rowType.getField(fieldName)
+          if (DataTypeChecks.containsDecimal256(field.`type`())) {
+            return false
+          }
           val ref = new FieldRef(rowType.getFieldIndex(fieldName), field.name(), field.`type`())
 
           val nullOrdering = order.nullOrdering() match {

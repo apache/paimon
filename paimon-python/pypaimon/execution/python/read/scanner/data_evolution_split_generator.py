@@ -63,8 +63,8 @@ class DataEvolutionSplitGenerator(AbstractSplitGenerator):
         if self.start_pos_of_this_subtask is not None or self.idx_of_this_subtask is not None:
             # Calculate Row ID range for slice-based filtering
             slice_row_ranges = self._calculate_slice_row_ranges(partitioned_files)
-            # Filter files by Row ID range
-            partitioned_files = self._filter_files_by_row_ranges(partitioned_files, slice_row_ranges)
+            if not slice_row_ranges:
+                return []
 
         def weight_func(file_list: List[DataFileMeta]) -> int:
             return max(sum(f.file_size for f in file_list), self.open_file_cost)
@@ -78,6 +78,13 @@ class DataEvolutionSplitGenerator(AbstractSplitGenerator):
 
             # Split files by firstRowId for data evolution
             split_by_row_id = self._split_by_row_id(data_files)
+            # Select whole aligned groups. A delta can consist entirely of
+            # BLOB segments, with no normal file to identify its coverage.
+            if slice_row_ranges is not None:
+                split_by_row_id = [
+                    group for group in split_by_row_id
+                    if any(r.overlaps(file.row_id_range()) for file in group for r in slice_row_ranges)
+                ]
             if self.group_stats_filter is not None:
                 split_by_row_id = [
                     group for group in split_by_row_id
@@ -238,68 +245,6 @@ class DataEvolutionSplitGenerator(AbstractSplitGenerator):
             end_row_id = sorted_ranges[-1].to
 
         return Range(start_row_id, start_row_id), Range(end_row_id, end_row_id)
-
-    @staticmethod
-    def _filter_files_by_row_ranges(partitioned_files: defaultdict, row_ranges: List[Range]) -> defaultdict:
-        """
-        Filter files by Row ID ranges. Keep files that overlap with the given ranges.
-        Blob files are only included if they overlap with non-blob files that match the ranges.
-        """
-        filtered_partitioned_files = defaultdict(list)
-
-        for key, file_entries in partitioned_files.items():
-            # Separate blob and non-blob files
-            non_blob_entries = []
-            blob_entries = []
-            
-            for entry in file_entries:
-                if DataFileMeta.is_blob_file(entry.file.file_name):
-                    blob_entries.append(entry)
-                else:
-                    non_blob_entries.append(entry)
-            
-            # First, filter non-blob files based on row ranges
-            filtered_non_blob_entries = []
-            non_blob_ranges = []
-            for entry in non_blob_entries:
-                file_range = entry.file.row_id_range()
-
-                # Check if file overlaps with any of the row ranges
-                overlaps = False
-                for r in row_ranges:
-                    if r.overlaps(file_range):
-                        overlaps = True
-                        break
-                
-                if overlaps:
-                    filtered_non_blob_entries.append(entry)
-                    non_blob_ranges.append(file_range)
-            
-            # Then, filter blob files based on row ID range of non-blob files
-            filtered_blob_entries = []
-            non_blob_ranges = Range.sort_and_merge_overlap(non_blob_ranges, True, True)
-            # Only keep blob files that overlap with merged non-blob ranges
-            for entry in blob_entries:
-                blob_range = entry.file.row_id_range()
-                # Check if blob file overlaps with any merged range
-                for merged_range in non_blob_ranges:
-                    if merged_range.overlaps(blob_range):
-                        filtered_blob_entries.append(entry)
-                        break
-            
-            kept_entries = {
-                id(entry)
-                for entry in filtered_non_blob_entries + filtered_blob_entries
-            }
-            filtered_entries = [
-                entry for entry in file_entries
-                if id(entry) in kept_entries
-            ]
-            
-            if filtered_entries:
-                filtered_partitioned_files[key] = filtered_entries
-
-        return filtered_partitioned_files
 
     @staticmethod
     def _split_by_row_id(files: List[DataFileMeta]) -> List[List[DataFileMeta]]:

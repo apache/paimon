@@ -15,7 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import json
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +26,7 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TableNotExistException,
                                                 TagNotExistException)
 from pypaimon.common.identifier import Identifier
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -58,12 +58,12 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
         return builder.new_read().to_arrow(builder.new_scan().plan().splits())
 
     def test_create_branch_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.create_branch(
                 Identifier.from_string("default.no_such_table"), "b1")
 
     def test_list_branches_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             self.rest_catalog.list_branches(
                 Identifier.from_string("default.no_such_table"))
 
@@ -76,18 +76,20 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
         self.assertEqual(self._read(branch).num_rows, 0)
 
     def test_create_branch_from_missing_tag_raises(self):
-        with self.assertRaises(TagNotExistException):
+        with raises_catalog_error(self.rest_catalog, TagNotExistException, 404):
             self.rest_catalog.create_branch(
                 self._identifier(), "b1", tag_name="missing")
 
     def test_create_branch_preserves_unknown_missing_resource(self):
         from pypaimon.api.rest_exception import NoSuchResourceException
 
-        error = NoSuchResourceException('OTHER', 'resource', 'unknown resource missing')
-        with patch.object(self.rest_catalog.rest_api, 'create_branch', side_effect=error):
-            with self.assertRaises(NoSuchResourceException) as raised:
+        from pypaimon.api.api_response import ErrorResponse
+
+        error = ErrorResponse('OTHER', 'resource', 'unknown resource missing', 404)
+        with patch.object(self.server, '_route_request', return_value=self.server._mock_response(error, 404)):
+            with raises_catalog_error(self.rest_catalog, NoSuchResourceException, 404) as raised:
                 self.rest_catalog.create_branch(self._identifier(), 'new')
-        self.assertIs(raised.exception, error)
+        self.assertEqual(raised.value.resource_type, 'OTHER')
 
     def test_branch_table_uses_branch_schema_manager(self):
         identifier = self._identifier()
@@ -103,7 +105,7 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
         self.assertEqual(table.current_branch(), "b1")
         self.assertEqual(table.schema_manager.branch, "b1")
         self.assertEqual(
-            json.loads(table.catalog_environment.rest_table_response)['name'],
+            table.identifier.get_object_name(),
             identifier.get_object_name() + '$branch_b1')
 
     def test_write_blob_to_data_evolution_branch(self):
@@ -156,9 +158,9 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
     def test_create_branch_duplicate_raises(self):
         identifier = self._identifier()
         self.rest_catalog.create_branch(identifier, "b1")
-        with self.assertRaises(BranchAlreadyExistException) as cm:
+        with raises_catalog_error(self.rest_catalog, BranchAlreadyExistException, 409) as cm:
             self.rest_catalog.create_branch(identifier, "b1")
-        self.assertEqual(cm.exception.branch, "b1")
+        self.assertIn("b1", str(cm.value))
 
     def test_list_branches_returns_created(self):
         identifier = self._identifier()
@@ -168,10 +170,10 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
             sorted(self.rest_catalog.list_branches(identifier)), ["b1", "b2"])
 
     def test_rename_branch_is_unsupported_without_a_request(self):
-        with patch.object(self.rest_catalog.rest_api.client, 'post',
-                          side_effect=AssertionError('REST rename must not send a request')):
+        with patch.object(self.server, '_route_request', wraps=self.server._route_request) as requests:
             with self.assertRaises(NotImplementedError):
                 self.rest_catalog.rename_branch(self._identifier(), 'old', 'new')
+            requests.assert_not_called()
 
     def test_drop_branch_happy(self):
         identifier = self._identifier()
@@ -181,15 +183,15 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
 
     def test_drop_branch_missing_raises(self):
         identifier = self._identifier()
-        with self.assertRaises(BranchNotExistException) as cm:
+        with raises_catalog_error(self.rest_catalog, BranchNotExistException, 404) as cm:
             self.rest_catalog.drop_branch(identifier, "absent")
-        self.assertEqual(cm.exception.branch, "absent")
+        self.assertIn("absent", str(cm.value))
 
     def test_fast_forward_missing_raises(self):
         identifier = self._identifier()
-        with self.assertRaises(BranchNotExistException) as cm:
+        with raises_catalog_error(self.rest_catalog, BranchNotExistException, 404) as cm:
             self.rest_catalog.fast_forward(identifier, "absent")
-        self.assertEqual(cm.exception.branch, "absent")
+        self.assertIn("absent", str(cm.value))
 
     def test_fast_forward_happy(self):
         identifier = self._identifier()

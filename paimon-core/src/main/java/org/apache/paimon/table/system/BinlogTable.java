@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -67,6 +68,11 @@ public class BinlogTable extends AuditLogTable {
     @Override
     public String name() {
         return wrapped.name() + SYSTEM_TABLE_SPLITTER + BINLOG;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(wrapped, BINLOG);
     }
 
     @Override

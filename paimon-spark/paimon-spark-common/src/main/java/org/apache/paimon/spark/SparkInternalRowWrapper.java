@@ -29,7 +29,9 @@ import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.spark.util.shim.TypeUtils$;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.DecimalUtils;
 import org.apache.paimon.utils.UriReaderFactory;
 
 import org.apache.spark.sql.catalyst.util.ArrayData;
@@ -218,6 +220,10 @@ public class SparkInternalRowWrapper implements InternalRow, Serializable {
         int actualPos = getActualFieldPosition(pos);
         if (actualPos == -1 || internalRow.isNullAt(actualPos)) {
             return null;
+        }
+        if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
+            return DecimalUtils.parseDecimal(
+                    internalRow.getUTF8String(actualPos).toString(), precision, scale);
         }
         org.apache.spark.sql.types.Decimal decimal =
                 internalRow.getDecimal(actualPos, precision, scale);
@@ -457,6 +463,10 @@ public class SparkInternalRowWrapper implements InternalRow, Serializable {
 
         @Override
         public Decimal getDecimal(int pos, int precision, int scale) {
+            if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
+                return DecimalUtils.parseDecimal(
+                        arrayData.getUTF8String(pos).toString(), precision, scale);
+            }
             org.apache.spark.sql.types.Decimal decimal =
                     arrayData.getDecimal(pos, precision, scale);
             return Decimal.fromBigDecimal(decimal.toJavaBigDecimal(), precision, scale);

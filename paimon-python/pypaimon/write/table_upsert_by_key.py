@@ -19,6 +19,7 @@ from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
@@ -26,11 +27,9 @@ from pypaimon.write.commit_identifier import validate_commit_identifier
 class TableUpsertByKey:
     """Upsert append-table rows using one or more user-selected key columns."""
 
-    def __init__(self, table, commit_user: str, commit_identifier: int):
+    def __init__(self, table: Table, commit_user: str, commit_identifier: int):
         commit_identifier = validate_commit_identifier(commit_identifier)
-        from pypaimon.table.file_store_table import FileStoreTable
-
-        self.table: FileStoreTable = table
+        self.table = table
         self.commit_user = commit_user
         self.commit_identifier = commit_identifier
 
@@ -61,16 +60,37 @@ class TableUpsertByKey:
         Returns:
             List of CommitMessages to be committed.
         """
-        from pypaimon.write.update_dispatch import UpsertOperations
-        return UpsertOperations(self).upsert(data, upsert_keys, update_cols)
+        self._validate_inputs(data, upsert_keys, update_cols)
+        return self._upsert(data, upsert_keys, update_cols)
 
     def upsert_rows(self, rows, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import UpsertOperations
-        return UpsertOperations(self).upsert_rows(rows, upsert_keys, update_cols)
+        from pypaimon.write.row_utils import row_to_named_values
+        row_list = self._normalize_rows(rows)
+        if not row_list:
+            raise ValueError('rows must not be empty.')
+        if update_cols == []:
+            raise ValueError('column_names cannot be empty')
+        row_items = [(row, row_to_named_values(row, self.table.fields)) for row in row_list]
+        for _, values_by_name in row_items:
+            self._validate_row_inputs(values_by_name, upsert_keys, update_cols)
+        return self._upsert(row_items, upsert_keys, update_cols, rows=True)
+
+    def _upsert(self, data, upsert_keys, update_cols, *, rows=False):
+        if update_cols is not None and len(update_cols) == len(self.table.field_names):
+            update_cols = None
+        if self.table.options.native_enabled():
+            columns = list(update_cols if update_cols is not None else self.table.field_names)
+            operation = self._create_native_upsert(
+                [values for _, values in data] if rows else data, upsert_keys, columns)
+        else:
+            from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
+            operation = PythonTableUpsert(self, data, upsert_keys, update_cols, rows=rows)
+        return operation.upsert()
 
     def _create_native_upsert(self, data, upsert_keys, columns):
-        from pypaimon.write.update_dispatch import UpsertOperations
-        return UpsertOperations(self)._create_native_upsert(data, upsert_keys, columns)
+        from pypaimon.common.native_support import prepare_native
+        from pypaimon.execution.native.write.native_update import create_native_upsert
+        return prepare_native('upsert', create_native_upsert, self.table, self.commit_user, data, upsert_keys, columns)
 
     @staticmethod
     def _normalize_rows(rows):

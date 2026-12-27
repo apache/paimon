@@ -25,7 +25,7 @@ import textwrap
 import pytest
 
 
-def test_native_index_read_build_and_drop_do_not_import_python_index_execution():
+def test_index_read_build_and_drop_do_not_import_python_index_execution():
     script = r"""
 import importlib.abc
 import sys
@@ -68,7 +68,7 @@ native_table = Mock()
 native_table.new_global_index_build_builder.return_value = native
 native_table.new_global_index_drop_builder.return_value = native
 options = CoreOptions(Options({
-    'bucket': '-1', 'row-tracking.enabled': 'true', 'write.native.enabled': 'true',
+    'bucket': '-1', 'row-tracking.enabled': 'true', 'native.enabled': 'true',
 }))
 table = SimpleNamespace(
     options=options, identifier='db.table', is_primary_key_table=False,
@@ -80,11 +80,8 @@ def copy_table(values):
     return copied
 table.copy_without_time_travel = copy_table
 # An empty Native result is a successful build/drop, never a Python fallback.
-with patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-        patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
-        patch.object(native_index_build, '_native_table', return_value=native_table), \
+with patch.object(native_index_build, '_native_table', return_value=native_table), \
         patch.object(native_index_build, 'from_native_commit_messages', side_effect=lambda table, messages: messages), \
-        patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True), \
         patch('pypaimon.execution.native.write.native_commit._rest_catalog_supported', return_value=True), \
         patch('pypaimon.execution.native.table._native_table', return_value=native_table), \
         patch('pypaimon.execution.native.write.native_commit.from_native_commit_messages',
@@ -203,7 +200,7 @@ read_builder = Mock()
 read_builder.new_scan.return_value.plan_all.return_value.splits.return_value = []
 table = SimpleNamespace(
     options=CoreOptions(Options({
-        'bucket': '-1', 'row-tracking.enabled': 'true', 'write.native.enabled': 'false',
+        'bucket': '-1', 'row-tracking.enabled': 'true', 'native.enabled': 'false',
     })),
     identifier='db.table', is_primary_key_table=False,
     field_dict={'embedding': DataField(0, 'embedding', ArrayType('ARRAY', AtomicType('FLOAT')))},

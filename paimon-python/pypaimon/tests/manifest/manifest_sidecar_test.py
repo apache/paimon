@@ -34,14 +34,14 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.manifest import manifest_sidecar
-from pypaimon.manifest.manifest_sidecar import (
+from pypaimon.execution.python.manifest import manifest_file_manager, manifest_sidecar
+from pypaimon.execution.python.manifest.manifest_sidecar import (
     Block, Builder, Selection, Settings, SUFFIX, MAX_ROW_ID, Query, select, read_sidecar,
     read_selected_bytes, sidecar_file_name,
 )
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.schema.manifest_file_meta import MANIFEST_FILE_META_SCHEMA
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.read.scan_stats import ScanStats
@@ -496,8 +496,8 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
             self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, enabled)
             scanner = FileScanner(self.table, lambda: ([metadata], None))
             scanner._bucket_selector = selector
-            with patch('pypaimon.manifest.manifest_file_manager.read_selected_bytes',
-                       wraps=read_selected_bytes) as read_blocks:
+            with patch.object(manifest_file_manager, 'read_selected_bytes',
+                              wraps=read_selected_bytes) as read_blocks:
                 actual = scanner.read_manifest_entries([metadata])
             results.append([e.file.file_name for e in actual])
             if enabled:
@@ -538,8 +538,8 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
         for enabled in (False, True):
             self.table.options.options.set(CoreOptions.MANIFEST_SIDECAR_ENABLED, enabled)
             scanner = FileScanner(self.table, lambda: ([manifest], None), partition_predicate=predicate)
-            with patch('pypaimon.manifest.manifest_file_manager.read_selected_bytes',
-                       wraps=read_selected_bytes) as read_blocks:
+            with patch.object(manifest_file_manager, 'read_selected_bytes',
+                              wraps=read_selected_bytes) as read_blocks:
                 actual = scanner.read_manifest_entries([manifest])
             results.append([e.file.file_name for e in actual])
             if enabled:
@@ -587,8 +587,8 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
                     scanner = FileScanner(self.table, lambda: ([manifest], None),
                                           partition_predicate=partition_filter)
                     scanner.scan_stats = ScanStats()
-                    with patch('pypaimon.manifest.manifest_file_manager.read_sidecar',
-                               wraps=read_sidecar) as read_metadata:
+                    with patch.object(manifest_file_manager, 'read_sidecar',
+                                      wraps=read_sidecar) as read_metadata:
                         actual = scanner.read_manifest_entries([manifest], row_ranges=row_ranges)
                     read_metadata.assert_not_called()
                     stats = scanner.scan_stats
@@ -665,9 +665,9 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
                     decoded.append(record)
                     yield record
 
-            with patch('pypaimon.manifest.manifest_file_manager.fastavro.reader', side_effect=observed_reader), \
-                    patch('pypaimon.manifest.manifest_file_manager.read_selected_bytes',
-                          wraps=read_selected_bytes) as selected_read:
+            with patch.object(manifest_file_manager.fastavro, 'reader', side_effect=observed_reader), \
+                    patch.object(manifest_file_manager, 'read_selected_bytes',
+                                 wraps=read_selected_bytes) as selected_read:
                 actual, _ = scanner._create_data_evolution_split_generator()
             outputs.append([e.file.file_name for e in actual])
             if enabled:
@@ -696,7 +696,7 @@ class ManifestSidecarScanTest(existing.ManifestEntryIdentifierTest):
             scanner.with_global_index_result(GlobalIndexResult.from_ranges([Range(50, 50)]))
             manager = scanner.manifest_file_manager
             with patch.object(manager, 'read', wraps=manager.read) as read_body, \
-                    patch('pypaimon.manifest.manifest_file_manager.read_sidecar', wraps=read_sidecar) as read_metadata:
+                    patch.object(manifest_file_manager, 'read_sidecar', wraps=read_sidecar) as read_metadata:
                 entries, _ = scanner._create_data_evolution_split_generator()
             results.append(sorted(e.file.file_name for e in entries))
             self.assertEqual(len(read_body.call_args_list), 2 if enabled else 72)

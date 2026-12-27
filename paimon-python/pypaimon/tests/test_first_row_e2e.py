@@ -55,7 +55,7 @@ class FirstRowMergeEngineE2ETest(unittest.TestCase):
 
     def _create_pk_table(self, table_name, extra_options=None):
         options = {
-            'bucket': '1',
+            'write-only': 'true', 'bucket': '1',
             'merge-engine': 'first-row',
         }
         if extra_options:

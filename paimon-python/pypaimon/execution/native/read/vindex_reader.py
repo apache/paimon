@@ -24,9 +24,6 @@ from pypaimon.execution.native.table import _options_to_native
 
 
 def _native_reader_type():
-    from pypaimon.execution.native.runtime import native_runtime_available
-    if not native_runtime_available():
-        return None
     from pypaimon_rust.datafusion import VindexVectorGlobalIndexReader
     return VindexVectorGlobalIndexReader
 

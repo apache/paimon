@@ -62,6 +62,10 @@ SET 'execution.runtime-mode' = 'batch';
 Select a retained snapshot by ID, timestamp, watermark, or tag. A batch time-travel query returns
 the table contents at that version; it does not return only the changes made in that snapshot.
 
+Use `scan.snapshot-id`, `scan.tag-name`, `scan.watermark`, `scan.timestamp`, `scan.timestamp-millis`,
+or `scan.version` as a dynamic option on the query. Paimon rejects these options in table definitions
+and `ALTER TABLE SET`.
+
 <Tabs groupId="time-travel-example">
 
 <TabItem value="flink-dynamic-option" label="Flink (dynamic option)">

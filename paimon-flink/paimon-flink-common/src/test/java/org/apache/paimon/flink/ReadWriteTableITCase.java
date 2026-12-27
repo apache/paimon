@@ -19,6 +19,8 @@
 package org.apache.paimon.flink;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.sink.FlinkTableSink;
 import org.apache.paimon.flink.util.AbstractTestBase;
 import org.apache.paimon.fs.Path;
@@ -27,6 +29,7 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.WideDecimalTestData;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.BlockingIterator;
 
@@ -39,6 +42,7 @@ import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.streaming.api.transformations.SourceTransformation;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
+import org.apache.flink.table.api.config.TableConfigOptions;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.connector.sink.DataStreamSinkProvider;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
@@ -60,6 +64,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -125,6 +130,147 @@ public class ReadWriteTableITCase extends AbstractTestBase {
     // ----------------------------------------------------------------------------------------------------------------
     // Batch Read & Write
     // ----------------------------------------------------------------------------------------------------------------
+
+    @Test
+    public void testClusteredWideDecimal() throws Exception {
+        bEnv.executeSql(
+                "CREATE TABLE clustered (id INT, p STRING COMMENT '__DECIMAL_FIELD;76,38') "
+                        + "WITH ('bucket'='-1', 'clustering.columns'='id', 'clustering.strategy'='order')");
+        // The unscaled bytes 49 and 50 are valid UTF-8 for '1' and '2'.
+        bEnv.executeSql("INSERT INTO clustered VALUES (1, '49e-38'), (2, '50e-38')").await();
+        testBatchRead(
+                "SELECT id, p FROM clustered",
+                Arrays.asList(
+                        Row.of(1, new BigDecimal("49e-38").toPlainString()),
+                        Row.of(2, new BigDecimal("50e-38").toPlainString())));
+    }
+
+    @Test
+    public void testWideDecimalArrayLookup() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        catalog.createTable(
+                Identifier.create(bEnv.getCurrentDatabase(), "dim_amount"),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("m", DataTypes.ARRAY(DataTypes.DECIMAL(40, 2)))
+                        .build(),
+                false);
+        bEnv.executeSql("INSERT INTO dim_amount VALUES (1, ARRAY['1'])").await();
+        bEnv.executeSql("CREATE TABLE fact_amount (id INT, m ARRAY<STRING>, pt AS PROCTIME())");
+        bEnv.executeSql(
+                        "INSERT INTO fact_amount VALUES (1,ARRAY['1.00']),(2,ARRAY['1.0']),(3,ARRAY['1.004']),(4,ARRAY['1.005'])")
+                .await();
+        testBatchRead(
+                "SELECT f.id, d.id FROM fact_amount f LEFT JOIN dim_amount FOR SYSTEM_TIME AS OF f.pt AS d ON f.m=d.m",
+                Arrays.asList(Row.of(1, 1), Row.of(2, 1), Row.of(3, 1), Row.of(4, null)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testWideDecimalMerge(boolean dataEvolution) throws Exception {
+        bEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        String columns = "(id INT, d STRING COMMENT '__DECIMAL_FIELD;39,2', v INT";
+        bEnv.executeSql(
+                "CREATE TABLE T "
+                        + columns
+                        + (dataEvolution
+                                ? ") WITH ('data-evolution.enabled'='true','row-tracking.enabled'='true','bucket'='-1')"
+                                : ", PRIMARY KEY (id) NOT ENFORCED) WITH ('bucket'='1')"));
+        bEnv.executeSql("CREATE TABLE S " + columns + ")");
+        bEnv.executeSql("INSERT INTO T VALUES (1,'1',0)").await();
+        bEnv.executeSql("INSERT INTO S VALUES (1,'2',1)").await();
+        String target = bEnv.getCurrentDatabase() + ".T";
+        if (dataEvolution) {
+            bEnv.executeSql(
+                            "CALL sys.data_evolution_merge_into('"
+                                    + target
+                                    + "','','','S','T.id=S.id','d=S.d',1)")
+                    .await();
+            testBatchRead("SELECT * FROM T", Collections.singletonList(Row.of(1, "2.00", 0)));
+        } else {
+            bEnv.executeSql(
+                            "CALL sys.merge_into('"
+                                    + target
+                                    + "','','','S','T.id=S.id','','v=S.v')")
+                    .await();
+            testBatchRead("SELECT * FROM T", Collections.singletonList(Row.of(1, "1.00", 1)));
+        }
+    }
+
+    @Test
+    public void testDeleteWideDecimalPartition() throws Exception {
+        bEnv.executeSql(
+                "CREATE TABLE wide_partition (id INT, p STRING COMMENT '__DECIMAL_FIELD;76,38', "
+                        + "PRIMARY KEY (id, p) NOT ENFORCED) PARTITIONED BY (p) WITH ('bucket'='1')");
+        bEnv.executeSql("INSERT INTO wide_partition VALUES (1, '1'), (2, '2')").await();
+        bEnv.executeSql("DELETE FROM wide_partition WHERE p = '1.0'").await();
+        testBatchRead("SELECT id FROM wide_partition", Arrays.asList(Row.of(1), Row.of(2)));
+        bEnv.executeSql(
+                        "DELETE FROM wide_partition WHERE p = '"
+                                + BigDecimal.ONE.setScale(38).toPlainString()
+                                + "'")
+                .await();
+        testBatchRead("SELECT id FROM wide_partition", Collections.singletonList(Row.of(2)));
+    }
+
+    @Test
+    public void testCompactPostponedWideDecimal() throws Exception {
+        bEnv.getConfig().set(TableConfigOptions.TABLE_DML_SYNC, true);
+        bEnv.executeSql(
+                "CREATE TABLE wide_compact (id INT, p STRING COMMENT '__DECIMAL_FIELD;39,2', "
+                        + "PRIMARY KEY (id) NOT ENFORCED) WITH ('bucket'='-2', 'postpone.batch-write-fixed-bucket'='false')");
+        bEnv.executeSql("INSERT INTO wide_compact VALUES (1, '0.49')").await();
+        bEnv.executeSql("CALL sys.compact(`table` => 'default.wide_compact')").await();
+        testBatchRead("SELECT p FROM wide_compact", Collections.singletonList(Row.of("0.49")));
+    }
+
+    @Test
+    public void testReadWideDecimalAsString() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        WideDecimalTestData.createTable(
+                catalog, Identifier.create(bEnv.getCurrentDatabase(), "wide_decimal"));
+
+        testBatchRead(
+                "SELECT items[1], attrs['k'].tiny, price, amount FROM wide_decimal WHERE amount < '2'",
+                Collections.singletonList(
+                        Row.of(
+                                "10",
+                                WideDecimalTestData.TINY,
+                                new BigDecimal("12.30"),
+                                WideDecimalTestData.AMOUNT)));
+        testBatchRead(
+                "SELECT amount, id FROM wide_decimal WHERE id = 3",
+                Collections.singletonList(Row.of(null, 3)));
+    }
+
+    @Test
+    public void testWriteWideDecimalFromString() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        Identifier identifier = Identifier.create(bEnv.getCurrentDatabase(), "write_wide_decimal");
+        WideDecimalTestData.createEmptyTable(catalog, identifier);
+        bEnv.executeSql(
+                        "INSERT INTO write_wide_decimal VALUES (1, '"
+                                + WideDecimalTestData.AMOUNT
+                                + "', 12.30, ARRAY['10', CAST(NULL AS STRING)], MAP['k', ROW('-1E-38')]), "
+                                + "(2, CAST(NULL AS STRING), CAST(NULL AS DECIMAL(38, 2)), "
+                                + "CAST(NULL AS ARRAY<STRING>), CAST(NULL AS MAP<STRING, ROW<tiny STRING>>))")
+                .await();
+        WideDecimalTestData.assertWrittenRows(catalog.getTable(identifier));
+    }
+
+    @Test
+    public void testWideDecimalBucketKey() throws Exception {
+        Catalog catalog =
+                ((FlinkCatalog) bEnv.getCatalog(bEnv.getCurrentCatalog()).get()).catalog();
+        WideDecimalTestData.createBucketedTable(
+                catalog, Identifier.create(bEnv.getCurrentDatabase(), "wide_decimal_pk"));
+        bEnv.executeSql("INSERT INTO wide_decimal_pk VALUES ('1.0', 1)").await();
+        bEnv.executeSql("INSERT INTO wide_decimal_pk VALUES ('1.00', 2)").await();
+        testBatchRead("SELECT id FROM wide_decimal_pk", Collections.singletonList(Row.of(2)));
+    }
 
     @Test
     public void testBatchReadWriteWithPartitionedRecordsWithPk() throws Exception {

@@ -21,6 +21,7 @@ package org.apache.paimon.data;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySegmentUtils;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DecimalType;
 
 import java.io.Serializable;
 
@@ -113,6 +114,9 @@ public final class BinaryArrayWriter extends AbstractBinaryWriter {
     @Deprecated
     public void setNullAt(int pos, DataType type) {
         switch (type.getTypeRoot()) {
+            case DECIMAL:
+                setNullDecimal(pos, ((DecimalType) type).getPrecision());
+                break;
             case BOOLEAN:
                 setNullBoolean(pos);
                 break;
@@ -140,6 +144,15 @@ public final class BinaryArrayWriter extends AbstractBinaryWriter {
                 break;
             default:
                 setNullAt(pos);
+        }
+    }
+
+    private void setNullDecimal(int pos, int precision) {
+        if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
+            writeDecimal(pos, null, precision);
+        } else {
+            // Preserve the existing array encoding for lower precisions.
+            setNullLong(pos);
         }
     }
 
@@ -225,13 +238,15 @@ public final class BinaryArrayWriter extends AbstractBinaryWriter {
     public static NullSetter createNullSetter(DataType elementType) {
         // ordered by type root definition
         switch (elementType.getTypeRoot()) {
+            case DECIMAL:
+                int precision = ((DecimalType) elementType).getPrecision();
+                return (writer, pos) -> writer.setNullDecimal(pos, precision);
             case CHAR:
             case VARCHAR:
             case BINARY:
             case VARBINARY:
             case GEOMETRY:
             case GEOGRAPHY:
-            case DECIMAL:
             case BIGINT:
             case TIMESTAMP_WITHOUT_TIME_ZONE:
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:

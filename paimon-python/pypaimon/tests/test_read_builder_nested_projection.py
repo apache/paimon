@@ -106,6 +106,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             DataField(0, 'id', AtomicType('INT')),
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
+        table.options.native_enabled.return_value = False
         table.options.row_tracking_enabled.return_value = False
         expressions = {
             'identifier': 'id',
@@ -125,11 +126,13 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
 
         pre_resolved = PreResolvedSplitProvider(table, [], expected)
         self.assertIs(expected, pre_resolved.read_type())
+        table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         catalog = CatalogSplitProvider('default.t', {}, projection=expressions)
         with patch.object(catalog, '_ensure_table', return_value=table), \
                 patch('pypaimon.read.read_builder.ReadBuilder.new_scan') as scan:
             scan.return_value.plan.return_value.splits.return_value = []
             self.assertEqual(expected, catalog.read_type())
+            table.new_read_builder.assert_called_once_with()
 
         batch.with_projection(['id'])
         stream.with_projection(['id'])
@@ -310,7 +313,6 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         schema = Schema.from_pyarrow_schema(
             pa_schema, primary_keys=['pk'], options={
                 'bucket': '1', 'file.format': 'parquet',
-                'read.native.enabled': 'false',
             })
         self.catalog.create_table('default.rb_named_duplicate_pk', schema, False)
         table = self.catalog.get_table('default.rb_named_duplicate_pk')

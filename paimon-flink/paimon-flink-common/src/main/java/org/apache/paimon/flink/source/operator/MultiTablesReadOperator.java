@@ -98,7 +98,7 @@ public class MultiTablesReadOperator extends AbstractStreamOperator<RowData>
         readsMap = new HashMap<>();
         catalog = catalogLoader.load();
 
-        this.reuseRow = new FlinkRowData(null);
+        this.reuseRow = new FlinkRowData(null, CompactBucketsTable.getRowType());
         this.reuseRecord = new StreamRecord<>(reuseRow);
 
         if (isStreaming) {

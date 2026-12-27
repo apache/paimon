@@ -34,31 +34,7 @@ class Changelog(Snapshot):
     @staticmethod
     def from_snapshot(snapshot: Snapshot) -> 'Changelog':
         """Create a Changelog from a Snapshot instance."""
-        return Changelog(
-            version=snapshot.version,
-            uuid=snapshot.uuid,
-            id=snapshot.id,
-            schema_id=snapshot.schema_id,
-            base_manifest_list=snapshot.base_manifest_list,
-            base_manifest_list_size=snapshot.base_manifest_list_size,
-            delta_manifest_list=snapshot.delta_manifest_list,
-            delta_manifest_list_size=snapshot.delta_manifest_list_size,
-            changelog_manifest_list=snapshot.changelog_manifest_list,
-            changelog_manifest_list_size=snapshot.changelog_manifest_list_size,
-            index_manifest=snapshot.index_manifest,
-            commit_user=snapshot.commit_user,
-            writer_version=snapshot.writer_version,
-            commit_identifier=snapshot.commit_identifier,
-            commit_kind=snapshot.commit_kind,
-            time_millis=snapshot.time_millis,
-            total_record_count=snapshot.total_record_count,
-            delta_record_count=snapshot.delta_record_count,
-            changelog_record_count=snapshot.changelog_record_count,
-            watermark=snapshot.watermark,
-            statistics=snapshot.statistics,
-            properties=snapshot.properties,
-            next_row_id=snapshot.next_row_id
-        )
+        return Changelog(**snapshot._snapshot_fields())
 
     @staticmethod
     def from_json(json_str: str) -> 'Changelog':

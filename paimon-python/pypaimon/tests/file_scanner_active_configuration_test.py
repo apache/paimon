@@ -23,8 +23,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.read.file_scanner import FileScanner
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -33,8 +32,6 @@ def two_file_table(tmp_path):
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32())])
     catalog.create_table('default.files', Schema.from_pyarrow_schema(schema, options={
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
         'source.split.target-size': '1 b',
     }), False)
     table = catalog.get_table('default.files')
