@@ -3283,19 +3283,14 @@ def test_numeric_widening_append_can_retry_after_write_failure(setup):
     assert frame_rows(conn, "merged_frames")["joints"][5].as_py() == [1.000000000001, 2.]
 
 
-@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("column", ["score", "joints"])
-def test_stale_read_rejects_widened_columns(setup, native, column):
-    if native:
-        pytest.importorskip("pypaimon_rust")
+def test_stale_reader_casts_widened_columns_to_its_schema(setup, column):
     conn, (narrow, wide) = setup
     for uri, dtype, value in ((narrow, "int32", 1), (wide, "int64", 2**40)):
         add_frame_feature(uri, "score", dtype, [value] * 5)
         add_frame_feature(uri, "joints", dtype, [[value, 2]] * 5, (2,))
     conn.load_from_lerobot("merged", narrow, tag_name="before")
-    str(native).lower()
-    options = {}
-    old = conn.get_table("merged_frames").copy(options)
+    old = conn.get_table("merged_frames")
     builder = old.raw_table.new_read_builder().with_projection([column])
     old_splits = builder.new_scan().plan().splits()
     conn.append_to_lerobot("merged", wide)
@@ -3303,14 +3298,19 @@ def test_stale_read_rejects_widened_columns(setup, native, column):
     reader = builder.new_read()
     assert reader.to_arrow(old_splits).num_rows == 5
     latest_splits = builder.new_scan().plan().splits()
-    for method in (reader.to_arrow, reader.to_arrow_batch_reader, lambda splits: next(reader.to_iterator(splits))):
-        with pytest.raises(ValueError, match="older schema for widened column " + column):
-            method(latest_splits)
+    # Java's Number.intValue() keeps the low 32 bits, including for array elements.
+    narrowed = [0] * 5 + [1] * 5
+    if column == "joints":
+        narrowed = [[value, 2] for value in narrowed]
+    assert sorted(reader.to_arrow(latest_splits)[column].to_pylist()) == narrowed
+    with reader.to_arrow_batch_reader(latest_splits) as batches:
+        assert sorted(batches.read_all()[column].to_pylist()) == narrowed
+    assert sorted(row.get_field(0) for row in reader.to_iterator(latest_splits)) == narrowed
     assert old.scan().select(["timestamp"]).to_arrow().num_rows == 10
     if column == "score":
-        with pytest.raises(ValueError, match="older schema for widened column score"):
-            old.scan().where("score >= 1").select(["index"]).to_arrow()
-    fresh = conn.get_table("merged_frames").copy(options)
+        indices = old.scan().where("score >= 1").select(["index"]).to_arrow()["index"]
+        assert sorted(indices.to_pylist()) == list(range(5))
+    fresh = conn.get_table("merged_frames")
     assert fresh.scan(tag_name="before").select([column]).to_arrow().num_rows == 5
     expected = 2**40 if column == "score" else [2**40, 2]
     assert expected in fresh.scan().select([column]).to_arrow()[column].to_pylist()

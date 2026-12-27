@@ -44,9 +44,7 @@ from pypaimon.read.read_type import adapter_output_paths
 from pypaimon.read.read_support import _batches_to_arrow, close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.write.row_id_conflict import resolve_write_fields
-from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, MapType, is_blob_file_field, is_map_blob_type
+from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
 from pypaimon.table.row.offset_row import OffsetRow
 
 from pypaimon.read.constants import ROW_KIND_COLUMN, _DEFAULT_PREDICATE
@@ -167,7 +165,6 @@ class PythonTableRead:
 
     def read_rows(self, splits):
         read = self._read
-        _check_split_schema(read, splits)
         _begin_auth_read(read, splits)
         return self._rows(splits)
 
@@ -870,7 +867,6 @@ class PythonTableRead:
     def _materialize(self, splits, schema, parallelism=None, blob_parallelism=1):
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
-        _check_split_schema(read, splits)
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))
         if _should_run_parallel(read, splits, effective):
@@ -889,7 +885,6 @@ class PythonTableRead:
         """Read lazily in split order."""
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
-        _check_split_schema(read, splits)
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))
         if _should_run_parallel(read, splits, effective):
@@ -897,13 +892,6 @@ class PythonTableRead:
                 min(effective, len(splits)), blob_parallelism)
         return self._arrow_batch_generator(
             splits, schema, blob_parallelism)
-
-
-def _widened_numeric_type(old, new):
-    if isinstance(old, ArrayType) and isinstance(new, ArrayType):
-        old, new = old.element, new.element
-    return (isinstance(old, AtomicType) and isinstance(new, AtomicType)
-            and (old.type, new.type) in {('INT', 'BIGINT'), ('FLOAT', 'DOUBLE')})
 
 
 def _should_run_parallel(read, splits, effective):
@@ -938,33 +926,6 @@ def _resolved_blob_fields(read) -> set:
         for field in getattr(read, '_scan_read_type', read._adapter_read_type)
     }
     return inline_fields & read_names
-
-
-def _check_split_schema(self, splits):
-    # A long-lived reader can receive files from a later snapshot. Do not
-    # feed widened values through the narrowing casts of the captured schema.
-    if not self.table.options.data_evolution_enabled():
-        return
-    files = (file for split in splits for file in getattr(split, 'files', ())
-             if isinstance(file, DataFileMeta))
-    schema_id = self.table.schema().id
-    newer_layouts = {
-        (file.schema_id, tuple(file.write_cols) if file.write_cols is not None else None)
-        for file in files if file.schema_id > schema_id
-    }
-    if not newer_layouts:
-        return
-    requested_ids = {field.id for field in self._scan_read_type}
-    fields = {field.id: field for field in self.table.fields if field.id in requested_ids}
-    for newer_id, write_cols in newer_layouts:
-        schema = self.table.metadata_reader().schema(newer_id)
-        for field in resolve_write_fields(schema, write_cols):
-            old = fields.get(field.id)
-            if old is not None and _widened_numeric_type(old.type, field.type):
-                raise ValueError(
-                    "Table %s uses an older schema for widened column %s (%s versus %s). "
-                    "Reopen the table or read the original snapshot."
-                    % (self.table.identifier, old.name, old.type, field.type))
 
 
 def _begin_auth_read(self, splits):
