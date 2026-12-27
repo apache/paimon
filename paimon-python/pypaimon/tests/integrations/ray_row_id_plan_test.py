@@ -30,7 +30,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.write.row_id_plan import native_row_id_update_selected
+from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
 from pypaimon.write.row_id_plan import capture_row_id_plan
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
@@ -67,7 +67,7 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
     _append(table, [3])
     with patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
         worker = TableUpdateByRowId(worker_table, 'planned', BATCH_COMMIT_IDENTIFIER, captured)
-        assert native_row_id_update_selected(worker) == native
+        assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
         updates = worker.update_columns(pa.table({'_ROW_ID': [1], 'value': [9]}), ['value'])
         deletes = TableDeleteByRowId(worker_table, captured).delete([0])
     assert all(message.check_from_snapshot == captured.snapshot_id for message in updates + deletes)
@@ -77,14 +77,14 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
     assert data.to_pydict() == {'id': [2, 3], 'value': [9, 0]}
 
 
-@pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
-def test_planned_deleted_row_rejected_before_output(tmp_path):
-    table = _table(tmp_path, True)
+@pytest.mark.parametrize('native', _ENGINES)
+def test_planned_deleted_row_rejected_before_output(tmp_path, native):
+    table = _table(tmp_path, native)
     _append(table, [1, 2])
     table.new_batch_write_builder().new_commit().commit(TableDeleteByRowId(table).delete([0]))
     captured = capture_row_id_plan(table)
     worker = TableUpdateByRowId(table, 'deleted', BATCH_COMMIT_IDENTIFIER, captured)
-    assert native_row_id_update_selected(worker)
+    assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
     before = set(Path(tmp_path).rglob('*.parquet'))
     with pytest.raises(ValueError, match='deleted.*ROW_ID|deleted.*row ID'):
         worker.update_columns(pa.table({'_ROW_ID': [1, 0], 'value': [9, 9]}), ['value'])
@@ -104,7 +104,7 @@ def test_planned_update_keeps_resolved_write_schema_with_older_files(tmp_path, n
     assert captured.table.table_schema.id == table.table_schema.id == 1
     assert captured.table._read_snapshot.schema_id == 0
     worker = TableUpdateByRowId(table, 'new-field', BATCH_COMMIT_IDENTIFIER, captured)
-    assert native_row_id_update_selected(worker) == native
+    assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
     messages = worker.update_columns(pa.table({'_ROW_ID': [0], 'extra': [7]}), ['extra'])
     table.new_batch_write_builder().new_commit().commit(messages)
     read = table.new_read_builder()

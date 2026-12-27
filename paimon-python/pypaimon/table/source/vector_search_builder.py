@@ -22,7 +22,6 @@ from math import isfinite
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
 
@@ -224,11 +223,11 @@ class AbstractVectorSearchBuilderImpl:
 
     def new_vector_search_scan(self):
         # type: () -> VectorSearchScan
-        reject_search_under_query_auth(self._table)
+        search = self._table._search
         if self._vector_column is None:
             raise ValueError("Vector column must be set via with_vector_column()")
         self._validate_query_matrix_column()
-        return self._table._search.new_vector_scan(self)
+        return search.new_vector_scan(self)
 
     def _is_primary_key_vector_search(self):
         if self._vector_column is None or not self._table.primary_keys:
@@ -271,13 +270,12 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
 
     def execute_local(self):
         if self._multi_vector is not None:
-            reject_search_under_query_auth(self._table)
             self._validate_query_matrix_column()
         return self._table._search.execute_vector(self)
 
     def new_vector_search_read(self):
         # type: () -> VectorSearchRead
-        reject_search_under_query_auth(self._table)
+        search = self._table._search
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")
         if self._vector_column is None:
@@ -285,4 +283,4 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
         self._validate_query_matrix_column()
         if self._query_vector is None and self._multi_vector is None:
             raise ValueError("Query must be set via with_query_vector() or with_multi_vector()")
-        return self._table._search.new_vector_read(self)
+        return search.new_vector_read(self)

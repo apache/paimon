@@ -83,9 +83,7 @@ from pypaimon.table.object.object_table import ObjectTable
 from pypaimon.table.table import Table
 
 
-FORMAT_TABLE_TYPE = "format-table"
 ICEBERG_TABLE_TYPE = "iceberg-table"
-OBJECT_TABLE_TYPE = "object-table"
 
 
 class RESTCatalog(Catalog):
@@ -893,12 +891,12 @@ class RESTCatalog(Catalog):
         metadata = metadata_loader(identifier)
         schema = metadata.schema
         table_type = schema.options.get(CoreOptions.TYPE.key(), "").strip().lower()
-        if table_type == FORMAT_TABLE_TYPE:
+        if table_type == FormatTable._table_type_name:
             return self._create_format_table(identifier, metadata, internal_file_io, external_file_io)
         data_file_io = external_file_io if metadata.is_external else internal_file_io
         if table_type == ICEBERG_TABLE_TYPE:
             return self._create_iceberg_table(identifier, metadata, data_file_io)
-        if table_type == OBJECT_TABLE_TYPE:
+        if table_type == ObjectTable._table_type_name:
             return self._create_object_table(identifier, metadata, data_file_io)
         catalog_env = CatalogEnvironment(
             identifier=identifier,

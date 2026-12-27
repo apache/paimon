@@ -26,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.data.timestamp import Timestamp
 
 
@@ -94,7 +95,7 @@ def _read(catalog, options):
     builder = table.new_read_builder()
     scan = builder.new_scan()
     plan = scan.plan()
-    if table.options.native_enabled():
+    if is_rust_table(table):
         assert scan._execution._is_native
         files = scan._execution.plan_files(False, False)
         assert files is not None

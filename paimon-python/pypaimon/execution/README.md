@@ -111,9 +111,8 @@ using `native.enabled`. The table and its copies retain that choice across
 planning, reading, writing and committing. When a native factory declines an
 operation, the adapter raises `NotImplementedError` with the option for selecting
 Python. Setup and execution failures propagate to the caller. A captured
-row-ID plan and its
-table must use the same backend, as must the source and target of a table
-MERGE. Shared plans and commit messages keep their public representations.
+row-ID plan and its table must use the same backend, as must the source and
+target of a table MERGE. Shared plans and commit messages keep their public representations.
 The public `TableScan.file_scanner`, `AsyncStreamingTableScan` and
 `StreamTableScan` are backend-neutral facades, including direct construction.
 Accessing file configuration does not construct a Python scanner. File plans
@@ -219,13 +218,11 @@ Python readers use the shared evaluator; Native reads pass the original rules to
 
 Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.
-Local and Native MERGE use shared `write` helpers without importing the public
-Ray package. Public Ray helper entry points delegate to those same helpers.
-Native system-table scans return one lightweight `SystemSplit`. The reader
-passes the predicate, projection and limit to Rust when it reads the metadata.
-Python system-table scans keep the materialized Arrow table in the split.
-The Python reader applies predicates before projection and limit. Both paths
-use the public system table schemas and output adapters.
+Local and Ray MERGE take their executors from the target table. Ray prepares
+the update, delete and insert transforms before sending work to workers.
+Both backends plan a single lightweight `SystemSplit`. Its row count of one
+represents a task. The reader materializes the metadata and applies filters
+before projection and limit. Native readers pass these operations to Rust.
 
 Search readers accept an optional `SearchTaskExecutor` when executing a complete
 plan. `SearchTask` and its dependency/context transport contract stay in
@@ -243,8 +240,10 @@ raw and primary-key splits keep their own fields and index metadata. The Native
 adapter translates ordinary Python plans into these values, including plans
 made by Python scans or sent to another process. Existing snapshot and index
 metadata codecs are private adapters, rather than a public JSON plan protocol.
-Native primary-key result conversion also stays in the Native adapter; shared
-scored results keep only their metadata, validation and ownership contract.
+Native search results carry the Rust selection through pickle. Workers reuse
+the snapshot, scores and physical positions with their own table scan. Accessing
+mutable splits or row IDs transfers the selection to the caller, whose edits
+must be reflected by the next scan.
 Readers own the table, schema, query and filter. Native selection is retained
 after transport, and source subsets never add missing indexes or raw ranges.
 For Native, a plan without a captured snapshot must have no sources and never

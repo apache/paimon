@@ -515,8 +515,6 @@ class NativeBatchTableUpdate:
 class NativeTableUpdateByRowId(TableUpdateByRowId):
     """Adapt Python row inputs around the core incremental Arrow updater."""
 
-    _is_native = True
-
     def __init__(self, table, commit_user, commit_identifier, writer):
         self.table = table
         self.commit_user = commit_user

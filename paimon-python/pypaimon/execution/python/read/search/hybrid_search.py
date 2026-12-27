@@ -25,7 +25,6 @@ from typing import List
 
 import numpy as np
 
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.table.source.hybrid_search_builder import (
     HybridSearchRouteBuilder, HybridSearchRouteResult,
@@ -121,7 +120,6 @@ def execute_local(self) -> ScoredGlobalIndexResult:
 
 
 def route_builders(self) -> List[HybridSearchRouteBuilder]:
-    reject_search_under_query_auth(self._table)
     self._validate_search()
     from pypaimon.snapshot.time_travel_util import TimeTravelUtil
     execution = copy(self)

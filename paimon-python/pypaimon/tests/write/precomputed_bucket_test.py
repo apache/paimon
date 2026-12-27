@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
@@ -173,7 +174,7 @@ def test_precomputed_append_projects_full_or_selected_schema(tmp_path):
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     try:
-        assert table.options.native_enabled()
+        assert is_rust_table(table)
         assert isinstance(writer, NativeTableWrite)
         with patch('pypaimon.execution.python.write.builder.new_writer',
                    side_effect=AssertionError('Python fallback')):

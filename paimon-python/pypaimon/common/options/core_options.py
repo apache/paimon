@@ -24,7 +24,6 @@ from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
 from pypaimon.common.memory_size import MemorySize
-from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.config_options import ConfigOptions
@@ -1370,8 +1369,7 @@ class CoreOptions:
         )
     )
 
-    def __init__(self, options: Options, *, native_execution=None):
-        self._native_execution = native_execution
+    def __init__(self, options: Options):
         self.options = options
 
     def set(self, key: ConfigOption, value):
@@ -1379,7 +1377,7 @@ class CoreOptions:
 
     @staticmethod
     def copy(options: 'CoreOptions') -> 'CoreOptions':
-        return CoreOptions(options.options.copy(), native_execution=options._native_execution)
+        return CoreOptions(options.options.copy())
 
     @staticmethod
     def from_dict(options: dict) -> 'CoreOptions':
@@ -1758,11 +1756,6 @@ class CoreOptions:
 
     def index_file_in_data_file_dir(self, default=None):
         return self.options.get(CoreOptions.INDEX_FILE_IN_DATA_FILE_DIR, default)
-
-    def native_enabled(self, default=None):
-        if self._native_execution is not None:
-            return self._native_execution
-        return self.options.get(CatalogOptions.NATIVE_ENABLED, default)
 
     def changelog_producer(self, default=None):
         return self.options.get(CoreOptions.CHANGELOG_PRODUCER, default)

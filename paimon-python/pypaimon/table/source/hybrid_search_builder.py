@@ -297,8 +297,6 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         return self
 
     def route_builders(self) -> List[HybridSearchRouteBuilder]:
-        from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
-        reject_search_under_query_auth(self._table)
         return self._search().route_builders(self)
 
     def to_route_result(

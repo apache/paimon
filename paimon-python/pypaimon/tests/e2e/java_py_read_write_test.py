@@ -26,6 +26,7 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
@@ -1046,7 +1047,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()
         reader = read_builder.new_read()
-        if not table.options.native_enabled():
+        if not is_rust_table(table):
             with self.assertRaisesRegex(NotImplementedError, f"Reading '{file_format}' format is not yet supported"):
                 reader.to_arrow(splits)
             return

@@ -155,11 +155,6 @@ def messages_for_commit(table, messages):
     # Format committers must validate even empty messages before an overwrite
     # can clear a partition.
     from pypaimon.table.format.format_table import FormatTable
-    from pypaimon.table.table_factory import is_rust_table
-    if isinstance(table, FormatTable):
+    if table._table_type_name == FormatTable._table_type_name:
         return list(messages)
-    if is_rust_table(table):
-        from pypaimon_rust import TableType
-        if table.table_type is TableType.FORMAT_TABLE:
-            return list(messages)
     return [msg for msg in messages if not msg.is_empty()]

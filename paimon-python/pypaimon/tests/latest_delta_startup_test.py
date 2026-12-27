@@ -20,6 +20,7 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
@@ -72,7 +73,7 @@ def _read(catalog):
     builder = table.new_read_builder()
     scan = builder.new_scan()
     plan = scan.plan()
-    if table.options.native_enabled():
+    if is_rust_table(table):
         assert scan._execution._is_native
         assert scan._execution.plan_files(False, False) is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()

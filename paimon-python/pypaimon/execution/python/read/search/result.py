@@ -58,3 +58,28 @@ def score_rows(result, ids, *, sort_by_score, vector):
     else:
         order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))
     return pa.array(order, type=pa.int64()), pa.array([scores[i] for i in order], type=pa.float64())
+
+
+def selection(result):
+    return result, result.is_empty()
+
+
+def scored_rows(result, *, sort_by_score, vector):
+    ids = pa.array(list(result.results()), type=pa.int64())
+    order, scores = score_rows(result, ids, sort_by_score=sort_by_score, vector=vector)
+    return (ids.take(order) if sort_by_score else ids), scores
+
+
+def read_split_batch(query, results):
+    from pypaimon.execution.python.read.search.primary_key_batch_lookup import read_primary_key_batch
+
+    shared = read_primary_key_batch(query, results)
+    if shared is not None:
+        return shared
+    return [query._read_global_index_result(result) for result in results]
+
+
+def read_batch(query, results):
+    table, ids, added = query._read_shared_rows(union_row_ids(results))
+    return [query._finish_search_result(table.take(indices), result, added)
+            for result, indices in select_rows(results, ids, query._limit)]

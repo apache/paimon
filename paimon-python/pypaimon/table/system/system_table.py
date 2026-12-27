@@ -142,7 +142,7 @@ class SystemReadBuilder(ReadBuilder):
 
     def new_scan(self) -> "SystemTableScan":
         from pypaimon.table.system.system_table_scan import SystemTableScan
-        return SystemTableScan(self.system_table, self._predicate)
+        return SystemTableScan()
 
     def new_read(self) -> TableRead:
         from pypaimon.table.system.system_table_read import SystemTableRead

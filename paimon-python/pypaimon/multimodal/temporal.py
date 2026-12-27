@@ -182,7 +182,7 @@ class TemporalAlignment:
         return self._append(source)
 
     def _append(self, source):
-        if source.query._table.options.native_enabled() != self._anchor._table.options.native_enabled():
+        if source.query._table._temporal is not self._anchor._table._temporal:
             raise ValueError("Temporal alignment requires the same backend for all inputs")
         result = object.__new__(TemporalAlignment)
         result._anchor = self._anchor

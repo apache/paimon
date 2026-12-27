@@ -178,3 +178,15 @@ def build_global_index(request, partition_filter, *, execution="local", concurre
 def build_global_index_drop(request, partition_filter):
     from pypaimon.execution.python.globalindex.drop_global_index import build_global_index_drop as execute
     return execute(request, partition_filter)
+
+
+def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier):
+    from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
+    return PythonTableMergeInto(
+        table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
+        commit_user=commit_user, commit_identifier=commit_identifier)
+
+
+def merge_transforms():
+    from pypaimon.execution.python.write import merge_transform
+    return merge_transform

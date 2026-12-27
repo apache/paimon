@@ -32,6 +32,35 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
+    def plan_for_merge(self):
+        from pypaimon.execution.native.read.plan import plan_for_merge
+        return plan_for_merge(self)
+
+    def new_merge_read(self):
+        read = self.new_read()
+        read._for_merge = True
+        return read
+
+    @staticmethod
+    def indexed_lookup():
+        from pypaimon.execution.native.read import indexed_lookup
+        return indexed_lookup
+
+    @staticmethod
+    def read_system_table(read, splits):
+        from pypaimon.execution.native.read.system_table import read_system_table
+        return read_system_table(read) if splits else read._empty_table()
+
+    @staticmethod
+    def frame_locator(table, snapshot, splits):
+        # Core applies frame predicates directly in the snapshot scan.
+        return None
+
+    @staticmethod
+    def video_indexes(table, split, names):
+        # Core reads video descriptors with the projected control columns.
+        return None
+
     @staticmethod
     def reader_type(read):
         from pypaimon_rust import TableType
@@ -74,10 +103,14 @@ class RustTable(Table):
         self._native_schema = (table_schema, table_schema.options.copy()) if native is not None else None
         self._file_io_identifier = identifier
         self._applied_dynamic_options = {}
-        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=True)
+        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment)
         if self.table_type is TableType.OBJECT_TABLE and not self.fields:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
-            self._set_schema(TableSchema.from_json(self._native_table().schema_json()), native=True)
+            self._set_schema(TableSchema.from_json(self._native_table().schema_json()))
+
+    @property
+    def _table_type_name(self):
+        return self.table_type.value
 
     def _require_file_store(self, operation):
         from pypaimon_rust import TableType
@@ -166,6 +199,8 @@ class RustTable(Table):
     def _search(self):
         from pypaimon.execution.native.read import native_search_plan
         return native_search_plan
+
+    _search_result = _search
 
     @property
     def _temporal(self):
@@ -269,7 +304,7 @@ class RustTable(Table):
         view = copy(self)
         view._native = native
         view._native_handle = _ProcessLocalHandles()
-        view._set_schema(schema, native=True)
+        view._set_schema(schema)
         # A refresh can supply a new default for a previously removed option.
         view._applied_dynamic_options = {key: schema.options.get(key) for key in self._applied_dynamic_options}
         view._native_schema = (schema, schema.options.copy())

@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.tests.commit_utils import python_commit
@@ -116,7 +117,7 @@ def test_enabled_option_keeps_selected_commit_backend(table):
     try:
         commit.commit(messages)
         from pypaimon.execution.native.write.commit import NativeTableCommit
-        assert isinstance(commit._execution, NativeTableCommit) == table.options.native_enabled()
+        assert isinstance(commit._execution, NativeTableCommit) == is_rust_table(table)
     finally:
         commit.close()
     assert table.snapshot_manager().get_latest_snapshot().total_record_count == 1

@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pm
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.multimodal.query import ScanQuery
 
 
@@ -98,7 +99,10 @@ def test_search_uses_current_hits_after_transport_and_bitmap_edits(docs, column,
     edited.results().remove_all_inplace(removed)
     supplied = DictBasedScoredIndexResult({ids[0]: .25, ids[1]: .75})
 
-    if single._table.options.native_enabled():
+    if is_rust_table(single._table):
+        assert "_id_to_scores" not in vars(transported)
+        assert transported._native_result.snapshot_id() == live._native_result.snapshot_id()
+
         def unexpected(*args):
             raise AssertionError("Native lookup used Python for union or score ordering")
 

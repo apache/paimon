@@ -74,7 +74,7 @@ def row_id_groups(plan):
     return sorted(groups, key=lambda group: group[0])
 
 
-def validate_live_row_ids(table, info, first_row_id, row_ids):
+def validate_live_row_ids(table, split, files, row_ids):
     """Reject deleted updates using only the routed snapshot's DV files.
 
     The writer must still merge physical rows, including tombstones, to preserve
@@ -82,9 +82,6 @@ def validate_live_row_ids(table, info, first_row_id, row_ids):
     """
     from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 
-    split, files = info.first_row_id_index[first_row_id]
-    if split.data_deletion_files is None:
-        return
     row_ids = row_ids.to_pylist()
     target_names = {file.file_name for file in files}
     for file, deletion in zip(split.files, split.data_deletion_files):

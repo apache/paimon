@@ -33,20 +33,17 @@ class ShardUpdateValidationTest(unittest.TestCase):
         from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
 
         for update_type in (BatchTableUpdate, StreamTableUpdate):
-            for native in (False, True):
-                with self.subTest(update_type=update_type.__name__, native=native):
-                    table = SimpleNamespace(
-                        field_names=['value'],
-                        options=SimpleNamespace(native_enabled=lambda: native))
-                    update = update_type(table, 'writer').with_update_type([])
-                    with patch('pypaimon.execution.native.write.builder.prepare_native',
-                               side_effect=AssertionError('Prepared a backend for invalid columns')) as prepare, \
-                            patch('pypaimon.write.table_update.create_python_shard_updator',
-                                  side_effect=AssertionError('Created a Python shard updater')) as python:
-                        with self.assertRaisesRegex(ValueError, 'Shard update columns must not be empty'):
-                            update.new_shard_updator(0, 1)
-                    prepare.assert_not_called()
-                    python.assert_not_called()
+            with self.subTest(update_type=update_type.__name__):
+                table = SimpleNamespace(field_names=['value'])
+                update = update_type(table, 'writer').with_update_type([])
+                with patch('pypaimon.execution.native.write.builder.prepare_native',
+                           side_effect=AssertionError('Prepared a backend for invalid columns')) as prepare, \
+                        patch('pypaimon.write.table_update.create_python_shard_updator',
+                              side_effect=AssertionError('Created a Python shard updater')) as python:
+                    with self.assertRaisesRegex(ValueError, 'Shard update columns must not be empty'):
+                        update.new_shard_updator(0, 1)
+                prepare.assert_not_called()
+                python.assert_not_called()
 
 
 class ShardTableUpdatorTest(unittest.TestCase):

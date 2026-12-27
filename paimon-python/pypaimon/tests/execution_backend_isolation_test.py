@@ -109,7 +109,7 @@ docs = db.create_table('docs', schema=schema, partitioned=['pt'], options={
     'file.format': 'parquet', 'vector.file.format': 'parquet', 'vector-index.search-mode': 'full'})
 docs.add(pa.table({'id': [0, 1], 'pt': ['a', 'b'], 'embedding': [[0., 1.], [1., 0.]]}, schema=schema))
 table = docs.raw_table
-assert table.options.native_enabled() == native
+assert is_rust_table(table) == native
 if native:
     from pypaimon.table.rust_table import RustTable as expected
     assert expected.__module__ == 'pypaimon.execution.native.rust_table'
@@ -146,7 +146,7 @@ rest.create_table('default.registered', Schema(options={'path': table.location()
 rest = pickle.loads(pickle.dumps(rest.catalog_loader())).load()
 registered = rest.get_table('default.registered')
 assert type(registered) is expected
-assert registered.options.native_enabled() == native
+assert is_rust_table(registered) == native
 assert registered.field_names == table.field_names
 assert not any(name.startswith(blocked) for name in sys.modules)
 """

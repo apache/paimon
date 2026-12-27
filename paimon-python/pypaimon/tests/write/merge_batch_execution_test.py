@@ -20,7 +20,7 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon.write.merge_transform import create_merge_batch_transform
+from pypaimon.execution.native.write import merge_transform as transforms
 from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _NormalizedClause
 
 pytestmark = pytest.mark.execution_defaults
@@ -49,9 +49,9 @@ def test_matched_actions_preserve_clause_order_and_callable_view():
     # Output order can differ from the first appearance of fields in clauses.
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False),
                         ('other', pa.string()), ('value', pa.int32())])
-    transform = create_merge_batch_transform(
-        'update', clauses, {'key': 'id'}, [('key', 'id')], ['other', 'value'],
-        '_ROW_ID', schema, native_enabled=True)
+    transform = transforms._build_matched_transform(
+        clauses, {'key': 'id'}, [('key', 'id')], ['other', 'value'],
+        '_ROW_ID', schema)
     actual = transform(batch)
     assert actual.schema == schema
     assert actual.to_pylist() == [
@@ -62,8 +62,8 @@ def test_matched_actions_preserve_clause_order_and_callable_view():
     assert len(calls) == 1
     assert calls[0]['t._ROW_ID'] == [0, 1]
     delete_schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False)])
-    deletes = create_merge_batch_transform(
-        'delete', clauses, {'key': 'id'}, '_ROW_ID', delete_schema, native_enabled=True)
+    deletes = transforms._build_matched_delete_transform(
+        clauses, {'key': 'id'}, '_ROW_ID', delete_schema)
     assert deletes(batch).to_pylist() == [{'_ROW_ID': 3}]
     assert len(calls) == 1  # UPDATE assignments are irrelevant to the delete route.
 
@@ -78,8 +78,8 @@ def test_insert_actions_fill_typed_nulls_and_keep_chunk_order():
     batch = pa.table({'s.value': pa.chunked_array([
         pa.array([None, 5], type=pa.int32()), pa.array([15, 25], type=pa.int32()),
     ])})
-    transform = create_merge_batch_transform(
-        'insert', clauses, schema.names, schema, native_enabled=True)
+    transform = transforms._build_insert_transform(
+        clauses, schema.names, schema)
     actual = transform(batch)
     assert actual.schema == schema
     assert actual.to_pylist() == [
@@ -92,9 +92,9 @@ def test_worker_transform_is_serializable_after_compilation():
     import cloudpickle
 
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
-    transform = create_merge_batch_transform(
-        'update', [_NormalizedClause({'value': SourceColumnRef('key')})],
-        {'key': 'id'}, [('key', 'id')], ['value'], '_ROW_ID', schema, native_enabled=True)
+    transform = transforms._build_matched_transform(
+        [_NormalizedClause({'value': SourceColumnRef('key')})],
+        {'key': 'id'}, [('key', 'id')], ['value'], '_ROW_ID', schema)
     batch = pa.table({'t._ROW_ID': [7], 't.id': pa.array([42], type=pa.int32())})
     assert transform(batch).to_pylist() == [{'_ROW_ID': 7, 'value': 42}]
     restored = cloudpickle.loads(cloudpickle.dumps(transform))
@@ -110,10 +110,10 @@ def test_self_update_callable_keeps_explicit_unqualified_projection():
         return rows.column('value')
 
     schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
-    transform = create_merge_batch_transform(
-        'update', [_NormalizedClause({'value': assignment}, condition='s.id > 1')],
+    transform = transforms._build_matched_transform(
+        [_NormalizedClause({'value': assignment}, condition='s.id > 1')],
         {'id': 'id'}, [('id', 'id')], ['value'], '_ROW_ID', schema,
-        callable_input_columns=['value', 'id'], native_enabled=True)
+        callable_input_columns=['value', 'id'])
     batch = pa.table({'t._ROW_ID': [0, 1], 't.id': [1, 2],
                       't.value': pa.array([3, 4], type=pa.int32())})
     assert transform(batch).to_pylist() == [{'_ROW_ID': 1, 'value': 4}]

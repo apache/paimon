@@ -42,7 +42,7 @@ from pypaimon.multimodal.lerobot import export as export_module
 from pypaimon.multimodal.lerobot.export import (
     _safe_path, _video_episode_offset, _write_v3_episodes,
 )
-from pypaimon.multimodal.lerobot.reader import _FrameLocator
+from pypaimon.execution.python.read.lerobot import _FrameLocator
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.table.object.object_table import ObjectTable
 from pypaimon.tests.lerobot_aggregate_test import source
@@ -110,7 +110,7 @@ class MemoryOss:
 
 
 def _target_object_table(conn, file_io):
-    table = mock.Mock(spec=ObjectTable)
+    table = mock.Mock(spec=ObjectTable, _table_type_name=ObjectTable._table_type_name)
     table.location.return_value = "oss://test-bucket/lerobot"
     table.file_io = file_io
     original_get = conn.catalog.get_table

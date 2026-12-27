@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import rust_table
 from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.read.search import hybrid_search
@@ -73,7 +74,7 @@ def test_python_hybrid_keeps_routes_and_fusion_in_python(search_table, routes, d
     assert actual.results().to_list() == expected.results().to_list() == [0, 1]
     assert {row: actual.score_getter()(row) for row in actual.results()} == pytest.approx({
         row: expected.score_getter()(row) for row in expected.results()})
-    assert not table.options.native_enabled()
+    assert not is_rust_table(table)
     assert table._read_snapshot is python_table._read_snapshot
 
 
@@ -163,7 +164,7 @@ def test_partial_hybrid_hook_does_not_reenable_default_native_phases(search_tabl
         result = builder.execute_local()
     assert result.results().to_list() == [0, 1]
     assert calls == [builder]
-    assert not search_table.options.native_enabled()
+    assert not is_rust_table(search_table)
 
 
 @pytest.mark.parametrize('hook', ['rank', 'route_builders'])
@@ -261,7 +262,7 @@ def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table)
 
 
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):
-    from pypaimon.write.row_id_plan import validate_row_id_update_rows, native_row_id_update_selected
+    from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     from pypaimon.write.row_id_plan import capture_row_id_plan
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
     from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -273,8 +274,7 @@ def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(sea
         assert captured.route(row_ids).to_pylist() == [0, 0]
         assert captured.select(row_ids).snapshot_id == captured.snapshot_id
         updater = TableUpdateByRowId(table, 'row-id', BATCH_COMMIT_IDENTIFIER, captured)
-        assert not native_row_id_update_selected(updater)
-        validate_row_id_update_rows(updater, captured, 0, row_ids)
+        assert isinstance(updater._execution, PythonTableUpdateByRowId)
 
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats', 'plan_files'])

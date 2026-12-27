@@ -94,6 +94,16 @@ class PythonTableRead:
     """Read splits through Python readers with the facade's live configuration."""
 
     @staticmethod
+    def read_torch_rows(dataset, splits, row_ids):
+        from pypaimon.read.datasource.torch_dataset import _RowIdRangeIndex
+        if isinstance(dataset._row_ids, _RowIdRangeIndex):
+            from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
+            rows = try_read_blob_batch(dataset, splits, row_ids)
+            if rows is not None:
+                return rows
+        return dataset._read_selected_rows(splits, row_ids)
+
+    @staticmethod
     def requires_batch_iterator_cleanup(read, splits, effective):
         return (effective >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits)
 

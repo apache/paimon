@@ -30,7 +30,6 @@ from pypaimon.write.table_commit import BatchTableCommit, StreamTableCommit
 
 def _table():
     options = Mock()
-    options.native_enabled.return_value = True
     options.snapshot_ignore_empty_commit.return_value = False
     from pypaimon.execution.native.write import builder
     return SimpleNamespace(options=options, identifier='test', new_snapshot_commit=Mock(), _write=builder)

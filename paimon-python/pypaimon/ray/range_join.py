@@ -21,7 +21,6 @@ Plan ranges from file statistics in the manifests. Splits without reliable
 bounds participate in every range and are filtered in memory.
 """
 
-import logging
 from typing import Any, Dict, List, Optional
 
 from pypaimon.ray.join_common import (
@@ -34,8 +33,6 @@ from pypaimon.ray.join_common import (
 )
 
 __all__ = ["range_join"]
-
-_LOG = logging.getLogger(__name__)
 
 _MAX_RANGES = 512
 # Cap total re-read to this many full scans of the read bytes (see _bounded_ranges).
@@ -74,20 +71,9 @@ def _file_identity(file):
     return file.external_path or file.file_name
 
 
-def _manifest_stats_by_file(table, field_id, key_type, snapshot_id):
-    """Read active-file stats for the pinned snapshot."""
-    try:
-        snapshot = table.snapshot(snapshot_id)
-        entries = table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
-    except Exception as e:
-        # Stats are optional.
-        _LOG.warning(
-            "range_join: manifest stats unavailable (%s)", e)
-        return {}
-
+def _manifest_stats_by_file(files, field_id, key_type):
     by_file, ambiguous = {}, set()
-    for entry in entries:
-        file = entry.file
+    for file in files:
         rng = _file_stats_range(file, field_id, key_type)
         if rng is None:
             continue
@@ -154,20 +140,8 @@ def _plan_ranged_splits(table_id, catalog_options, projection, range_col, partit
     # Merges or masking can move values beyond stored bounds.
     if not _range_stats_trusted(table, splits, range_col):
         return [(s, None, None) for s in splits], schema_id
-    from pypaimon.table.table_factory import is_rust_table
-    if is_rust_table(table):
-        # The planner retained the physical files. Bind historical fields by ID
-        # without reading a second manifest or advancing the captured snapshot.
-        from pypaimon.execution.native.manifest import bind_stats
-        schemas = {schema_id: table.schema()}
-        for split in splits:
-            for file in split.files:
-                if file.schema_id not in schemas:
-                    schemas[file.schema_id] = table.metadata_reader().schema(file.schema_id)
-                bind_stats(file, schemas[file.schema_id])
-        manifest_stats = {}
-    else:
-        manifest_stats = _manifest_stats_by_file(table, key_field_id, key_type, snapshot_id)
+    files = table.metadata_reader().bind_split_stats(splits, snapshot_id)
+    manifest_stats = _manifest_stats_by_file(files, key_field_id, key_type)
     return [(split, *_split_key_range(split, key_field_id, key_type, manifest_stats))
             for split in splits], schema_id
 

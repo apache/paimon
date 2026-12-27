@@ -32,6 +32,31 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
+    def plan_for_merge(self):
+        return self.new_scan().plan()
+
+    new_merge_read = ReadBuilder.new_read
+
+    @staticmethod
+    def indexed_lookup():
+        from pypaimon.execution.python.read import indexed_lookup
+        return indexed_lookup
+
+    @staticmethod
+    def read_system_table(read, splits):
+        from pypaimon.execution.python.read.system.reader import read_system_table
+        return read_system_table(read, splits)
+
+    @staticmethod
+    def frame_locator(table, snapshot, splits):
+        from pypaimon.execution.python.read.lerobot import _FrameLocator
+        return _FrameLocator(table, snapshot, splits)
+
+    @staticmethod
+    def video_indexes(table, split, names):
+        from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
+        return DataEvolutionSplitRead.video_indexes(table, split, names)
+
     @staticmethod
     def reader_type(read):
         from pypaimon.execution.python.read.merge_engine_support import validate_read
@@ -76,7 +101,7 @@ class FileStoreTable(Table):
 
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
-        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment, native=False)
+        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment)
         self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
 
     @classmethod
@@ -348,8 +373,17 @@ class FileStoreTable(Table):
 
     @property
     def _search(self):
+        if self.options.query_auth_enabled:
+            raise ValueError(
+                "Search is not supported on a query-auth table: the index ranks raw values, "
+                "which a column mask invalidates.")
         from pypaimon.execution.python.read.search import factories
         return factories
+
+    @property
+    def _search_result(self):
+        from pypaimon.execution.python.read.search import result
+        return result
 
     @property
     def _temporal(self):
@@ -583,6 +617,17 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
+    def bind_split_stats(self, splits, snapshot_id):
+        """Return additional file statistics from the same snapshot as the scan."""
+        import logging
+        try:
+            snapshot = self._table.snapshot(snapshot_id)
+            entries = self._table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
+        except Exception as error:
+            logging.getLogger(__name__).warning("Manifest stats unavailable (%s)", error)
+            return ()
+        return (entry.file for entry in entries)
+
     def schema(self, schema_id: int) -> Optional[TableSchema]:
         return self._table.schema_manager.get_schema(schema_id)
 

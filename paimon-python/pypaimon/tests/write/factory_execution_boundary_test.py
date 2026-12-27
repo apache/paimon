@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update import ShardTableUpdator
@@ -136,7 +137,7 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             native_plan.assert_not_called()
             return
         assert isinstance(writer._execution, PythonTableWrite)
-        assert not table.options.native_enabled()
+        assert not is_rust_table(table)
         try:
             # Restoring the existing key must use the historical HASH index;
             # assigning a new key also validates all live data buckets.

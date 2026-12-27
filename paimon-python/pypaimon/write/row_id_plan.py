@@ -149,17 +149,3 @@ def _validate_captured_row_id_plan(table, captured):
             or table.schema().id != captured.table.schema().id
             or table.fields != captured.table.fields):
         raise ValueError('Captured row-ID plan belongs to a different table, branch or schema')
-
-
-def native_row_id_update_selected(worker):
-    execution = vars(worker).get('_execution', worker)
-    return getattr(execution, '_is_native', False) is True
-
-
-def validate_row_id_update_rows(worker, captured_plan, first_row_id, row_ids):
-    """Validate liveness in the selected executor before positional rewriting."""
-    if native_row_id_update_selected(worker):
-        # Core validates the captured anchor's DV before staging any output.
-        return
-    from pypaimon.execution.python.write.row_id_plan import validate_live_row_ids
-    validate_live_row_ids(worker.table, captured_plan, first_row_id, row_ids)

@@ -17,31 +17,21 @@
 
 """Single-split planning for system tables."""
 
-from typing import List, Optional, TYPE_CHECKING
+from typing import List, Optional
 
-import pyarrow
-
-from pypaimon.common.predicate import Predicate
 from pypaimon.table.source import TableScan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.plan import Plan
 from pypaimon.read.split import Split
 from pypaimon.table.row.generic_row import GenericRow
 
-if TYPE_CHECKING:  # pragma: no cover - type-only import
-    from pypaimon.table.system.system_table import SystemTable
-
 
 class SystemSplit(Split):
-    """One system-table read task. Only the Python scan materializes rows."""
-
-    def __init__(self, arrow_table: Optional[pyarrow.Table] = None):
-        self._arrow_table = arrow_table
+    """One metadata read task, matching Java SingletonSplit."""
 
     @property
     def row_count(self) -> int:
-        # Java SingletonSplit reports one task before the metadata is read.
-        return 1 if self._arrow_table is None else self._arrow_table.num_rows
+        return 1
 
     @property
     def files(self) -> List[DataFileMeta]:
@@ -55,20 +45,7 @@ class SystemSplit(Split):
     def bucket(self) -> int:
         return -1
 
-    def arrow_table(self) -> Optional[pyarrow.Table]:
-        return self._arrow_table
-
 
 class SystemTableScan(TableScan):
-    def __init__(self, system_table: "SystemTable", predicate: Optional[Predicate] = None):
-        self.system_table = system_table
-        self.predicate = predicate
-
     def plan(self) -> Plan:
-        table = self.system_table
-        options = getattr(getattr(table, 'base_table', None), 'options', None)
-        if options is not None and options.native_enabled():
-            return Plan(_splits=[SystemSplit()])
-        if isinstance(self.predicate, Predicate):
-            table = table._with_scan_filter(self.predicate)
-        return Plan(_splits=[SystemSplit(table._build_arrow_table())])
+        return Plan(_splits=[SystemSplit()])

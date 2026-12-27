@@ -59,7 +59,9 @@ class _DummySystemTable(SystemTable):
 
 
 def _fake_base():
+    from pypaimon.execution.python.file_store_table import PythonReadBuilder
     return types.SimpleNamespace(
+        _read_builder_type=PythonReadBuilder,
         identifier=Identifier.create("db", "t"),
         file_io=object(),
         location=lambda: "/tmp/db/t",
@@ -77,12 +79,12 @@ class SystemReadPipelineTest(unittest.TestCase):
     def test_new_read_builder_returns_system_read_builder(self):
         self.assertIsInstance(self.table.new_read_builder(), SystemReadBuilder)
 
-    def test_scan_produces_single_in_memory_split(self):
+    def test_scan_produces_single_metadata_task(self):
         rb = self.table.new_read_builder()
         splits = rb.new_scan().plan().splits()
         self.assertEqual(1, len(splits))
         self.assertIsInstance(splits[0], SystemSplit)
-        self.assertEqual(3, splits[0].row_count)
+        self.assertEqual(1, splits[0].row_count)
         self.assertEqual([], splits[0].files)
         self.assertIsNone(splits[0].partition)
         self.assertEqual(-1, splits[0].bucket)
@@ -184,8 +186,7 @@ class SystemReadPipelineTest(unittest.TestCase):
         pb = rb.new_predicate_builder()
         predicate = pb.and_predicates([pb.greater_than('c2', 1) for _ in range(257)])
         rb.with_filter(predicate).with_projection(['c1']).with_limit(1)
-        rows = self.table._build_arrow_table()
-        splits = [SystemSplit(rows.slice(0, 2)), SystemSplit(rows.slice(2))]
+        splits = rb.new_scan().plan().splits()
         read = rb.new_read()
         self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
         self.assertEqual({'c1': ['b']}, read.to_pandas(splits).to_dict('list'))
@@ -255,16 +256,19 @@ class SystemReadPipelineTest(unittest.TestCase):
                     DataField(0, 'name', AtomicType('STRING', nullable=False)),
                     DataField(1, 'id', AtomicType('BIGINT', nullable=False)),
                 ]
+                from pypaimon.execution.python.file_store_table import PythonReadBuilder
                 table = SimpleNamespace(
+                    base_table=SimpleNamespace(_read_builder_type=PythonReadBuilder),
+                    _with_scan_filter=lambda predicate: table,
                     row_type=lambda: RowType(False, fields),
                     _build_arrow_table=lambda: pa.table({
                         'name': ['first', 'second', 'third'], 'id': [1, 2, 3],
                     }),
                 )
-                splits = pickle.loads(pickle.dumps(SystemTableScan(table).plan().splits()))
+                splits = pickle.loads(pickle.dumps(SystemTableScan().plan().splits()))
                 predicate = PredicateBuilder(fields).greater_than('id', 1)
                 reader = SystemTableRead(table, [fields[0]], predicate, 1)
-                assert 'pypaimon.execution.python' not in sys.modules
+                assert 'pypaimon.execution.python.read.system.reader' not in sys.modules
                 assert reader.to_arrow(splits).to_pylist() == [{'name': 'second'}]
                 assert list(reader.to_iterator(splits)) == [{'name': 'second'}]
                 batches = list(reader.to_record_batch_iterator(splits))

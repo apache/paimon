@@ -20,7 +20,6 @@
 from abc import ABC, abstractmethod
 from typing import Optional
 
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.table.source.search_types import FullTextRead, FullTextScan
@@ -140,12 +139,12 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         return predicate.new_index(name_to_idx[predicate.field])
 
     def new_full_text_scan(self) -> FullTextScan:
-        reject_search_under_query_auth(self._table)
+        search = self._table._search
         self._primary_key_full_text_definition()
-        return self._table._search.new_full_text_scan(self)
+        return search.new_full_text_scan(self)
 
     def new_full_text_read(self) -> FullTextRead:
-        reject_search_under_query_auth(self._table)
+        search = self._table._search
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")
         if self._filter is not None and not self._table.options.data_evolution_enabled():
@@ -159,7 +158,7 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
                     "Primary-key full-text search only supports the FAST "
                     "full-text index search mode; FULL and DETAIL require "
                     "merge-aware logical-row fallback.")
-        return self._table._search.new_full_text_read(self)
+        return search.new_full_text_read(self)
 
     def _text_columns(self):
         if self._query is None:

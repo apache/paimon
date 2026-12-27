@@ -90,9 +90,6 @@ class _FakeMetadataReader:
 
 
 class _FakeOptions:
-    def native_enabled(self):
-        return False
-
     def blob_descriptor_fields(self):
         return set()
 

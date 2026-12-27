@@ -26,7 +26,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.rust_table import RustTable
@@ -174,8 +174,8 @@ def _seed(table):
 
 @pytest.mark.execution_defaults
 def test_commit_is_default_and_can_be_disabled():
-    assert CoreOptions(Options({})).native_enabled() == (sys.version_info >= (3, 10))
-    assert not CoreOptions(Options({'native.enabled': 'false'})).native_enabled()
+    assert Options({}).get(CatalogOptions.NATIVE_ENABLED) == (sys.version_info >= (3, 10))
+    assert not Options({'native.enabled': 'false'}).get(CatalogOptions.NATIVE_ENABLED)
 
 
 @pytest.mark.parametrize('backend', ['filesystem', 'path', 'jdbc'])

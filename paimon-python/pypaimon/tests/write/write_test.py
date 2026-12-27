@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
@@ -60,8 +60,8 @@ def _rows(table):
 
 @pytest.mark.execution_defaults
 def test_write_is_default_and_can_be_disabled():
-    assert CoreOptions(Options({})).native_enabled() == (sys.version_info >= (3, 10))
-    assert not CoreOptions(Options({'native.enabled': 'false'})).native_enabled()
+    assert Options({}).get(CatalogOptions.NATIVE_ENABLED) == (sys.version_info >= (3, 10))
+    assert not Options({'native.enabled': 'false'}).get(CatalogOptions.NATIVE_ENABLED)
 
 
 @pytest.mark.parametrize('streaming', [False, True])
