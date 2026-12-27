@@ -166,7 +166,9 @@ final class SchemaManagerUtils {
                 if (hasSnapshots.get() && !unchanged) {
                     checkAlterTableOption(oldOptions, setOption.key(), oldValue, newValue);
                 }
-                if (!unchanged) {
+                // an earlier change in this list may have modified the value, so also set an
+                // equal one again
+                if (!unchanged || Objects.equals(oldValue, newValue)) {
                     newOptions.put(setOption.key(), setOption.value());
                 }
             } else if (change instanceof RemoveOption) {
@@ -300,6 +302,7 @@ final class SchemaManagerUtils {
                         }
                     }
                 }.updateIntermediateColumn(newFields, 0);
+                applyRenameToRowDeduplicateIgnoreFields(newOptions, rename);
             } else if (change instanceof DropColumn) {
                 DropColumn drop = (DropColumn) change;
                 dropColumnValidation(oldTableSchema, drop);
@@ -654,6 +657,31 @@ final class SchemaManagerUtils {
         }
     }
 
+    /**
+     * Renames the column in the current ignore list. This runs for each rename in order, so that a
+     * later SET or RESET of the option in the same schema change takes effect.
+     */
+    private static void applyRenameToRowDeduplicateIgnoreFields(
+            Map<String, String> options, RenameColumn rename) {
+        String key = CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key();
+        String ignoreFields = options.get(key);
+        if (rename.fieldNames().length != 1 || StringUtils.isNullOrWhitespaceOnly(ignoreFields)) {
+            return;
+        }
+
+        // reading this option trims the names
+        options.put(
+                key,
+                Arrays.stream(ignoreFields.split(","))
+                        .map(String::trim)
+                        .map(
+                                field ->
+                                        field.equals(rename.fieldNames()[0])
+                                                ? rename.newName()
+                                                : field)
+                        .collect(Collectors.joining(",")));
+    }
+
     static Map<String, String> applyRenameColumnsToOptions(
             Map<String, String> options, Iterable<SchemaChange> changes) {
         Iterable<RenameColumn> renameColumns =
@@ -691,23 +719,6 @@ final class SchemaManagerUtils {
             List<String> newSequenceFields =
                     applyNotNestedColumnRename(sequenceFields, renameMappings);
             newOptions.put(SEQUENCE_FIELD.key(), String.join(",", newSequenceFields));
-        }
-
-        // changelog row-deduplicate ignore fields rename, reading this option trims the names
-        String ignoreFieldsStr =
-                options.get(CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key());
-        if (!StringUtils.isNullOrWhitespaceOnly(ignoreFieldsStr)) {
-            List<String> ignoreFields =
-                    Arrays.stream(ignoreFieldsStr.split(","))
-                            .map(String::trim)
-                            .collect(Collectors.toList());
-            for (RenameColumn rename : renameColumns) {
-                ignoreFields.replaceAll(
-                        field -> field.equals(rename.fieldNames()[0]) ? rename.newName() : field);
-            }
-            newOptions.put(
-                    CHANGELOG_PRODUCER_ROW_DEDUPLICATE_IGNORE_FIELDS.key(),
-                    String.join(",", ignoreFields));
         }
 
         // case 2: the option key is composed of certain fixed prefixes, suffixes, and the field
