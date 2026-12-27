@@ -349,6 +349,10 @@ public class RawFileSplitRead implements SplitRead<InternalRow> {
             throws IOException {
         FileIndexResult fileIndexResult = null;
         DeletionVector deletionVector = dvFactory == null ? null : dvFactory.get();
+        if (deletionVector != null && deletionVector.isRangeDeleted(0, file.rowCount())) {
+            // Every row of the file is deleted, so there is nothing to read from it.
+            return new EmptyFileRecordReader<>();
+        }
         if (fileIndexReadEnabled) {
             fileIndexResult =
                     FileIndexEvaluator.evaluate(

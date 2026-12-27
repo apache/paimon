@@ -40,7 +40,7 @@ _BINARY_ARRAY_STR = (
 # Golden SplitSerializer v1: DataSplit, partition [2026, 7], bucket 3,
 # bucket_path "dt=20260706/bucket-3", files file-a/file-b, dv on file-b.
 # Captured from the Java SplitSerializer (the reference wire format); live
-# pypaimon_rust byte-compat is covered by native_plan_integration_test.
+# pypaimon_rust byte-compat is covered by split_interoperability_test.
 _GOLDEN_DATA_SPLIT_V1 = base64.b64decode(
     "U1BMSVRfVjEAAAABAAAAAd7D0jAsGexmAAAACAAAAAAAAAAqAAAAHAAAAAIAAAAAAAAAAOoHAAAA"
     "AAAABwAAAAAAAAAAAAADABRkdD0yMDI2MDcwNi9idWNrZXQtMwEAAAAIAAAAAAAAAAACAAABcAAA"

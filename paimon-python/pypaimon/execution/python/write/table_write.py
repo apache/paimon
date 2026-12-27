@@ -44,7 +44,7 @@ class PythonTableWrite:
 
     def initialize(self, table, commit_user, static_partition: Optional[dict] = None,
                    *, restore_snapshot_id=None):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.table_pyarrow_schema = PyarrowFieldParser.from_paimon_schema(self.table.table_schema.fields)
@@ -170,7 +170,7 @@ class PythonTableWrite:
             require_columns(values_by_name, self.table.partition_keys, "write_row")
             if set(values_by_name) != set(self.table.field_names):
                 write_cols = list(values_by_name)
-        from pypaimon.write.row_kind import skip_write_row
+        from pypaimon.execution.python.write.row_kind import skip_write_row
         if skip_write_row(self.table, values_by_name, row.get_row_kind(), write_cols):
             return
         partition, bucket = (
@@ -306,7 +306,7 @@ class PythonTableWrite:
         if table is None:
             return data
         data = self._normalize_arrow_write_schema(data)
-        from pypaimon.write.row_kind import filter_write_batch
+        from pypaimon.execution.python.write.row_kind import filter_write_batch
         selected = (self.file_store_write.write_cols
                     if not table.is_primary_key_table or self._sparse_update() else None)
         write_cols = selected
@@ -372,7 +372,7 @@ class PythonTableWrite:
             fields.append(pa.field(field.name, field.type, nullable=declared.nullable,
                                    metadata=declared.metadata))
         schema = pa.schema(fields, metadata=self.table_pyarrow_schema.metadata)
-        from pypaimon.write.row_kind import write_value_schema
+        from pypaimon.write.input_adapter import write_value_schema
         schema = write_value_schema(self.table, schema)
         if data.schema.equals(schema, check_metadata=True):
             return data

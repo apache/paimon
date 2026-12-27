@@ -57,10 +57,9 @@ def test_commit_lock_wire_format():
 
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
-    options = {'write.native.enabled': 'false', 'commit.native.enabled': 'true',
-               'rest.commit.lock-enabled': 'true', 'rest.commit.retry-acquire-lock': 'true',
+    options = {'rest.commit.lock-enabled': 'true', 'rest.commit.retry-acquire-lock': 'true',
                'commit.max-retries': '2', 'commit.min-retry-wait': '1 ms'}
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), options=options), False)
@@ -86,13 +85,13 @@ def publish(table, catalog, callback=None):
 
 
 @pytest.mark.execution_defaults
-def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
+def test_retry_refreshes_snapshot_under_lease(rest_client, monkeypatch):
     from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
-    catalog = native_rest_catalog
+    catalog = rest_client
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), options={
-            'write.native.enabled': 'false', 'rest.commit.lock-enabled': 'true'}), False)
+            'rest.commit.lock-enabled': 'true'}), False)
     table = catalog.get_table('default.t')
     retrying = table.copy({'rest.commit.retry-acquire-lock': 'true'})
     events = []
@@ -105,10 +104,19 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
             if len(path_parts) == 5:
                 return '', 204
             return server._mock_response(CommitLockResponse(True, body['commitUser'], 60000), 200)
+        if path_parts[3:4] == ['commit']:
+            snapshot_id = json.loads(data)['snapshot']['id']
+            if not events:
+                events.append(('first', snapshot_id))
+                concurrent = server._get_file_table(identifier)
+                write(concurrent, 2)
+            else:
+                events.append(('publish', snapshot_id))
+        if path_parts[3:4] == ['snapshot'] and events and events[-1][:2] == ('POST', 'commit-lock'):
+            events.append(('refresh',))
         return handle(server, method, path_parts, identifier, data, parameters)
 
     monkeypatch.setattr(RESTCatalogServer, '_handle_table_resource', handle_request)
-    original = RESTApi.commit_snapshot
 
     def write(target, value):
         builder = target.new_batch_write_builder()
@@ -120,21 +128,12 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
             writer.close()
             commit.close()
 
-    def race(api, identifier, uuid, base, snapshot, statistics):
-        if not events:
-            events.append(('first', snapshot.id))
-            write(table.copy({'commit.native.enabled': 'false'}), 2)
-        else:
-            events.append(('publish', snapshot.id))
-        return original(api, identifier, uuid, base, snapshot, statistics)
-
-    monkeypatch.setattr(RESTApi, 'commit_snapshot', race)
     write(retrying, 1)
     latest = table.snapshot_manager().get_latest_snapshot()
     assert latest.id == 2
     assert latest.total_record_count == 2
     body = {'tableId': table.catalog_environment.uuid, 'commitUser': latest.commit_user}
-    assert events == [('first', 1), ('publish', 1), ('POST', 'commit-lock', body),
+    assert events == [('first', 1), ('POST', 'commit-lock', body), ('refresh',),
                       ('publish', 2), ('POST', 'commit-lock/release', body)]
 
 
@@ -198,7 +197,7 @@ def test_renewal_and_release():
 def test_no_lease_without_opt_in(table):
     catalog = Mock()
     catalog.commit_snapshot.side_effect = [False, True]
-    publish(table.copy({'rest.commit.retry-acquire-lock': 'false', 'commit.native.enabled': 'false'}), catalog)
+    publish(table.copy({'rest.commit.retry-acquire-lock': 'false'}), catalog)
     assert catalog.commit_snapshot.call_count == 2
     catalog.rest_api.acquire_commit_lock.assert_not_called()
 

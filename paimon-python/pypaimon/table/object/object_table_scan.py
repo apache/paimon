@@ -15,10 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.table.source import TableScan
 from pypaimon.read.plan import Plan
 
 
-class ObjectTableScan:
+class ObjectTableScan(TableScan):
     """Scan for ObjectTable.
 
     Always produces exactly one ObjectSplit containing the file_io and location.

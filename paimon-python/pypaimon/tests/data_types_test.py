@@ -25,6 +25,16 @@ from pypaimon.schema.data_types import (DataField, AtomicType, ArrayType, Multis
 
 
 class DataTypesTest(unittest.TestCase):
+    def test_decimal_arrow_precision(self):
+        from pypaimon.common.transform_schema import _paimon_type_to_arrow
+
+        for arrow_type in (pa.decimal128(38, 2), pa.decimal256(39, 0), pa.decimal256(76, 38)):
+            data_type = PyarrowFieldParser.to_paimon_type(arrow_type, True)
+            self.assertEqual(PyarrowFieldParser.from_paimon_type(data_type), arrow_type)
+            self.assertEqual(_paimon_type_to_arrow(str(data_type)), arrow_type)
+        self.assertEqual(PyarrowFieldParser.from_paimon_type(AtomicType("DECIMAL(76)")),
+                         pa.decimal256(76, 0))
+
     def test_large_string_schema_preserves_field_contract(self):
         from pypaimon.schema.schema import Schema
 
@@ -388,6 +398,39 @@ class DataTypesTest(unittest.TestCase):
             with open(path, 'rb') as f:
                 rows = list(fastavro.reader(f))
         self.assertEqual(rows[0]["ts"].replace(tzinfo=None), ts)
+
+    @parameterized.expand([
+        ("nullable", pa.list_(pa.string()), ["null", "string"]),
+        ("required", pa.list_(pa.field("item", pa.string(), nullable=False)), "string"),
+        ("large_nullable", pa.large_list(pa.string()), ["null", "string"]),
+        ("large_required", pa.large_list(pa.field("item", pa.string(), nullable=False)), "string"),
+    ])
+    def test_avro_array_element_nullability(self, _, list_type, items):
+        self.assertEqual(PyarrowFieldParser.to_avro_type(list_type, "tags"),
+                         {"type": "array", "items": items})
+
+    @parameterized.expand([
+        ("strings", pa.list_(pa.string()), [["a", None], None, [], [None], ["b", "c"]]),
+        ("nested_lists", pa.list_(pa.list_(pa.string())), [[["a", None], None, []], None]),
+        ("rows", pa.list_(pa.struct([pa.field("label", pa.string())])),
+         [[{"label": "a"}, None, {"label": None}], None]),
+    ])
+    def test_avro_nullable_array_elements_roundtrip(self, _, list_type, values):
+        import os
+        import tempfile
+
+        import fastavro
+
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+
+        table = pa.table({"values": pa.array(values, type=list_type)})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data.avro")
+            LocalFileIO().write_avro(path, table)
+            with open(path, "rb") as stream:
+                rows = list(fastavro.reader(stream))
+
+        self.assertEqual([row["values"] for row in rows], values)
 
     def test_avro_nested_timestamp_roundtrips_on_non_utc_host(self):
         # A naive TIMESTAMP(0) nested in a ROW or ARRAY must survive a write on

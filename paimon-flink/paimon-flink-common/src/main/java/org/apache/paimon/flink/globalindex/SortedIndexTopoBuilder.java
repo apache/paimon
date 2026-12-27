@@ -475,7 +475,7 @@ public class SortedIndexTopoBuilder {
 
         DataStream<RowData> rowData =
                 input.map(
-                                row -> (RowData) new FlinkRowData(row),
+                                row -> new FlinkRowData(row, readType),
                                 org.apache.flink.table.runtime.typeutils.InternalTypeInfo.of(
                                         LogicalTypeConversion.toLogicalType(readType)))
                         .setParallelism(parallelism);

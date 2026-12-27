@@ -22,51 +22,13 @@ from contextlib import closing
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-
-
-_MAX_OPEN_INDEX_FILES = 16
-_INDEX_CACHE_BYTES = 32 * 1024 * 1024
 
 
 def _prepare_lookup(table, key):
-    from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
-        DataEvolutionGlobalIndexScanner,
-    )
-    from pypaimon.execution.python.globalindex.index_freshness import key_indexes_are_fresh
-
-    if (table.is_primary_key_table or not table.options.data_evolution_enabled()
-            or not table.options.row_tracking_enabled()):
-        raise ValueError("indexed_lookup_join requires a data-evolution table with row tracking")
-    if table.options.query_auth_enabled:
-        raise ValueError("indexed_lookup_join does not support query authorization; use an ordinary Ray join")
-    if key not in table.field_dict:
-        raise ValueError("Lookup key {!r} is not a table column".format(key))
-    dtype = PyarrowFieldParser.from_paimon_schema(table.fields).field(key).type
-    if not (pa.types.is_signed_integer(dtype) or pa.types.is_string(dtype)):
-        raise ValueError("indexed_lookup_join supports only integer or string keys")
-    if not table.options.global_index_enabled():
-        raise ValueError("Global indexes are disabled; use an ordinary Ray join")
-    snapshot = TimeTravelUtil.resolve_snapshot(table)
-    if snapshot is None:
-        raise ValueError("A complete single-column BTree or Bitmap index is required; use an ordinary Ray join")
-    table = table._copy_with_snapshot(snapshot)
-    # A past writer may have used IGNORE without persisting it in the table options.
-    freshness_view = table.copy_without_time_travel({"global-index.column-update-action": "IGNORE"})
-    if not key_indexes_are_fresh(freshness_view, snapshot, [key], None):
-        raise ValueError("Lookup key index is stale; rebuild it or use an ordinary Ray join")
-    predicate = table.new_read_builder().new_predicate_builder().is_not_null(key)
-    scanner = DataEvolutionGlobalIndexScanner.create(table, predicate=predicate, snapshot=snapshot)
-    if scanner is None:
-        raise ValueError("A complete single-column BTree or Bitmap index is required; use an ordinary Ray join")
-    with scanner:
-        if scanner.unindexed_ranges(predicate, search_mode=GlobalIndexSearchMode.DETAIL):
-            raise ValueError("Lookup index coverage is incomplete; rebuild it or use an ordinary Ray join")
-    return table
+    return table._read_builder_type.indexed_lookup().prepare_lookup(table, key)
 
 
 def _contains_null_type(dtype):
@@ -96,48 +58,6 @@ def _output_schema(source_schema, table, source_on, lookup_on, projection):
     return pa.schema(list(source_schema) + [lookup_schema.field(name) for name in payload])
 
 
-class _LookupIndex:
-    """Cache shard metadata while bounding open readers independently of batch size."""
-
-    def __init__(self, table, key):
-        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
-            is_supported_scalar_index,
-        )
-        from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-        from pypaimon.utils.file_type import FileType
-
-        # Cache only this scanner's reads, including externally named index files.
-        # Scoped scanners still close remote streams after each bounded group.
-        self.table = table._copy_with_snapshot(table._read_snapshot)
-        self.table.file_io = CachingFileIO(
-            table.file_io, LocalMemoryCacheManager(_INDEX_CACHE_BYTES, 64 * 1024), set(FileType))
-        field_id = table.field_dict[key].id
-        self.files = [entry.index_file for entry in IndexFileHandler(table).scan(
-            table._read_snapshot, lambda entry: is_supported_scalar_index(entry.index_file)
-            and entry.index_file.global_index_meta.index_field_id == field_id)]
-
-    def scan(self, predicate):
-        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
-            DataEvolutionGlobalIndexScanner,
-        )
-        from pypaimon.globalindex.global_index_result import GlobalIndexResult
-
-        result = GlobalIndexResult.create_empty()
-        for start in range(0, len(self.files), _MAX_OPEN_INDEX_FILES):
-            with DataEvolutionGlobalIndexScanner.create(
-                    self.table, index_files=self.files[start:start + _MAX_OPEN_INDEX_FILES],
-                    snapshot=self.table._read_snapshot) as scanner:
-                matches = scanner.scan(predicate)
-                if matches is None or not matches.is_exact():
-                    raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")
-                result = result.or_(matches)
-        return result
-
-    def close(self):
-        self.files.clear()
-
-
 class _LookupBatch:
     """One actor owns a fixed read view and its index metadata."""
 
@@ -152,7 +72,7 @@ class _LookupBatch:
         self.output_batch_size = output_batch_size
         self.output_schema = _output_schema(source_schema, table, source_on, lookup_on, projection)
         self.predicates = table.new_read_builder().new_predicate_builder()
-        self.scanner = _LookupIndex(table, lookup_on)
+        self.scanner = table._read_builder_type.indexed_lookup().LookupIndex(table, lookup_on)
 
     def __call__(self, batch):
         if batch.schema != self.source_schema:
@@ -172,14 +92,11 @@ class _LookupBatch:
             yield self.output_schema.empty_table()
             return
         key_filter = self.predicates.is_in(self.lookup_on, keys)
-        result = self.scanner.scan(key_filter)
-        if result is None or not result.is_exact():
-            raise ValueError("Lookup index cannot evaluate these keys exactly; use an ordinary Ray join")
         predicate = (key_filter if self.lookup_filter is None else
                      PredicateBuilder.and_predicates([key_filter, self.lookup_filter]))
         builder = self.table.new_read_builder().with_filter(predicate).with_projection(self.projection)
         # Only the proven key index selects candidates; other filters are checked on data.
-        splits = builder.new_scan().with_global_index_result(result).plan().splits()
+        splits = self.scanner.plan(builder, key_filter).splits()
         left = pa.table({"key": batch[self.source_on], "source_row": pa.array(range(batch.num_rows))})
         with closing(builder.new_read().to_arrow_batch_reader(splits)) as reader:
             for record_batch in reader:

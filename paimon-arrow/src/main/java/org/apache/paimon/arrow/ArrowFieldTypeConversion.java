@@ -99,9 +99,11 @@ public class ArrowFieldTypeConversion {
 
         @Override
         public FieldType visit(DecimalType decimalType) {
+            int precision = decimalType.getPrecision();
+            int bitWidth = precision <= DecimalType.MAX_DECIMAL128_PRECISION ? 128 : 256;
             return new FieldType(
                     decimalType.isNullable(),
-                    new ArrowType.Decimal(decimalType.getPrecision(), decimalType.getScale(), 128),
+                    new ArrowType.Decimal(precision, decimalType.getScale(), bitWidth),
                     null);
         }
 

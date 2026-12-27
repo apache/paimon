@@ -24,6 +24,7 @@ import org.apache.paimon.predicate.NestedFieldTransform;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.Transform;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.utils.TypeUtils;
 
 import org.apache.flink.table.data.conversion.DataStructureConverters;
@@ -69,12 +70,11 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
     private final PredicateBuilder builder;
 
     /**
-     * The table's own type, used to address fields nested inside a row. A type round-tripped
-     * through Flink renumbers field ids, and {@link NestedFieldTransform} carries those ids as its
-     * identity, so on an evolved schema they would no longer match the table. Null when the caller
-     * only has a Flink type.
+     * The original type preserves nested field ids and distinguishes wide decimals from strings. A
+     * round trip through Flink loses both. Fall back to the builder's type when the caller only has
+     * a Flink type.
      */
-    @Nullable private final org.apache.paimon.types.RowType tableType;
+    private final org.apache.paimon.types.RowType tableType;
 
     public PredicateConverter(RowType type) {
         this(new PredicateBuilder(toDataType(type)));
@@ -87,7 +87,7 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
     private PredicateConverter(
             PredicateBuilder builder, @Nullable org.apache.paimon.types.RowType tableType) {
         this.builder = builder;
-        this.tableType = tableType;
+        this.tableType = tableType != null ? tableType : builder.rowType();
     }
 
     /** Accepts simple LIKE patterns like "abc%". */
@@ -489,14 +489,15 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
         }
         // Prefer the table's own type: its field ids are the transform's identity, and the
         // round-tripped type behind the builder has renumbered them.
-        org.apache.paimon.types.RowType rootSource =
-                tableType != null ? tableType : builder.rowType();
-        FieldRef rootRef = new FieldRef(rootIndex, fieldNames[0], rootSource.getTypeAt(rootIndex));
+        FieldRef rootRef = new FieldRef(rootIndex, fieldNames[0], tableType.getTypeAt(rootIndex));
         List<String> path = Arrays.asList(fieldNames).subList(1, fieldNames.length);
         try {
+            NestedFieldTransform transform = new NestedFieldTransform(rootRef, path);
+            if (DataTypeChecks.containsDecimal256(transform.outputType())) {
+                throw new UnsupportedExpression();
+            }
             return ResolvedField.nested(
-                    NestedFieldReferences.outputDataType(expression),
-                    new NestedFieldTransform(rootRef, path));
+                    NestedFieldReferences.outputDataType(expression), transform);
         } catch (IllegalArgumentException e) {
             // The path does not address a field of this table: the root is not a row, or a field
             // along the way was renamed or dropped. Leave the filter for Flink to evaluate.
@@ -520,7 +521,8 @@ public class PredicateConverter implements ExpressionVisitor<Predicate> {
 
     private int resolveFieldIndex(FieldReferenceExpression field) {
         int index = builder.indexOf(field.getName());
-        if (index < 0) {
+        // Flink compares wide decimals as strings. Paimon compares them numerically.
+        if (index < 0 || DataTypeChecks.containsDecimal256(tableType.getTypeAt(index))) {
             throw new UnsupportedExpression();
         }
         return index;

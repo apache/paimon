@@ -27,6 +27,7 @@ import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -63,6 +64,28 @@ public class TableFormatReadWriteWithPkTest extends TableTestBase {
         schemaBuilder.option("bucket-key", "f1");
         schemaBuilder.option("file.format", format);
         return schemaBuilder.build();
+    }
+
+    @Test
+    public void testDecimal256PrimaryKey() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.DECIMAL(76, 38).notNull())
+                        .column("value", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("file.format", "parquet")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        Table table = catalog.getTable(identifier());
+        BigDecimal base = BigDecimal.TEN.pow(37);
+        Decimal first = Decimal.fromBigDecimal(base, 76, 38);
+        Decimal second =
+                Decimal.fromBigDecimal(base.add(BigDecimal.ONE.scaleByPowerOfTen(-38)), 76, 38);
+        write(table, GenericRow.of(first, 1), GenericRow.of(second, 2));
+        write(table, GenericRow.of(first, 3));
+        assertThat(read(table))
+                .containsExactlyInAnyOrder(GenericRow.of(first, 3), GenericRow.of(second, 2));
     }
 
     @Test

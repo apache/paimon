@@ -36,6 +36,19 @@ class _BlobRowReader:
         return self.blob.new_input_stream()
 
 
+class _BlobColumn:
+    """Expose a single BLOB input only after Rust selects the row and column."""
+
+    def __init__(self, rows, table, name, value):
+        self.rows = rows
+        self.table = table
+        self.name = name
+        self.value = value
+
+    def __arrow_array__(self, type=None):
+        return self.rows.to_batch(self.table, [{self.name: self.value}], [self.name]).column(0)
+
+
 class NativeBlobRows:
     """Expose each Python Blob lazily, without opening or materializing it.
 
@@ -76,6 +89,9 @@ class NativeBlobRows:
     def clear(self):
         self.readers.clear()
         self._consumed.clear()
+
+    def column(self, table, name, value):
+        return _BlobColumn(self, table, name, value)
 
     def to_batch(self, table, rows, names):
         """Transport existing row values; core owns physical input validation."""

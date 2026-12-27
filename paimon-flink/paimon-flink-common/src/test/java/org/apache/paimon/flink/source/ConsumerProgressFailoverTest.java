@@ -18,9 +18,11 @@
 
 package org.apache.paimon.flink.source;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
@@ -38,9 +40,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -59,14 +60,15 @@ class ConsumerProgressFailoverTest {
     void returnedUncheckpointedAssignmentsDoNotAdvanceConsumerPastRestoredReader(
             boolean pendingCheckpoint, boolean waitingReader, boolean emptyReturn)
             throws Exception {
-        Map<String, String> options = new HashMap<>();
-        options.put("consumer-id", "regional-failover");
-        options.put("scan.mode", "from-snapshot");
-        options.put("scan.snapshot-id", "1");
         Path path = new Path(tempDir.toUri());
         new FileSystemSchemaManager(LocalFileIO.create(), path)
                 .createTable(
-                        Schema.newBuilder().column("id", DataTypes.INT()).options(options).build());
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .options(
+                                        Collections.singletonMap(
+                                                "consumer-id", "regional-failover"))
+                                .build());
         FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), path);
         StreamWriteBuilder builder = table.newStreamWriteBuilder().withCommitUser("writer");
         int snapshotCount = emptyReturn ? 1 : 3;
@@ -77,7 +79,11 @@ class ConsumerProgressFailoverTest {
                 commit.commit(i, write.prepareCommit(true, i));
             }
         }
-        StreamTableScan scan = table.newStreamScan();
+        Options scanOptions =
+                new Options()
+                        .set(CoreOptions.SCAN_MODE, CoreOptions.StartupMode.FROM_SNAPSHOT)
+                        .set(CoreOptions.SCAN_SNAPSHOT_ID, 1L);
+        StreamTableScan scan = table.copy(scanOptions.toMap()).newStreamScan();
         FileStoreSourceSplitGenerator generator = new FileStoreSourceSplitGenerator();
         List<FileStoreSourceSplit> splits = new ArrayList<>();
         // from-snapshot first establishes its next snapshot and returns an empty starting plan.
@@ -124,9 +130,7 @@ class ConsumerProgressFailoverTest {
         // another split while it is still replaying split1.
         context.registeredReaders().remove(0);
         enumerator.addSplitsBack(
-                emptyReturn
-                        ? java.util.Collections.emptyList()
-                        : Arrays.asList(splits.get(1), splits.get(2)),
+                emptyReturn ? Collections.emptyList() : Arrays.asList(splits.get(1), splits.get(2)),
                 0);
         context.registerReader(0, "restored-host");
         enumerator.addReader(0);

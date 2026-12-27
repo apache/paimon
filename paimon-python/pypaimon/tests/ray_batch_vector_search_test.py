@@ -99,7 +99,7 @@ def test_indexed_batch_and_raw_fallback_use_persisted_metric(table, ray_cluster,
     assert ("_search_batch_raw_split", 1) in dispatched
 
 
-def test_native_query_blocks_and_shared_final_lookup(table, ray_cluster):
+def test_query_blocks_and_shared_final_lookup(table, ray_cluster):
     add_rows(table, VECTORS)
     build_index(table)
     vectors = (QUERIES * 22)[:65]
@@ -165,7 +165,7 @@ def test_filters_deletions_and_column_updates(table, ray_cluster):
 
 
 def test_partition_filter(tmp_path, ray_cluster):
-    table = pm.connect(options={"warehouse": str(tmp_path)}).create_table(
+    table = pm.connect(options={"warehouse": str(tmp_path), "native.enabled": False}).create_table(
         "partitioned", schema=fixtures.SCHEMA, partitioned=["category"],
         options={"file.format": "parquet", "vector.file.format": "parquet",
                  "vector-index.search-mode": "full"})
@@ -230,9 +230,9 @@ def test_empty_snapshot_does_not_follow_first_commit(table, ray_cluster):
     query = table.search_vectors(QUERIES).select(["id"])
     scan = DataEvolutionVectorScan.scan
 
-    def append_before_scan(search_scan):
+    def append_before_scan(search_scan, **kwargs):
         add_rows(table, [[1., 1.]])
-        return scan(search_scan)
+        return scan(search_scan, **kwargs)
 
     with patch.object(DataEvolutionVectorScan, "scan", append_before_scan), \
             patch.object(RaySearchTaskExecutor, "map", side_effect=AssertionError("empty task")):

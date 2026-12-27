@@ -148,6 +148,7 @@ public interface FileStoreTable extends DataTable {
     CatalogEnvironment catalogEnvironment();
 
     /** Returns the catalog identifier, falling back to the table location. */
+    @Override
     default Identifier identifier() {
         Identifier identifier = catalogEnvironment().identifier();
         return identifier == null

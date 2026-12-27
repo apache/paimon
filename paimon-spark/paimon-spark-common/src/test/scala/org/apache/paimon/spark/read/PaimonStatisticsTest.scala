@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.read
 
+import org.apache.paimon.data.Decimal
 import org.apache.paimon.stats
 import org.apache.paimon.stats.ColStats
 import org.apache.paimon.table.source.Split
@@ -27,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.types.{IntegerType, StringType}
 import org.scalatest.funsuite.AnyFunSuite
 
+import java.math.BigDecimal
 import java.util.{Collections, HashMap => JHashMap, Optional, OptionalLong}
 
 class PaimonStatisticsTest extends AnyFunSuite {
@@ -60,6 +62,18 @@ class PaimonStatisticsTest extends AnyFunSuite {
 
   test("overflowed split row count is unknown") {
     assert(!statistics(Long.MaxValue, 1L).numRows.isPresent)
+  }
+
+  test("wide decimal bounds cannot be used for string comparisons") {
+    val schema = RowType.builder().field("amount", DataTypes.DECIMAL(39, 0)).build()
+    val min = Decimal.fromBigDecimal(BigDecimal.valueOf(2L), 39, 0)
+    val max = Decimal.fromBigDecimal(BigDecimal.TEN, 39, 0)
+    val columns = new JHashMap[String, ColStats[_]]()
+    columns.put("amount", ColStats.newColStats(0, 2L, min, max, 0L, 32L, 32L))
+    val tableStats = Optional.of(new stats.Statistics(1L, 0L, 2L, 64L, columns))
+    val result = PaimonStatistics(Array(splitWithRows(2L)), schema, schema, tableStats)
+    val amount = AttributeReference("amount", StringType)()
+    assert(result.catalystColumnStats(Seq(amount)).isEmpty)
   }
 
   test("pruned scans scale nullCount and cap distinctCount without collapsing non-null columns") {

@@ -231,15 +231,24 @@ class HybridSearchBuilder(ABC):
         pass
 
     def execute_local(self) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self)
+        return self._execute()
 
     def execute(self, executor=None) -> ScoredGlobalIndexResult:
         """Execute complete routes with an optional search-task scheduler."""
         if executor is None:
             return self.execute_local()
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self, executor)
+        return self._execute(executor)
+
+    def _execute(self, executor=None):
+        return self._search().execute_hybrid(self, executor)
+
+    def _search(self):
+        table = getattr(self, "_table", None)
+        if table is None:
+            # Custom hybrid implementations can supply their own routes without a table.
+            from pypaimon.execution.python.read.search import factories
+            return factories
+        return table._search
 
 
 class HybridSearchBuilderImpl(HybridSearchBuilder):
@@ -252,16 +261,6 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         self._ranker = RRF_RANKER
         self._filter = None
         self._partition_filter = None
-
-    def execute_local(self) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self)
-
-    def execute(self, executor=None) -> ScoredGlobalIndexResult:
-        if executor is None:
-            return self.execute_local()
-        from pypaimon.table.source.search_dispatch import execute_hybrid_search
-        return execute_hybrid_search(self, executor)
 
     def with_limit(self, limit: int) -> 'HybridSearchBuilder':
         self._limit = limit
@@ -298,8 +297,7 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         return self
 
     def route_builders(self) -> List[HybridSearchRouteBuilder]:
-        from pypaimon.table.source.search_dispatch import hybrid_route_builders
-        return hybrid_route_builders(self)
+        return self._search().route_builders(self)
 
     def to_route_result(
             self, route_builder: HybridSearchRouteBuilder,
@@ -317,8 +315,8 @@ class HybridSearchBuilderImpl(HybridSearchBuilder):
         return HybridSearchRouteResult(route_builder.route, scored)
 
     def rank(self, route_results: List[HybridSearchRouteResult]) -> ScoredGlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import rank_hybrid_results
-        return rank_hybrid_results(self, route_results)
+        self._validate_search()
+        return self._search().rank(self, route_results)
 
     def _validate_search(self):
         if not self._routes:

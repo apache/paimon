@@ -296,7 +296,12 @@ class TorchDataset(Dataset):
         with range_read_session.SESSION_INIT_LOCK:
             session = getattr(self, '_io_session', None)
             if session is None or session.pid != pid:
-                session = range_read_session.RangeReadSession(TableRead._MAX_TOTAL_BLOB_WORKERS)
+                from pypaimon.filesystem.oss_file_io import OssFileIO
+                read = getattr(self, 'table_read', None)
+                auto_oss = (read is not None and self._blob_parallelism is None
+                            and isinstance(read.table.file_io, OssFileIO))
+                session = range_read_session.RangeReadSession(
+                    TableRead._MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
                 self._io_session = session
             return session
 
@@ -474,7 +479,7 @@ class TorchDataset(Dataset):
         ranges = Range.sort_and_merge_overlap(
             [Range(row_id, row_id) for row_id in unique_ids], True)
         splits = self._select_splits(ranges)
-        rows = self._read_selected_rows(splits, row_ids)
+        rows = self.table_read._reader_type.read_torch_rows(self, splits, row_ids)
         # In-place transforms must not affect other occurrences of the same sample.
         if len(unique_ids) < len(row_ids):
             for i, row_id in enumerate(row_ids):
@@ -485,12 +490,6 @@ class TorchDataset(Dataset):
         return rows
 
     def _read_selected_rows(self, splits, row_ids):
-        if isinstance(self._row_ids, _RowIdRangeIndex):
-            from pypaimon.read.read_dispatch import try_read_torch_blob_batch
-            rows = try_read_torch_blob_batch(self, splits, row_ids)
-            if rows is not None:
-                return rows
-
         read_has_row_id = any(
             field.name == SpecialFields.ROW_ID.name
             for field in self.table_read.read_type
