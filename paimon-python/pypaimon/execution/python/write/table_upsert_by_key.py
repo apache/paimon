@@ -87,10 +87,10 @@ class PythonTableUpsert:
 
     def _new_row_id_updater(self):
         context = self._context
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
         _authorize_update(context.table)
-        return TableUpdateByRowId._from_python(
+        return PythonTableUpdateByRowId(
             context.table, context.commit_user, context.commit_identifier)
 
     def _group_rows_by_partition(

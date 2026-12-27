@@ -117,6 +117,5 @@ def list_partitions_from_file_system(table: Table) -> '_responses.PagedList[_res
     endpoint.
     """
     from pypaimon.api.api_response import PagedList
-    from pypaimon.execution.python.manifest.partition_listing import list_partitions
 
-    return PagedList(elements=list_partitions(table))
+    return PagedList(elements=table.metadata_reader().list_partitions())

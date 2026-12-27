@@ -60,7 +60,7 @@ class _AnchorRangesInfo:
 class PythonTableDeleteByRowId:
     """Write data-evolution deletes as deletion-vector index updates."""
 
-    def initialize(
+    def __init__(
             self,
             table,
             _precomputed_anchor_ranges: Optional[_AnchorRangesInfo] = None,
@@ -71,7 +71,6 @@ class PythonTableDeleteByRowId:
         self.file_io = table.file_io
         self._precomputed_anchor_ranges = _precomputed_anchor_ranges
         self._path_factory = None
-        return self
 
     def _snapshot_anchor_ranges(self) -> _AnchorRangesInfo:
         snapshot_id, anchors = self._scan_anchor_ranges()

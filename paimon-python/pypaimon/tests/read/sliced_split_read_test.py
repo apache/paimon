@@ -78,7 +78,7 @@ def _table(catalog, tracked, deleted=False):
         files = plan.splits()[0].files
         vector = BitmapDeletionVector()
         vector.delete(0)
-        entry = PythonTableDeleteByRowId().initialize(table)._write_deletion_vector_index(
+        entry = PythonTableDeleteByRowId(table)._write_deletion_vector_index(
             plan.splits()[0].partition, 0, {files[1].file_name: vector})
         commit = table.new_batch_write_builder().new_commit()
         try:

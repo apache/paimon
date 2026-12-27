@@ -65,9 +65,7 @@ def row_id_updater(table, commit_user, commit_identifier, precomputed):
 
 
 def new_shard_updator(update, shard, count, stream):
-    from pypaimon.write.table_update import ShardTableUpdator
-    return ShardTableUpdator._from_python(
-        update.table, update.projection, update.update_cols, update.commit_user, shard, count)
+    return shard_update(update.table, update.projection, update.update_cols, update.commit_user, shard, count, None)
 
 
 def row_update(update, columns, commit_identifier):
@@ -92,23 +90,25 @@ def row_id_delete(request, commit_identifier):
 
 
 def shard_update(table, projection, columns, commit_user, shard, count, plan):
-    from pypaimon.write.table_update import create_python_shard_updator
-    return create_python_shard_updator(table, projection, columns, commit_user, shard, count,
-                                       splits=None if plan is None else plan.splits())
+    from pypaimon.execution.python.write.table_update import ShardTableUpdator
+    from pypaimon.write.update_validation import _authorize_update
+    _authorize_update(table)
+    return ShardTableUpdator(table, projection, columns, commit_user, shard, count,
+                             splits=None if plan is None else plan.splits())
 
 
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):
-    from pypaimon.write.table_update_by_row_id import create_python_row_id_update
+    from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
-    return create_python_row_id_update(table, commit_user, commit_identifier, precomputed)
+    return PythonTableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
 
 
 def create_row_id_delete(table, precomputed):
-    from pypaimon.write.table_delete import create_python_row_id_delete
+    from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
     from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
-    return create_python_row_id_delete(table, precomputed)
+    return PythonTableDeleteByRowId(table, precomputed)
 
 
 def upsert(request, data, upsert_keys, update_cols, rows):

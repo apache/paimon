@@ -180,7 +180,7 @@ def test_planned_native_authorization_error_is_not_replayed(table):
     failure = PermissionError('worker grant denied')
     with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                side_effect=failure), \
-            patch('pypaimon.write.table_update_by_row_id.create_python_row_id_update',
+            patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId',
                   side_effect=AssertionError('Python replay')):
         with pytest.raises(PermissionError) as raised:
             create_row_id_update_execution(table, 'user', 1, captured)

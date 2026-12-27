@@ -630,6 +630,10 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
+    def list_partitions(self):
+        from pypaimon.execution.python.manifest.partition_listing import list_partitions
+        return list_partitions(self._table)
+
     def bind_split_stats(self, splits, snapshot_id):
         """Return additional file statistics from the same snapshot as the scan."""
         import logging

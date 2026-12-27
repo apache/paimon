@@ -353,13 +353,6 @@ class ShardTableUpdator:
         self._execution = create_shard_update_execution(
             table, projection, write_cols, commit_user, shard_num, total_shard_count)
 
-    @classmethod
-    def _from_python(cls, table, projection, write_cols, commit_user, shard_num, total_shard_count):
-        instance = cls.__new__(cls)
-        instance._execution = create_python_shard_updator(
-            table, projection, write_cols, commit_user, shard_num, total_shard_count)
-        return instance
-
     @staticmethod
     def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
         return Range.sort_and_merge_overlap([file.row_id_range() for file in files], True, False)
@@ -380,11 +373,3 @@ class ShardTableUpdator:
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
     """Select the direct shard constructor's backend before capturing files."""
     return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count, plan)
-
-
-def create_python_shard_updator(table, projection, columns, commit_user, shard=0, shard_count=1, *, splits=None):
-    """Initialize the Python shard resources only after backend selection."""
-    from pypaimon.write.update_validation import _authorize_update
-    _authorize_update(table)
-    from pypaimon.execution.python.write.table_update import ShardTableUpdator
-    return ShardTableUpdator(table, projection, columns, commit_user, shard, shard_count, splits=splits)

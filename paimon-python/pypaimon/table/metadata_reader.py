@@ -35,6 +35,10 @@ class TableMetadataReader:
         self.options = table.options
         self._paths = None
 
+    def list_partitions(self):
+        """List physical partitions at the selected snapshot in schema order."""
+        raise NotImplementedError
+
     def schema(self, schema_id: int) -> Optional["TableSchema"]:
         raise NotImplementedError
 

@@ -20,7 +20,7 @@ from pypaimon.table.row.generic_row import GenericRowSerializer
 
 
 def list_partitions(table):
-    snapshot = table.latest_snapshot()
+    snapshot = table.resolve_snapshot()
     if snapshot is None:
         return []
 

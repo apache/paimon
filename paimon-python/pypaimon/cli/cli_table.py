@@ -761,14 +761,16 @@ def cmd_table_list_indexes(args):
     table = _open_schema_table(args)
     try:
         snapshot, view = table.metadata_reader().snapshot_view(args.snapshot_id)
-        indexes = _read_system_table(view, 'table_indexes', args.limit)
-        if indexes.num_rows == 0 and snapshot is not None and snapshot.index_manifest:
-            # The system table also returns no rows when its referenced manifest is missing.
-            view.metadata_reader().check_manifest_exists(snapshot.index_manifest)
         snapshot_id = snapshot.id if snapshot is not None else None
-        # Column conversion preserves nullable integers and nested deletion-vector ranges on PyArrow 6.
-        columns = indexes.to_pydict()
-        rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
+        rows = []
+        if snapshot is not None and snapshot.index_manifest:
+            indexes = _read_system_table(view, 'table_indexes', args.limit)
+            if indexes.num_rows == 0:
+                # Distinguish an empty manifest from a missing file for the CLI.
+                view.metadata_reader().check_manifest_exists(snapshot.index_manifest)
+            # Keep nullable integers and nested deletion-vector ranges on PyArrow 6.
+            columns = indexes.to_pydict()
+            rows = [dict(snapshot_id=snapshot_id, **dict(zip(columns, values))) for values in zip(*columns.values())]
         if args.format == 'json':
             print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'indexes': rows},
                              ensure_ascii=False, indent=2, allow_nan=False))

@@ -21,6 +21,7 @@
 import json
 import pickle
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -479,6 +480,30 @@ def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
         table = cat.get_table('default.t')
         assert table.table_schema.id == 1
         assert table.field_names == ['renamed']
+
+
+@pytest.mark.parametrize('native', [True, False])
+def test_filesystem_partition_listing_uses_selected_snapshot(tmp_path, native):
+    from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+
+    cat = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
+    cat.create_database('default', True)
+    cat.create_table('default.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64()), ('pt', pa.string())]), partition_keys=['pt']), False)
+    table = cat.get_table('default.t')
+    empty = table.copy_with_snapshot(None)
+    _write(table, [{'id': 1, 'pt': 'first'}])
+    pinned = table.copy_with_snapshot(table.latest_snapshot())
+    _write(table, [{'id': 2, 'pt': 'second'}])
+
+    assert list_partitions_from_file_system(empty).elements == []
+    assert len(list_partitions_from_file_system(table).elements) == 2
+    with patch('pypaimon.execution.python.manifest.partition_listing.list_partitions',
+               side_effect=AssertionError('Python partition scan')) if native else nullcontext():
+        part, = list_partitions_from_file_system(pinned).elements
+        assert part.spec == {'pt': 'first'}
+        assert part.record_count == part.file_count == 1
+        assert part.last_file_creation_time > 0
 
 
 def test_filesystem_create_validates_sequence_field(tmp_path):

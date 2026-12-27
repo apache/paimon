@@ -187,7 +187,7 @@ class _RowIdUpdateFileWriter:
 class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
     FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
 
-    def initialize(
+    def __init__(
             self, table, commit_user: str, commit_identifier: int,
             _precomputed_files_info: Optional[RowIdFileIndex] = None,
     ):
@@ -205,7 +205,6 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
 
         self.commit_messages: List[CommitMessage] = []
         self._updated_first_row_ids_by_column: Dict[str, Set[int]] = {}
-        return self
 
     def _snapshot_files_info(self) -> RowIdFileIndex:
         """Return the already loaded snapshot file index for broadcast."""

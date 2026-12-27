@@ -58,24 +58,24 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
     with patch('pypaimon.execution.native.write.builder.prepare_native',
                side_effect=AssertionError('Selected Python operation reopened Native')):
         if operation == 'row-id':
-            updater = TableUpdateByRowId._from_python(table, 'writer', BATCH_COMMIT_IDENTIFIER)
-            captured = updater._snapshot_files_info()
+            updater = TableUpdateByRowId(table, 'writer', BATCH_COMMIT_IDENTIFIER)
+            captured = updater._execution._snapshot_files_info()
             messages = updater.update_columns(pa.table({'_ROW_ID': [0], 'value': [11]}), ['value'])
             # Different columns of the same file group share the captured
             # snapshot and append to the same executor's accumulated messages.
             assert updater.update_columns(pa.table({'_ROW_ID': [1], 'id': [3]}), ['id']) is messages
-            assert updater._snapshot_files_info().snapshot_id == captured.snapshot_id
+            assert updater._execution._snapshot_files_info().snapshot_id == captured.snapshot_id
             assert all(message.check_from_snapshot == captured.snapshot_id for message in messages)
             expected = [{'id': 1, 'value': 11}, {'id': 3, 'value': 20}]
         elif operation == 'delete':
-            coordinator = TableDeleteByRowId._from_python(table)
-            captured = coordinator._snapshot_anchor_ranges()
-            worker = TableDeleteByRowId._from_python(table, captured)
+            coordinator = TableDeleteByRowId(table)
+            captured = coordinator._execution._snapshot_anchor_ranges()
+            worker = TableDeleteByRowId(table, captured)
             messages = worker.delete([0, 0])
             assert all(message.check_from_snapshot == captured.snapshot_id for message in messages)
             expected = [{'id': 2, 'value': 20}]
         else:
-            shard = ShardTableUpdator._from_python(table, ['value'], ['value'], 'writer', 0, 1)
+            shard = ShardTableUpdator(table, ['value'], ['value'], 'writer', 0, 1)
             try:
                 reader = shard.arrow_reader()
                 for batch in reader:
