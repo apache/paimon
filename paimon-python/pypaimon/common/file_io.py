@@ -226,6 +226,13 @@ class FileIO(ABC):
         ``file.open()`` loop that fails one row at a time).
         """
         max_gap, max_span, lane_limit = self._resolve_coalesce_limits()
+        if _session is not None and _session.auto_oss:
+            from pypaimon.common.options.config import FileIOOptions
+            if not self.properties.contains(FileIOOptions.READ_COALESCE_MAX_GAP):
+                # Avoid fetching large gaps between sparse, small payloads.
+                sizes = [r[2] for r in ranges if r is not None and None not in r and r[2] > 0]
+                if sizes:
+                    max_gap = min(max_gap, sum(sizes) // len(sizes))
         return self._read_ranges_coalesced(
             ranges, parallelism, max_gap, max_span, lane_limit,
             max_retained_amplification=0, return_views=False, session=_session)
