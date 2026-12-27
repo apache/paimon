@@ -80,24 +80,20 @@ def test_selected_python_row_id_coordinator_reuses_captured_index():
                side_effect=AssertionError('backend selected again')), \
             patch.object(RowIdFileIndex, 'from_table', side_effect=AssertionError('snapshot replanned')):
         update = PythonTableUpdateByRowId(Mock(), 'user', BATCH_COMMIT_IDENTIFIER, info)
-        captured = update._snapshot_files_info()
-        assert captured.snapshot_id == 7
-        assert captured.first_row_ids == [100]
-        assert captured.first_row_id_index is info.first_row_id_index
+        assert update.snapshot_id == 7
+        assert update.first_row_ids == [100]
+        assert update._first_row_id_index is info.first_row_id_index
         assert update.commit_messages == []
 
 
 def test_selected_python_delete_coordinator_keeps_anchor_snapshot():
     table = Mock()
-    anchors = [Mock()]
-    with patch('pypaimon.write.table_delete.create_row_id_delete_execution',
-               side_effect=AssertionError('backend selected again')), \
-            patch.object(PythonTableDeleteByRowId, '_scan_anchor_ranges', return_value=(7, anchors)) as scan:
-        delete = PythonTableDeleteByRowId(table)
-        captured = delete._snapshot_anchor_ranges()
-        assert captured.snapshot_id == 7
-        assert captured.anchors is anchors
-        scan.assert_called_once_with()
+    anchor = Mock(file_name='data.parquet')
+    plan = Mock(snapshot_id=7, groups=[(0, 2, Mock(files=[anchor]))])
+    with patch.object(PythonTableDeleteByRowId, '_scan_anchor_ranges', side_effect=AssertionError('replanned')):
+        snapshot_id, anchors = PythonTableDeleteByRowId(table, plan)._load_anchor_ranges()
+        assert snapshot_id == 7
+        assert anchors[0].anchor_file is anchor
 
 
 def test_builder_row_id_rejects_unsupported_native_update():

@@ -101,6 +101,10 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan
+    if isinstance(precomputed, CapturedRowIdPlan):
+        from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
+        precomputed = RowIdFileIndex.from_captured_plan(precomputed)
     return PythonTableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
 
 

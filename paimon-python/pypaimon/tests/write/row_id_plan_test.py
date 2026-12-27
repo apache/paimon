@@ -57,8 +57,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
     _append(table, [3])
     assert captured.snapshot_id == 1
     assert captured.table._read_snapshot.id == 1
-    assert [(r.from_, r.to) for r in captured.valid_row_id_ranges] == [(0, 1)]
-    assert captured.anchors[0].row_range.to == 1
+    assert [(start, end) for start, end, _ in captured.groups] == [(0, 1)]
 
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
     from pypaimon.write.table_delete import TableDeleteByRowId
@@ -150,7 +149,7 @@ def test_captured_plan_does_not_construct_python_index(table):
                   side_effect=AssertionError('Python index loaded')):
         captured = capture_row_id_plan(table, plan)
         core_groups.assert_not_called()
-        assert captured.first_row_id_index[0][1] == split.files
+        assert captured.groups == [(0, 1, split)]
         core_groups.assert_called_once_with(captured.table, native_plan)
     assert captured.for_split(split).plan.splits() == [split]
     assert pickle.loads(pickle.dumps(captured)).snapshot_id == plan.snapshot_id

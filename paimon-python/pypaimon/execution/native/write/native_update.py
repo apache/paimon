@@ -46,8 +46,7 @@ def _native_update_table(table, *, allow_changelog=False):
 
 def _native_row_id_table(table):
     """Row-level operations additionally require a data-evolution table."""
-    if (not is_rust_table(table)
-            or not table.options.data_evolution_enabled()
+    if (not table.options.data_evolution_enabled()
             or not table.options.row_tracking_enabled()
             or table.is_primary_key_table):
         return None
@@ -153,8 +152,6 @@ class NativeShardTableUpdator:
 
 def _native_update_columns_supported(table, columns):
     """Core writes Parquet columns and Java-compatible sparse Blob deltas."""
-    if not is_rust_table(table):
-        return False
     names = set(table.field_names if columns is None else columns)
     return not names.intersection(table.options.video_frame_fields())
 

@@ -55,9 +55,6 @@ def native_plan(table, plan):
 
 
 def create_native_row_id_plan(table, plan):
-    from pypaimon.table.table_factory import is_rust_table
-    if not is_rust_table(table):
-        return None
     from pypaimon_rust.datafusion import RowIdPlan
     return RowIdPlan(native_plan(table, plan))
 
@@ -83,8 +80,7 @@ class NativeRowIdPlan:
 
     def _ensure_native(self):
         if self._native is None:
-            from pypaimon_rust.datafusion import RowIdPlan
-            self._native = RowIdPlan(native_plan(self.table, self.plan))
+            self._native = create_native_row_id_plan(self.table, self.plan)
         return self._native
 
     def route(self, row_ids):

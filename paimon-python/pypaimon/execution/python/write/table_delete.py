@@ -51,30 +51,16 @@ class _AnchorRange:
     anchor_file: DataFileMeta
 
 
-@dataclass(frozen=True)
-class _AnchorRangesInfo:
-    snapshot_id: int
-    anchors: List[_AnchorRange]
-
-
 class PythonTableDeleteByRowId:
     """Write data-evolution deletes as deletion-vector index updates."""
 
-    def __init__(
-            self,
-            table,
-            _precomputed_anchor_ranges: Optional[_AnchorRangesInfo] = None,
-    ):
+    def __init__(self, table, plan=None):
         from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.file_io = table.file_io
-        self._precomputed_anchor_ranges = _precomputed_anchor_ranges
+        self._plan = plan
         self._path_factory = None
-
-    def _snapshot_anchor_ranges(self) -> _AnchorRangesInfo:
-        snapshot_id, anchors = self._scan_anchor_ranges()
-        return _AnchorRangesInfo(snapshot_id=snapshot_id, anchors=anchors)
 
     def delete(self, row_ids: Sequence[int]) -> List[CommitMessage]:
         self._validate_delete()
@@ -133,12 +119,13 @@ class PythonTableDeleteByRowId:
         return result
 
     def _load_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
-        if self._precomputed_anchor_ranges is not None:
-            return (
-                self._precomputed_anchor_ranges.snapshot_id,
-                self._precomputed_anchor_ranges.anchors,
-            )
-        return self._scan_anchor_ranges()
+        if self._plan is None:
+            return self._scan_anchor_ranges()
+        anchors = []
+        for _, _, split in self._plan.groups:
+            anchor = retrieve_anchor_file(split.files)
+            anchors.append(_AnchorRange(anchor.row_id_range(), split.partition, split.bucket, anchor))
+        return self._plan.snapshot_id, anchors
 
     def _scan_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         scan = self.table.new_read_builder().new_scan()

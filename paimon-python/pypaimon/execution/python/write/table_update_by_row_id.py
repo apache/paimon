@@ -206,15 +206,6 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
         self.commit_messages: List[CommitMessage] = []
         self._updated_first_row_ids_by_column: Dict[str, Set[int]] = {}
 
-    def _snapshot_files_info(self) -> RowIdFileIndex:
-        """Return the already loaded snapshot file index for broadcast."""
-        return RowIdFileIndex(
-            snapshot_id=self.snapshot_id,
-            first_row_ids=self.first_row_ids,
-            first_row_id_index=self._first_row_id_index,
-            valid_row_id_ranges=self.valid_row_id_ranges,
-        )
-
     def _load_existing_files_info(self) -> RowIdFileIndex:
         """Scan the latest snapshot once and index files by ``first_row_id``.
 
