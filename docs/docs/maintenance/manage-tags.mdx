@@ -175,36 +175,26 @@ CALL sys.create_tag(table => 'test.t', tag => 'test_tag');
 
 ## Repack Tags
 
-Repeated updates to the same columns in a Data Evolution table can leave a tag
-referencing column files that no longer contribute values to the tagged rows.
-Use the Spark procedure `repack_tags` to preview these references.
+On Data Evolution tables, Spark's `repack_tags` previews obsolete column file references
+across all eligible tags by default.
 
 ```sql
-CALL sys.repack_tags(table => 'db.events', tag => 'release');
-```
+-- Preview all eligible tags
+CALL sys.repack_tags(table => 'db.events');
 
-The result, `obsolete_file_references`, counts references across eligible tags.
-Several tags may reference the same file. Other snapshots, branches or retained
-manifest delete entries may still protect it from orphan cleanup.
-Omit `tag` to process all eligible tags. The driver reads file metadata for one
-snapshot at a time and lists all tags to detect shared snapshot IDs.
-
-A tag is eligible only if its snapshot has expired, precedes the earliest retained
-snapshot and has no other tag on the branch. The procedure only prunes ordinary
-Parquet partial writes superseded by a higher sequence number with the same schema,
-row range and column list. It preserves anchor files and delta manifests.
-
-To apply the change, use an exclusive maintenance window with no concurrent tag
-readers, tag changes, snapshot expiration or orphan cleanup. Use storage that
-supports atomic tag overwrites. Preview is the default.
-
-```sql
+-- Apply changes to one tag
 CALL sys.repack_tags(table => 'db.events', tag => 'release', dry_run => false);
 ```
 
-Each tag is updated independently. Its name, snapshot ID, creation time and retention
-stay unchanged. The procedure writes replacement manifest metadata only. It never deletes
-files. Verify tagged reads before running normal orphan cleanup.
+Only expired snapshots older than the earliest retained snapshot qualify, and each must
+have exactly one tag on the branch. A newer Parquet partial write must cover the same
+rows and columns under the same schema.
+
+The procedure preserves tagged data and retention. It removes references without deleting
+files. `obsolete_file_references` may count the same file across multiple tags.
+
+Apply changes only on storage with atomic tag overwrites. Pause tag reads and changes,
+snapshot expiration and orphan cleanup. Verify tagged reads before resuming cleanup.
 
 ## Delete Tags
 
