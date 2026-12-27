@@ -22,6 +22,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
@@ -30,7 +31,12 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.append.BaseAppendDeleteFileMaintainer;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.ScanResult;
+import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
+import org.apache.paimon.globalindex.sorted.SortedGlobalIndexTestUtils;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -39,18 +45,21 @@ import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.operation.LocalOrphanFilesClean;
 import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.tag.TagRepacker;
@@ -75,6 +84,7 @@ import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Behavioral tests for incremental normal-column compaction. */
 public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
@@ -821,9 +831,7 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
             commit.compactManifests();
         }
         List<InternalRow> current = read(table);
-        table.newExpireSnapshots()
-                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
-                .expire();
+        expireOldSnapshots(table);
         assertThat(table.snapshotManager().snapshotExists(before.id())).isFalse();
         assertThat(repacker.repack("other", false)).isZero();
         assertThat(repacker.repack("release", true)).isEqualTo(1);
@@ -861,13 +869,272 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         table.createTag("first");
         table.createTag("second");
         update(table, "c", 400);
-        table.newExpireSnapshots()
-                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
-                .expire();
+        expireOldSnapshots(table);
         TagRepacker repacker = new TagRepacker(table);
         assertThat(repacker.repack(null, false)).isZero();
         table.deleteTag("second");
         assertThat(repacker.repack(null, true)).isEqualTo(1);
+    }
+
+    @Test
+    public void testFailedTagOverwriteKeepsOriginal() throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("release");
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+        Path path = table.tagManager().tagPath("release");
+        String before = table.fileIO().readFileUtf8(path);
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public PositionOutputStream newOutputStream(Path target, boolean overwrite)
+                            throws IOException {
+                        if (target.getParent().equals(path.getParent())) {
+                            try (PositionOutputStream out =
+                                    super.newOutputStream(target, overwrite)) {
+                                out.write('{');
+                            }
+                            throw new IOException("Interrupted tag write");
+                        }
+                        return super.newOutputStream(target, overwrite);
+                    }
+                };
+        FileStoreTable failing = FileStoreTableFactory.create(io, table.location());
+        assertThatThrownBy(() -> new TagRepacker(failing).repack(null, false))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Interrupted tag write");
+        assertThat(io.readFileUtf8(path)).isEqualTo(before);
+        assertThat(io.listStatus(path.getParent())).hasSize(1);
+        assertThat(new TagRepacker(reopen(table)).repack(null, false)).isOne();
+    }
+
+    @Test
+    public void testRepackPreservesSharedReferencesDuringExpiration() throws Exception {
+        FileStoreTable table = writeBase(false);
+        update(table, "b", 100);
+        table.createTag("older");
+        List<InternalRow> older = read(table);
+        update(table, "b", 200);
+        update(table, "c", 300);
+        table.createTag("newer");
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+
+        // The old b file is obsolete for newer, but still shared by older and the first snapshot.
+        TagRepacker repacker = new TagRepacker(reopen(table));
+        assertThat(repacker.repack("newer", true)).isZero();
+        assertThat(repacker.repack("newer", false)).isZero();
+        compact(table, plan(table));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.compactManifests();
+        }
+        expireOldSnapshots(table);
+        assertThat(repacker.repack("newer", false)).isOne();
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        assertThat(read(reopen(table).copy(Collections.singletonMap("scan.tag-name", "older"))))
+                .containsExactlyInAnyOrderElementsOf(older);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {7, 42, 20261227})
+    public void testRandomizedTagHistory(long seed) throws Exception {
+        Random random = new Random(seed);
+        FileStoreTable table = writeBase(false);
+        Map<String, List<InternalRow>> expected = new HashMap<>();
+        for (int round = 0; round < 6; round++) {
+            int writes = 3 + random.nextInt(4);
+            for (int i = 0; i < writes; i++) {
+                update(
+                        table,
+                        random.nextBoolean() ? "b" : "c",
+                        random.nextInt(),
+                        0L,
+                        random.nextInt(ROW_COUNT));
+            }
+            String tag = "v" + round;
+            table.createTag(tag);
+            expected.put(tag, read(table));
+            if (random.nextBoolean()) {
+                compact(table, plan(table));
+            }
+        }
+        update(table, "b", 999);
+        List<InternalRow> latest = read(table);
+        expireOldSnapshots(table);
+        TagRepacker repacker = new TagRepacker(reopen(table));
+        long preview = repacker.repack(null, true);
+        assertThat(preview).isPositive();
+        assertThat(repacker.repack(null, false)).isEqualTo(preview);
+        assertThat(repacker.repack(null, true)).isZero();
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) {
+                // Reclaim shared files only after the last referencing tag is gone.
+                table.deleteTag("v2");
+                expected.remove("v2");
+                update(table, "b", 1000);
+                latest = read(table);
+                expireOldSnapshots(table);
+            }
+            new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+            FileStoreTable fresh = reopen(table);
+            assertThat(read(fresh)).containsExactlyInAnyOrderElementsOf(latest);
+            for (Map.Entry<String, List<InternalRow>> entry : expected.entrySet()) {
+                assertThat(
+                                read(
+                                        fresh.copy(
+                                                Collections.singletonMap(
+                                                        "scan.tag-name", entry.getKey()))))
+                        .as("seed %s, tag %s, pass %s", seed, entry.getKey(), pass)
+                        .containsExactlyInAnyOrderElementsOf(entry.getValue());
+            }
+        }
+    }
+
+    @Test
+    public void testRepackKeepsSharedFilesAndGlobalIndex() throws Exception {
+        FileStoreTable table = writeBase(false);
+        update(table, "b", 100);
+        table.createTag("older");
+        List<InternalRow> older = read(table);
+        update(table, "b", 200);
+        ScanResult<DataSplit> scan =
+                new SortedGlobalIndexScanner(table, "btree")
+                        .withIndexFields(Collections.singletonList("id"))
+                        .scan()
+                        .get();
+        List<CommitMessage> indexes = new ArrayList<>();
+        for (DataSplit split : scan.entries()) {
+            indexes.addAll(
+                    SortedGlobalIndexTestUtils.buildIndex(
+                            table, "btree", "id", split, scan.scanSnapshotId()));
+        }
+        commit(table, indexes);
+        assertThat(table.snapshotManager().latestSnapshot().indexManifest()).isNotNull();
+        table.createTag("newer");
+        List<InternalRow> newer = read(table);
+        compact(table, plan(table));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.compactManifests();
+        }
+        expireOldSnapshots(table);
+        assertThat(new TagRepacker(reopen(table)).repack("newer", false)).isOne();
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        FileStoreTable fresh = reopen(table);
+        assertThat(read(fresh.copy(Collections.singletonMap("scan.tag-name", "older"))))
+                .containsExactlyInAnyOrderElementsOf(older);
+        FileStoreTable tagged = fresh.copy(Collections.singletonMap("scan.tag-name", "newer"));
+        assertThat(read(tagged)).containsExactlyInAnyOrderElementsOf(newer);
+        ReadBuilder builder =
+                tagged.newReadBuilder()
+                        .withFilter(new PredicateBuilder(tagged.rowType()).equal(0, 5));
+        List<Integer> hits = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                builder.newRead().createReader(builder.newScan().plan())) {
+            reader.forEachRemaining(
+                    row -> {
+                        if (row.getInt(0) == 5) {
+                            hits.add(row.getInt(2));
+                        }
+                    });
+        }
+        assertThat(hits).containsExactly(205);
+    }
+
+    @Test
+    public void testRepackWithDeletionVectorAndSchemaChanges() throws Exception {
+        FileStoreTable table = writeVersions(false);
+        deletePosition(
+                table,
+                files(table).stream()
+                        .min(java.util.Comparator.comparingLong(DataFileMeta::maxSequenceNumber))
+                        .get(),
+                2);
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.renameColumn("b", "renamed_b"),
+                        SchemaChange.dropColumn("c"),
+                        SchemaChange.addColumn("b", DataTypes.INT())),
+                false);
+        table = getTableDefault();
+        update(table, "b", 800);
+        assertThat(read(table)).hasSize(ROW_COUNT - 1);
+        checkRepackedRows(table, 1);
+    }
+
+    @Test
+    public void testRepackNestedNulls() throws Exception {
+        FileStoreTable table = writeNestedVersions();
+        writeNestedUpdate(
+                table, "nest.a", i -> i == 2 ? null : GenericRow.of(i == 3 ? null : i + 300));
+        checkRepackedRows(table, 1);
+    }
+
+    @Test
+    public void testRepackPartitionsWithBlobsAndVectors() throws Exception {
+        catalog.createTable(
+                identifier(),
+                Schema.newBuilder()
+                        .column("p", DataTypes.STRING())
+                        .column("id", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .column("blob", DataTypes.BLOB())
+                        .column("v", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .partitionKeys("p")
+                        .options(schemaDefault().options())
+                        .option(CoreOptions.VECTOR_FILE_FORMAT.key(), "parquet")
+                        .build(),
+                false);
+        FileStoreTable table = getTableDefault();
+        for (int group = 0; group < 3; group++) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                for (int i = 0; i < ROW_COUNT; i++) {
+                    write.write(
+                            GenericRow.of(
+                                    BinaryString.fromString(group == 2 ? "p1" : "p0"),
+                                    i,
+                                    group,
+                                    new BlobData(new byte[] {(byte) i}),
+                                    BinaryVector.fromPrimitiveArray(new float[] {i, group})));
+                }
+                commit.commit(write.prepareCommit());
+            }
+            if (group < 2) {
+                update(table, "b", 100, group * ROW_COUNT);
+                update(table, "b", 200 + group, group * ROW_COUNT);
+            }
+        }
+        checkRepackedRows(table, 2);
+    }
+
+    private void checkRepackedRows(FileStoreTable table, int count) throws Exception {
+        List<InternalRow> expected = read(table);
+        table.createTag("release");
+        Tag original = table.tagManager().getOrThrow("release");
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.compactManifests();
+        }
+        expireOldSnapshots(table);
+        assertThat(new TagRepacker(reopen(table)).repack(null, false)).isEqualTo(count);
+        new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
+        FileStoreTable fresh = reopen(table);
+        assertThat(fresh.tagManager().getOrThrow("release").indexManifest())
+                .isEqualTo(original.indexManifest());
+        assertThat(read(fresh.copy(Collections.singletonMap("scan.tag-name", "release"))))
+                .containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(read(fresh)).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    private FileStoreTable reopen(FileStoreTable table) {
+        return FileStoreTableFactory.create(LocalFileIO.INSTANCE, table.location());
+    }
+
+    private void expireOldSnapshots(FileStoreTable table) {
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
     }
 
     private FileStoreTable writeVersions(boolean incremental) throws Exception {
@@ -911,6 +1178,12 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
 
     private void update(FileStoreTable table, String column, int offset, long firstRowId)
             throws Exception {
+        update(table, column, offset, firstRowId, 0);
+    }
+
+    private void update(
+            FileStoreTable table, String column, int offset, long firstRowId, int nullRow)
+            throws Exception {
         BatchWriteBuilder builder = table.newBatchWriteBuilder();
         List<String> columns = new ArrayList<>(table.partitionKeys());
         columns.add(column);
@@ -918,7 +1191,7 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
                         builder.newWrite().withWriteType(table.rowType().project(columns));
                 BatchTableCommit commit = builder.newCommit()) {
             for (int i = 0; i < ROW_COUNT; i++) {
-                Object value = i == 0 ? null : i + offset;
+                Object value = i == nullRow ? null : i + offset;
                 write.write(
                         columns.size() == 1
                                 ? GenericRow.of(value)

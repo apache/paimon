@@ -43,11 +43,13 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.SortedMap;
 
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
@@ -82,7 +84,9 @@ public final class TagRepacker {
         }
         long removed = 0;
         TagManager tags = table.tagManager();
-        for (Map.Entry<Snapshot, List<String>> group : tags.tags().entrySet()) {
+        SortedMap<Snapshot, List<String>> groups = tags.tags();
+        Set<String> retained = Collections.emptySet();
+        for (Map.Entry<Snapshot, List<String>> group : groups.entrySet()) {
             Snapshot snapshot = group.getKey();
             // Cleanup groups tags by snapshot ID. Never publish different manifests for aliases.
             if (snapshot.id() >= earliest
@@ -91,12 +95,26 @@ public final class TagRepacker {
                     || snapshots.snapshotExists(snapshot.id())) {
                 continue;
             }
-            removed += repack(snapshot, tags.tagPath(group.getValue().get(0)), dryRun);
+            if (snapshot.id() > groups.firstKey().id() && retained.isEmpty()) {
+                retained = retainedFiles(snapshots.snapshot(earliest));
+            }
+            removed += repack(snapshot, tags.tagPath(group.getValue().get(0)), dryRun, retained);
         }
         return removed;
     }
 
-    private long repack(Snapshot snapshot, Path path, boolean dryRun) throws IOException {
+    // Expiration checks only the nearest preceding tag. Breaking a chain of shared references
+    // between an older tag and the first retained snapshot could let expiration delete live files.
+    private Set<String> retainedFiles(Snapshot snapshot) {
+        Set<String> names = new HashSet<>();
+        List<ManifestFileMeta> data = lists.readDataManifests(snapshot);
+        FileEntry.readManifestEntries(manifests, data, null)
+                .forEach(entry -> names.add(entry.fileName()));
+        return names;
+    }
+
+    private long repack(Snapshot snapshot, Path path, boolean dryRun, Set<String> retained)
+            throws IOException {
         List<ManifestFileMeta> base =
                 lists.read(snapshot.baseManifestList(), snapshot.baseManifestListSize());
         Map<FileEntry.Identifier, ManifestEntry> active = new HashMap<>();
@@ -108,6 +126,7 @@ public final class TagRepacker {
         FileEntry.mergeEntries(delta, active);
         Set<FileEntry.Identifier> obsolete = obsoleteFiles(active.values());
         delta.forEach(entry -> obsolete.remove(entry.identifier()));
+        obsolete.removeIf(id -> retained.contains(id.fileName));
         if (dryRun || obsolete.isEmpty()) {
             return obsolete.size();
         }

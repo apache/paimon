@@ -209,6 +209,23 @@ public class LocalFileIO implements FileIO {
     }
 
     @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        // Opening the destination directly would truncate it before the first byte is written.
+        Path tmp = path.createTempPath();
+        try {
+            writeFile(tmp, content, false);
+            Files.move(
+                    toPath(tmp),
+                    toPath(path),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException e) {
+            deleteQuietly(tmp);
+            throw e;
+        }
+    }
+
+    @Override
     public boolean rename(Path src, Path dst) throws IOException {
         LOG.debug("Invoking rename for {} to {}", src, dst);
         File srcFile = toFile(src);
