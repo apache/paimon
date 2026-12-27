@@ -22,6 +22,11 @@ from pypaimon.read.query_auth_split import query_auth_columns, resolve_auth_resu
 from pypaimon.table.special_fields import SpecialFields
 
 
+def table_query_auth(table):
+    """Bind the catalog's query policy to this table and its effective options."""
+    return table.catalog_environment.table_query_auth(table.options, table.identifier)
+
+
 def latest_auth_fields(table):
     """The table's current columns, re-read so an alter under a long-lived handle fails closed.
 
@@ -32,7 +37,7 @@ def latest_auth_fields(table):
     loader = getattr(environment, "catalog_loader", None)
     if loader is not None and environment.identifier is not None:
         return loader.load().get_table(environment.identifier).fields
-    latest = table.schema_manager.latest()
+    latest = table.metadata_reader().latest_schema()
     return latest.fields if latest is not None else table.fields
 
 

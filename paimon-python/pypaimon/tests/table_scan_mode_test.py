@@ -67,16 +67,10 @@ class TableScanModeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scan.snapshot-id"):
             scan._validate_scan_mode()
 
-    def test_latest_delta_rejects_data_evolution(self):
-        # A partial-column update commits an APPEND snapshot whose delta has
-        # no anchor file, so columns from earlier snapshots would read NULL.
-        scan = _scan({
-            CoreOptions.SCAN_MODE.key(): StartupMode.LATEST_DELTA.value,
-            CoreOptions.DATA_EVOLUTION_ENABLED.key(): "true",
-        })
-
-        with self.assertRaisesRegex(ValueError, "Data Evolution"):
-            scan._validate_scan_mode()
+    def test_latest_delta_rejects_incremental_options(self):
+        for key in ('incremental-between-scan-mode', 'incremental-between-tag-to-snapshot'):
+            with self.subTest(option=key), self.assertRaisesRegex(ValueError, key):
+                _scan({'scan.mode': 'latest-delta', key: 'true'})._validate_scan_mode()
 
     def test_default_with_timestamp_millis_resolves_to_from_timestamp(self):
         options = CoreOptions.from_dict({
@@ -188,7 +182,7 @@ class TableScanModeTest(unittest.TestCase):
                          StartupMode.FROM_CREATION_TIMESTAMP)
         _scan(values)._validate_scan_mode()
 
-    def test_creation_time_modes_reject_data_evolution(self):
+    def test_creation_time_modes_allow_data_evolution(self):
         for mode, option in (
                 (StartupMode.FROM_FILE_CREATION_TIME,
                  CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS),
@@ -201,8 +195,7 @@ class TableScanModeTest(unittest.TestCase):
                     CoreOptions.DATA_EVOLUTION_ENABLED.key(): "true",
                 })
 
-                with self.assertRaisesRegex(ValueError, "Data Evolution"):
-                    scan._validate_scan_mode()
+                scan._validate_scan_mode()
 
     def test_creation_timestamp_skips_expired_boundary_snapshot(self):
         from pypaimon.execution.python.read.table_scan import (

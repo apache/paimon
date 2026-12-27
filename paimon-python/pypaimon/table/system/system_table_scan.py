@@ -15,19 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Scan / split implementation for system tables.
-
-System tables materialise their entire contents into a single PyArrow
-table that is shipped through a single :class:`SystemSplit`. This keeps
-the read pipeline trivially correct: there's no manifest pruning, no
-predicate pushdown and no parallelism to coordinate, only metadata
-that fits comfortably in memory.
-"""
+"""Single-split planning for system tables."""
 
 from typing import List, Optional, TYPE_CHECKING
 
 import pyarrow
 
+from pypaimon.common.predicate import Predicate
+from pypaimon.table.source import TableScan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.plan import Plan
 from pypaimon.read.split import Split
@@ -38,14 +33,15 @@ if TYPE_CHECKING:  # pragma: no cover - type-only import
 
 
 class SystemSplit(Split):
-    """A single in-memory split carrying the whole system table."""
+    """One system-table read task. Only the Python scan materializes rows."""
 
-    def __init__(self, arrow_table: pyarrow.Table):
+    def __init__(self, arrow_table: Optional[pyarrow.Table] = None):
         self._arrow_table = arrow_table
 
     @property
     def row_count(self) -> int:
-        return self._arrow_table.num_rows
+        # Java SingletonSplit reports one task before the metadata is read.
+        return 1 if self._arrow_table is None else self._arrow_table.num_rows
 
     @property
     def files(self) -> List[DataFileMeta]:
@@ -59,16 +55,20 @@ class SystemSplit(Split):
     def bucket(self) -> int:
         return -1
 
-    def arrow_table(self) -> pyarrow.Table:
+    def arrow_table(self) -> Optional[pyarrow.Table]:
         return self._arrow_table
 
 
-class SystemTableScan:
-    """Returns a one-element plan containing the entire system table."""
-
-    def __init__(self, system_table: "SystemTable"):
+class SystemTableScan(TableScan):
+    def __init__(self, system_table: "SystemTable", predicate: Optional[Predicate] = None):
         self.system_table = system_table
+        self.predicate = predicate
 
     def plan(self) -> Plan:
-        from pypaimon.read.read_dispatch import plan_system_table
-        return plan_system_table(self)
+        table = self.system_table
+        options = getattr(getattr(table, 'base_table', None), 'options', None)
+        if options is not None and options.native_enabled():
+            return Plan(_splits=[SystemSplit()])
+        if isinstance(self.predicate, Predicate):
+            table = table._with_scan_filter(self.predicate)
+        return Plan(_splits=[SystemSplit(table._build_arrow_table())])

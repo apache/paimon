@@ -337,7 +337,10 @@ class PaimonDatasetReader(ABC):
             if isinstance(table_options, CoreOptions)
             else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
         )
-        video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
+        from pypaimon.table.table_factory import as_rust_table
+        video_source = as_rust_table(self._read_table)
+        if video_source is None:
+            video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [
             VideoFrameCollator(
@@ -510,7 +513,7 @@ class PaimonDatasetReader(ABC):
                     _restore_image_blob_sources(image_sources)
                 try:
                     _resolve_image_blobs(
-                        self._file_io,
+                        self._read_table if self._read_table is not None else self._file_io,
                         row_groups,
                         self._image_keys,
                         self.blob_parallelism,
@@ -1334,7 +1337,7 @@ def _load_dataset(table, tag_name, dataset_index=None):
             row["stats"] is not None and not row.get(_READ_CONTROL_STATS_COLUMN)
             for row in source_rows):
         # Legacy control statistics are read from Episodes on demand.
-        snapshot = episodes_table.snapshot_manager().get_latest_snapshot()
+        snapshot = episodes_table.latest_snapshot()
         if snapshot is not None:
             episodes_table = _time_travel_table(episodes_table, snapshot_id=snapshot.id)
     episodes = _episode_dataset(episodes_table, datasets)
@@ -1383,7 +1386,6 @@ def _load_dataset(table, tag_name, dataset_index=None):
 
 def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefix=None):
     """Resolve managed links on the selected frame snapshot before opening companions."""
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 
     if tag_name is not None:
         _validate_tag_name(tag_name)
@@ -1392,20 +1394,20 @@ def _resolve_group_tables(catalog, frames, tag_name, *, snapshot_ids=None, prefi
         if snapshot_ids is not None:
             table = _time_travel_table(table, snapshot_id=snapshot_ids[name])
         table = _component_table(catalog, table, tag_name)
-        return table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(table))
+        return table.copy_with_snapshot(table.resolve_snapshot())
 
     frames = pin(frames, "frames")
     if tag_name is not None or snapshot_ids is not None:
         # Time travel retains current runtime options. Resolve only the companion
         # links from the stored schema, including their absence in legacy groups.
-        snapshot = TimeTravelUtil.resolve_snapshot(frames)
-        schema = frames.schema_manager.get_schema(snapshot.schema_id)
+        snapshot = frames.resolve_snapshot()
+        schema = frames.metadata_reader().schema(snapshot.schema_id)
         if schema is None:
             raise ValueError(f"Missing schema {snapshot.schema_id} for LeRobot frames snapshot {snapshot.id}.")
         frames = frames.copy_without_time_travel({
             key: schema.options.get(key) for key in _COMPANION_OPTION_KEYS.values()
         })
-    if prefix is None or any(k in frames.table_schema.options for k in _COMPANION_OPTION_KEYS.values()):
+    if prefix is None or any(k in frames.options() for k in _COMPANION_OPTION_KEYS.values()):
         identifiers = _companion_table_identifiers(frames)
     else:
         identifiers = {key: _companion_identifier(prefix, "_" + key) for key in ("episodes", "datasets")}
@@ -2403,7 +2405,7 @@ def _duplicate_indices(plans):
 
 
 def _resolve_image_blobs(
-        file_io, row_groups, image_keys, parallelism):
+        source, row_groups, image_keys, parallelism):
     from pypaimon.multimodal.blob_read import fetch_blob_bodies
 
     values = {key: [] for key in image_keys}
@@ -2418,7 +2420,7 @@ def _resolve_image_blobs(
     if not used:
         return
     bodies = fetch_blob_bodies(
-        file_io, values, used, parallelism)
+        source, values, used, parallelism)
     for key in used:
         for row, body in zip(targets[key], bodies[key]):
             row[key] = body

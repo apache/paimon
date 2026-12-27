@@ -27,7 +27,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.data_types import DataField
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.table.system.system_table import metadata_local_millis
+from pypaimon.execution.python.read.system.timestamps import metadata_local_millis
 from pypaimon.table.system.tags_table import TagsTable
 
 

@@ -50,11 +50,12 @@ class GlobalIndexEvaluator:
 
     def evaluate(
         self,
-        predicate: Optional[Predicate]
+        predicate: Optional[Predicate],
+        eligible_rows: Optional[GlobalIndexResult] = None,
     ) -> Optional[GlobalIndexResult]:
         if predicate is None:
             return None
-        evaluation = self._visit_async(predicate).result()
+        evaluation = self._visit_async(predicate, eligible_rows).result()
         return evaluation.result if evaluation is not None else None
 
     def evaluate_with_contributing_fields(
@@ -66,12 +67,12 @@ class GlobalIndexEvaluator:
             return None
         return self._visit_async(predicate).result()
 
-    def _visit_async(self, predicate) -> Future:
+    def _visit_async(self, predicate, eligible_rows=None) -> Future:
         if isinstance(predicate, Predicate) and predicate.method in ('and', 'or'):
-            return self._visit_compound_async(predicate)
-        return self._visit_leaf_async(predicate)
+            return self._visit_compound_async(predicate, eligible_rows)
+        return self._visit_leaf_async(predicate, eligible_rows)
 
-    def _visit_leaf_async(self, predicate: Predicate) -> Future:
+    def _visit_leaf_async(self, predicate: Predicate, eligible_rows=None) -> Future:
         field = self._field_by_name.get(predicate.field)
         if field is None:
             f = Future()
@@ -110,7 +111,7 @@ class GlobalIndexEvaluator:
                     try:
                         all_done.set_result(
                             self._combine_reader_results(
-                                reader_futures, field_id)
+                                reader_futures, field_id, eligible_rows)
                         )
                     except Exception as e:
                         all_done.set_exception(e)
@@ -138,7 +139,7 @@ class GlobalIndexEvaluator:
             return False
 
     def _combine_reader_results(
-        self, reader_futures: List[Future], field_id: int,
+        self, reader_futures: List[Future], field_id: int, eligible_rows=None,
     ) -> Optional[GlobalIndexEvaluation]:
         compound_result: Optional[GlobalIndexResult] = None
         for f in reader_futures:
@@ -157,11 +158,14 @@ class GlobalIndexEvaluator:
                 break
         if compound_result is None:
             return None
+        if eligible_rows is not None:
+            # A deleted-only AND branch cannot contribute candidates to its enclosing OR.
+            compound_result = compound_result.and_(eligible_rows)
         return GlobalIndexEvaluation(compound_result, frozenset([field_id]))
 
-    def _visit_compound_async(self, predicate: Predicate) -> Future:
+    def _visit_compound_async(self, predicate: Predicate, eligible_rows=None) -> Future:
         children = self._flatten_children(predicate.method, predicate.literals)
-        child_futures = [self._visit_async(child) for child in children]
+        child_futures = [self._visit_async(child, eligible_rows) for child in children]
 
         all_done = Future()
         if not child_futures:

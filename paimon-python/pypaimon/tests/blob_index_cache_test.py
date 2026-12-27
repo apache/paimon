@@ -287,8 +287,7 @@ def test_forked_cache_concurrent_first_access_avoids_parent_lock(fork_context):
     assert cache.get('child.blob') is None
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize('blob_parallelism', [1, 4])
 def test_public_shard_reads_share_index_and_keep_payloads(tmp_path, blob_parallelism):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})

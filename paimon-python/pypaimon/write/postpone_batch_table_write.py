@@ -15,13 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Optional
+from typing import Optional
 
 import pyarrow as pa
 
-from pypaimon.write.commit_message import CommitMessage
-
-from pypaimon.write.backend_dispatch import create_write, initialize_write
+from pypaimon.write.table_write import initialize_write
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.write.table_write import BatchTableWrite
 from pypaimon.write.write_builder import BatchWriteBuilder
@@ -31,7 +29,7 @@ class PostponeFixedBucketWriteBuilder(BatchWriteBuilder):
     """Write builder for fixed-bucket batches on a postpone table."""
 
     def __init__(self, table):
-        if table.bucket_mode() != BucketMode.POSTPONE_MODE:
+        if BucketMode.from_table(table) != BucketMode.POSTPONE_MODE:
             raise ValueError(
                 "Postpone fixed-bucket write requires a postpone-bucket table"
             )
@@ -44,8 +42,8 @@ class PostponeFixedBucketWriteBuilder(BatchWriteBuilder):
         return self
 
     def new_write(self):
-        return create_write(
-            self.table, self.commit_user, self.static_partition,
+        return self._new_writer(
+            self.static_partition,
             fixed_bucket=True, bucket_plan=self._bucket_plan,
             restore_snapshot_id=self.restore_snapshot_id)
 
@@ -60,20 +58,5 @@ class PostponeFixedBucketBatchTableWrite(BatchTableWrite):
     def write_arrow(self, table: pa.Table, bucket=None):
         return self._execution.write_arrow(table, bucket)
 
-    def write_arrow_batch(self, data: pa.RecordBatch, bucket=None):
-        return self._execution.write_arrow_batch(data, bucket)
-
-    def write_row(self, row):
-        return self._execution.write_row(row)
-
-    def prepare_commit(self) -> List[CommitMessage]:
-        return super().prepare_commit()
-
     def _distributed_write_options(self, *, overwrite=False):
         return self._execution._distributed_write_options(overwrite=overwrite)
-
-    def close(self):
-        return self._execution.close()
-
-    def abort(self):
-        return self._execution.abort()

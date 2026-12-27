@@ -74,6 +74,8 @@ import static org.mockito.Mockito.when;
 /** Unit tests for the {@link FileStoreSourceReader}. */
 public class FileStoreSourceReaderTest {
 
+    protected static final RowType READ_TYPE = RowType.of(new BigIntType());
+
     @TempDir protected java.nio.file.Path tempDir;
 
     @BeforeEach
@@ -269,7 +271,7 @@ public class FileStoreSourceReaderTest {
                 IOManager.create(tempDir.toString()),
                 null,
                 null,
-                null,
+                READ_TYPE,
                 false);
     }
 

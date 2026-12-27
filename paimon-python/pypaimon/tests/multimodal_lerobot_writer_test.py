@@ -23,10 +23,11 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow as pa
+import pytest
 
 import pypaimon.multimodal as pmm
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
@@ -63,7 +64,9 @@ class _OSSCompanionTable:
 
     def __init__(self, table):
         self._table = table
-        self.table_path = "oss://mock-bucket/" + str(table.identifier)
+
+    def location(self):
+        return "oss://mock-bucket/" + str(self._table.identifier)
 
     def copy(self, options):
         return self._table.copy(options)
@@ -87,12 +90,12 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
+    @pytest.mark.python_only
     def test_selects_companion_writers_on_create_and_reopen(self):
         features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
         get_table = self.connection.catalog.get_table
-        native_companion_calls = []
         companion_commits = []
-        prepare_native_commit = table_commit_module.prepare_native_commit
+        commit = table_commit_module.BatchTableCommit.commit
 
         def mock_oss_companions(identifier):
             table = get_table(identifier)
@@ -102,32 +105,18 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
                 return _OSSCompanionTable(table)
             return table
 
-        def fail_native_companion_write(table, *args, **kwargs):
-            if table.identifier.get_object_name().endswith(
-                    ("_episodes", "_datasets")):
-                native_companion_calls.append(table.identifier)
-                native = Mock(table=table, stream=False)
-                native._prepare_native_arrow_data.side_effect = lambda data: data
-                native.write_arrow_batch.side_effect = ValueError(
-                    "Jindo create dir is not supported")
-                return native
-            return None
-
-        def fail_native_companion_commit(owner, messages, *, batch=False):
-            if (owner.table.identifier.get_object_name().endswith(
-                    ("_episodes", "_datasets"))
-                    and any(not message.is_empty() for message in messages)):
-                companion_commits.append(owner.table.identifier)
-                if owner.table.options.native_commit_enabled():
-                    raise ValueError("Jindo write is not supported")
-            return prepare_native_commit(owner, messages, batch=batch)
+        def record_commit(owner, messages, *args, **kwargs):
+            name = owner.table.identifier.get_object_name()
+            if name.endswith(("_episodes", "_datasets")) and any(not m.is_empty() for m in messages):
+                self.assertFalse(owner.table.options.native_enabled())
+                companion_commits.append(name)
+            return commit(owner, messages, *args, **kwargs)
 
         with patch.object(self.connection.catalog, "get_table",
                           side_effect=mock_oss_companions), patch(
                 "pypaimon.execution.native.write.native_write.create_native_write",
-                side_effect=fail_native_companion_write), patch(
-                "pypaimon.write.table_commit.prepare_native_commit",
-                side_effect=fail_native_companion_commit):
+                side_effect=AssertionError("Python table created a Rust writer")), patch.object(
+                table_commit_module.BatchTableCommit, "commit", record_commit):
             for value in (1.0, 2.0):
                 writer = PaimonLeRobotWriter(
                     self.connection, "reopened_writers", fps=10, features=features)
@@ -138,8 +127,9 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
                 writer.save_episode()
                 writer.finalize()
 
-        self.assertEqual([], native_companion_calls)
-        self.assertEqual(4, len(companion_commits))
+        self.assertCountEqual(
+            ["reopened_writers_episodes", "reopened_writers_datasets"] * 2,
+            companion_commits)
         self.assertEqual(2, len(_catalog_rows(
             self.connection, "reopened_writers_episodes")))
 

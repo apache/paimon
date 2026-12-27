@@ -100,7 +100,7 @@ class SchemaChange(ABC):
             return UpdateColumnNullability(field_name, new_nullability)
 
     @staticmethod
-    def update_column_comment(field_name: Union[str, List[str]], comment: str) -> "UpdateColumnComment":
+    def update_column_comment(field_name: Union[str, List[str]], comment: Optional[str]) -> "UpdateColumnComment":
         if isinstance(field_name, str):
             return UpdateColumnComment([field_name], comment)
         else:
@@ -226,7 +226,7 @@ class UpdateColumnComment(SchemaChange):
     FIELD_FIELD_NAMES = "fieldNames"
     FIELD_NEW_COMMENT = "newComment"
     field_names: List[str] = json_field(FIELD_FIELD_NAMES)
-    new_comment: str = json_field(FIELD_NEW_COMMENT)
+    new_comment: Optional[str] = json_field(FIELD_NEW_COMMENT)
     action: str = json_field(Actions.FIELD_ACTION, default=Actions.UPDATE_COLUMN_COMMENT_ACTION)
 
     def __post_init__(self):
@@ -258,7 +258,7 @@ class UpdateColumnPosition(SchemaChange):
             self.action = Actions.UPDATE_COLUMN_POSITION_ACTION
 
 
-class MoveType(Enum):
+class MoveType(str, Enum):
     FIRST = "FIRST"
     AFTER = "AFTER"
     BEFORE = "BEFORE"

@@ -155,14 +155,9 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/deletionvectors/deletion_vector.py",
             "pypaimon/execution/python/deletionvectors/bitmap_deletion_vector.py",
             "pypaimon/execution/python/deletionvectors/apply_deletion_vector_reader.py",
-            "pypaimon/write/backend_dispatch.py",
-            "pypaimon/read/read_dispatch.py",
             "pypaimon/read/read_support.py",
             "pypaimon/read/read_explain.py",
-            "pypaimon/globalindex/index_dispatch.py",
-            "pypaimon/table/source/search_dispatch.py",
-            "pypaimon/write/update_dispatch.py",
-            "pypaimon/write/write_dispatch.py",
+            "pypaimon/write/table_write.py",
             "pypaimon/globalindex/vindex_input.py",
             "pypaimon/write/input_adapter.py",
             "pypaimon/write/merge_condition.py",
@@ -184,6 +179,25 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/merge_engine_dispatch.py",
             "pypaimon/execution/python/read/search/vector_search_read.py",
             "pypaimon/execution/python/read/search/factories.py",
+            "pypaimon/execution/python/read/search/primary_key_batch_lookup.py",
+            "pypaimon/execution/python/read/search/result.py",
+            "pypaimon/execution/python/read/system/reader.py",
+            "pypaimon/execution/python/read/system/files.py",
+            "pypaimon/execution/python/read/temporal.py",
+            "pypaimon/execution/native/read/temporal.py",
+            "pypaimon/table/file_store_table.py",
+            "pypaimon/table/rust_table.py",
+            "pypaimon/execution/python/file_store_table.py",
+            "pypaimon/execution/native/rust_table.py",
+            "pypaimon/execution/python/catalog/filesystem_catalog.py",
+            "pypaimon/execution/python/catalog/rest_catalog.py",
+            "pypaimon/execution/native/catalog/rust_catalog.py",
+            "pypaimon/execution/python/manifest/manifest_file_manager.py",
+            "pypaimon/execution/python/manifest/manifest_list_manager.py",
+            "pypaimon/execution/python/manifest/index_manifest_file.py",
+            "pypaimon/execution/python/manifest/partition_listing.py",
+            "pypaimon/execution/python/write/row_kind.py",
+            "pypaimon/manifest/reader.py",
             "pypaimon/execution/python/read/search/hybrid_search.py",
             "pypaimon/ray/vector_index_build.py",
             "pypaimon/execution/python/globalindex/btree/btree_index_reader.py",
@@ -199,7 +213,10 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/write/format_table_write.py",
             "pypaimon/execution/python/write/format_table_commit.py",
             "pypaimon/execution/python/write/bucket_metadata.py",
+            "pypaimon/execution/native/file_table.py",
+            "pypaimon/execution/native/metadata.py",
             "pypaimon/execution/native/read/table_read.py",
+            "pypaimon/execution/native/read/blob_batch.py",
             "pypaimon/execution/native/read/plan.py",
             "pypaimon/execution/native/read/system_table.py",
             "pypaimon/execution/native/read/vindex_reader.py",
@@ -220,6 +237,11 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/write/backend_dispatch.py",
+            "pypaimon/read/read_dispatch.py",
+            "pypaimon/globalindex/index_dispatch.py",
+            "pypaimon/table/source/search_dispatch.py",
+            "pypaimon/write/update_dispatch.py",
             "pypaimon/execution/python/write/external_path_provider.py",
             "pypaimon/execution/python/read/predicate_json_parser.py",
             "pypaimon/execution/python/write/merge_condition.py",
@@ -236,6 +258,15 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/casting/temporal_utils.py",
             "pypaimon/casting/row_to_string.py",
             "pypaimon/write/partition_spec.py",
+            "pypaimon/catalog/abstract_filesystem_catalog.py",
+            "pypaimon/catalog/rest/abstract_rest_catalog.py",
+            "pypaimon/execution/native/catalog/rest_catalog.py",
+            "pypaimon/execution/native/rest_catalog.py",
+            "pypaimon/write/row_kind.py",
+            "pypaimon/multimodal/primary_key_batch_lookup.py",
+            "pypaimon/manifest/manifest_file_manager.py",
+            "pypaimon/manifest/manifest_list_manager.py",
+            "pypaimon/manifest/index_manifest_file.py",
             "pypaimon/deletionvectors/__init__.py",
             "pypaimon/deletionvectors/deletion_vector.py",
             "pypaimon/deletionvectors/bitmap_deletion_vector.py",
@@ -340,8 +371,10 @@ class PackagingTest(unittest.TestCase):
                 supported = Version(python_version) >= Version("3.10")
                 self.assertEqual(1 if supported else 0, len(active))
                 if supported:
-                    self.assertNotIn("0.4.0", active[0].specifier)
-                    self.assertIn("0.5.0", active[0].specifier)
+                    self.assertNotIn("0.5.0", active[0].specifier)
+                    self.assertNotIn("0.6.0rc1", active[0].specifier)
+                    self.assertIn("0.6.0rc2", active[0].specifier)
+                    self.assertIn("0.6.0", active[0].specifier)
 
     def test_dev_group_reuses_product_extras(self):
         resolve = runpy.run_path(str(self.source / "dev/install.py"))["resolve_group"]

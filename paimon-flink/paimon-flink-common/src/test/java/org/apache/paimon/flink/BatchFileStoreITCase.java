@@ -252,6 +252,9 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
 
         paimonTable("T").createTag("tag2", 2);
 
+        assertThat(batchSql("SELECT * FROM T /*+ OPTIONS('scan.version'='1') */"))
+                .containsExactlyInAnyOrder(Row.of(1, 11, 111), Row.of(2, 22, 222));
+
         assertThat(batchSql("SELECT * FROM T /*+ OPTIONS('scan.snapshot-id'='1') */"))
                 .containsExactlyInAnyOrder(Row.of(1, 11, 111), Row.of(2, 22, 222));
 
@@ -375,7 +378,7 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
                 .hasRootCauseInstanceOf(IllegalArgumentException.class)
                 .hasRootCauseMessage(
                         "Only one of the following parameters may be set : "
-                                + "[scan.snapshot-id, scan.tag-name, scan.watermark, scan.timestamp, scan.timestamp-millis]");
+                                + "[scan.snapshot-id, scan.tag-name, scan.watermark, scan.timestamp, scan.timestamp-millis, scan.version]");
 
         assertThatThrownBy(
                         () ->

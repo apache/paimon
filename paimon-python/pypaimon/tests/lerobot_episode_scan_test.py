@@ -202,7 +202,7 @@ def test_full_scan_after_adding_variant_and_nested_columns(evolved_group):
 
 def test_scan_preserves_null_mask_on_required_variant(group, monkeypatch):
     _, opts, _, _, _, dataset_id = group
-    conn = connect(options=opts)
+    conn = connect(options={**opts, "native.enabled": False})
     get_table = conn.catalog.get_table
     mask = TableQueryAuthResult(None, {"stats": json.dumps({"name": "NULL"})})
 
@@ -472,7 +472,7 @@ def test_partial_frame_key_updates_use_current_episode_membership(group):
     # The second source has two six-frame Episodes at physical rows 8..19.
     builder = frames.new_batch_write_builder()
     updates = pa.table({"_ROW_ID": range(8, 20), "episode_index": [1] * 6 + [0] * 6})
-    messages = builder.new_update().new_update_by_row_id().update_columns(updates, ["episode_index"])
+    messages = builder.new_update().update_by_arrow_with_row_id(updates)
     commit = builder.new_commit()
     try:
         commit.commit(messages)

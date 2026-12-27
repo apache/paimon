@@ -17,9 +17,10 @@
 
 from typing import List, Optional
 
-import pandas
 import pyarrow
 
+from pypaimon.common.predicate import Predicate
+from pypaimon.table.source import TableRead
 from pypaimon.table.object.object_split import ObjectSplit
 
 # Shared schema remains available at the public module path.
@@ -33,7 +34,7 @@ OBJECT_TABLE_ARROW_SCHEMA = pyarrow.schema([
 ])
 
 
-class ObjectTableRead:
+class ObjectTableRead(TableRead):
     """Public object-table reader; enumeration executes lazily in Python."""
 
     def __init__(
@@ -41,14 +42,13 @@ class ObjectTableRead:
         table,
         projection: Optional[List[str]] = None,
         limit: Optional[int] = None,
+        predicate: Optional[Predicate] = None,
     ):
         self.table = table
         self.projection = projection
         self.limit = limit
+        self.predicate = predicate
 
     def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
         from pypaimon.execution.python.read.object_table_read import to_arrow
         return to_arrow(self, splits)
-
-    def to_pandas(self, splits: List[ObjectSplit]) -> pandas.DataFrame:
-        return self.to_arrow(splits).to_pandas()

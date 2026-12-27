@@ -17,6 +17,7 @@
 
 """Builder to build full-text search."""
 
+from pypaimon.common.native_support import require_native
 from abc import ABC, abstractmethod
 from copy import copy
 from typing import Optional
@@ -25,8 +26,7 @@ from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.table.source.search_types import FullTextRead, FullTextScan
-from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.options.options import Options
+from pypaimon.table.table import Table
 from pypaimon.index.pk.primary_key_index_definition import PrimaryKeyIndexFamily
 from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
 
@@ -72,7 +72,7 @@ class FullTextSearchBuilder(ABC):
 class FullTextSearchBuilderImpl(FullTextSearchBuilder):
     """Implementation for FullTextSearchBuilder."""
 
-    def __init__(self, table: 'FileStoreTable'):
+    def __init__(self, table: Table):
         self._table = table
         self._limit: int = 0
         self._field_name: Optional[str] = None
@@ -85,8 +85,10 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         return self
 
     def execute_local(self) -> GlobalIndexResult:
-        from pypaimon.table.source.search_dispatch import execute_full_text_search
-        return execute_full_text_search(self)
+        if self._table.options.native_enabled():
+            from pypaimon.execution.native.read.native_full_text_search import try_native_full_text_search
+            return require_native(try_native_full_text_search(self), 'this full-text search')
+        return self.new_full_text_read().read_plan(self.new_full_text_scan().scan())
 
     def with_query(self, field_name: str, query: str) -> 'FullTextSearchBuilder':
         self._field_name = field_name
@@ -143,13 +145,15 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         return predicate.new_index(name_to_idx[predicate.field])
 
     def new_full_text_scan(self) -> FullTextScan:
-        from pypaimon.table.source.search_dispatch import create_full_text_scan
         reject_search_under_query_auth(self._table)
         self._primary_key_full_text_definition()
-        return create_full_text_scan(self, copy(self))
+        if self._table.options.native_enabled():
+            from pypaimon.execution.native.read.native_search_plan import native_full_text_scan
+            return require_native(native_full_text_scan(self), 'this full-text search scan')
+        from pypaimon.execution.python.read.search.factories import new_full_text_scan
+        return new_full_text_scan(copy(self))
 
     def new_full_text_read(self) -> FullTextRead:
-        from pypaimon.table.source.search_dispatch import create_full_text_read
         reject_search_under_query_auth(self._table)
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")
@@ -158,15 +162,17 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
         definition = self._primary_key_full_text_definition()
         if definition is not None:
             from pypaimon.common.options.core_options import GlobalIndexSearchMode
-            mode = CoreOptions(
-                Options(dict(self._table.table_schema.options))
-            ).full_text_index_search_mode()
+            mode = self._table.options.full_text_index_search_mode()
             if mode != GlobalIndexSearchMode.FAST:
                 raise NotImplementedError(
                     "Primary-key full-text search only supports the FAST "
                     "full-text index search mode; FULL and DETAIL require "
                     "merge-aware logical-row fallback.")
-        return create_full_text_read(self, copy(self))
+        if self._table.options.native_enabled():
+            from pypaimon.execution.native.read.native_search_plan import native_full_text_read
+            return require_native(native_full_text_read(self), 'this full-text search read')
+        from pypaimon.execution.python.read.search.factories import new_full_text_read
+        return new_full_text_read(copy(self))
 
     def _text_columns(self):
         if self._query is None:
@@ -181,13 +187,12 @@ class FullTextSearchBuilderImpl(FullTextSearchBuilder):
 
     def _primary_key_full_text_definition(self):
         text_column = self._text_columns()[0]
-        core = CoreOptions(Options(dict(self._table.table_schema.options)))
-        if (not getattr(self._table.table_schema, 'primary_keys', None)
+        core = self._table.options
+        if (not self._table.primary_keys
                 or core.data_evolution_enabled()
                 or not core.full_text_index_columns()):
             return None
-        for definition in PrimaryKeyIndexDefinitions.create(
-                self._table.table_schema).definitions:
+        for definition in PrimaryKeyIndexDefinitions.from_fields(self._table.fields, core).definitions:
             if (definition.family == PrimaryKeyIndexFamily.FULL_TEXT
                     and definition.field_id == text_column.id):
                 return definition

@@ -21,7 +21,7 @@ import subprocess
 import sys
 import textwrap
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pyarrow as pa
 
@@ -54,20 +54,20 @@ def test_importing_and_configuring_special_table_readers_is_lazy():
     assert result.returncode == 0, result.stderr
 
 
-def test_native_system_scan_never_materializes_the_python_provider():
+def test_native_system_scan_returns_a_single_task_without_rows():
     from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
 
-    rows = pa.table({'id': [7, 11]})
     provider = SimpleNamespace(
+        system_table_name=lambda: 'snapshots',
         _build_arrow_table=Mock(side_effect=AssertionError('Python provider')),
-        base_table=SimpleNamespace(options=SimpleNamespace(native_read_enabled=lambda: True)),
+        base_table=SimpleNamespace(options=SimpleNamespace(native_enabled=lambda: True)),
     )
-    with patch('pypaimon.execution.native.read.system_table.try_read_native_system_table', return_value=rows):
-        plan = SystemTableScan(provider).plan()
+    plan = SystemTableScan(provider).plan()
     provider._build_arrow_table.assert_not_called()
     split, = plan.splits()
     assert isinstance(split, SystemSplit)
-    assert split.arrow_table().equals(rows)
+    assert split.row_count == 1
+    assert split.arrow_table() is None
 
 
 def test_python_system_scan_materializes_once_and_keeps_the_public_split():
@@ -75,8 +75,7 @@ def test_python_system_scan_materializes_once_and_keeps_the_public_split():
 
     rows = pa.table({'id': [3]})
     provider = SimpleNamespace(_build_arrow_table=Mock(return_value=rows))
-    with patch('pypaimon.execution.native.read.system_table.try_read_native_system_table', return_value=None):
-        plan = SystemTableScan(provider).plan()
+    plan = SystemTableScan(provider).plan()
     provider._build_arrow_table.assert_called_once_with()
     split, = plan.splits()
     assert isinstance(split, SystemSplit)

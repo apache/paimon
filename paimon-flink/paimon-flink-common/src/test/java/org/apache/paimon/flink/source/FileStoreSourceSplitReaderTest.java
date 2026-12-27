@@ -189,7 +189,11 @@ public class FileStoreSourceSplitReaderTest {
     private FileStoreSourceSplitReader createReader(
             TableRead tableRead, @Nullable Long limit, FileStoreSourceReaderMetrics metrics) {
         return new FileStoreSourceSplitReader(
-                tableRead, limit == null ? null : new RecordLimiter(limit), metrics, null, false);
+                tableRead,
+                limit == null ? null : new RecordLimiter(limit),
+                metrics,
+                FileStoreSourceReaderTest.READ_TYPE,
+                false);
     }
 
     private void innerTestOnce(int skip) throws Exception {
@@ -446,7 +450,7 @@ public class FileStoreSourceSplitReaderTest {
                         null,
                         new FileStoreSourceReaderMetrics(
                                 new FileStoreSourceReaderTest.DummyMetricGroup()),
-                        null,
+                        FileStoreSourceReaderTest.READ_TYPE,
                         false,
                         1);
         assignSplit(reader, new FileStoreSourceSplit("s", new TestingSplit()));
@@ -470,7 +474,7 @@ public class FileStoreSourceSplitReaderTest {
                         RecordLimiter.create(2L),
                         new FileStoreSourceReaderMetrics(
                                 new FileStoreSourceReaderTest.DummyMetricGroup()),
-                        null,
+                        FileStoreSourceReaderTest.READ_TYPE,
                         false,
                         budget)) {
             assignSplit(reader, new FileStoreSourceSplit("s", new TestingSplit()));

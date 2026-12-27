@@ -75,7 +75,7 @@ class DaftBlobTableQueryAuthTest(unittest.TestCase):
 
     def setUp(self):
         self.tempdir = tempfile.mkdtemp()
-        catalog_options = {"warehouse": os.path.join(self.tempdir, "wh")}
+        catalog_options = {"warehouse": os.path.join(self.tempdir, "wh"), "native.enabled": False}
         self.catalog = CatalogFactory.create(catalog_options)
         self.catalog.create_database("default", True)
         self.pa_schema = pa.schema([

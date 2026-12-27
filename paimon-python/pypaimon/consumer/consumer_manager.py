@@ -162,13 +162,8 @@ class ConsumerManager:
         """
         Clear consumers fully matching inclusion pattern but not exclusion pattern.
 
-        Inclusion patterns match the entire consumer ID. Use ``job.*`` to match a prefix.
-        Exclusion patterns retain prefix matching for compatibility. Use ``job$`` to
-        exclude only the exact ID.
-
-        Args:
-            including_pattern: Regex pattern fully matching consumers to delete
-            excluding_pattern: Optional regex pattern matching prefixes of consumers to keep
+        As in Java, both regexes match the entire consumer ID. Use ``job.*``
+        to include or exclude a prefix.
         """
         including_re = re.compile(including_pattern)
         excluding_re = (
@@ -179,7 +174,7 @@ class ConsumerManager:
         for consumer_id in consumer_ids:
             should_delete = bool(including_re.fullmatch(consumer_id))
             if excluding_re:
-                should_delete = should_delete and not excluding_re.match(
+                should_delete = should_delete and not excluding_re.fullmatch(
                     consumer_id
                 )
 

@@ -120,7 +120,7 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
         )
         require_columns(values_by_name, column_names, "write_row")
         require_columns(values_by_name, self.table.partition_keys, "write_row")
-        from pypaimon.write.row_kind import skip_write_row
+        from pypaimon.execution.python.write.row_kind import skip_write_row
 
         if skip_write_row(self.table, values_by_name, row.get_row_kind(), self.file_store_write.write_cols):
             return

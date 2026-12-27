@@ -137,6 +137,12 @@ class WhereParserCastLiteralTest(unittest.TestCase):
         self.assertFalse(_cast_literal('false', 'BOOLEAN'))
         self.assertFalse(_cast_literal('0', 'BOOLEAN'))
 
+    def test_cast_binary(self):
+        for type_name in ('BLOB', 'BINARY(3)', 'VARBINARY(32)'):
+            self.assertEqual('汉'.encode('utf-8'), _cast_literal('汉', type_name))
+            self.assertEqual(b'', _cast_literal('', type_name))
+            self.assertIsNone(_cast_literal(None, type_name))
+
     def test_cast_string(self):
         self.assertEqual(_cast_literal('hello', 'STRING'), 'hello')
         self.assertEqual(_cast_literal('hello', 'VARCHAR(100)'), 'hello')

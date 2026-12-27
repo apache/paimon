@@ -17,7 +17,53 @@
 
 """Convert public Python split values for Native execution."""
 
+from functools import cached_property
+
+from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.read import split_serializer
+from pypaimon.read.split import DataSplit
+from pypaimon.table.row.generic_row import GenericRowDeserializer
+from pypaimon.utils.path import to_file_io_path
+
+
+class _DataSplit(DataSplit):
+    """Only materialize file metadata when a Python caller inspects it."""
+
+    def __init__(self, table, split):
+        from pypaimon.table.source.deletion_file import DeletionFile
+        self._source = split
+        self._key_fields = table.trimmed_primary_keys_fields
+        self._partition = GenericRowDeserializer.from_bytes(split.partition_bytes(), table.partition_keys_fields)
+        self._bucket = split.bucket()
+        self.raw_convertible = split.raw_convertible()
+        self.snapshot_id = split.snapshot_id()
+        self.is_streaming = split.is_streaming()
+        self.bucket_path = split.bucket_path()
+        self.total_buckets = split.total_buckets()
+        deletions = split.deletion_files()
+        self.data_deletion_files = None if deletions is None else [
+            None if d is None else DeletionFile(to_file_io_path(d[0]), *d[1:]) for d in deletions]
+
+    @cached_property
+    def _files(self):
+        return [data_file(f, self._key_fields, self.bucket_path) for f in self._source.data_files()]
+
+
+def from_native_split(table, native):
+    from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.query_auth_split import QueryAuthSplit
+    from pypaimon.utils.range import Range
+
+    split = _DataSplit(table, native)
+    ranges = native.row_ranges()
+    if ranges is not None:
+        split = IndexedSplit(split, [Range(*r) for r in ranges], native.scores())
+    auth = native.auth_result()
+    if auth is not None:
+        split = QueryAuthSplit(split, TableQueryAuthResult(auth.filter, auth.column_masking))
+    split._native_split = native
+    return split
 
 
 def _native_read_split(split, ranges_use_row_ids):
@@ -66,6 +112,10 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
     only its row ranges to perform the physical read. File slices need the
     reader's tracking mode to map their local offsets to those ranges.
     """
+    from pypaimon.table.format.format_data_split import FormatDataSplit
+    from pypaimon.table.object.object_split import ObjectSplit
+    if isinstance(split, (FormatDataSplit, ObjectSplit)):
+        raise ValueError("Native reads require splits planned by the native table")
+    data = split_serializer.serialize_split_v1(_native_read_split(split, ranges_use_row_ids), include_scores=False)
     from pypaimon_rust.datafusion import Split as NativeSplit
-    return NativeSplit.deserialize(split_serializer.serialize_split_v1(
-        _native_read_split(split, ranges_use_row_ids), include_scores=False))
+    return NativeSplit.deserialize(data)

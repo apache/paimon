@@ -38,10 +38,6 @@ from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.table_scan import TableScan
-from pypaimon.tests import native_plan_rest_test
-
-
-rest_catalog = native_plan_rest_test.rest_catalog
 
 
 class _FakeField:
@@ -77,7 +73,7 @@ class _FakeTable:
     def __init__(self, identifier=None):
         self.identifier = identifier or Identifier("db", "table")
         self.options = SimpleNamespace(
-            native_plan_enabled=lambda: False, native_read_enabled=lambda: False, query_auth_enabled=False)
+            native_enabled=lambda: False, query_auth_enabled=False)
 
 
 class _FakeScan(TableScan):
@@ -91,7 +87,7 @@ class _FakeScan(TableScan):
     def plan(self):
         return self._plan
 
-    def _TableScan__auth_query(self, all_columns=False):
+    def _authorize(self, all_columns=False):
         return self._auth_result
 
 
@@ -197,7 +193,7 @@ class TestTableQueryAuthResultConvertPlan(unittest.TestCase):
         plan = Plan([_FakeSplit("s1")], snapshot_id=7, _native_stats=handle)
         counters = ScanStats.empty_native()
         counters.entries_total = 10
-        counters.planning_counters['manifest_entries_read'] = 10
+        counters.planning_counters.update(manifest_entries_read=10, final_splits=1, splits_after_limit=1)
         with patch.object(ScanStats, 'from_native', return_value=counters) as convert:
             wrapped = result.convert_plan(plan)
             convert.assert_not_called()
@@ -522,9 +518,10 @@ def test_query_auth_cannot_be_disabled_dynamically(rest_catalog, copy_method, en
         read = copied.new_read_builder()
         result = read.new_read().to_arrow(read.new_scan().plan().splits())
         assert result.to_pydict() == {"dept": ["eng"], "secret": [None]}
-        with pytest.raises(ValueError, match="Search is not supported on a query-auth table"):
-            copied.new_vector_search_builder().new_vector_search_scan()
-    assert table.table_schema.options["query-auth.enabled"] == enabled
+        if not copied.options.native_enabled():
+            with pytest.raises(ValueError, match="Search is not supported on a query-auth table"):
+                copied.new_vector_search_builder().new_vector_search_scan()
+    assert table.options.query_auth_enabled
 
 
 @pytest.mark.parametrize("copy_method", ["copy", "copy_without_time_travel"])

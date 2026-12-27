@@ -136,7 +136,7 @@ def _build_matched_transform(
     callable_input_columns: Optional[Sequence[str]] = None,
     native_enabled: bool = False,
 ):
-    from pypaimon.write.backend_dispatch import create_merge_batch_transform
+    from pypaimon.write.merge_transform import create_merge_batch_transform
     return create_merge_batch_transform(
         'update', clauses, on_map, on_pairs, update_cols, row_id_name,
         update_schema, callable_input_columns, native_enabled=native_enabled,
@@ -150,7 +150,7 @@ def _build_matched_delete_transform(
     delete_schema: pa.Schema,
     native_enabled: bool = False,
 ):
-    from pypaimon.write.backend_dispatch import create_merge_batch_transform
+    from pypaimon.write.merge_transform import create_merge_batch_transform
     return create_merge_batch_transform(
         'delete', clauses, on_map, row_id_name, delete_schema,
         native_enabled=native_enabled,
@@ -209,8 +209,7 @@ def build_self_merge_update_plan(
         table.copy_without_time_travel(dynamic_options)
         if dynamic_options else table
     )
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-    scan_table = scan_table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(scan_table))
+    scan_table = scan_table.copy_with_snapshot(scan_table.resolve_snapshot())
     read_builder = scan_table.new_read_builder().with_projection(projection)
     if scan_predicate is not None:
         read_builder.with_filter(scan_predicate)
@@ -434,7 +433,7 @@ def build_self_merge_delete_ds(
                 GlobalIndexSearchMode.FULL.value,
         }
     target_ds = read_paimon(
-        target_identifier, catalog_options,
+        target_identifier, catalog_options, _for_merge=True,
         projection=projection, snapshot_id=snapshot_id,
         _preserve_current_schema=True,
         **read_kwargs,
@@ -501,7 +500,7 @@ def build_matched_update_ds(
     projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
 
     target_ds = read_paimon(
-        target_identifier, catalog_options,
+        target_identifier, catalog_options, _for_merge=True,
         projection=projection, snapshot_id=snapshot_id,
     )
     update_schema = build_update_schema(target_pa_schema, update_cols, row_id_name)
@@ -569,7 +568,7 @@ def build_matched_delete_ds(
     projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
 
     target_ds = read_paimon(
-        target_identifier, catalog_options,
+        target_identifier, catalog_options, _for_merge=True,
         projection=projection, snapshot_id=snapshot_id,
     )
     delete_schema = build_delete_schema(row_id_name)
@@ -677,7 +676,7 @@ def distributed_update_apply(
     with_frid = update_ds.map_batches(_assign_frid, **map_kwargs)
 
     from pypaimon.schema.data_types import PyarrowFieldParser
-    target_pa = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
+    target_pa = PyarrowFieldParser.from_paimon_schema(table.fields)
     update_schema = build_update_schema(target_pa, cols, row_id_name)
     # Ray drops the schema of an empty shuffle input. A negative row id keeps
     # the group-by schema in a separate group that is never written.
@@ -719,7 +718,7 @@ def distributed_update_apply(
         )
         update = captured_table.new_batch_write_builder().new_update()
         worker = update.new_update_by_row_id(_precomputed_files_info=info)
-        from pypaimon.write.backend_dispatch import validate_row_id_update_rows
+        from pypaimon.write.row_id_plan import validate_row_id_update_rows
         validate_row_id_update_rows(
             worker, info, int(group[frid_col][0].as_py()), for_update[row_id_name])
         msgs = worker.update_columns(for_update, list(captured_cols))
@@ -761,7 +760,7 @@ def _read_output_schema(table, read_cols: Sequence[str]) -> "pa.Schema":
     from pypaimon.schema.arrow_schema import read_arrow_schema
     from pypaimon.table.special_fields import SpecialFields
 
-    full = read_arrow_schema(table.table_schema.fields + [SpecialFields.ROW_ID])
+    full = read_arrow_schema(table.fields + [SpecialFields.ROW_ID])
     return pa.schema([full.field(col) for col in read_cols])
 
 
@@ -969,7 +968,7 @@ def build_not_matched_insert_ds(
         unmatched = source_renamed.repartition(num_partitions)
     else:
         target_ds = read_paimon(
-            target_identifier, catalog_options,
+            target_identifier, catalog_options, _for_merge=True,
             projection=list(target_on), snapshot_id=snapshot_id,
         )
         target_renamed = target_ds.rename_columns(
@@ -983,7 +982,7 @@ def build_not_matched_insert_ds(
             right_on=tuple(f"t.{c}" for c in target_on),
         )
 
-    from pypaimon.write.backend_dispatch import create_merge_batch_transform
+    from pypaimon.write.merge_transform import create_merge_batch_transform
 
     _transform = create_merge_batch_transform(
         'insert', clauses, captured_field_names, out_schema,

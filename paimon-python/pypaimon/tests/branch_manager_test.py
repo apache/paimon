@@ -249,8 +249,10 @@ class SnapshotManagerBranchAwarenessTest(unittest.TestCase):
         from pypaimon.common.identifier import Identifier
         from pypaimon.snapshot.snapshot_loader import SnapshotLoader
 
-        sm = self.table.snapshot_manager()
-        # FileSystem path has no loader; inject one to exercise the
+        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+
+        sm = SnapshotManager(self.table.file_io, self.table.table_path)
+        # FileSystem path has no loader. Inject one to exercise the
         # rebranch code path. Mirrors Java SnapshotLoaderImpl.copyWithBranch.
         sm.snapshot_loader = SnapshotLoader(
             catalog_loader=object(),

@@ -16,12 +16,12 @@
 
 from types import SimpleNamespace
 
-from pypaimon.execution.python.read.scan_distribution import shard_range
+from pypaimon.read.scan_distribution import shard_range
 from pypaimon.multimodal.columns import _prepare_column_shard
 from pypaimon.read.read_support import close_read_source
-from pypaimon.write.backend_dispatch import create_python_shard_updator
+from pypaimon.read.plan import Plan
+from pypaimon.write.table_update import create_shard_update_execution
 from pypaimon.write.row_id_plan import capture_row_id_plan
-from pypaimon.write.update_validation import _authorize_update
 
 
 class _ShardError(RuntimeError):
@@ -74,7 +74,7 @@ def prepare_ray_column_update(operation, table, commit_user, inputs, schema, fn,
     if not count:
         return [], 0
 
-    context = ray.put((plan.table, commit_user, inputs, schema, fn, batch_size))
+    context = ray.put((plan.table, commit_user, inputs, schema, fn, batch_size, plan.snapshot_id))
     pending = []
     try:
         try:
@@ -105,9 +105,9 @@ def prepare_ray_column_update(operation, table, commit_user, inputs, schema, fn,
 
 
 def _prepare_shard(context, splits):
-    table, commit_user, inputs, schema, fn, batch_size = context
-    _authorize_update(table)
-    shard = create_python_shard_updator(table, inputs, schema.names, commit_user, splits=splits)
+    table, commit_user, inputs, schema, fn, batch_size, snapshot_id = context
+    shard = create_shard_update_execution(
+        table, inputs, schema.names, commit_user, 0, 1, plan=Plan(splits, snapshot_id=snapshot_id))
     progress = SimpleNamespace(phase="compute")
     try:
         result = _prepare_column_shard(shard, schema, fn, batch_size, progress)

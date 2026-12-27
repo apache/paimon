@@ -19,6 +19,7 @@
 package org.apache.paimon.flink;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.table.WideDecimalTestData;
 import org.apache.paimon.utils.DateTimeUtils;
 
 import org.apache.flink.table.api.config.ExecutionConfigOptions;
@@ -1877,6 +1878,34 @@ public class SchemaChangeITCase extends CatalogITCaseBase {
                         anyCauseMatches(
                                 UnsupportedOperationException.class,
                                 "Cannot drop primary keys on a non-empty table."));
+    }
+
+    @Test
+    public void testWideDecimalDirective() throws Exception {
+        sql(
+                "CREATE TABLE wide_ddl ("
+                        + "amount STRING NOT NULL COMMENT '__DECIMAL_FIELD;76,38; order amount')");
+        sql("ALTER TABLE wide_ddl ADD units STRING COMMENT '__DECIMAL_FIELD;39,0'");
+        WideDecimalTestData.assertDirectiveSchema(paimonTable("wide_ddl"));
+
+        String ddl = sql("SHOW CREATE TABLE wide_ddl").get(0).getField(0).toString();
+        assertThat(ddl).contains("__DECIMAL_FIELD;76,38; order amount", "__DECIMAL_FIELD;39,0");
+        // FileSystemCatalog assigns the new table's path. Replay the exported column definitions.
+        String createSql = ddl.split("\\s+WITH\\s+", 2)[0];
+        sql(createSql.replace("wide_ddl", "wide_copy"));
+        WideDecimalTestData.assertDirectiveSchema(paimonTable("wide_copy"));
+        sql("INSERT INTO wide_copy VALUES ('%s', '10')", WideDecimalTestData.AMOUNT);
+        assertThat(sql("SELECT * FROM wide_copy"))
+                .containsExactly(Row.of(WideDecimalTestData.AMOUNT, "10"));
+
+        sql("ALTER TABLE wide_copy MODIFY units STRING COMMENT 'quantity'");
+        assertThat(sql("SHOW CREATE TABLE wide_copy").get(0).getField(0).toString())
+                .contains("__DECIMAL_FIELD;39,0; quantity");
+        assertThatThrownBy(
+                        () ->
+                                sql(
+                                        "ALTER TABLE wide_copy MODIFY units STRING COMMENT '__DECIMAL_FIELD;76,38'"))
+                .hasStackTraceContaining("Should not alter existing field's type");
     }
 
     private static final String BLOB_TABLE_OPTIONS =
