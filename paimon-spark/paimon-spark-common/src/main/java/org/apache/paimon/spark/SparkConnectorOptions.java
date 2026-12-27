@@ -102,6 +102,15 @@ public class SparkConnectorOptions {
                             "Parallelism used to repartition a single-partition LIMIT input before "
                                     + "executing a lateral vector search.");
 
+    public static final ConfigOption<Boolean> VECTOR_SEARCH_LATERAL_JOIN_CENTROID_SHUFFLE_ENABLED =
+            key("vector-search.lateral-join.centroid-shuffle.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to partition lateral vector queries by routed centroid ID "
+                                    + "before searching index shards. Unsupported queries fail "
+                                    + "when this option is enabled.");
+
     public static final ConfigOption<Boolean> MERGE_SCHEMA =
             key("write.merge-schema")
                     .booleanType()

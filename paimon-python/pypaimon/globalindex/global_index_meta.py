@@ -35,7 +35,7 @@ class GlobalIndexMeta:
     index_meta: Optional[bytes] = None
     source_meta: Optional[bytes] = None
 
-    def has_centroid_bitmap_fields(self) -> bool:
+    def has_centroid_scalar_fields(self) -> bool:
         return bool(self.extra_field_ids) and self.is_centroid_index()
 
     def is_centroid_index(self) -> bool:

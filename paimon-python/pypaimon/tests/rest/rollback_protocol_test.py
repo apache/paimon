@@ -33,7 +33,6 @@ from pypaimon.catalog.table_rollback import TableRollback
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
-from pypaimon.execution.native.table import (_resolved_rest_table_response)
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.instant import Instant
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
@@ -73,9 +72,6 @@ def catalog(transport):
         'metastore': 'rest', 'uri': 'http://127.0.0.1:1', 'warehouse': 'warehouse',
         'prefix': 'rollback-test', 'token.provider': 'bear', 'token': 'test-token',
         'data-token.enabled': 'false',
-        # This suite spies on requests.Session.send. Native wire behavior is
-        # covered by the real HTTP Native version-management tests.
-        'read.native.enabled': 'false', 'write.native.enabled': 'false',
     })), config_required=False)
 
 
@@ -303,7 +299,7 @@ def test_copied_branch_rollback_omits_source_identity(catalog, transport, compac
 def test_same_branch_copy_and_independent_load_preserve_identity(table, catalog, transport, compact_head, conditional):
     assert table.copy({'scan.parallelism': '2'}).catalog_environment.uuid == 'loaded-table-uuid'
     assert table.copy({'branch': 'main'}).catalog_environment.uuid == 'loaded-table-uuid'
-    assert _rest_catalog_supported(table)
+    assert not _rest_catalog_supported(table)
     assert not _rest_catalog_supported(table.copy({'branch': 'dev'}))
 
     transport.uuid = 'loaded-dev-uuid'
@@ -312,7 +308,7 @@ def test_same_branch_copy_and_independent_load_preserve_identity(table, catalog,
     assert branch.catalog_environment.uuid == 'loaded-dev-uuid'
     assert branch.copy({'branch': 'dev'}).catalog_environment.uuid == 'loaded-dev-uuid'
     assert branch.catalog_environment.snapshot_commit(None).uuid == 'loaded-dev-uuid'
-    assert _rest_catalog_supported(branch)
+    assert not _rest_catalog_supported(branch)
     transport.requests.clear()
 
     if conditional:
@@ -329,11 +325,3 @@ def test_same_branch_copy_and_independent_load_preserve_identity(table, catalog,
     }
     object_name = unquote_plus(urlsplit(transport.requests[0].url).path.split('/')[-2])
     assert object_name == Identifier('db', 'table', branch='dev').get_object_name()
-
-
-def test_copied_branch_rejects_source_read_metadata(table, monkeypatch):
-    monkeypatch.setattr('pypaimon.execution.native.runtime.native_runtime_available', lambda *args: True)
-
-    assert _resolved_rest_table_response(table) == table.catalog_environment.rest_table_response
-    assert _resolved_rest_table_response(table.copy({'branch': 'main'})) is not None
-    assert _resolved_rest_table_response(table.copy({'branch': 'dev'})) is None

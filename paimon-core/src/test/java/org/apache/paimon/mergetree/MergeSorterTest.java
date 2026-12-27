@@ -27,6 +27,7 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.ReaderSupplier;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.SizedReaderSupplier;
 import org.apache.paimon.testutils.junit.parameterized.ParameterizedTestExtension;
@@ -46,18 +47,23 @@ import org.junit.jupiter.api.io.TempDir;
 import javax.annotation.Nullable;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link MergeSorter}. */
 @ExtendWith(ParameterizedTestExtension.class)
@@ -107,6 +113,31 @@ public class MergeSorterTest {
                         .collect(Collectors.toList());
         assertThat(files).isEmpty();
         this.ioManager.close();
+    }
+
+    @TestTemplate
+    public void testCloseReadersOnUncheckedIOException() {
+        AtomicInteger closeCount = new AtomicInteger();
+        RecordReader<KeyValue> first =
+                new IteratorRecordReader<KeyValue>(Collections.emptyIterator()) {
+                    @Override
+                    public void close() {
+                        closeCount.incrementAndGet();
+                    }
+                };
+        UncheckedIOException failure =
+                new UncheckedIOException(new IOException("Failed to read schema"));
+        ReaderSupplier<KeyValue> second =
+                () -> {
+                    throw failure;
+                };
+
+        assertThatThrownBy(
+                        () ->
+                                sorter.mergeSortNoSpill(
+                                        Arrays.asList(() -> first, second), null, null, null))
+                .isSameAs(failure);
+        assertThat(closeCount.get()).isEqualTo(1);
     }
 
     @TestTemplate

@@ -43,6 +43,7 @@ import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -147,8 +148,7 @@ class GlobalIndexQuery {
             Map<Integer, List<IndexGroup>> groups,
             Options options) {
         if (predicate instanceof LeafPredicate) {
-            LeafPredicate leaf =
-                    GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate, rowType);
+            LeafPredicate leaf = GlobalIndexEvaluator.indexLookup((LeafPredicate) predicate);
             Optional<FieldRef> field = GlobalIndexEvaluator.indexField(leaf);
             if (!field.isPresent()) {
                 return null;
@@ -362,6 +362,9 @@ class GlobalIndexQuery {
         boolean arrayFieldPredicate =
                 predicate instanceof LeafPredicate
                         && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform;
+        boolean textMatch =
+                predicate instanceof LeafPredicate
+                        && ((LeafPredicate) predicate).function() instanceof TextMatch;
         List<IndexGroup> selectedGroups = new ArrayList<>();
         for (IndexGroup group : fieldGroups) {
             // Child postings only cover supported membership predicates on the indexed child.
@@ -375,6 +378,7 @@ class GlobalIndexQuery {
             }
             // Scalar lookups use independent single-field index definitions.
             if (group.extraFields.isEmpty()
+                    && (!textMatch || TextMatch.INDEX_TYPE.equals(group.type))
                     && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
                             || RTreeGlobalIndexerFactory.canEvaluate(
                                     group.indexFields(), predicate))) {

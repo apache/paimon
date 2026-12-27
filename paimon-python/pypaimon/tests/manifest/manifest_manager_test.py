@@ -35,8 +35,8 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.data.timestamp import Timestamp
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import (MANIFEST_ENTRY_SCHEMA,
                                                      ManifestEntry)
@@ -157,7 +157,7 @@ def _write_zstandard_manifest_list_file(table, list_name):
     """Write a manifest list Avro object file using the zstandard codec (same as Java may emit)."""
     from io import BytesIO
     import fastavro
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
+    from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.manifest.schema.manifest_file_meta import (
         MANIFEST_FILE_META_SCHEMA, ManifestFileMeta)
     from pypaimon.table.row.generic_row import GenericRowSerializer
@@ -302,7 +302,7 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         return table, manager, entries
 
     def test_partition_and_bucket_filters_skip_file_decoding(self):
-        import pypaimon.manifest.manifest_file_manager as manager_module
+        import pypaimon.execution.python.manifest.manifest_file_manager as manager_module
 
         _, manager, entries = self._partitioned_manifest()
         name = 'selective-manifest.avro'
@@ -330,7 +330,7 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
         self.assertEqual(skip_record.call_count, 2)
 
     def test_single_manifest_read_does_not_create_executor(self):
-        import pypaimon.manifest.manifest_file_manager as manager_module
+        import pypaimon.execution.python.manifest.manifest_file_manager as manager_module
 
         _, manager, entries = self._partitioned_manifest()
         manifests = manager.rolling_write(
@@ -348,7 +348,7 @@ class ManifestFileManagerTest(_ManifestManagerSetup):
             ['selected.parquet', 'partition-pruned.parquet'])
 
     def test_reordered_manifest_fields_use_compatible_reader(self):
-        import pypaimon.manifest.manifest_file_manager as manager_module
+        import pypaimon.execution.python.manifest.manifest_file_manager as manager_module
 
         table, manager, entries = self._partitioned_manifest()
         schema = copy.deepcopy(MANIFEST_ENTRY_SCHEMA)

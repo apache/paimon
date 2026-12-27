@@ -19,6 +19,7 @@
 package org.apache.paimon.format.lance.jni;
 
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.ExceptionUtils;
 
 import com.lancedb.lance.file.LanceFileReader;
 import com.lancedb.lance.util.Range;
@@ -70,8 +71,13 @@ public class LanceReader {
                 existingFields = Collections.singletonList(fileFieldNames.iterator().next());
             }
             this.arrowReader = reader.readAll(existingFields, ranges, batchSize);
-        } catch (IOException e) {
-            throw new RuntimeException("Failed to open Lance file: " + path, e);
+        } catch (Throwable failure) {
+            try {
+                close();
+            } catch (Throwable closeFailure) {
+                ExceptionUtils.firstOrSuppressed(closeFailure, failure);
+            }
+            ExceptionUtils.rethrow(failure, "Failed to open Lance file: " + path);
         }
     }
 
@@ -84,23 +90,23 @@ public class LanceReader {
     }
 
     public void close() throws IOException {
-        if (arrowReader != null) {
-            arrowReader.close();
-            this.arrowReader = null;
-        }
+        AutoCloseable[] resources = {arrowReader, reader, rootAllocator};
+        arrowReader = null;
+        reader = null;
+        rootAllocator = null;
 
-        if (reader != null) {
-            try {
-                reader.close();
-            } catch (Exception e) {
-                throw new IOException(e);
+        Throwable failure = null;
+        for (AutoCloseable resource : resources) {
+            if (resource != null) {
+                try {
+                    resource.close();
+                } catch (Throwable closeFailure) {
+                    failure = ExceptionUtils.firstOrSuppressed(closeFailure, failure);
+                }
             }
-            this.reader = null;
         }
-
-        if (rootAllocator != null) {
-            rootAllocator.close();
-            this.rootAllocator = null;
+        if (failure != null) {
+            ExceptionUtils.rethrowIOException(failure);
         }
     }
 }

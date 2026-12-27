@@ -245,6 +245,11 @@ public interface FormatTable extends Table {
         }
 
         @Override
+        public Identifier identifier() {
+            return identifier;
+        }
+
+        @Override
         public String fullName() {
             return identifier.getFullName();
         }

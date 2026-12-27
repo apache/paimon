@@ -34,6 +34,8 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.PostponeFixedBucketWriteBuilder;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.apache.paimon.table.source.IncrementalSplit;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBucketException;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -42,12 +44,17 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN;
+import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP;
 import static org.apache.paimon.CoreOptions.INCREMENTAL_TO_AUTO_TAG;
 import static org.apache.paimon.data.BinaryString.fromString;
@@ -300,6 +307,184 @@ public class IncrementalTableTest extends TableTestBase {
         assertThatThrownBy(() -> read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG2,TAG1")))
                 .hasMessageContaining(
                         "Tag end TAG1 with snapshot id 1 should be >= tag start TAG2 with snapshot id 2");
+    }
+
+    @ParameterizedTest(name = "{0}, dv merge-on-read {1}")
+    @MethodSource("mergeModes")
+    public void testTagIncrementalMergesUnchangedFiles(String mode, boolean dvMergeOnRead)
+            throws Exception {
+        Identifier identifier = identifier("T");
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.INT())
+                        .column("col2", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "1")
+                        .option("write-only", "true");
+        if (dvMergeOnRead) {
+            // level 0 files are read and merged with the other files
+            schema.option("deletion-vectors.enabled", "true")
+                    .option("deletion-vectors.merge-on-read", "true");
+        }
+        GenericRow current;
+        boolean changed = true;
+        switch (mode) {
+            case "aggregation":
+                schema.option("merge-engine", "aggregation")
+                        .option("fields.col1.aggregate-function", "sum");
+                current = GenericRow.of(1, 105, 1);
+                break;
+            case "partial-update":
+                schema.option("merge-engine", "partial-update");
+                current = GenericRow.of(1, 5, 1);
+                break;
+            default:
+                // the new record has a smaller sequence, so the row does not change
+                schema.option("sequence.field", "col1");
+                current = GenericRow.of(1, 100, 1);
+                changed = false;
+        }
+        catalog.createTable(identifier, schema.build(), true);
+        Table table = catalog.getTable(identifier);
+
+        // snapshot 1 and 2: two files with different key ranges
+        write(table, GenericRow.of(1, 100, 1), GenericRow.of(2, 7, 7));
+        write(table, GenericRow.of(10, 1, 1));
+        // snapshot 3: only overlaps with the file of snapshot 1
+        write(table, GenericRow.of(1, 5, null));
+
+        table.createTag("TAG1", 2);
+        table.createTag("TAG2", 3);
+
+        // the row of key 1 in TAG2, it is in the diff only if it differs from TAG1
+        assertThat(read(table)).contains(current);
+        List<InternalRow> expected =
+                changed ? Collections.singletonList(current) : Collections.emptyList();
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
+                .containsExactlyElementsOf(expected);
+        assertThat(
+                        read(
+                                table,
+                                Pair.of(INCREMENTAL_BETWEEN, "2,3"),
+                                Pair.of(INCREMENTAL_BETWEEN_SCAN_MODE, "diff")))
+                .containsExactlyElementsOf(expected);
+
+        // the unchanged file of snapshot 2 does not overlap with the new file and is not read
+        IncrementalSplit split = incrementalSplit(table, "TAG1,TAG2");
+        assertThat(split.beforeFiles()).hasSize(1);
+        assertThat(split.afterFiles()).hasSize(2);
+    }
+
+    private static Stream<Arguments> mergeModes() {
+        return Stream.of("aggregation", "partial-update", "sequence-field")
+                .flatMap(mode -> Stream.of(Arguments.of(mode, false), Arguments.of(mode, true)));
+    }
+
+    @Test
+    public void testDeletionVectorIncrementalSkipsMergedFiles() throws Exception {
+        Identifier identifier = identifier("T");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.INT())
+                        .column("col2", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "1")
+                        .option("sequence.field", "col1")
+                        .option("deletion-vectors.enabled", "true")
+                        .option("deletion-vectors.merge-on-read", "true")
+                        .build();
+        catalog.createTable(identifier, schema, true);
+        Table table = catalog.getTable(identifier);
+
+        // every write is compacted, so no file stays at level 0
+        write(table, ioManager, GenericRow.of(1, 100, 1), GenericRow.of(20, 7, 7));
+        write(table, ioManager, GenericRow.of(10, 1, 1));
+        table.createTag("TAG1", table.latestSnapshot().get().id());
+        write(table, ioManager, GenericRow.of(1, 200, null));
+        table.createTag("TAG2", table.latestSnapshot().get().id());
+
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
+                .containsExactly(GenericRow.of(1, 200, null));
+        // the file of key 10 overlaps with the changed file of key 1 and 20, but is merged already
+        IncrementalSplit split = incrementalSplit(table, "TAG1,TAG2");
+        assertThat(split.beforeFiles()).hasSize(1);
+        assertThat(split.afterFiles()).hasSize(2);
+    }
+
+    @Test
+    public void testTagIncrementalReadsOnlyFilesOverlappingChanges() throws Exception {
+        Identifier identifier = identifier("T");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "1")
+                        .option("write-only", "true")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.v.aggregate-function", "sum")
+                        .build();
+        catalog.createTable(identifier, schema, true);
+        Table table = catalog.getTable(identifier);
+
+        // the key ranges of the files overlap in a chain: [0, 12], [10, 22], ...
+        for (int i = 0; i < 24; i++) {
+            write(table, GenericRow.of(10 * i, 1), GenericRow.of(10 * i + 12, 1));
+        }
+        write(table, GenericRow.of(0, 2));
+        table.createTag("TAG1", 24);
+        table.createTag("TAG2", 25);
+
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
+                .containsExactly(GenericRow.of(0, 3));
+        // only the first file can hold key 0
+        IncrementalSplit split = incrementalSplit(table, "TAG1,TAG2");
+        assertThat(split.beforeFiles()).hasSize(1);
+        assertThat(split.afterFiles()).hasSize(2);
+
+        // the changed ranges [0, 15] and [10, 100] are merged into [0, 100]
+        write(table, GenericRow.of(0, 1), GenericRow.of(15, 1));
+        write(table, GenericRow.of(10, 1), GenericRow.of(100, 1));
+        table.createTag("TAG3", 27);
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG2,TAG3")))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(0, 4),
+                        GenericRow.of(10, 2),
+                        GenericRow.of(15, 1),
+                        GenericRow.of(100, 2));
+        // the files of the first 11 commits and the one with key 0
+        split = incrementalSplit(table, "TAG2,TAG3");
+        assertThat(split.beforeFiles()).hasSize(12);
+        assertThat(split.afterFiles()).hasSize(14);
+
+        // [10, 20] lies in [0, 100], and the files between 100 and 200 are not read
+        write(table, GenericRow.of(0, 1), GenericRow.of(100, 1));
+        write(table, GenericRow.of(10, 1), GenericRow.of(20, 1));
+        write(table, GenericRow.of(200, 1));
+        table.createTag("TAG4", 30);
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG3,TAG4")))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(0, 5),
+                        GenericRow.of(10, 3),
+                        GenericRow.of(20, 2),
+                        GenericRow.of(100, 3),
+                        GenericRow.of(200, 2));
+        split = incrementalSplit(table, "TAG3,TAG4");
+        assertThat(split.beforeFiles()).hasSize(16);
+        assertThat(split.afterFiles()).hasSize(19);
+    }
+
+    private static IncrementalSplit incrementalSplit(Table table, String between) {
+        List<Split> splits =
+                table.copy(Collections.singletonMap(INCREMENTAL_BETWEEN.key(), between))
+                        .newReadBuilder()
+                        .newScan()
+                        .plan()
+                        .splits();
+        assertThat(splits).hasSize(1);
+        return (IncrementalSplit) splits.get(0);
     }
 
     @Test

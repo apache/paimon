@@ -377,26 +377,24 @@ class GlobalIndexVisibilityChecker {
             Snapshot snapshot, Map<BinaryRow, List<Range>> rangesToCheck, boolean checkLiveRows) {
         Map<BinaryRow, Map<GlobalIndexIdentifier, List<Range>>> indexedRangesByPartition =
                 new HashMap<>();
-        for (IndexManifestEntry entry : scanGlobalIndexes(table, snapshot)) {
-            GlobalIndexMeta globalIndex = entry.indexFile().globalIndexMeta();
-            if (globalIndex == null) {
+        List<IndexManifestEntry> entries =
+                scanGlobalIndexes(table, snapshot, globalIndexesByPartition.keySet());
+        CentroidIndexMeta.ScalarFields fields = new CentroidIndexMeta.ScalarFields(entries);
+        for (IndexManifestEntry entry : entries) {
+            if (CentroidIndexMeta.isFullTextIndex(entry.indexFile())) {
                 continue;
             }
-
             Set<GlobalIndexIdentifier> identifiers =
                     globalIndexesByPartition.get(entry.partition());
-            if (identifiers == null) {
-                continue;
-            }
 
-            GlobalIndexIdentifier identifier = identifierOf(entry);
+            GlobalIndexIdentifier identifier = new GlobalIndexIdentifier(entry, fields);
             Map<GlobalIndexIdentifier, List<Range>> indexed =
                     indexedRangesByPartition.computeIfAbsent(
                             entry.partition().copy(), k -> new HashMap<>());
-            Range range = globalIndex.rowRange();
-            if (identifier.centroidBitmap) {
+            Range range = entry.indexFile().globalIndexMeta().rowRange();
+            if (!identifier.centroidFields.isEmpty()) {
                 for (GlobalIndexIdentifier required : identifiers) {
-                    if (identifier.coversCentroidBitmap(required)) {
+                    if (identifier.coversCentroidFields(required)) {
                         indexed.computeIfAbsent(required, k -> new ArrayList<>()).add(range);
                     }
                 }
@@ -545,38 +543,34 @@ class GlobalIndexVisibilityChecker {
     private static Map<BinaryRow, Set<GlobalIndexIdentifier>> collectGlobalIndexesByPartition(
             FileStoreTable table, Snapshot snapshot, Set<BinaryRow> partitionsToTrack) {
         Map<BinaryRow, Set<GlobalIndexIdentifier>> indexesByPartition = new HashMap<>();
-        for (IndexManifestEntry entry : scanGlobalIndexes(table, snapshot)) {
-            GlobalIndexMeta globalIndex = entry.indexFile().globalIndexMeta();
-            if (globalIndex != null && partitionsToTrack.contains(entry.partition())) {
-                indexesByPartition
-                        .computeIfAbsent(entry.partition().copy(), k -> new HashSet<>())
-                        .add(identifierOf(entry));
+        List<IndexManifestEntry> entries = scanGlobalIndexes(table, snapshot, partitionsToTrack);
+        CentroidIndexMeta.ScalarFields fields = new CentroidIndexMeta.ScalarFields(entries);
+        for (IndexManifestEntry entry : entries) {
+            if (CentroidIndexMeta.isFullTextIndex(entry.indexFile())) {
+                continue;
             }
+            indexesByPartition
+                    .computeIfAbsent(entry.partition().copy(), k -> new HashSet<>())
+                    .add(new GlobalIndexIdentifier(entry, fields));
         }
         return indexesByPartition;
     }
 
     private static List<IndexManifestEntry> scanGlobalIndexes(
-            FileStoreTable table, Snapshot snapshot) {
+            FileStoreTable table, Snapshot snapshot, Set<BinaryRow> partitions) {
         return table.store()
                 .newIndexFileHandler()
                 .scan(
                         snapshot,
                         entry -> {
                             GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
-                            return meta != null
-                                    && (!CentroidIndexMeta.hasBitmapFields(meta)
-                                            || CentroidIndexMeta.isRoutingModel(entry.indexFile()));
+                            return partitions.contains(entry.partition())
+                                    && meta != null
+                                    && (!CentroidIndexMeta.hasScalarFields(meta)
+                                            || CentroidIndexMeta.isRoutingModel(entry.indexFile())
+                                            || CentroidIndexMeta.isFullTextIndex(
+                                                    entry.indexFile()));
                         });
-    }
-
-    private static GlobalIndexIdentifier identifierOf(IndexManifestEntry entry) {
-        GlobalIndexMeta globalIndex = entry.indexFile().globalIndexMeta();
-        return new GlobalIndexIdentifier(
-                entry.indexFile().indexType(),
-                globalIndex.indexFieldId(),
-                globalIndex.extraFieldIds(),
-                CentroidIndexMeta.hasBitmapFields(globalIndex));
     }
 
     private static class GlobalIndexIdentifier {
@@ -584,28 +578,27 @@ class GlobalIndexVisibilityChecker {
         private final String indexType;
         private final int indexFieldId;
         private final int[] extraFieldIds;
-        private final boolean centroidBitmap;
+        private final Map<Integer, String> centroidFields;
 
         private GlobalIndexIdentifier(
-                String indexType, int indexFieldId, int[] extraFieldIds, boolean centroidBitmap) {
-            this.indexType = indexType;
-            this.indexFieldId = indexFieldId;
+                IndexManifestEntry entry, CentroidIndexMeta.ScalarFields scalarFields) {
+            GlobalIndexMeta meta = entry.indexFile().globalIndexMeta();
+            this.indexType = entry.indexFile().indexType();
+            this.indexFieldId = meta.indexFieldId();
+            this.centroidFields = scalarFields.forRouter(entry);
+            int[] fields = meta.extraFieldIds();
+            // Only ordinary composite indexes depend on field order.
             this.extraFieldIds =
-                    extraFieldIds == null
-                            ? null
-                            : Arrays.copyOf(extraFieldIds, extraFieldIds.length);
-            this.centroidBitmap = centroidBitmap;
+                    centroidFields.isEmpty() && fields != null
+                            ? Arrays.copyOf(fields, fields.length)
+                            : null;
         }
 
-        private boolean coversCentroidBitmap(GlobalIndexIdentifier required) {
-            return required.centroidBitmap
+        private boolean coversCentroidFields(GlobalIndexIdentifier required) {
+            return !required.centroidFields.isEmpty()
                     && indexFieldId == required.indexFieldId
                     && indexType.equals(required.indexType)
-                    && Arrays.stream(required.extraFieldIds)
-                            .allMatch(
-                                    field ->
-                                            Arrays.stream(extraFieldIds)
-                                                    .anyMatch(id -> id == field));
+                    && centroidFields.entrySet().containsAll(required.centroidFields.entrySet());
         }
 
         @Override
@@ -619,14 +612,14 @@ class GlobalIndexVisibilityChecker {
 
             GlobalIndexIdentifier that = (GlobalIndexIdentifier) o;
             return indexFieldId == that.indexFieldId
-                    && centroidBitmap == that.centroidBitmap
                     && Objects.equals(indexType, that.indexType)
-                    && Arrays.equals(extraFieldIds, that.extraFieldIds);
+                    && Arrays.equals(extraFieldIds, that.extraFieldIds)
+                    && centroidFields.equals(that.centroidFields);
         }
 
         @Override
         public int hashCode() {
-            int result = Objects.hash(indexType, indexFieldId, centroidBitmap);
+            int result = Objects.hash(indexType, indexFieldId, centroidFields);
             result = 31 * result + Arrays.hashCode(extraFieldIds);
             return result;
         }

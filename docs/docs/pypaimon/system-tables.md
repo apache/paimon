@@ -28,7 +28,7 @@ under the License.
 PyPaimon exposes `table$<name>` system tables through the existing
 catalog and read-builder APIs. The supported short names are:
 `snapshots`, `schemas`, `options`, `manifests`, `files`, `partitions`,
-`tags`, and `branches`. Global tables under the `sys` database
+`tags`, `branches`, and `row_ranges`. Global tables under the `sys` database
 (`sys.all_tables`, `sys.catalog_options`, ...) and the streaming
 `audit_log` / `binlog` family are not exposed yet.
 
@@ -219,6 +219,22 @@ Every named branch with the branch directory's modification time.
 |---------------|-----------------------|--------------|
 | `branch_name` | STRING NOT NULL       | Primary key  |
 | `create_time` | TIMESTAMP(3) NOT NULL |              |
+
+### `$row_ranges`
+
+For a [Data Evolution table](../multimodal-table/data-evolution), each row describes the
+smallest inclusive row ID range that can be rewritten independently within a partition.
+Files with overlapping ranges belong to the same group. For example, `[0, 1]` and
+`[2, 3]` remain separate unless another file such as `[1, 2]` connects them.
+
+| Column               | Type            | Notes                                        |
+|----------------------|-----------------|----------------------------------------------|
+| `partition`          | STRING NOT NULL | `{}` for an unpartitioned table               |
+| `start_row_id`       | BIGINT NOT NULL | First row ID                                 |
+| `end_row_id`         | BIGINT NOT NULL | Last row ID                                  |
+| `file_count`         | BIGINT NOT NULL | Number of physical data files in the group   |
+| `file_size_in_bytes` | BIGINT NOT NULL | Total size of those files in bytes           |
+| `snapshot_id`        | BIGINT NOT NULL | Snapshot used to compute the ranges          |
 
 ## Limitations
 

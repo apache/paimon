@@ -307,4 +307,24 @@ public class IcebergCommitCallbackTest {
                         "file:/tmp/paimon/iceberg/mydb") // Defaults to CATALOG_STORAGE
                 );
     }
+
+    @Test
+    public void testCloseClosesMetadataCommitter() throws Exception {
+        IcebergCommitCallback callback =
+                mock(IcebergCommitCallback.class, Answers.CALLS_REAL_METHODS);
+        IcebergMetadataCommitter committer = mock(IcebergMetadataCommitter.class);
+        setField(callback, "metadataCommitter", committer);
+
+        callback.close();
+        verify(committer).close();
+    }
+
+    @Test
+    public void testCloseWithNullMetadataCommitter() throws Exception {
+        IcebergCommitCallback callback =
+                mock(IcebergCommitCallback.class, Answers.CALLS_REAL_METHODS);
+        setField(callback, "metadataCommitter", null);
+
+        assertThatCode(callback::close).doesNotThrowAnyException();
+    }
 }

@@ -19,6 +19,7 @@
 package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.dataevolution.SerializationAssignment;
 import org.apache.paimon.catalog.Identifier;
@@ -75,6 +76,7 @@ import javax.annotation.Nullable;
 
 import java.io.FileNotFoundException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -117,6 +119,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
     private boolean hasNonPartitionFilter;
     @Nullable private RowRangeIndex rowRangeIndex;
     private RecordComparator lazyPartitionComparator;
+    private RecordComparator lazyKeyComparator;
     private CacheMetrics dvMetaCacheMetrics;
 
     public SnapshotReaderImpl(
@@ -609,16 +612,24 @@ public class SnapshotReaderImpl implements SnapshotReader {
                                         Pair.of(part, bucket), Collections.emptyMap());
                 // A primary-key diff must read both versions of a shared file when its visible
                 // rows changed. Append diffs only read newly added files.
-                deduplicate(
-                        beforeEntries,
-                        dataEntries,
-                        file ->
-                                tableSchema.primaryKeys().isEmpty()
-                                        || sameDeletionVector(
-                                                part,
-                                                bucket,
-                                                beforeVectors.get(file),
-                                                afterVectors.get(file)));
+                Set<ManifestEntry> unchangedEntries =
+                        deduplicate(
+                                beforeEntries,
+                                dataEntries,
+                                file ->
+                                        tableSchema.primaryKeys().isEmpty()
+                                                || sameDeletionVector(
+                                                        part,
+                                                        bucket,
+                                                        beforeVectors.get(file),
+                                                        afterVectors.get(file)));
+                // with deletion vectors, only level 0 files are not merged yet
+                if (!isStreaming
+                        && diffMergesUnchangedFiles()
+                        && (!deletionVectors
+                                || hasLevel0File(beforeEntries, dataEntries, unchangedEntries))) {
+                    keepOverlappingUnchangedFiles(unchangedEntries, beforeEntries, dataEntries);
+                }
 
                 List<DataFileMeta> before =
                         beforeEntries.stream()
@@ -1156,10 +1167,108 @@ public class SnapshotReaderImpl implements SnapshotReader {
     }
 
     /**
+     * Whether the value of a key in a diff also depends on the records in files which are unchanged
+     * between the two snapshots. A deletion vector table without merge-on-read only reads the
+     * changed files as before. Otherwise only a deduplicate table without sequence field can take
+     * the newest record as the value.
+     */
+    private boolean diffMergesUnchangedFiles() {
+        if (tableSchema.primaryKeys().isEmpty()
+                || (deletionVectors && !options.deletionVectorsMergeOnRead())) {
+            return false;
+        }
+        MergeEngine mergeEngine = options.mergeEngine();
+        if (mergeEngine == MergeEngine.FIRST_ROW) {
+            return false;
+        }
+        return mergeEngine != MergeEngine.DEDUPLICATE || !options.sequenceField().isEmpty();
+    }
+
+    /**
+     * Add the unchanged entries whose key range overlaps with the key range of a changed file back
+     * to both sides of the diff. These are all the files which can hold a changed key, the other
+     * keys have the same files on both sides.
+     */
+    private void keepOverlappingUnchangedFiles(
+            Set<ManifestEntry> unchangedEntries,
+            List<ManifestEntry> beforeEntries,
+            List<ManifestEntry> dataEntries) {
+        if (unchangedEntries.isEmpty()) {
+            return;
+        }
+        RecordComparator comparator = keyComparator();
+        List<DataFileMeta> changedFiles = new ArrayList<>();
+        beforeEntries.forEach(entry -> changedFiles.add(entry.file()));
+        dataEntries.forEach(entry -> changedFiles.add(entry.file()));
+        changedFiles.sort((a, b) -> comparator.compare(a.minKey(), b.minKey()));
+
+        // merge the key ranges of the changed files
+        List<BinaryRow> minKeys = new ArrayList<>();
+        List<BinaryRow> maxKeys = new ArrayList<>();
+        for (DataFileMeta file : changedFiles) {
+            int last = maxKeys.size() - 1;
+            if (last >= 0 && comparator.compare(file.minKey(), maxKeys.get(last)) <= 0) {
+                if (comparator.compare(file.maxKey(), maxKeys.get(last)) > 0) {
+                    maxKeys.set(last, file.maxKey());
+                }
+            } else {
+                minKeys.add(file.minKey());
+                maxKeys.add(file.maxKey());
+            }
+        }
+
+        List<ManifestEntry> overlapping = new ArrayList<>();
+        for (ManifestEntry entry : unchangedEntries) {
+            DataFileMeta file = entry.file();
+            // the first range which does not end before the file
+            int low = 0;
+            int high = maxKeys.size();
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (comparator.compare(maxKeys.get(mid), file.minKey()) < 0) {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            if (low < maxKeys.size() && comparator.compare(minKeys.get(low), file.maxKey()) <= 0) {
+                overlapping.add(entry);
+            }
+        }
+        if (!overlapping.isEmpty()) {
+            beforeEntries.addAll(overlapping);
+            dataEntries.addAll(overlapping);
+        }
+    }
+
+    @SafeVarargs
+    private static boolean hasLevel0File(Collection<ManifestEntry>... entries) {
+        for (Collection<ManifestEntry> list : entries) {
+            for (ManifestEntry entry : list) {
+                if (entry.file().level() == 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private RecordComparator keyComparator() {
+        if (lazyKeyComparator == null) {
+            lazyKeyComparator =
+                    CodeGenUtils.newRecordComparator(
+                            tableSchema.logicalTrimmedPrimaryKeysType().getFieldTypes());
+        }
+        return lazyKeyComparator;
+    }
+
+    /**
      * Remove unchanged entries common to both lists using HashSet for O(n+m) complexity instead of
      * O(n*m) with List.remove().
+     *
+     * @return the removed entries
      */
-    private static void deduplicate(
+    private static Set<ManifestEntry> deduplicate(
             List<ManifestEntry> beforeEntries,
             List<ManifestEntry> dataEntries,
             Filter<String> unchangedFile) {
@@ -1174,5 +1283,6 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     return false;
                 });
         dataEntries.removeAll(commonEntries);
+        return commonEntries;
     }
 }

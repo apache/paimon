@@ -123,7 +123,7 @@ The following table lists the type mapping from Paimon type to Orc type.
 | STRING | bytes | STRING |
 | BOOLEAN | long | BOOLEAN |
 | BYTES | bytes | BINARY |
-| DECIMAL | decimal | DECIMAL |
+| DECIMAL(P, S), P <= 38 | decimal | DECIMAL |
 | TINYINT | long | BYTE |
 | SMALLINT | long | SHORT |
 | INT | long | INT |
@@ -239,7 +239,8 @@ The following table lists the type mapping from Paimon type to Lance (Arrow) typ
 | CHAR / VARCHAR / STRING | UTF8 |
 | BOOLEAN | BOOL |
 | BINARY / VARBINARY | BINARY |
-| DECIMAL(P, S) | DECIMAL128(P, S) |
+| DECIMAL(P, S), P <= 38 | DECIMAL128(P, S) |
+| DECIMAL(P, S), 39 <= P <= 76 | DECIMAL256(P, S) |
 | TINYINT | INT8 |
 | SMALLINT | INT16 |
 | INT | INT32 |
@@ -280,7 +281,7 @@ Format Options:
 | `vortex.write.edition` | core2025.10.0 | String | The Vortex edition that writers use. An edition sets the encodings and layouts that a file can contain. The default is readable by Paimon 2.0 and 2.1 in Java and in PyPaimon. See the upgrade order below before you set a newer edition. |
 
 Java writers hand at least 8192 rows to Vortex in each batch, because every batch costs a native
-call and becomes a separate chunk. `write-batch-memory` still limits the memory of each batch.
+call and becomes a separate chunk. `write.batch-memory` still limits the memory of each batch.
 
 Upgrade and rollback:
 

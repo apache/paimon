@@ -33,9 +33,7 @@ from pypaimon.execution.python.globalindex.global_index_evaluator import GlobalI
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.read.read_dispatch import _python_scan_execution
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
 from pypaimon.tests.data_evolution_test_helpers import (
     BatchModeMixin,
     DataEvolutionTestBase,
@@ -334,12 +332,12 @@ class DataEvolutionGlobalIndexCoverageTest(unittest.TestCase):
 
 class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_full_fallback_groups_are_pruned_before_split_packing(self):
         from pypaimon.execution.python.read.scanner.file_scanner import (_GlobalIndexPlanningResult)
 
         with tempfile.TemporaryDirectory() as warehouse:
-            catalog = CatalogFactory.create({'warehouse': warehouse})
+            catalog = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': False})
             catalog.create_database('default', False)
             schema = Schema.from_pyarrow_schema(
                 pa.schema([('key', pa.int64()), ('value', pa.string())]),
@@ -380,17 +378,17 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
             )
 
             baseline_scan = read_builder.new_scan()
-            baseline_scanner = _python_scan_execution(baseline_scan)._file_scanner()
+            baseline_scanner = baseline_scan._planner()._file_scanner()
             baseline_scanner._global_index_result = index_plan
             baseline_scanner.predicate_for_stats = None
             baseline_plan = baseline_scan.plan()
 
             scan = read_builder.new_scan()
-            _python_scan_execution(scan)._file_scanner()._global_index_result = index_plan
+            scan._planner()._file_scanner()._global_index_result = index_plan
             plan = scan.plan()
 
             stats_scan = read_builder.new_scan()
-            _python_scan_execution(stats_scan)._file_scanner()._global_index_result = index_plan
+            stats_scan._planner()._file_scanner()._global_index_result = index_plan
             stats_plan, stats = stats_scan.scan_with_stats()
 
             self.assertEqual(
@@ -430,6 +428,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
         predicate = Predicate(method="equal", index=0, field="id", literals=[1])
         scanner = FileScanner.__new__(FileScanner)
+        scanner.file_creation_time_millis = None
         scanner.is_streaming = False
         scanner.predicate = predicate
         scanner.partition_key_predicate = None
@@ -466,6 +465,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
         from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner, _GlobalIndexPlanningResult)
 
         scanner = FileScanner.__new__(FileScanner)
+        scanner.file_creation_time_millis = None
         scanner.idx_of_this_subtask = None
         scanner.start_pos_of_this_subtask = None
         scanner.manifest_scanner = unittest.mock.MagicMock(
@@ -517,6 +517,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
             fields = [DataField(0, 'id', AtomicType('INT'))]
 
         scanner = FileScanner.__new__(FileScanner)
+        scanner.file_creation_time_millis = None
         scanner.is_streaming = False
         scanner.predicate = Predicate(
             method="equal", index=0, field="id", literals=[1])
@@ -540,6 +541,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
 
 class PlanSnapshotFetchRegressionTest(
         BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
+    catalog_options = {'native.enabled': False}
 
     table_options = {
         'row-tracking.enabled': 'true',
@@ -548,7 +550,7 @@ class PlanSnapshotFetchRegressionTest(
         'bucket': '-1',
     }
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_plan_accepts_row_ranges_without_bitmap(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(
@@ -569,7 +571,7 @@ class PlanSnapshotFetchRegressionTest(
         self.assertEqual(
             [], read_builder.new_scan().with_row_ranges([]).plan().splits())
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_plan_fetches_latest_snapshot_only_once(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(
@@ -581,14 +583,15 @@ class PlanSnapshotFetchRegressionTest(
         rb = fresh_table.new_read_builder()
         rb = rb.with_filter(rb.new_predicate_builder().equal('id', 1))
 
-        orig_get_latest = SnapshotManager.get_latest_snapshot
+        manager_type = type(fresh_table.snapshot_manager())
+        orig_get_latest = manager_type.get_latest_snapshot
         call_count = [0]
 
         def counting(self_sm, *args, **kwargs):
             call_count[0] += 1
             return orig_get_latest(self_sm, *args, **kwargs)
 
-        with patch.object(SnapshotManager, 'get_latest_snapshot', counting):
+        with patch.object(manager_type, 'get_latest_snapshot', counting):
             rb.new_scan().plan().splits()
 
         self.assertEqual(
@@ -597,7 +600,17 @@ class PlanSnapshotFetchRegressionTest(
                 "duplicate from #7513: manifest_scanner + "
                 "DataEvolutionGlobalIndexScanner.create both fetch independently.")
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
+    def test_index_scan_rejects_missing_dynamic_snapshot(self):
+        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
+            DataEvolutionGlobalIndexScanner)
+
+        table = self._create_table().copy({'scan.snapshot-id': '42'})
+        predicate = table.new_read_builder().new_predicate_builder().equal('id', 1)
+        with self.assertRaisesRegex(ValueError, "Snapshot id '42'"):
+            DataEvolutionGlobalIndexScanner.create(table, predicate=predicate)
+
+    @pytest.mark.python_only
     def test_time_travel_plan(self):
         table = self._create_table()
         self._write_arrow(table, pa.table(

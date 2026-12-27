@@ -20,9 +20,12 @@ package org.apache.paimon.vector.index;
 
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.globalindex.AbstractVectorGlobalIndexReader;
+import org.apache.paimon.globalindex.CentroidBatchIndexReader;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidShardFilterReader;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.globalindex.GlobalIndexReader;
+import org.apache.paimon.globalindex.OffsetGlobalIndexReader;
 import org.apache.paimon.globalindex.ScoreGetter;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.VectorIndexUtils;
@@ -33,6 +36,7 @@ import org.apache.paimon.predicate.BatchVectorSearch;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.utils.IOFunction;
+import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.RoaringNavigableMap64;
 import org.apache.paimon.vector.index.NativeVectorGlobalIndexReader.RangeQueries;
@@ -59,15 +63,19 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Routes queries to shard files using row IDs relative to their shared range. */
 final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexReader
-        implements CentroidShardFilterReader {
+        implements CentroidShardFilterReader, CentroidBatchIndexReader {
     private static final int JOINT_OUTER_PROBES = 4;
     private static final int[] NO_CENTERS = new int[0];
+    // Keep a bounded prefix to avoid evicting and reopening every file in a sequential scan.
+    private static final int MAX_CACHED_SHARD_READERS = 4;
+    private static final int MAX_CACHED_SHARD_FILTERS = 16;
 
     private final GlobalIndexFileReader files;
     private final CentroidIndexFile routing;
@@ -79,7 +87,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     private final long vectorCount;
     private final String indexType;
     private CentroidRouter model;
-    private IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter;
+    private volatile IOFunction<CentroidIndexFile, RoaringNavigableMap64> shardFilter;
     private volatile boolean closed;
 
     NativeCentroidRoutedIndexReader(
@@ -181,8 +189,230 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 files, Collections.singletonList(shard), fieldType, executor, indexType);
     }
 
+    @Override
+    public int[] route(float[] vector, int nprobe) {
+        if (vectorCount == 0) {
+            return NO_CENTERS;
+        }
+        int width = Math.min(nprobe, routing.nlist());
+        return Arrays.stream(model().findNearestCentroids(vector, width))
+                .filter(shards::containsKey)
+                .toArray();
+    }
+
+    @Override
+    public GlobalIndexReader openCentroidShard(int centroidId) {
+        List<CentroidIndexFile> filesForCentroid = shards.get(centroidId);
+        if (filesForCentroid == null) {
+            return null;
+        }
+        RoutedShardReader routed = new RoutedShardReader(filesForCentroid);
+        if (filesForCentroid.size() == 1 && shardFilter == null) {
+            // Preserve scalar and range searches on the same lazily loaded file. Batch Top-K
+            // handles its own offsets so that it can reuse the file-local filter.
+            CentroidIndexFile file = filesForCentroid.get(0);
+            NativeVectorGlobalIndexReader reader = openShard(file);
+            routed.readers.put(file, reader);
+            long offset = file.rowIdOffset();
+            return new OffsetGlobalIndexReader(reader, offset, offset + file.rowRangeSize() - 1) {
+                @Override
+                public CompletableFuture<List<Optional<ScoredGlobalIndexResult>>>
+                        visitBatchVectorSearch(BatchVectorSearch batch) {
+                    return routed.visitBatchVectorSearch(batch);
+                }
+
+                @Override
+                public void close() throws IOException {
+                    routed.close();
+                }
+            };
+        }
+        return routed;
+    }
+
+    private final class RoutedShardReader extends AbstractVectorGlobalIndexReader {
+        private final List<CentroidIndexFile> shardFiles;
+        private final Map<CentroidIndexFile, NativeVectorGlobalIndexReader> readers =
+                new HashMap<>();
+        private final Map<CentroidIndexFile, RoutedShardFilter> filters = new HashMap<>();
+        // Native searches on different files can run concurrently. Close waits for active reads.
+        private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
+        private volatile boolean shardClosed;
+        @Nullable private RoaringNavigableMap64 filterInput;
+        @Nullable private IOFunction<CentroidIndexFile, RoaringNavigableMap64> fileFilter;
+        private int filterLimit;
+
+        private RoutedShardReader(List<CentroidIndexFile> shardFiles) {
+            this.shardFiles = shardFiles;
+        }
+
+        @Override
+        public synchronized CompletableFuture<List<Optional<ScoredGlobalIndexResult>>>
+                visitBatchVectorSearch(BatchVectorSearch batch) {
+            checkArgument(!shardClosed, "Centroid shard reader is closed.");
+            IOFunction<CentroidIndexFile, RoaringNavigableMap64> currentFileFilter = shardFilter;
+            if (shardFiles.size() > 1 || currentFileFilter != null) {
+                checkArgument(
+                        batch.options().containsKey(CENTROID_NPROBE),
+                        "Explicit centroid.nprobe required.");
+            }
+            // Shuffle batches share the plan's read-only, range-relative bitmap by reference.
+            RoaringNavigableMap64 include = batch.includeRowIds();
+            if (filterInput != include
+                    || filterLimit != batch.limit()
+                    || fileFilter != currentFileFilter) {
+                filters.clear();
+                filterInput = include;
+                filterLimit = batch.limit();
+                fileFilter = currentFileFilter;
+            }
+            if (shardFiles.size() == 1) {
+                CentroidIndexFile file = shardFiles.get(0);
+                long offset = file.rowIdOffset();
+                CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> result =
+                        searchFile(file, batch);
+                return offset == 0
+                        ? result
+                        : result.thenApply(
+                                hits -> {
+                                    List<Optional<ScoredGlobalIndexResult>> results =
+                                            new ArrayList<>(hits.size());
+                                    hits.forEach(
+                                            hit -> results.add(hit.map(r -> r.offset(offset))));
+                                    return results;
+                                });
+            }
+
+            List<ShardTopK> topK = new ArrayList<>(batch.vectorCount());
+            for (int i = 0; i < batch.vectorCount(); i++) {
+                topK.add(new ShardTopK(batch.limit()));
+            }
+            CompletableFuture<?>[] pending = new CompletableFuture<?>[shardFiles.size()];
+            for (int i = 0; i < shardFiles.size(); i++) {
+                CentroidIndexFile file = shardFiles.get(i);
+                pending[i] =
+                        searchFile(file, batch)
+                                .thenAccept(
+                                        hits -> {
+                                            for (int q = 0; q < hits.size(); q++) {
+                                                Optional<ScoredGlobalIndexResult> hit = hits.get(q);
+                                                if (hit.isPresent()) {
+                                                    topK.get(q).add(hit.get(), file.rowIdOffset());
+                                                }
+                                            }
+                                        });
+            }
+            return CompletableFuture.allOf(pending)
+                    .thenApply(
+                            done -> {
+                                List<Optional<ScoredGlobalIndexResult>> results =
+                                        new ArrayList<>(topK.size());
+                                topK.forEach(hits -> results.add(hits.finish()));
+                                return results;
+                            });
+        }
+
+        private CompletableFuture<List<Optional<ScoredGlobalIndexResult>>> searchFile(
+                CentroidIndexFile file, BatchVectorSearch batch) {
+            RoutedShardFilter filter = filters.get(file);
+            if (filter == null) {
+                RoaringNavigableMap64 rows =
+                        filterInput == null ? null : file.localRowIds(filterInput);
+                if (fileFilter != null && (rows == null || !rows.isEmpty())) {
+                    try {
+                        RoaringNavigableMap64 matching = fileFilter.apply(file);
+                        rows = rows == null ? matching : RoaringNavigableMap64.and(rows, matching);
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                }
+                filter = new RoutedShardFilter(rows, batch.limit());
+                if (filters.size() < MAX_CACHED_SHARD_FILTERS) {
+                    filters.put(file, filter);
+                }
+            }
+            if (filter.scope.effectiveK == 0) {
+                return CompletableFuture.completedFuture(
+                        Collections.nCopies(batch.vectorCount(), Optional.empty()));
+            }
+            NativeVectorGlobalIndexReader reader = readers.get(file);
+            if (reader == null && readers.size() < MAX_CACHED_SHARD_READERS) {
+                reader = openShard(file);
+                readers.put(file, reader);
+            }
+            NativeVectorGlobalIndexReader cached = reader;
+            SearchScope scope = filter.scope;
+            BatchVectorSearch query =
+                    VectorIndexUtils.isMultiVector(fieldType)
+                            ? new BatchVectorSearch(
+                                            batch.vectors(),
+                                            batch.limit(),
+                                            batch.fieldName(),
+                                            batch.options())
+                                    .withIncludeRowIds(filter.rows)
+                            : batch;
+            return CompletableFuture.supplyAsync(
+                    () -> searchFile(file, cached, query, scope), executor);
+        }
+
+        private List<Optional<ScoredGlobalIndexResult>> searchFile(
+                CentroidIndexFile file,
+                @Nullable NativeVectorGlobalIndexReader cached,
+                BatchVectorSearch batch,
+                SearchScope scope) {
+            lifecycle.readLock().lock();
+            try {
+                checkArgument(!shardClosed, "Centroid shard reader is closed.");
+                if (cached != null) {
+                    synchronized (cached) {
+                        checkArgument(!shardClosed, "Centroid shard reader is closed.");
+                        return cached.searchShardBatch(batch, false, scope);
+                    }
+                }
+                try (NativeVectorGlobalIndexReader reader = openShard(file)) {
+                    return reader.searchShardBatch(batch, false, scope);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            } finally {
+                lifecycle.readLock().unlock();
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            synchronized (this) {
+                shardClosed = true;
+                filterInput = null;
+                fileFilter = null;
+                filters.clear();
+            }
+            lifecycle.writeLock().lock();
+            try {
+                IOUtils.closeAll(readers.values());
+            } catch (IOException | RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IOException(e);
+            } finally {
+                readers.clear();
+                lifecycle.writeLock().unlock();
+            }
+        }
+    }
+
+    private final class RoutedShardFilter {
+        private final SearchScope scope;
+        @Nullable private final RoaringNavigableMap64 rows;
+
+        private RoutedShardFilter(@Nullable RoaringNavigableMap64 rows, int limit) {
+            this.scope = SearchScope.of(rows, limit);
+            this.rows = VectorIndexUtils.isMultiVector(fieldType) ? rows : null;
+        }
+    }
+
     private int initialWidth(VectorSearch query) {
-        String width = query.options().get("centroid.nprobe");
+        String width = query.options().get(CENTROID_NPROBE);
         if ("diskann".equals(indexType) && query.options().containsKey("ivf.nprobe")) {
             throw new IllegalArgumentException(
                     "Use centroid.nprobe for DiskANN outer routing and diskann.l_search for graph search");
@@ -433,7 +663,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     }
 
     private boolean automatic(VectorSearch query) {
-        return !query.options().containsKey("centroid.nprobe");
+        return !query.options().containsKey(CENTROID_NPROBE);
     }
 
     @Override
@@ -797,7 +1027,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             Route route = plans.get(i);
             if (route.centers.length > 0) {
                 int visited = route.visited.size();
-                if (!batch.options().containsKey("centroid.nprobe")
+                if (!batch.options().containsKey(CENTROID_NPROBE)
                         && visited < routing.nlist()
                         && route.matches.size() < required) {
                     int width = (int) Math.min(routing.nlist(), (long) visited * 2);

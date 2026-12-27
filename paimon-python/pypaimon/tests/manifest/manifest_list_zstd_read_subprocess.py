@@ -40,7 +40,7 @@ def main():
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.options import Options
     from pypaimon.common.options.config import CatalogOptions
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
+    from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 
     catalog = FileSystemCatalog(Options({CatalogOptions.WAREHOUSE.key(): warehouse_path}))
     table = catalog.get_table(Identifier.from_string(catalog_table_id))

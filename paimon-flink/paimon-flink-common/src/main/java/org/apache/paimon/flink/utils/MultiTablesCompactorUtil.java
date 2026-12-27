@@ -34,32 +34,26 @@ public class MultiTablesCompactorUtil {
     private static final Logger LOG = LoggerFactory.getLogger(MultiTablesCompactorUtil.class);
 
     public static Map<String, String> compactOptions(boolean isStreaming) {
+        Map<String, String> options = sourceOptions(isStreaming);
+        options.put(CoreOptions.WRITE_ONLY.key(), "false");
+        return options;
+    }
+
+    public static Map<String, String> sourceOptions(boolean isStreaming) {
+        Map<String, String> options = new HashMap<>();
         if (isStreaming) {
-            // set 'streaming-compact' and remove 'scan.bounded.watermark'
-            return new HashMap<String, String>() {
-                {
-                    put(
-                            CoreOptions.STREAM_SCAN_MODE.key(),
-                            CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE.getValue());
-                    put(CoreOptions.SCAN_BOUNDED_WATERMARK.key(), null);
-                    put(CoreOptions.WRITE_ONLY.key(), "false");
-                }
-            };
+            options.put(
+                    CoreOptions.STREAM_SCAN_MODE.key(),
+                    CoreOptions.StreamScanMode.COMPACT_BUCKET_TABLE.getValue());
+            options.put(CoreOptions.SCAN_BOUNDED_WATERMARK.key(), null);
         } else {
-            // batch compactor source will compact all current files
-            return new HashMap<String, String>() {
-                {
-                    put(CoreOptions.SCAN_TIMESTAMP_MILLIS.key(), null);
-                    put(CoreOptions.SCAN_TIMESTAMP.key(), null);
-                    put(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(), null);
-                    put(CoreOptions.SCAN_SNAPSHOT_ID.key(), null);
-                    put(
-                            CoreOptions.SCAN_MODE.key(),
-                            CoreOptions.StartupMode.LATEST_FULL.toString());
-                    put(CoreOptions.WRITE_ONLY.key(), "false");
-                }
-            };
+            // A batch compactor reads all current files, even on a dynamically selected view.
+            CoreOptions.TIME_TRAVEL_KEYS.forEach(key -> options.put(key, null));
+            options.put(CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(), null);
+            options.put(
+                    CoreOptions.SCAN_MODE.key(), CoreOptions.StartupMode.LATEST_FULL.toString());
         }
+        return options;
     }
 
     public static boolean shouldCompactTable(

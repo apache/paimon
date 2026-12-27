@@ -36,12 +36,8 @@ class FieldAggregator(ABC):
     """Per-field aggregator base class.
 
     Concrete subclasses implement :meth:`agg` and may override
-    :meth:`reset`. :meth:`retract` is intentionally left as the default
-    "refuse" implementation: pypaimon's ``AggregateMergeFunction``
-    rejects ``DELETE`` / ``UPDATE_BEFORE`` rows up-front, so no
-    aggregator's ``retract`` is reachable from the read path. The hook
-    is kept so a future PR can add retract semantics without changing
-    every subclass.
+    :meth:`reset` and :meth:`retract`. ``AggregateMergeFunction`` calls
+    :meth:`retract` for ``UPDATE_BEFORE`` / ``DELETE`` rows.
     """
 
     def __init__(self, name: str, field_type: DataType):
@@ -65,17 +61,29 @@ class FieldAggregator(ABC):
         """
 
     def retract(self, accumulator: Any, retract_field: Any) -> Any:
-        """Refuse the retract operation by default.
-
-        ``AggregateMergeFunction`` rejects retract rows at :meth:`add`
-        time, so this path is currently unreachable from the read
-        pipeline. The hook is kept for forward-compatibility: a future
-        PR that wires retract through the merge function can override
-        this on the aggregators that actually support it (sum, product,
-        last_value, ...).
-        """
+        """Refuse the retract operation by default, like Java
+        ``FieldAggregator#retract``."""
         raise NotImplementedError(
-            "Aggregator '{}' does not support retract; the aggregation "
-            "merge engine does not implement DELETE / UPDATE_BEFORE "
-            "handling.".format(self.name)
+            "Aggregate function '{}' does not support retraction, If you "
+            "allow this function to ignore retraction messages, you can "
+            "configure 'fields.${{field_name}}.ignore-retract'='true'."
+            .format(self.name)
         )
+
+
+class FieldIgnoreRetractAgg(FieldAggregator):
+    """Wraps an aggregator and ignores retract messages, for
+    ``fields.<field>.ignore-retract``."""
+
+    def __init__(self, aggregator: FieldAggregator):
+        super().__init__(aggregator.name, aggregator.field_type)
+        self._aggregator = aggregator
+
+    def agg(self, accumulator: Any, input_field: Any) -> Any:
+        return self._aggregator.agg(accumulator, input_field)
+
+    def reset(self) -> None:
+        self._aggregator.reset()
+
+    def retract(self, accumulator: Any, retract_field: Any) -> Any:
+        return accumulator
