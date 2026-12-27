@@ -28,6 +28,7 @@ the delegate FileIO.
 import hashlib
 import io
 import os
+import re
 import threading
 import uuid
 import weakref
@@ -249,9 +250,15 @@ class LocalDiskCacheManager:
 
     def _scan_and_populate_index(self) -> int:
         total = 0
-        for dirpath, _, filenames in os.walk(self._cache_dir):
+        # Native FileIO can share this directory. Its blocks, generations
+        # and lock files belong to a separate eviction policy.
+        for dirpath, dirs, filenames in os.walk(self._cache_dir):
+            if dirpath == os.fspath(self._cache_dir):
+                dirs[:] = [name for name in dirs if re.fullmatch('[0-9a-f]{2}', name)]
+                continue
+            dirs.clear()
             for fn in filenames:
-                if '.tmp.' in fn:
+                if not re.fullmatch('[0-9a-f]{64}-[0-9]+-[0-9]+', fn):
                     continue
                 fp = os.path.join(dirpath, fn)
                 try:

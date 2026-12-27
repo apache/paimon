@@ -85,6 +85,11 @@ It does not change the sampler, DataLoader workers, or streaming prefetch.
 Use `1` for serial reads within each split, for example with a throttled HTTP
 origin. When the dataset materializes at construction, the setting applies then.
 
+In automatic OSS mode, a hot file can use more than the usual 16 lanes
+when other files have little work. All files still share the same batch
+budget. To limit requests to one object, explicitly set
+`file-io.read-coalesce.max-lanes-per-path` (for example, to `16`).
+
 With `blob_parallelism=None` and automatic split parallelism, the Python
 reader pools aligned, on-demand Data Evolution BLOB reads on OSS across
 the batch. Each Dataset in each worker process can use up to eight range

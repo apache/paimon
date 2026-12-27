@@ -26,7 +26,6 @@ import org.apache.paimon.flink.action.cdc.mysql.format.DebeziumEvent;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
-import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.StringUtils;
 
@@ -49,6 +48,7 @@ import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.util.Utf8;
+import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.kafka.connect.json.JsonConverterConfig;
 
 import javax.annotation.Nullable;
@@ -644,7 +644,9 @@ public class DebeziumSchemaUtils {
                         : DataTypes.TIMESTAMP();
             } else if (logicalType instanceof LogicalTypes.Decimal) {
                 LogicalTypes.Decimal decimalType = (LogicalTypes.Decimal) logicalType;
-                return DataTypes.DECIMAL(decimalType.getPrecision(), decimalType.getScale());
+                return decimalType.getPrecision() > DecimalType.MAX_PRECISION
+                        ? DataTypes.STRING()
+                        : DataTypes.DECIMAL(decimalType.getPrecision(), decimalType.getScale());
             } else if (logicalType instanceof LogicalTypes.TimeMillis) {
                 return DataTypes.TIME(3);
             } else if (logicalType instanceof LogicalTypes.TimeMicros) {

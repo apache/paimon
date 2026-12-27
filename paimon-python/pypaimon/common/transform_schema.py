@@ -22,6 +22,7 @@ import re
 import pyarrow as pa
 
 from pypaimon.common.predicate_json_parser import _DATE_EXTRACT_NAMES
+from pypaimon.schema.data_types import decimal_arrow_type
 
 
 _INT_MAX = (1 << 31) - 1
@@ -222,7 +223,7 @@ def _paimon_type_to_arrow(paimon_type: str) -> pa.DataType:
         if params:
             parts = [x.strip() for x in params.split(",")]
             if len(parts) == 2:
-                return pa.decimal128(int(parts[0]), int(parts[1]))
+                return decimal_arrow_type(int(parts[0]), int(parts[1]))
         raise ValueError(f"DECIMAL type requires (precision, scale): '{paimon_type}'")
 
     raise ValueError(

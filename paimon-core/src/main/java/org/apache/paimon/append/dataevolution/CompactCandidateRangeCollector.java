@@ -603,7 +603,11 @@ final class CompactCandidateRangeCollector {
             if (!dedicatedCandidate) {
                 for (BlobFieldAccumulator blobField : blobFields.values()) {
                     if (blobField.hasCandidate(
-                            normalDeletionCount, normalHasUnknownDeletion, blobDeletionRatio)) {
+                            normalStart,
+                            normalEnd,
+                            normalDeletionCount,
+                            normalHasUnknownDeletion,
+                            blobDeletionRatio)) {
                         dedicatedCandidate = true;
                         break;
                     }
@@ -777,7 +781,12 @@ final class CompactCandidateRangeCollector {
         private long continuousFileSize;
         private int continuousFileCount;
         private long totalPurgedDeleteCount;
+        private long totalLiveBefore;
         private long minLiveBefore = Long.MAX_VALUE;
+        private boolean hasCoveredRange;
+        private long coveredStart;
+        private long coveredEnd;
+        private boolean contiguousCoverage = true;
 
         private BlobFieldAccumulator(long targetFileSize) {
             this.targetFileSize = targetFileSize;
@@ -825,8 +834,19 @@ final class CompactCandidateRangeCollector {
             long purged = Math.max(0L, Math.min(deleteRowCount, rowCount));
             totalPurgedDeleteCount = Math.addExact(totalPurgedDeleteCount, purged);
             long liveBefore = rowCount - purged;
+            totalLiveBefore = Math.addExact(totalLiveBefore, liveBefore);
             if (liveBefore > 0L) {
                 minLiveBefore = Math.min(minLiveBefore, liveBefore);
+            }
+            if (!hasCoveredRange) {
+                hasCoveredRange = true;
+                coveredStart = start;
+                coveredEnd = end;
+            } else {
+                if (coveredEnd == Long.MAX_VALUE || start != coveredEnd + 1L) {
+                    contiguousCoverage = false;
+                }
+                coveredEnd = end;
             }
             long effectiveFileSize =
                     purged > 0L ? Math.max(fileSize, blobMetaIndexBytes(rowCount)) : fileSize;
@@ -866,6 +886,8 @@ final class CompactCandidateRangeCollector {
         }
 
         private boolean hasCandidate(
+                long normalStart,
+                long normalEnd,
                 long normalDeletionCount,
                 boolean normalHasUnknownDeletion,
                 double blobDeletionRatio) {
@@ -875,13 +897,21 @@ final class CompactCandidateRangeCollector {
                 if (normalHasUnknownDeletion) {
                     candidate = true;
                 } else if (normalDeletionCount > 0L) {
-                    // Conservative upper bound across disjoint blob files under this normal range:
-                    // Phase 1 never drops a qualifying range, and Phase 2 checks exact per-file
-                    // DV counts. Skewed ranges with one nearly-empty blob file may trigger extra
-                    // Phase 2 DV reads without emitting compaction tasks.
                     long unpurged = normalDeletionCount - totalPurgedDeleteCount;
+                    boolean alignedFullCoverage =
+                            hasCoveredRange
+                                    && contiguousCoverage
+                                    && coveredStart == normalStart
+                                    && coveredEnd == normalEnd;
+                    // When disjoint blob files contiguously align with the normal anchor range,
+                    // Phase 2 evaluates reclaim at the normal-group ratio (unpurged /
+                    // totalLiveBefore) without reading physical DV bitmaps. Partial/non-aligned
+                    // coverage keeps the conservative minLiveBefore bound so Phase 1 never drops
+                    // ranges that fall back to exact DV reads in Phase 2.
+                    long denominator = alignedFullCoverage ? totalLiveBefore : minLiveBefore;
                     if (unpurged > 0L
-                            && (double) Math.min(unpurged, minLiveBefore) / (double) minLiveBefore
+                            && denominator > 0L
+                            && (double) Math.min(unpurged, denominator) / (double) denominator
                                     >= blobDeletionRatio) {
                         candidate = true;
                     }

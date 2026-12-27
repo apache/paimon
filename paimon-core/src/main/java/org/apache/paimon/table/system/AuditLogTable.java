@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
@@ -164,6 +165,11 @@ public class AuditLogTable implements DataTable, ReadonlyTable {
     @Override
     public String name() {
         return wrapped.name() + SYSTEM_TABLE_SPLITTER + AUDIT_LOG;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(wrapped, AUDIT_LOG);
     }
 
     @Override

@@ -252,8 +252,7 @@ data-evolution tables and, with the Python read backend, on primary-key tables.
 Batch queries return one Arrow table per input vector, in input order.
 Full-text and hybrid queries are described below.
 
-For primary-key tables, enable the Python read backend with
-`read.native.enabled=false` and `scan.native-plan.enabled=false`. Search
+For primary-key tables, open the catalog with `native.enabled=false`. Search
 parallelism is limited by the number of matching buckets. Refinement and Arrow
 result lookup run on the driver. To fetch projected rows on Ray workers, use
 [`to_ray()`](#return-search-rows-as-a-ray-dataset).

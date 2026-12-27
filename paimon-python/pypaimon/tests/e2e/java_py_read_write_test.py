@@ -166,20 +166,20 @@ class JavaPyReadWriteTest(unittest.TestCase):
         for grouping in ('batch', 'commits')
     ])
     def test_py_write_floating_sequence(self, type_name, order, grouping):
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         table_name = 'default.floating_sequence_{}_{}_{}'.format(type_name, order, grouping)
-        self.catalog.drop_table(table_name, True)
+        catalog.drop_table(table_name, True)
         arrow_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             ('seq', pa.float32() if type_name == 'float' else pa.float64()),
             ('val', pa.string()),
         ])
-        self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+        catalog.create_table(table_name, Schema.from_pyarrow_schema(
             arrow_schema, primary_keys=['id'], options={
                 'bucket': '1', 'file.format': 'parquet',
                 'sequence.field': 'seq', 'sequence.field.sort-order': order,
-                'write.native.enabled': 'false', 'commit.native.enabled': 'false',
             }), False)
-        table = self.catalog.get_table(table_name)
+        table = catalog.get_table(table_name)
         # Java verifies both the winning payload and the stored sequence value.
         # The two versions are either folded together or merged by Java on read.
         versions = [
@@ -209,6 +209,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 commit.close()
 
     def test_py_write_renamed_sequence_field(self):
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         nbsp_ts = '\u00a0ts'
         arrow_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
@@ -221,14 +222,13 @@ class JavaPyReadWriteTest(unittest.TestCase):
             ('other', [SchemaChange.rename_column('ts', 'stamp')]),
         ]:
             table_name = 'default.renamed_sequence_field_' + case
-            self.catalog.drop_table(table_name, True)
-            self.catalog.create_table(table_name, Schema.from_pyarrow_schema(
+            catalog.drop_table(table_name, True)
+            catalog.create_table(table_name, Schema.from_pyarrow_schema(
                 arrow_schema, primary_keys=['id'], options={
                     'bucket': '1', 'file.format': 'parquet', 'merge-engine': 'partial-update',
                     'sequence.field': 't0,' + nbsp_ts,
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false',
                 }), False)
-            table = self.catalog.get_table(table_name)
+            table = catalog.get_table(table_name)
             # Separate commits leave both versions for Java to merge by the NBSP column.
             for values in [(1, 5, 10, 1, 100), (1, 5, 9, 99, 900)]:
                 builder = table.new_batch_write_builder()
@@ -241,7 +241,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
                 finally:
                     writer.close()
                     commit.close()
-            self.catalog.alter_table(table_name, changes)
+            catalog.alter_table(table_name, changes)
 
     def test_py_write_column_default_values(self):
         # Java testReadPythonColumnDefaultValues opens a writer on this schema,
@@ -279,7 +279,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         ]
         for column, value in rejected:
             with self.subTest(column=column, value=value):
-                with self.assertRaisesRegex(RuntimeError, 'Unsupported default value'):
+                with self.assertRaisesRegex((RuntimeError, ValueError), 'Unsupported default value'):
                     self.catalog.alter_table(table_name, [
                         SchemaChange.update_column_default_value([column], value)])
         self.assertEqual(0, self.catalog.get_table(table_name).table_schema.id)
@@ -311,7 +311,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             pa_schema,
             partition_keys=['category'],
-            options={'dynamic-partition-overwrite': 'false', 'file.format': file_format}
+            options={'dynamic-partition-overwrite': 'false', 'file.format': file_format,
+                     'orc.timestamp-ltz.legacy.type': 'false'}
         )
 
         table_name = f'default.mixed_test_append_tablep_{file_format}'
@@ -845,9 +846,9 @@ class JavaPyReadWriteTest(unittest.TestCase):
             'k': ['k_updated'] * len(row_ids),
         })
         msgs = tu.update_by_arrow_with_row_id(update_data)
-        with self.assertRaises(RuntimeError) as cm:
+        with self.assertRaises((RuntimeError, ValueError)) as cm:
             wb.new_commit().commit(msgs)
-        self.assertIn("'k'", str(cm.exception))
+        self.assertRegex(str(cm.exception), r"""['"]k['"]""")
         self.assertIn("Conflicted columns", str(cm.exception))
 
         table_drop = table.copy(
@@ -864,7 +865,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.assertGreater(len(rows_new), 0,
                            "after DROP_PARTITION_INDEX, new value should read")
 
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         snap = table_after.snapshot_manager().get_latest_snapshot()
         entries = (IndexManifestFile(table_after).read(snap.index_manifest)
                    if snap.index_manifest else [])
@@ -1043,13 +1044,18 @@ class JavaPyReadWriteTest(unittest.TestCase):
         table = self.catalog.get_table(
             f'default.mixed_test_append_tablej_{file_format}_gz')
         read_builder = table.new_read_builder()
-        table_scan = read_builder.new_scan()
-        table_read = read_builder.new_read()
-        splits = table_scan.plan().splits()
-        with self.assertRaises(NotImplementedError) as ctx:
-            table_read.to_arrow(splits)
-        self.assertIn(file_format, str(ctx.exception))
-        self.assertIn("not yet supported", str(ctx.exception))
+        splits = read_builder.new_scan().plan().splits()
+        reader = read_builder.new_read()
+        if not table.options.native_enabled():
+            with self.assertRaisesRegex(NotImplementedError, f"Reading '{file_format}' format is not yet supported"):
+                reader.to_arrow(splits)
+            return
+        result = reader.to_arrow(splits)
+        self.assertEqual(table_sort_by(result, 'id').to_pydict(), {
+            'id': [1, 2, 3],
+            'name': ['Apple', 'Banana', 'Carrot'],
+            'value': [1.5, 0.8, 0.6],
+        })
 
     def test_read_vector_append_table(self):
         table = self.catalog.get_table('default.mixed_test_vector_append_tablej_avro')
@@ -1455,10 +1461,12 @@ class JavaPyReadWriteTest(unittest.TestCase):
 
     def test_read_lumina_vector_index(self):
         """Test reading a Lumina vector index built by Java in ORC format."""
+        # Lumina is a Python index plugin. Rust supports paimon-vindex.
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         test_cases = [('default.test_lumina_vector', 'orc')]
         for table_name, label in test_cases:
             with self.subTest(file_format=label):
-                table = self.catalog.get_table(table_name)
+                table = catalog.get_table(table_name)
 
                 builder = table.new_vector_search_builder()
                 builder.with_vector_column('embedding')
@@ -1562,7 +1570,8 @@ class JavaPyReadWriteTest(unittest.TestCase):
         global index on `id` (JavaPyLuminaE2ETest.testLuminaVectorWithBTreeIndexWrite)."""
         from pypaimon.common.predicate_builder import PredicateBuilder
 
-        table = self.catalog.get_table('default.test_lumina_vector_btree_filter')
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table = catalog.get_table('default.test_lumina_vector_btree_filter')
 
         # Baseline search — same 6 vectors as test_read_lumina_vector_index,
         # no filter, top 6 covers the whole table.
@@ -2073,12 +2082,17 @@ class JavaPyReadWriteTest(unittest.TestCase):
         snapshot_after = table.new_read_builder().new_scan().plan().snapshot_id
         self.assertGreater(snapshot_after, snapshot_before)
 
+        # Java accepts a dedicated BLOB range contained in the compacted data
+        # range. Verify the update still addresses the same row after compaction.
         tc = wb.new_commit()
         try:
-            with self.assertRaises(RuntimeError):
-                tc.commit(stale_commit_msgs)
+            tc.commit(stale_commit_msgs)
         finally:
             tc.close()
+        reader = table.new_read_builder().with_projection(['_ROW_ID', 'f2'])
+        rows = reader.new_read().to_arrow(reader.new_scan().plan().splits())
+        values = zip(rows.column('_ROW_ID').to_pylist(), rows.column('f2').to_pylist())
+        self.assertEqual([50], [row_id for row_id, value in values if value == b'blob50-updated'])
 
     @parameterized.expand(get_file_format_params())
     def test_read_data_evolution_table(self, file_format):

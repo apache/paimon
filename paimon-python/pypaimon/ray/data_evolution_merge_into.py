@@ -50,7 +50,7 @@ from pypaimon.write.merge_transform import (
     WhenNotMatched,
     _NormalizedClause,
 )
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
     _default_hash_shuffle_parallelism,
     _estimate_dataset_size_bytes,
@@ -101,7 +101,7 @@ def merge_into(
     materialize_matched_before_routing = (
         _has_upstream_join_or_shuffle(source_ds)
     )
-    base_snapshot = table.snapshot_manager().get_latest_snapshot()
+    base_snapshot = table.latest_snapshot()
     target_empty = _is_target_empty(base_snapshot)
     estimated_size_bytes = None
     if num_partitions is None:
@@ -184,7 +184,7 @@ def _prepare(
 
     catalog = CatalogFactory.create(catalog_options)
     table = catalog.get_table(target)
-    _authorize_update(table)
+    check_update_access(table)
     if not table.options.data_evolution_enabled():
         raise ValueError(
             f"merge_into requires 'data-evolution.enabled' = 'true' on '{target}'."
@@ -291,13 +291,13 @@ def _prepare(
         source_read_projection = None
         if isinstance(source, str):
             source_table = catalog.get_table(source)
-            _authorize_update(source_table)
+            check_update_access(source_table)
             source_read_projection = _resolve_source_projection(
                 matched_specs + not_matched_specs,
                 source_on_cols,
                 source_table.field_names,
             )
-            source_snapshot = source_table.snapshot_manager().get_latest_snapshot()
+            source_snapshot = source_table.latest_snapshot()
             if source_snapshot is not None:
                 source_snapshot_id = source_snapshot.id
         source_ds = _normalize_source(
@@ -332,7 +332,7 @@ def _prepare(
 
     from pypaimon.schema.data_types import PyarrowFieldParser
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(
-        table.table_schema.fields
+        table.fields
     )
     update_pa_schema = pa.schema(
         [full_pa_schema.field(c) for c in settable_field_names]
@@ -346,7 +346,7 @@ def _prepare(
         )
         predicates = [
             try_parse_self_merge_predicate(
-                c.condition, table.table_schema.fields,
+                c.condition, table.fields,
             )
             for c in matched_specs
         ]
@@ -394,7 +394,7 @@ def _build_datasets(
     insert_ds = None
     update_cols_union: List[str] = []
     target_empty = _is_target_empty(base_snapshot)
-    native_enabled = table.options.native_write_enabled()
+    native_enabled = table.options.native_enabled()
 
     if ctx.is_self_merge:
         if matched_specs and not target_empty:
@@ -829,7 +829,7 @@ def _normalize_source(
             read_kwargs["snapshot_id"] = source_snapshot_id
         if projection is not None:
             read_kwargs["projection"] = projection
-        return read_paimon(source, catalog_options, **read_kwargs)
+        return read_paimon(source, catalog_options, _for_merge=True, **read_kwargs)
     if isinstance(source, pa.Table):
         return ray.data.from_arrow(source)
     try:

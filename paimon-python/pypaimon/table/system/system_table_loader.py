@@ -32,7 +32,7 @@ import importlib
 from typing import Callable, Dict, Optional, TYPE_CHECKING, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - import for type hints only
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
     from pypaimon.table.system.system_table import SystemTable
 
 
@@ -55,7 +55,7 @@ SYSTEM_TABLES: Tuple[str, ...] = (
 
 def _lazy(module_name: str, class_name: str) -> Callable[..., "SystemTable"]:
     """Build a factory that imports the implementation on first call."""
-    def factory(base_table: "FileStoreTable") -> "SystemTable":
+    def factory(base_table: "Table") -> "SystemTable":
         module = importlib.import_module(module_name)
         cls = getattr(module, class_name)
         return cls(base_table)
@@ -87,7 +87,7 @@ SYSTEM_TABLE_LOADERS: Dict[str, Callable[..., "SystemTable"]] = {
 _PHYSICAL_METADATA_TABLES = ("files", "file_key_ranges", "file_indexes", "binlog", "statistics")
 
 
-def load(name: str, base_table: "FileStoreTable") -> Optional["SystemTable"]:
+def load(name: str, base_table: "Table") -> Optional["SystemTable"]:
     """Return the SystemTable implementation for ``name`` or ``None``.
 
     Callers (typically a Catalog) treat ``None`` as "no such system

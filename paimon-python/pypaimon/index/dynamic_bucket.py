@@ -27,10 +27,9 @@ def resolve_bucket_snapshot(table, base_snapshot_id=None):
     """Capture the same restore point for input assignment and worker writers."""
     if base_snapshot_id == 0:
         return None
-    manager = table.snapshot_manager()
     if base_snapshot_id is None:
-        return manager.get_latest_snapshot()
-    snapshot = manager.get_snapshot_by_id(base_snapshot_id)
+        return table.latest_snapshot()
+    snapshot = table.metadata_reader().snapshot(base_snapshot_id)
     if snapshot is None:
         raise ValueError("Snapshot id '{}' doesn't exist".format(base_snapshot_id))
     return snapshot

@@ -27,10 +27,11 @@ import org.apache.paimon.memory.MemorySegment
 import org.apache.paimon.mergetree.compact.ConcatRecordReader
 import org.apache.paimon.reader.ReaderSupplier
 import org.apache.paimon.spark.SparkTypeUtils
-import org.apache.paimon.spark.sort.OrderSorter
+import org.apache.paimon.spark.sort.{OrderSorter, SparkZOrderUDF}
 import org.apache.paimon.spark.utils.SparkProcedureUtils
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.table.sink.CommitMessageSerializer
+import org.apache.paimon.types.{DataTypeChecks, DecimalType}
 import org.apache.paimon.types.DataTypeRoot._
 import org.apache.paimon.utils.SortUtil
 
@@ -70,6 +71,7 @@ object SparkDataEvolutionRangeSort {
           case TIMESTAMP_WITHOUT_TIME_ZONE | TIMESTAMP_WITH_LOCAL_TIME_ZONE | FLOAT | DOUBLE |
               CHAR | VARCHAR =>
             BinaryType
+          case DECIMAL if DataTypeChecks.isDecimal256(dataType) => BinaryType
           case DATE => IntegerType
           case _ => SparkTypeUtils.fromPaimonType(dataType)
         }
@@ -144,6 +146,10 @@ object SparkDataEvolutionRangeSort {
       SortUtil.putDoubleNormalizedKey(d, MemorySegment.wrap(bytes), 0, bytes.length)
       bytes
     case s: BinaryString => s.toBytes
+    case d: Decimal if d.precision() > DecimalType.MAX_DECIMAL128_PRECISION =>
+      SparkZOrderUDF.decimalToOrderedBytes(
+        d.toBigDecimal.unscaledValue(),
+        DecimalType.storageSize(d.precision()))
     case d: Decimal => d.toBigDecimal
     case other => other
   }

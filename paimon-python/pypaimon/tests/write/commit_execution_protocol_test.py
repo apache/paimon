@@ -107,7 +107,7 @@ def test_partition_truncate_does_not_consume_the_append_commit(backend):
 @pytest.mark.parametrize('failure', [False, True])
 def test_public_commit_calls_one_executor_protocol_without_replay(backend, failure):
     options = Mock()
-    options.native_commit_enabled.return_value = backend == 'native'
+    options.native_enabled.return_value = backend == 'native'
     options.snapshot_ignore_empty_commit.return_value = False
     table = Mock(options=options, identifier='default.test')
     owner = BatchTableCommit(table, 'user', None)
@@ -117,7 +117,7 @@ def test_public_commit_calls_one_executor_protocol_without_replay(backend, failu
     prepared = messages if backend == 'python' else ['wire-message']
     owner._prepare_native_commit = Mock(return_value=(executor, prepared) if backend == 'native' else None)
     if backend == 'python':
-        owner._python_commit = executor
+        owner._execution = executor
     if failure:
         executor.commit.side_effect = TimeoutError('outcome unknown')
         with pytest.raises(TimeoutError, match='outcome unknown'):

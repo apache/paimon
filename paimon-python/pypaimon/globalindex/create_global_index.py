@@ -188,7 +188,6 @@ class GlobalIndexBuilder:
             concurrency, ray_remote_args = validate_build_options(
                 self, concurrency, ray_remote_args)
         partition_filter = self._resolve_partition_filter()
-        from pypaimon.globalindex.index_dispatch import build_global_index
         return build_global_index(
             self, partition_filter, execution=execution, concurrency=concurrency,
             ray_remote_args=ray_remote_args)
@@ -273,3 +272,28 @@ def _vector_procedure_options(table, options):
         return {key: value for key, value in options.items()
                 if value is None or value != table_values.get(key)}
     return options
+
+
+def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+    if partition_filter is not None:
+        constant = partition_filter.constant_value()
+        if constant is False:
+            return []
+        if constant is True:
+            partition_filter = None
+
+    if request._table.options.native_enabled():
+        from pypaimon.execution.native.write.native_index_build import build_native_global_index
+        from pypaimon.execution.native.write.native_index_build import native_index_messages
+        return native_index_messages(
+            'build', build_native_global_index, request, partition_filter,
+            execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
+    if request._centroid_sharding or request._multi_vector:
+        feature = 'Centroid-sharded vector indexes' if request._centroid_sharding else 'MultiVector indexes'
+        raise NotImplementedError(
+            '%s require native.enabled and a supported pypaimon-rust runtime and table.'
+            % feature)
+    from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
+    return PythonGlobalIndexBuilder(request).build(
+        partition_filter, execution=execution, concurrency=concurrency,
+        ray_remote_args=ray_remote_args)

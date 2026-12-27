@@ -33,6 +33,7 @@ import org.apache.paimon.spark.util.shim.TypeUtils;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DateType;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.GeographyType;
 import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.MapType;
@@ -40,6 +41,7 @@ import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.DateTimeUtils;
+import org.apache.paimon.utils.DecimalUtils;
 import org.apache.paimon.utils.UriReaderFactory;
 
 import org.apache.spark.sql.Row;
@@ -152,6 +154,9 @@ public class SparkRow implements InternalRow, Serializable {
 
     @Override
     public Decimal getDecimal(int i, int precision, int scale) {
+        if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
+            return DecimalUtils.parseDecimal(row.getString(i), precision, scale);
+        }
         return Decimal.fromBigDecimal(row.getDecimal(i), precision, scale);
     }
 
@@ -354,6 +359,9 @@ public class SparkRow implements InternalRow, Serializable {
 
         @Override
         public Decimal getDecimal(int i, int precision, int scale) {
+            if (precision > DecimalType.MAX_DECIMAL128_PRECISION) {
+                return DecimalUtils.parseDecimal(getAs(i), precision, scale);
+            }
             return Decimal.fromBigDecimal(getAs(i), precision, scale);
         }
 

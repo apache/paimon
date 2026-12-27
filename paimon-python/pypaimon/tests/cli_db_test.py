@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
 from pypaimon.cli.cli import main
 
@@ -185,7 +186,7 @@ class CliDbTest(unittest.TestCase):
 
         # Verify database was dropped
         from pypaimon.catalog.catalog_exception import DatabaseNotExistException
-        with self.assertRaises(DatabaseNotExistException):
+        with raises_catalog_error(self.catalog, DatabaseNotExistException, 404):
             self.catalog.get_database('drop_db')
 
     def test_cli_db_drop_nonexistent_error(self):
@@ -240,7 +241,7 @@ class CliDbTest(unittest.TestCase):
 
         # Verify database was dropped
         from pypaimon.catalog.catalog_exception import DatabaseNotExistException
-        with self.assertRaises(DatabaseNotExistException):
+        with raises_catalog_error(self.catalog, DatabaseNotExistException, 404):
             self.catalog.get_database('cascade_db')
 
     def test_cli_db_list_tables_basic(self):

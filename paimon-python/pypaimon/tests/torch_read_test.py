@@ -648,6 +648,7 @@ class TorchReadTest(unittest.TestCase):
                 self.assertEqual(list(read.to_torch([], streaming=True, batch_format='row')), [])
 
     def test_torch_streaming_named_map_keeps_authorization_boundary(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         table, _ = self._create_named_projection_table('default.named_map_auth', 'append')
         auth = TableQueryAuthResult(filter=None, column_masking={'attributes': '{"name":"NULL"}'})
         with patch.object(table.catalog_environment, 'table_query_auth', return_value=lambda select: auth):
@@ -786,6 +787,7 @@ class TorchReadTest(unittest.TestCase):
         self.assertIs(session, dataset._range_session())
 
     def test_map_demand_reads_requested_blobs_only(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         from pypaimon.common.file_io import pread
         from pypaimon.data.generic_variant import GenericVariant
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
@@ -797,8 +799,7 @@ class TorchReadTest(unittest.TestCase):
             DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB')),
             DataField(2, 'info', AtomicType('VARIANT'))
         ], options={'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-                    'file.format': 'parquet', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+                    'file.format': 'parquet'})
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier).copy({"source.split.target-size": "1 b"})
         variant = GenericVariant.from_python(1)
@@ -971,9 +972,7 @@ class TorchReadTest(unittest.TestCase):
         schema = Schema(fields=[
             DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB'))
         ], options={'bucket': '-1', 'data-evolution.enabled': 'true',
-                    'row-tracking.enabled': 'true', 'file.format': 'parquet',
-                    'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                    'write.native.enabled': 'false', 'commit.native.enabled': 'false'})
+                    'row-tracking.enabled': 'true', 'file.format': 'parquet'})
         identifier = 'default.test_torch_blob_budget_' + name
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
@@ -1140,6 +1139,7 @@ class TorchReadTest(unittest.TestCase):
             self.assertEqual(expected, dataset[:])
 
     def test_non_streaming_row_id_masking_materializes(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             options={
@@ -2566,8 +2566,7 @@ class TorchReadTest(unittest.TestCase):
         self.catalog.create_table(identifier, Schema.from_pyarrow_schema(
             schema, primary_keys=['id'] if mode == 'pk' else None,
             partition_keys=['id'] if mode == 'append' else [],
-            options={'bucket': '1' if mode == 'pk' else '-1', 'read.native.enabled': 'false',
-                     'scan.native-plan.enabled': 'false', 'write.native.enabled': 'false'}), False)
+            options={'bucket': '1' if mode == 'pk' else '-1'}), False)
         table = self.catalog.get_table(identifier)
         rows = [
             {'id': 1, 'v': 10, 'profile': {'city': 'Hangzhou'},

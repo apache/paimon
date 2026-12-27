@@ -630,7 +630,7 @@ paimon table list-partitions mydb.orders
 
 **Options:**
 
-- `--pattern, -p`: Partition name pattern to filter partitions
+- `--pattern, -p` filters partition names in REST catalogs. Filesystem catalogs return all partitions and reject this option.
 - `--format, -f`: Output format: `table` (default) or `json`
 
 **Examples:**
@@ -639,7 +639,7 @@ paimon table list-partitions mydb.orders
 # List all partitions
 paimon table list-partitions mydb.orders
 
-# List partitions matching a pattern
+# List partitions matching a pattern in a REST catalog
 paimon table list-partitions mydb.orders --pattern "dt=2024*"
 
 # Output as JSON (for programmatic use)
