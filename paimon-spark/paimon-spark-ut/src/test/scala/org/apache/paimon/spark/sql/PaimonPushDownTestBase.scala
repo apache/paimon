@@ -376,6 +376,38 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
     }
   }
 
+  test("Paimon pushDown: prune files by min/max stats for YEAR") {
+    assume(gteqSpark3_4)
+    withTable("T") {
+      sql("CREATE TABLE T (id INT, dt DATE) USING paimon")
+      // one row per insert, so that every insert writes exactly one file
+      sql("INSERT INTO T VALUES (1, DATE '2023-06-01')")
+      sql("INSERT INTO T VALUES (2, DATE '2024-01-01')")
+      sql("INSERT INTO T VALUES (3, NULL)")
+
+      def scannedFiles(query: String, expected: Seq[Row]): Int = {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        collect(df.queryExecution.executedPlan) {
+          case scan: BatchScanExec =>
+            scan.scan
+              .asInstanceOf[PaimonScan]
+              .inputSplits
+              .map(_.asInstanceOf[DataSplit].dataFiles().size())
+              .sum
+        }.sum
+      }
+
+      assert(scannedFiles("SELECT id FROM T WHERE year(dt) = 2024", Seq(Row(2))) == 1)
+      assert(scannedFiles("SELECT id FROM T WHERE year(dt) < 2024", Seq(Row(1))) == 1)
+      assert(scannedFiles("SELECT id FROM T WHERE year(dt) > 2024", Nil) == 0)
+      assert(
+        scannedFiles("SELECT id FROM T WHERE year(dt) IN (2023, 2024)", Seq(Row(1), Row(2))) == 2)
+      // MONTH is not monotonic, so the file of June 2023 is still scanned
+      assert(scannedFiles("SELECT id FROM T WHERE month(dt) = 1", Seq(Row(2))) == 2)
+    }
+  }
+
   test("Paimon pushDown: limit for append-only tables with deletion vector") {
     withTable("dv_test") {
       spark.sql(
