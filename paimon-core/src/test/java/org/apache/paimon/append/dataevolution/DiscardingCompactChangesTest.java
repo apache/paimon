@@ -660,6 +660,28 @@ public class DiscardingCompactChangesTest extends TableTestBase {
     }
 
     @Test
+    void testDelayedAppendWithMissingIndex() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("file-index.bitmap.columns", "quality");
+        options.put("file-index.in-manifest-threshold", "0 B");
+        FileStoreTable table = replayTable().copy(options);
+        BinaryString a = BinaryString.fromString("a");
+        List<CommitMessage> delayed = prepareAppend(table, GenericRow.of(a, 1, 1));
+        write(table, GenericRow.of(a, 2, 2));
+        write(table, GenericRow.of(a, 3, 3));
+        assertThat(table.newExpireSnapshots().config(table.coreOptions().expireConfig()).expire())
+                .isPositive();
+
+        Path data = appendPath(table, delayed.get(0));
+        Path index = new Path(data.getParent(), data.getName() + ".index");
+        assertThat(table.fileIO().delete(index, false)).isTrue();
+        assertThatThrownBy(() -> commit(table, delayed, false))
+                .hasRootCauseInstanceOf(FileNotFoundException.class)
+                .hasStackTraceContaining(index.getName());
+        assertRows(table, 2, 3);
+    }
+
+    @Test
     void testLiveReplayWithDelayedFirstCommitAfterExpiration() throws Exception {
         FileStoreTable table = replayTable();
         BinaryString a = BinaryString.fromString("a");

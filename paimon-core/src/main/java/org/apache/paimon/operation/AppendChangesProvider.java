@@ -297,17 +297,19 @@ final class AppendChangesProvider implements CommitChangesProvider {
             }
         }
         DataFilePathFactories paths = new DataFilePathFactories(pathFactory);
-        for (FileEntry entry : pending.appendTableFiles) {
+        for (ManifestEntry entry : pending.appendTableFiles) {
             if (removed.contains(entry.identifier())) {
                 continue;
             }
-            Path path = paths.get(entry.partition(), entry.bucket()).toPath(entry);
-            try {
-                if (!snapshotManager.fileIO().exists(path)) {
-                    throw new FileNotFoundException("Missing append file: " + path);
+            for (Path path :
+                    entry.file().collectFiles(paths.get(entry.partition(), entry.bucket()))) {
+                try {
+                    if (!snapshotManager.fileIO().exists(path)) {
+                        throw new FileNotFoundException("Missing append file: " + path);
+                    }
+                } catch (IOException e) {
+                    throw new UncheckedIOException("Cannot verify append file " + path, e);
                 }
-            } catch (IOException e) {
-                throw new UncheckedIOException("Cannot verify append file " + path, e);
             }
         }
     }
