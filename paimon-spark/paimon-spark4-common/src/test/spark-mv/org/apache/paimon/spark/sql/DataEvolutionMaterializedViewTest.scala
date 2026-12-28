@@ -27,7 +27,7 @@ import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
 import org.apache.paimon.fs.Path
 import org.apache.paimon.io.{BundleRecords, DataFileMeta}
 import org.apache.paimon.reader.RecordReaderIterator
-import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog, SparkGenericCatalog}
+import org.apache.paimon.spark.{PaimonSparkTestBase, SparkCatalog, SparkGenericCatalog, SparkMaterializedView}
 import org.apache.paimon.spark.catalog.WithPaimonCatalog
 import org.apache.paimon.spark.commands.CreatePaimonMaterializedViewCommand
 import org.apache.paimon.table.FileStoreTable
@@ -1018,6 +1018,79 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       assert(unresolved.comment.contains(literal))
       assert(unresolved.properties == Map("biz.input" -> literal))
     }
+  }
+
+  test("retain user storage properties and normalize fixed materialized view options") {
+    val normalize = SparkMaterializedView.validateAndNormalizeProperties _
+    val required = Map(
+      "bucket" -> "-1",
+      "row-tracking.enabled" -> "true",
+      "data-evolution.enabled" -> "true",
+      "deletion-vectors.enabled" -> "true")
+    val properties = normalize(Map("file.format" -> "orc", "row-tracking.enabled" -> "TRUE"))
+    assert(properties == required + ("file.format" -> "orc"))
+
+    val permitted = Map(
+      "scan.mode" -> "latest",
+      "log.scan" -> "latest-delta",
+      "scan.bucket" -> "0",
+      "stream-scan-mode" -> "file-monitor",
+      "COMMENT" -> "case-sensitive",
+      "materialized-tablex.note" -> "business",
+      "field.x.vector-dim-extra" -> "business"
+    )
+    val explicit = Map(
+      "bucket" -> "-01",
+      "row-tracking.enabled" -> "TrUe",
+      "data-evolution.enabled" -> "TrUe",
+      "deletion-vectors.enabled" -> "TrUe")
+    assert(normalize(permitted ++ explicit) == permitted ++ required)
+  }
+
+  test("reject invalid materialized view properties") {
+    def reject(fragment: String, settings: (String, String)*): Unit = {
+      val error = intercept[IllegalArgumentException] {
+        SparkMaterializedView.validateAndNormalizeProperties(settings.toMap)
+      }
+      assert(error.getMessage.contains(fragment), s"$settings: ${error.getMessage}")
+    }
+
+    val forbidden =
+      """provider comment location owner external is_managed_location primary-key partition bucket-key
+        |branch path table.type type materialized-table.definition-query materialized-table.custom
+        |partition.expiration-time blob-field
+        |blob-descriptor-field blob.stored-descriptor-fields blob-view-field blob-as-descriptor
+        |vector-field field.a.b.vector-dim scan.fallback-snapshot-branch scan.fallback-delta-branch""".stripMargin
+        .split("\\s+")
+    forbidden.foreach(key => reject(s"does not support property '$key'", key -> "x"))
+    val selectors =
+      """scan.snapshot-id scan.tag-name scan.watermark scan.timestamp scan.timestamp-millis
+        |log.scan.timestamp-millis scan.version""".stripMargin.split("\\s+")
+    selectors.foreach {
+      key =>
+        reject(
+          s"Option '$key' can only be used as a dynamic option",
+          key -> "1",
+          "scan.mode" -> "latest")
+    }
+
+    reject("requires 'bucket' to be -1", "bucket" -> "2")
+    reject("Could not parse value '4294967295' for key 'bucket'", "bucket" -> "4294967295")
+    Seq("row-tracking.enabled", "data-evolution.enabled", "deletion-vectors.enabled").foreach {
+      key =>
+        reject(s"requires '$key' to be true", key -> "false")
+        reject(s"Could not parse value 'yes' for key '$key'", key -> "yes")
+    }
+
+    reject("current branch head", "incremental-to-auto-tag" -> "daily")
+    reject("file format csv", "file.format" -> "csv")
+    reject("single branch", "chain-table.enabled" -> "true")
+    reject("single branch", "scan.primary-branch" -> "primary")
+    reject("single branch", "scan.fallback-branch" -> "backup")
+    reject("current branch head", "scan.mode" -> "latest-delta")
+    reject("per-user query policies", "query-auth.enabled" -> "true")
+    reject("cannot skip lost or corrupt", "scan.ignore-lost-files" -> "true")
+    reject("cannot skip lost or corrupt", "scan.ignore-corrupt-files" -> "true")
   }
 
   private val scalarProjection = "id, x * 2 AS score, ds"
