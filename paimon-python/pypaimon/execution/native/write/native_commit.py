@@ -54,23 +54,6 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
 
 
-def _rest_catalog_supported(table):
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
-    from pypaimon.table.table_factory import is_rust_table
-
-    environment = table.catalog_environment
-    loader = getattr(environment, 'catalog_loader', None)
-    context = loader.context() if _catalog_metastore(loader) == 'rest' else None
-    return (is_rust_table(table)
-            and type(environment) is CatalogEnvironment
-            and native_file_io_supported(table.file_io, rest=True)
-            and environment.supports_version_management
-            and _rest_source_uuid(table) is not None
-            and context is not None
-            and context.options is not None)
-
-
 def _rest_source_uuid(table):
     """Identity of the catalog table used to reconstruct a copied FUSE view."""
     if table.catalog_environment.uuid is not None:
@@ -85,30 +68,29 @@ def _rest_source_uuid(table):
         return None
 
 
-def _native_rest_table(table):
-    from pypaimon.execution.native.table import _native_table
-
-    # RESTSnapshotCommit publishes with the captured UUID. Opening the table
-    # again here would bind a different schema, FileIO and authorization session.
-    native = _native_table(table, for_write=True)
-    if (native.location() != table.table_path or native.uuid() != _rest_source_uuid(table)
-            or native.branch() != table.current_branch()):
-        unsupported_native("the current REST table identity")
-    return native
-
-
 def create_native_write_table(table):
-    """Preserve the resolved schema and the catalog's publication route."""
+    """Bind the writer and publisher to the same resolved table."""
+    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
     from pypaimon.execution.native.table import _native_table
     from pypaimon_rust import TableType
 
     environment = table.catalog_environment
-    if (environment.catalog_loader and environment.supports_version_management
+    loader = environment.catalog_loader
+    if not (loader and environment.supports_version_management
             and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)):
-        if not _rest_catalog_supported(table):
-            unsupported_native("this REST catalog or FileIO")
-        return _native_rest_table(table)
-    return _native_table(table, for_write=True)
+        return _native_table(table, for_write=True)
+
+    # A REST commit must publish with the UUID captured when the table was loaded.
+    if _catalog_metastore(loader) != 'rest' or not native_file_io_supported(table.file_io, rest=True):
+        unsupported_native("this REST catalog or FileIO")
+    source_uuid = _rest_source_uuid(table)
+    if source_uuid is None:
+        unsupported_native("the current REST table identity")
+    native = _native_table(table, for_write=True)
+    if (native.location() != table.table_path or native.uuid() != source_uuid
+            or native.branch() != table.current_branch()):
+        unsupported_native("the current REST table identity")
+    return native
 
 
 def to_native_commit_messages(table, messages):

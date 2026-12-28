@@ -51,6 +51,7 @@ jobs:
           commits=(
             259c58e42ef34406f05df48dbba3a56ffe739778  # paimon-rust #1915
             deb7a6e842c05311744f8cea645d35690a110940  # paimon-rust #1915
+            0c4ece85fe7bf2cfc970569d08bc386bc958e784  # paimon-rust #1915
             a48ebc5054aa19240d356723d408fac960f46950  # paimon-rust #1916
             571e6444ca162d9980f1bb78e6913fe67f95be8c  # paimon-rust #1917
             f2a4d4e35137a6c8a28b259d55b5e883216970c8  # paimon-rust #1918

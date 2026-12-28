@@ -72,7 +72,6 @@ class _SelfMergeUpdatePlan:
 
     table: Any
     scan_table: Any
-    file_groups: list
     predicate: Any
     read_type: list
     clauses: List[_NormalizedClause]
@@ -187,12 +186,10 @@ def build_self_merge_update_plan(
     # A packed scan split may contain multiple logical row-id groups. Keep
     # each group intact, but do not materialize unrelated groups together.
     row_id_plan = capture_row_id_plan(scan_table, scan_plan)
-    file_groups = [split for _, _, split in row_id_plan.groups]
     update_schema = build_update_schema(target_pa_schema, update_cols, row_id_name)
     return _SelfMergeUpdatePlan(
         table=table,
         scan_table=scan_table,
-        file_groups=file_groups,
         predicate=scan_predicate,
         read_type=read_builder.read_type(),
         clauses=clauses,
@@ -285,7 +282,7 @@ def distributed_self_merge_update_apply(
     import ray
 
     captured = plan.row_id_plan
-    if not captured.groups:
+    if not captured:
         return [], 0, []
 
     remote_args = dict(ray_remote_args or {})
@@ -306,7 +303,7 @@ def distributed_self_merge_update_apply(
         callable_input_columns=plan.callable_input_columns,
     ))
     group_iter = iter(captured.groups)
-    max_in_flight = max(1, min(num_partitions, len(captured.groups)))
+    max_in_flight = max(1, min(num_partitions, len(captured)))
     pending = set()
     messages = []
     num_updated = 0

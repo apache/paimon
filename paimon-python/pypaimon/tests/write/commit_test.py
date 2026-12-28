@@ -658,20 +658,18 @@ def test_incompatible_publication_environment_is_not_reconstructed(
         table.catalog_environment = CustomEnvironment()
     else:
         table.file_io = Mock()
-    with patch('pypaimon.execution.native.write.native_commit._native_rest_table') as resolve:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            create_native_commit(table, 'job')
-        resolve.assert_not_called()
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        create_native_commit(table, 'job')
 
 
 @pytest.mark.parametrize('option', ['hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'])
 def test_inactive_context_loader_fields_do_not_disable_native_commit(tmp_path, rest_client, option):
-    from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
     table = _table(tmp_path, catalog=rest_client)
     unused = Mock(side_effect=AssertionError('Inactive IO loader was invoked'))
     setattr(table.catalog_environment.catalog_loader.context(), option, unused)
-    from pypaimon.table.rust_table import RustTable
-    assert _rest_catalog_supported(table) == isinstance(table, RustTable)
+    commit = table.new_batch_write_builder().new_commit()
+    commit.commit([])
+    commit.close()
     unused.assert_not_called()
 
 
