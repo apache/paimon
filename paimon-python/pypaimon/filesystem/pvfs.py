@@ -353,13 +353,7 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
             database_name = pvfs_identifier.database
             if not recursive and len(rest_api.list_tables(database_name)) > 0:
                 raise Exception('Recursive is False but database is not empty')
-            rest_api.drop_database(database_name)
-            if self._table_cache:
-                for table in rest_api.list_tables(database_name):
-                    table_pvfs_identifier = PVFSTableIdentifier(
-                        pvfs_identifier.catalog, database_name, table
-                    ).name()
-                    self._table_cache.pop(table_pvfs_identifier)
+            self._drop_database(rest_api, pvfs_identifier)
             return True
         elif isinstance(pvfs_identifier, PVFSTableIdentifier):
             table_identifier = pvfs_identifier.get_identifier()
@@ -402,8 +396,7 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
             pvfs_identifier = self._extract_pvfs_identifier(path)
             rest_api = self.__rest_api(pvfs_identifier)
             if isinstance(pvfs_identifier, PVFSDatabaseIdentifier):
-                database_name = pvfs_identifier.database
-                rest_api.drop_database(database_name)
+                self._drop_database(rest_api, pvfs_identifier)
                 return True
             elif isinstance(pvfs_identifier, PVFSTableIdentifier):
                 table_identifier = pvfs_identifier.get_identifier()
@@ -780,6 +773,15 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
                 table=components[2], sub_path=sub_path
             )
         return None
+
+    def _drop_database(self, rest_api: RESTApi, database: PVFSDatabaseIdentifier):
+        rest_api.drop_database(database.database)
+        if self._cache_enable:
+            prefix = f"{database.catalog}.{database.database}."
+            with self._table_cache_lock.gen_wlock():
+                keys = [key for key in self._table_cache if key.startswith(prefix)]
+                for key in keys:
+                    self._table_cache.pop(key, None)
 
     def _invalidate_tables(self, *tables: PVFSTableIdentifier):
         if self._cache_enable:
