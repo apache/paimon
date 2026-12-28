@@ -27,7 +27,6 @@ from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import OutputProjection, output_schema, reader_adapter
-from pypaimon.read.blob_read_support import deferred_blob_field_names
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
 
@@ -61,7 +60,6 @@ class TableRead(source.TableRead):
         if table.is_primary_key_table:
             check_sequence_field_valid(table)
         self.table: "Table" = table
-        self._reader_type = table._read_builder_type.reader_type(self)
         self.predicate = predicate
         self.read_type = read_type
         self.output_projection = output_projection
@@ -85,30 +83,11 @@ class TableRead(source.TableRead):
         self._predicate_extra_fields = self._predicate_fields_outside_read_type()
         self._scan_read_type = self._adapter_read_type + self._predicate_extra_fields
         self._output_column_names = [f.name for f in self._adapter_read_type]
-        # Output positions in ``read_type``, not ``_scan_read_type``. Predicate
-        # extras are appended for the inner scan and projected away before
-        # ``_serialize_blob_view_row_tuple``; prepending them would make these
-        # indices rewrite the wrong columns.
-        blob_view_fields = self.table.options.blob_view_fields()
-        self._blob_view_output_indices = tuple(
-            i for i, field in enumerate(self._adapter_read_type)
-            if field.name in blob_view_fields
-        )
-        self._blob_as_descriptor = bool(self.table.options.blob_as_descriptor())
-        self._deferred_blob_fields = (
-            deferred_blob_field_names(
-                self.table,
-                self._scan_read_type,
-                self.predicate,
-                limit,
-            )
-            if self.table.options.data_evolution_enabled() else set()
-        )
         self.include_row_kind = include_row_kind
         self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
         self._read_parallelism = self.table.options.read_parallelism()
-        self._parquet_row_group_cache = None
+        self._reader_type = table._read_builder_type.reader_type(self)
 
     def to_iterator(self, splits: List[Split]) -> Iterator:
         """Lazily read InternalRows, using native reads when available.

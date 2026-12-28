@@ -17,11 +17,9 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from pypaimon.common.identifier import UNKNOWN_DATABASE
 from pypaimon.common.native_support import require_native, unsupported_native
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native import runtime
-from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
@@ -116,12 +114,9 @@ class NativeTableScan:
     def prepare(cls, scan):
         if scan._has_scanner_hooks():
             unsupported_native('custom Python scanner hooks')
-        execution = cls(scan)
-        if not execution._native_plan_supported():
-            if scan.table.options.options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
-                unsupported_native('incremental-to-auto-tag')
-            unsupported_native('this scan configuration')
-        return execution
+        if scan.table.options.options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
+            unsupported_native('incremental-to-auto-tag')
+        return cls(scan)
 
     def plan(self, *, base=False):
         # Core requests and captures query authorization with its own plan.
@@ -130,19 +125,25 @@ class NativeTableScan:
     def plan_all(self):
         return require_native(self._plan(all_files=True), 'whole-table planning')
 
+    def _file_scan(self, filters=None):
+        # File and partition metadata share the same selectors, before projection and LIMIT.
+        request = self._scan._scan_request()
+        builder = native_builder._configure_native_read_builder(
+            native_builder._native_read_builder(self._scan.table),
+            request.predicate, None, None)
+        if request.partition_filter is not None:
+            builder = _with_partition_filter(builder, request.partition_key_predicate)
+        scan = builder.new_scan()
+        filters = filters or request.file_filters
+        return scan.with_file_filters(*filters) if filters is not None else scan
+
+    def list_partition_entries(self):
+        return self._file_scan().list_partition_entries()
+
     def plan_files(self, skip_level0, only_read_real_buckets):
         """Plan complete file metadata before query result transformations."""
-        # plan_files() skips the query-result transformations, but it must
-        # still honor scan selectors that change which files are visible.
         try:
-            request = self._scan._scan_request()
-            builder = native_builder._configure_native_read_builder(
-                native_builder._native_read_builder(self._scan.table),
-                request.predicate, None, None)
-            if request.partition_filter is not None:
-                builder = _with_partition_filter(builder, request.partition_key_predicate)
-            plan = builder.new_scan().with_file_filters(
-                skip_level0, only_read_real_buckets).plan_files()
+            plan = self._file_scan((skip_level0, only_read_real_buckets)).plan_files()
             from pypaimon.execution.native.read.file_scan import from_native_file_plan
             return from_native_file_plan(self._scan.table, plan)
         except Exception as error:
@@ -160,26 +161,6 @@ class NativeTableScan:
         # Core records counters in the same planning pass.
         plan = self.plan()
         return plan, plan.stats()
-
-    def _native_plan_supported(self) -> bool:
-        """Check whether Rust can represent this scan and its authorization context."""
-        table = self._scan.table
-        loader = table.catalog_environment.catalog_loader
-        if loader is None:
-            if native_table._resolved_schema_file_io_options(table) is None:
-                return False
-        else:
-            metastore = native_table._catalog_metastore(loader)
-            if metastore is None or loader.context().options is None:
-                return False
-            if metastore == 'rest' and table.identifier.get_database_name() in ('', None, UNKNOWN_DATABASE):
-                return False
-        # Rust rejects schemas whose primary keys are all partition keys.
-        if getattr(table, 'is_primary_key_table', False) \
-                and not table.trimmed_primary_keys:
-            return False
-        options = table.options.options
-        return not options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG)
 
     def _request(self) -> ScanRequest:
         request = self._scan._scan_request()

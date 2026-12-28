@@ -19,8 +19,6 @@
 
 from typing import List
 
-import pyarrow
-
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
 
@@ -49,8 +47,3 @@ class ManifestsTable(SystemTable):
 
     def _primary_keys(self) -> List[str]:
         return ["file_name"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        from pypaimon.execution.python.read.system.manifests import build_manifests
-
-        return build_manifests(self.base_table)

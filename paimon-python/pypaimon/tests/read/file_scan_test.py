@@ -217,9 +217,8 @@ def test_clearing_partition_selector_restores_derived_pruning_without_native_fal
         return None
 
     scan._query_auth_fn = authorize
-    with patch.object(NativeTableScan, '_native_plan_supported', return_value=True), \
-            patch('pypaimon.execution.native.read.plan.native_plan',
-                  return_value=expected) as native, \
+    with patch('pypaimon.execution.native.read.plan.native_plan',
+               return_value=expected) as native, \
             patch('pypaimon.execution.python.read.table_scan.FileScanner',
                   side_effect=AssertionError('Native planning initialized Python')):
         plan = scan.plan()
@@ -316,8 +315,7 @@ def test_incremental_facade_retains_level_zero_after_native_preparation_fails(tm
     selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
     assert scan.file_scanner.skip_level0 is False
-    with patch.object(NativeTableScan, '_native_plan_supported', return_value=True), \
-            patch('pypaimon.execution.native.read.plan.native_plan', return_value=None):
+    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=None):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             scan.plan()
     python = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
@@ -362,8 +360,7 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
 def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
     scan = table.new_read_builder().new_scan()
     scan._query_auth_fn = object()
-    with patch.object(NativeTableScan, '_native_plan_supported', return_value=True), \
-            patch.object(NativeTableScan, 'plan_files', return_value=None), \
+    with patch.object(NativeTableScan, 'plan_files', return_value=None), \
             patch('pypaimon.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):
         if isinstance(table, RustTable):
@@ -403,10 +400,10 @@ def test_rest_raw_file_authorization_matches_both_backends(rest_catalog, policy)
         if policy == 'denied':
             denied = server._mock_response(ErrorResponse('TABLE', 'files', 'permission denied', 403), 403)
             stack.enter_context(patch.object(server, '_table_query_auth_handle', return_value=denied))
-        selected = table
-        scanner = selected.new_read_builder().with_projection(['id']).new_scan().file_scanner
-        if policy == 'unrestricted':
-            assert len(scanner.plan_files()) == 1
-        else:
-            with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|403'):
-                scanner.plan_files()
+        scan = table.new_read_builder().with_projection(['id']).new_scan()
+        for read in (scan.file_scanner.plan_files, scan.list_partition_entries):
+            if policy == 'unrestricted':
+                assert len(read()) == 1
+            else:
+                with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|403'):
+                    read()

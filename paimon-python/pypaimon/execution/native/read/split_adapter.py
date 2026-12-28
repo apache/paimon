@@ -57,20 +57,26 @@ class _DataSplit(DataSplit):
 
 
 def from_native_split(table, native):
-    from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.query_auth_split import QueryAuthSplit
     from pypaimon.utils.range import Range
 
     split = _DataSplit(table, native)
     ranges = native.row_ranges()
     if ranges is not None:
         split = IndexedSplit(split, [Range(*r) for r in ranges], native.scores())
-    auth = native.auth_result()
-    if auth is not None:
-        split = QueryAuthSplit(split, TableQueryAuthResult(auth.filter, auth.column_masking))
     split._native_split = native
-    return split
+    return _with_auth(split, native)
+
+
+def _with_auth(split, native):
+    auth = native.auth_result()
+    if auth is None:
+        return split
+    from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+    from pypaimon.read.query_auth_split import QueryAuthSplit
+    wrapped = QueryAuthSplit(split, TableQueryAuthResult(auth.filter, auth.column_masking))
+    wrapped._native_split = native
+    return wrapped
 
 
 def plan_split(split, prepare=None):
@@ -140,3 +146,39 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
     data = split_serializer.serialize_split_v1(_native_read_split(split, ranges_use_row_ids), include_scores=False)
     from pypaimon_rust.datafusion import Split as NativeSplit
     return NativeSplit.deserialize(data)
+
+
+def read_split(split, ranges_use_row_ids):
+    native = getattr(split, '_native_split', None)
+    if native is not None:
+        return native
+    from pypaimon_rust import Split
+    if isinstance(split, Split):
+        return split
+    return native_split_from_python(split, ranges_use_row_ids=ranges_use_row_ids)
+
+
+class NativeRowIdReadIndex:
+    """Keep the captured files and authorization in Rust between batches."""
+
+    def __init__(self, splits):
+        from pypaimon_rust import RowIdReadIndex
+        self._index = RowIdReadIndex([read_split(split, True) for split in splits])
+        self._count = self._index.position_count()
+
+    def __contains__(self, row_id):
+        return row_id in self._index
+
+    def positions(self):
+        return self if self._count is not None else None
+
+    def __len__(self):
+        return self._count or 0
+
+    def take(self, indices):
+        return self._index.row_ids_at(indices)
+
+    def select(self, row_ids):
+        import pyarrow as pa
+        selected = self._index.select(pa.array(row_ids, type=pa.int64()))
+        return [_with_auth(split, split) for split in selected]

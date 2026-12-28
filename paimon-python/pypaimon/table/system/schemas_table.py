@@ -19,8 +19,6 @@
 
 from typing import List
 
-import pyarrow
-
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
 
@@ -47,8 +45,3 @@ class SchemasTable(SystemTable):
 
     def _primary_keys(self) -> List[str]:
         return ["schema_id"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        from pypaimon.execution.python.read.system.schemas import build_schemas
-
-        return build_schemas(self.base_table)

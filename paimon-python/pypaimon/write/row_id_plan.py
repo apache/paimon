@@ -27,16 +27,6 @@ from dataclasses import dataclass, field, replace
 import pyarrow as pa
 
 from pypaimon.read.plan import Plan
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
-from pypaimon.utils.range import Range
-
-
-@dataclass(frozen=True)
-class _RowIdAnchor:
-    row_range: Range
-    partition: object
-    bucket: int
-    anchor_file: object
 
 
 @dataclass(frozen=True)
@@ -56,21 +46,6 @@ class CapturedRowIdPlan:
     @property
     def first_row_ids(self):
         return [start for start, _, _ in self.groups]
-
-    @property
-    def first_row_id_index(self):
-        return {start: (split, split.files) for start, _, split in self.groups}
-
-    @property
-    def valid_row_id_ranges(self):
-        return Range.sort_and_merge_overlap(
-            [Range(start, end) for start, end, _ in self.groups], True, True)
-
-    @property
-    def anchors(self):
-        return [_RowIdAnchor(anchor.row_id_range(), split.partition, split.bucket, anchor)
-                for _, _, split in self.groups
-                for anchor in [retrieve_anchor_file(split.files)]]
 
     def route(self, row_ids):
         """Return each input row's captured logical file-group owner."""

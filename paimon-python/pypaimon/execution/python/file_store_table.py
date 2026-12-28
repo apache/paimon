@@ -32,6 +32,11 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
+    @staticmethod
+    def row_id_index(splits):
+        from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+        return PythonRowIdReadIndex(splits)
+
     def plan_for_merge(self):
         return self.new_scan().plan()
 
@@ -59,9 +64,8 @@ class PythonReadBuilder(ReadBuilder):
 
     @staticmethod
     def reader_type(read):
-        from pypaimon.execution.python.read.merge_engine_support import validate_read
         from pypaimon.execution.python.read.table_read import PythonTableRead
-        validate_read(read)
+        PythonTableRead.configure(read)
         return PythonTableRead
 
     @staticmethod
@@ -96,6 +100,15 @@ class PythonReadBuilder(ReadBuilder):
 
 
 class FileStoreTable(Table):
+    def _open_blob(self, descriptor):
+        from pypaimon.table.row.blob import Blob
+        reader = self.file_io.uri_reader_factory.create(descriptor.uri)
+        return Blob.from_descriptor(reader, descriptor).new_input_stream()
+
+    def _read_blob_descriptors(self, descriptors, parallelism):
+        from pypaimon.execution.python.read.blob_batch import read_descriptors
+        return read_descriptors(self.file_io, descriptors, parallelism)
+
     def _require_file_store(self, operation):
         """File-store operations are available on this table."""
 

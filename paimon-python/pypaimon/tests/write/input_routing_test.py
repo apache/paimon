@@ -30,7 +30,7 @@ from pypaimon.execution.native.write.input_routing import NativeInputRouter
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
 from pypaimon.write.bucket_plan import PostponeBucketPlan
-from pypaimon.write.bucket_planning import PostponeBucketPlanning
+from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
 
 
@@ -183,12 +183,12 @@ def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
     core.plan.return_value = expected.to_arrow(table)
     with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
                return_value=native_table), \
-            patch.object(PostponeBucketPlanning, 'input_partition_stats',
+            patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                          side_effect=AssertionError('Python input statistics')), \
-            patch.object(PostponeBucketPlanning, 'plan', side_effect=AssertionError('Python bucket inference')):
+            patch.object(PythonPostponeBucketPlanner, 'plan', side_effect=AssertionError('Python bucket inference')):
         planner = create_postpone_bucket_planner(table, known_num_buckets={})
         assert isinstance(planner, NativePostponeBucketPlanner)
-        assert not isinstance(planner, PostponeBucketPlanning)
+        assert not isinstance(planner, PythonPostponeBucketPlanner)
         batch = pa.table({'id': [1, 2, 3], 'row_count': ['west'] * 3, 'value': ['data'] * 3})
         stats = planner.input_partition_stats(batch)
         assert stats == {('west',): (3, 80)}
@@ -234,7 +234,7 @@ def test_planner_pickle_keeps_resolved_counts_and_worker_failures(tmp_path, sdk)
     failure = RuntimeError('worker statistics failed')
     core.input_statistics.side_effect = failure
     with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table', return_value=Mock()), \
-            patch.object(PostponeBucketPlanning, 'input_partition_stats', side_effect=AssertionError('Python replay')):
+            patch.object(PythonPostponeBucketPlanner, 'input_partition_stats', side_effect=AssertionError):
         with pytest.raises(RuntimeError) as raised:
             restored.input_partition_stats(pa.table({'id': [1], 'p': ['west'], 'value': ['x']}))
     assert raised.value is failure

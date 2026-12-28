@@ -324,9 +324,11 @@ class AudioBlobReader:
             raise TypeError("Expected an audio BLOB descriptor, serialized descriptor or BlobRef.")
         if self._table is not None:
             if isinstance(blob, BlobRef):
+                from pypaimon.execution.native.read.row_iterator import NativeUriReader
                 from pypaimon.filesystem.local_file_io import LocalFileIO
                 reader = blob.uri_reader
                 if not (type(reader) is HttpUriReader or
+                        (type(reader) is NativeUriReader and reader.table.file_io is self._file_io) or
                         (type(reader) is FileUriReader and
                          (reader.file_io is self._file_io or type(reader.file_io) is LocalFileIO))):
                     raise NotImplementedError("Custom audio URI readers require native.enabled=false.")

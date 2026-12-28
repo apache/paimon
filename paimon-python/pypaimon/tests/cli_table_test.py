@@ -1269,7 +1269,7 @@ class CliTableTest(unittest.TestCase):
                 self.assertEqual(current_min, latest['files'][0]['min_value_stats'])
 
     def test_cli_table_list_files_arrow6_compatibility(self):
-        from pypaimon.table.system.files_table import FilesTable
+        from pypaimon.execution.python.read.system import files
 
         class Arrow6Table:
             """Expose the Arrow 6 Table interface, which has no to_pylist method."""
@@ -1286,8 +1286,8 @@ class CliTableTest(unittest.TestCase):
                 return getattr(self.table, name)
 
         identifier, _, _ = self._create_manifest_table()
-        build = FilesTable._build_arrow_table
-        with patch.object(FilesTable, '_build_arrow_table', lambda view: Arrow6Table(build(view))):
+        build = files.build_rows
+        with patch.object(files, 'build_rows', lambda *args: Arrow6Table(build(*args))):
             result = json.loads(self._run_table_command_success(
                 'list-files', identifier, '--snapshot-id', '1', '-f', 'json'))
         self.assertEqual(1, len(result['files']))
@@ -1437,7 +1437,7 @@ class CliTableTest(unittest.TestCase):
                 self.assertEqual(('', 1), (out, code))
                 self.assertIn('data-new.index', err)
                 if content is not None:
-                    self.assertIn('Truncated file index metadata', err)
+                    self.assertIn('truncated file index', err.lower())
 
     def test_cli_table_list_file_key_ranges(self):
         identifier, table, entry = self._create_manifest_table(primary_keys=['id'], options={'bucket': '1'})

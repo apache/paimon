@@ -324,6 +324,9 @@ def test_format_default_partition_filter(tmp_path, value):
     batch.new_commit().commit(_prepare(batch, data))
     for marker in ['NA', None]:
         reader = table.new_read_builder().with_partition_filter({'pt': marker})
+        entry, = reader.new_scan().list_partition_entries()
+        assert entry.spec == {'pt': 'NA'}
+        assert entry.file_count == entry.record_count == -1
         split, = reader.new_scan().plan().splits()
         assert split.partition == {'pt': None}
         assert reader.new_read().to_arrow([split]).to_pydict() == {'id': [2], 'pt': [None]}

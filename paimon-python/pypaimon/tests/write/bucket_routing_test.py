@@ -29,7 +29,7 @@ from pypaimon.execution.native.write.input_routing import NativeInputRouter
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 from pypaimon.ray.shuffle import _make_bucket_udf
 from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
-from pypaimon.write.bucket_planning import PostponeBucketPlanning
+from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter, PostponeFixedBucketInputRouter
 
 pytestmark = pytest.mark.execution_defaults
@@ -85,12 +85,12 @@ def test_postpone_statistics_inference_and_routing_skip_python(rest_client):
                  nested={'label': 'nested-value', 'count': i}, amount=Decimal('12345678901234567890.123'))
             for i in range(6)]
     batch = pa.RecordBatch.from_pylist(rows, schema=schema)
-    reference = PostponeBucketPlanning(table, {('known',): 3})
+    reference = PythonPostponeBucketPlanner(table, {('known',): 3})
     expected_stats = reference.input_partition_stats(batch)
     expected = reference.plan(expected_stats)
-    with patch.object(PostponeBucketPlanning, 'input_partition_stats',
+    with patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                       side_effect=AssertionError('Python row sizes')), \
-            patch.object(PostponeBucketPlanning, 'plan', side_effect=AssertionError('Python bucket inference')):
+            patch.object(PythonPostponeBucketPlanner, 'plan', side_effect=AssertionError('Python bucket inference')):
         planner = create_postpone_bucket_planner(table, {('known',): 3})
         assert isinstance(planner, NativePostponeBucketPlanner)
         restored = pickle.loads(pickle.dumps(planner))
@@ -118,7 +118,7 @@ def test_postpone_known_empty_skips_metadata_and_stats_failure_is_terminal(rest_
         assert isinstance(planner, NativePostponeBucketPlanner)
         assert planner.current_plan().as_dict() == {}
         assert planner.plan({('west',): (9, 0)}).as_dict() == {('west',): 8}
-    with patch.object(PostponeBucketPlanning, 'input_partition_stats', side_effect=AssertionError('Python replay')):
+    with patch.object(PythonPostponeBucketPlanner, 'input_partition_stats', side_effect=AssertionError):
         with pytest.raises(Exception, match='p|partition|column|field'):
             planner.input_partition_stats(pa.record_batch([[1]], names=['id']))
 
@@ -166,16 +166,16 @@ def test_postpone_fixed_binary_partition_slices_match_python(rest_client):
     batch = source.slice(1, 7)
     assert batch.column(1).offset == 1
     chunked = pa.Table.from_batches([batch.slice(0, 2), batch.slice(2)])
-    reference = PostponeBucketPlanning(table, {})
+    reference = PythonPostponeBucketPlanner(table, {})
     expected_stats = reference.input_partition_stats(batch)
     assert expected_stats == {(b'abcd',): (3, 160), (None,): (2, 128), (b'efgh',): (2, 128)}
     expected_plan = reference.plan(expected_stats)
     assert expected_plan.as_dict() == {(b'abcd',): 2, (None,): 1, (b'efgh',): 1}
     expected_buckets = PostponeFixedBucketInputRouter(table, expected_plan).extract_partition_bucket_batch(batch)[1]
 
-    with patch.object(PostponeBucketPlanning, 'input_partition_stats',
+    with patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                       side_effect=AssertionError('Python statistics')), \
-            patch.object(PostponeBucketPlanning, 'plan', side_effect=AssertionError('Python bucket inference')):
+            patch.object(PythonPostponeBucketPlanner, 'plan', side_effect=AssertionError('Python bucket inference')):
         planner = create_postpone_bucket_planner(table, {})
         assert isinstance(planner, NativePostponeBucketPlanner)
         assert planner.input_partition_stats(batch) == expected_stats

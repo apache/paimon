@@ -29,7 +29,6 @@ from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.execution.python.read.system.files import _render_partition
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.utils.path import resolve_path, to_file_io_path
-from pypaimon.table.system.files_table import _metadata_file_path
 from pypaimon.table.system.file_indexes_table import TABLE_TYPE
 
 
@@ -70,7 +69,8 @@ def _file_predicate(predicate: Predicate) -> Optional[Predicate]:
     return Predicate(predicate.method, index, predicate.field, literals)
 
 
-def build_file_indexes(table, file_filter) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
+    file_filter = _file_predicate(predicate) if predicate is not None else None
     schema = PyarrowFieldParser.from_paimon_schema(TABLE_TYPE.fields)
     columns = {name: [] for name in schema.names}
     snapshot = table.resolve_snapshot()
@@ -91,7 +91,7 @@ def _index_rows(table, entry, file_filter):
         return
 
     partition = _render_partition(entry.partition)
-    file_path = _metadata_file_path(table, entry)
+    file_path = table.metadata_reader().data_file_path(entry)
     if file_filter is not None:
         row = GenericRow([partition, entry.bucket, file_path], _FILE_FIELDS)
         if not file_filter.test(row):

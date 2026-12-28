@@ -16,7 +16,6 @@
 
 """Temporal alignment for multimodal table scans."""
 
-from bisect import bisect_left, bisect_right
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from datetime import timedelta
 from fractions import Fraction
@@ -34,13 +33,11 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
 from pypaimon.common.transform_schema import effective_masked_schema as _effective_masked_schema
-from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.multimodal.query import ScanQuery
 from pypaimon.read.query_auth_split import QueryAuthSplit, resolve_auth_result
 from pypaimon.read.read_support import _ClosableArrowBatchReader, _ParquetRowGroupCacheRequest
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
 
 
 _ROW_ID = SpecialFields.ROW_ID.name
@@ -850,7 +847,7 @@ class _RowIdFetcher:
             plan_builder = plan_builder.with_projection(plan_projection)
         if query._predicate is not None:
             plan_builder = plan_builder.with_filter(query._predicate)
-        self._splits, masking = _plan_with_internal_row_id(
+        splits, masking = _plan_with_internal_row_id(
             plan_builder,
             query._temporal_snapshot_id,
             getattr(query, "_temporal_empty", False),
@@ -916,38 +913,11 @@ class _RowIdFetcher:
         self._fetch_schema = _project_effective_schema(
             self._fetch_schema, self._name_paths,
             effective_schema, masking)
-        self._split_ranges = [
-            self._row_ranges(split) for split in self._splits]
-        self._range_intervals = sorted(
-            (row_range.from_, row_range.to, split_index)
-            for split_index, ranges in enumerate(self._split_ranges)
-            for row_range in ranges
-        )
-        self._range_starts = [
-            interval[0] for interval in self._range_intervals]
-        self._range_max_ends = []
-        max_end = -1
-        for _, end, _ in self._range_intervals:
-            max_end = max(max_end, end)
-            self._range_max_ends.append(max_end)
+        self._row_id_index = table._read_builder_type.row_id_index(splits)
 
     @property
     def schema(self):
         return self._schema
-
-    @staticmethod
-    def _row_ranges(split):
-        if isinstance(split, QueryAuthSplit):
-            split = split.split
-        if isinstance(split, IndexedSplit):
-            ranges = split.row_ranges()
-        else:
-            ranges = [
-                data_file.row_id_range()
-                for data_file in split.files
-                if data_file.row_id_range() is not None
-            ]
-        return Range.sort_and_merge_overlap(ranges, True)
 
     def fetch(self, row_ids):
         if len(row_ids) == 0:
@@ -957,32 +927,7 @@ class _RowIdFetcher:
             )
 
         requested = np.asarray(row_ids, dtype=np.int64)
-        unique = np.unique(requested)
-        boundaries = np.flatnonzero(unique[1:] - unique[:-1] != 1) + 1
-        starts = np.concatenate(([0], boundaries))
-        ends = np.concatenate((boundaries - 1, [len(unique) - 1]))
-        wanted = [
-            Range(int(unique[start]), int(unique[end]))
-            for start, end in zip(starts, ends)
-        ]
-        selected_splits = []
-        for split_index in self._find_splits(wanted):
-            original = self._splits[split_index]
-            auth_result = None
-            split = original
-            if isinstance(split, QueryAuthSplit):
-                auth_result = split.auth_result
-                split = split.split
-            if isinstance(split, IndexedSplit):
-                split = split.data_split()
-            allowed = Range.and_(wanted, self._split_ranges[split_index])
-            if not allowed:
-                continue
-            indexed = IndexedSplit(split, allowed)
-            if auth_result is not None:
-                indexed = QueryAuthSplit(indexed, auth_result)
-            selected_splits.append(indexed)
-
+        selected_splits = self._row_id_index.select(requested)
         arrow = self._project_fetch(self._read.to_arrow(selected_splits))
         found = arrow[self._row_id_name]
         if found.null_count:
@@ -1010,18 +955,6 @@ class _RowIdFetcher:
             schema=self._schema,
         )
         return visible.take(take)
-
-    def _find_splits(self, ranges):
-        split_indices = set()
-        for row_range in ranges:
-            right = bisect_right(self._range_starts, row_range.to)
-            left = bisect_left(
-                self._range_max_ends, row_range.from_, 0, right)
-            for position in range(left, right):
-                _, end, split_index = self._range_intervals[position]
-                if end >= row_range.from_:
-                    split_indices.add(split_index)
-        return sorted(split_indices)
 
     def _project_fetch(self, arrow):
         if self._name_paths is None:

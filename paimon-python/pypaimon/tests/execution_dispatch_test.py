@@ -26,19 +26,24 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.common import native_support
+from pypaimon.execution.native.write.builder import prepare_native
 from pypaimon.execution.python.write import builder as table_write
 
 
-@pytest.mark.parametrize('result', [None, [], False, 0])
+@pytest.mark.parametrize('result', [[], False, 0])
 def test_preparation_preserves_empty_results(result):
-    assert native_support.try_prepare_native(lambda: result) is result
+    assert prepare_native('write', lambda: result) is result
+
+
+def test_preparation_rejects_unsupported_writes():
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        prepare_native('write', lambda: None)
 
 
 def test_preparation_failure_propagates():
     factory = Mock(side_effect=ImportError('optional runtime unavailable'))
     with pytest.raises(ImportError, match='optional runtime unavailable'):
-        native_support.try_prepare_native(factory)
+        prepare_native('write', factory)
     factory.assert_called_once_with()
 
 
@@ -54,7 +59,7 @@ def test_fork_error_is_never_retried_by_python():
     with patch.dict(sys.modules, {'pypaimon_rust': runtime}), \
             patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True):
         with pytest.raises(ForkSafetyError) as caught:
-            native_support.try_prepare_native(Mock(side_effect=wrapped))
+            prepare_native('write', Mock(side_effect=wrapped))
     assert caught.value is failure
 
 

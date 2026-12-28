@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from importlib import import_module
 import re
 from datetime import datetime
 from typing import List
@@ -28,6 +29,7 @@ from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_fie
 from pypaimon.read.push_down_utils import (
     predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
+from pypaimon.table.system.system_table_loader import SYSTEM_TABLES
 
 
 _STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like", "notLike")
@@ -53,10 +55,13 @@ def read_system_table(read, splits):
         row_predicate = rewrite_predicate_indices(predicate, filter_fields)
 
     projected_names = [f.name for f in read.read_type]
-    table = read.system_table
-    if predicate is not None:
-        table = table._with_scan_filter(predicate)
-    rows = table._build_arrow_table()
+    name = read.system_table.system_table_name()
+    if name in SYSTEM_TABLES:
+        renderer = import_module(f".{name}", __package__)
+        rows = renderer.build_rows(read._base_table(splits[0]), predicate)
+    else:
+        # A user-defined Python system table supplies its own rows.
+        rows = read.system_table._build_arrow_table()
     # Filter on the full schema before projecting the requested fields.
     if row_predicate is not None:
         rows = _filter_rows(rows, row_predicate, filter_fields)

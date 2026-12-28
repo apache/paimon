@@ -111,8 +111,7 @@ def test_python_update_keeps_selected_backend_for_nested_work(tmp_path, operatio
     # Nested target-file writing
     # must use the selected Python backend without reopening Native resources.
     prepare = Mock(return_value=None)
-    with patch('pypaimon.execution.native.write.builder.prepare_native', prepare), \
-            patch('pypaimon.common.native_support.prepare_native', prepare):
+    with patch('pypaimon.execution.native.write.builder.prepare_native', prepare):
         if operation == 'direct':
             messages = update.update_by_arrow_with_row_id(row_ids)
         elif operation == 'grouped':

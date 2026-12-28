@@ -78,14 +78,9 @@ class NativeTableRead:
         if not splits:
             return []
         validate_native_blob_view(read.table, (field.name for field in read._scan_read_type))
-        from pypaimon.execution.native.read.split_adapter import native_split_from_python
-        rust_splits = []
-        for split in splits:
-            rust_split = getattr(split, '_native_split', None)
-            if rust_split is None:
-                rust_split = native_split_from_python(split, ranges_use_row_ids=(
-                    read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()))
-            rust_splits.append(rust_split)
+        from pypaimon.execution.native.read.split_adapter import read_split
+        use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
+        rust_splits = [read_split(split, use_ids) for split in splits]
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         try:

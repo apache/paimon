@@ -191,7 +191,7 @@ def test_routing_pickle_rebuilds_only_the_captured_plan(captured, monkeypatch):
     assert restored.snapshot_id == 7
     wire = object()
     with patch('pypaimon.execution.native.write.row_id_plan.native_plan', return_value=wire) as transport, \
-            patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
+            patch('pypaimon.write.row_id_plan.create_row_id_plan_execution',
                   side_effect=AssertionError('backend reselected')), \
             patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')), \
             patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')):

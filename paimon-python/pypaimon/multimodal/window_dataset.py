@@ -36,18 +36,12 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.blob_read import fetch_blob_bodies
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
-from pypaimon.read.datasource.torch_dataset import (
-    SplitRangeIndex,
-    row_ranges_for_split,
-    select_indexed_splits,
-)
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.schema.data_types import (
     is_array_blob_type, is_blob_file_type, is_map_blob_type,
 )
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
 
 
 class ContiguousWindowDataset(Dataset):
@@ -681,18 +675,12 @@ class _PinnedRowIdPlan:
             table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
             if self._blob_columns else table
         )
-        self._splits = splits
-        self._split_ranges = [
-            row_ranges_for_split(split) for split in self._splits
-        ]
-        self._split_range_index = SplitRangeIndex(self._split_ranges)
+        self._row_id_index = table._read_builder_type.row_id_index(splits)
 
     def read(self, row_ids):
         """Return raw row dictionaries, including ``_ROW_ID``, for ``row_ids``."""
         requested = list(dict.fromkeys(row_ids))
-        ranges = Range.to_ranges(requested)
-        splits = select_indexed_splits(
-            self._splits, self._split_ranges, self._split_range_index, ranges)
+        splits = self._row_id_index.select(requested)
         if not splits:
             return []
         # IndexedSplit already pushes the row ranges into the readers. Avoid

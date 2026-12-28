@@ -51,7 +51,6 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
                 'pypaimon.execution.python.read.table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.scanner.file_scanner.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch.object(NativeTableScan, '_native_plan_supported', return_value=True))
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
         scan = table.new_read_builder().new_scan()
@@ -69,7 +68,6 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
 
 def test_preparation_failure_does_not_construct_python_scanner(table):
     with patch('pypaimon.execution.python.read.table_scan.FileScanner', wraps=FileScanner) as create, \
-            patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True), \
             patch('pypaimon.execution.native.read.plan.native_plan', side_effect=RuntimeError('prepare')):
         scan = table.new_read_builder().new_scan().with_shard(1, 3).with_row_ranges([Range(1, 4)])
         create.assert_not_called()
@@ -90,8 +88,6 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, me
             table, 'snapshot_manager', side_effect=AssertionError('Python resolved Native snapshots')))
         stack.enter_context(patch.object(
             table.catalog_environment, 'table_query_auth', return_value=object()))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True))
         stack.enter_context(patch(
             'pypaimon.read.table_scan.authorize', side_effect=AssertionError('Python authorization ran')))
         native = stack.enter_context(patch(

@@ -37,7 +37,7 @@ def _to_json(value: Any) -> str:
     return json.dumps(value, separators=(',', ':'), ensure_ascii=False)
 
 
-def build_schemas(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     schemas = table.metadata_reader().list_schemas()
 
     schema_ids: List[int] = []

@@ -22,7 +22,7 @@ import pyarrow
 from pypaimon.utils.row_to_string import cast_row_to_string
 
 
-def build_manifests(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     snapshot = table.resolve_snapshot()
     if snapshot is None:
         return _empty_table()

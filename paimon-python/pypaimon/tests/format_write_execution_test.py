@@ -95,6 +95,22 @@ for name in ('format_table_write', 'format_table_commit'):
     subprocess.run([sys.executable, '-c', code], check=True)
 
 
+@pytest.mark.parametrize('only_value', [False, True])
+def test_format_partition_entries_include_empty_directories(tmp_path, only_value):
+    from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+
+    table = _table(tmp_path, {'format-table.partition-path-only-value': str(only_value).lower()})
+    for value in ('a', 'b'):
+        Path(table.partition_directory({'pt': value})).mkdir(parents=True)
+    (Path(table.location()) / '_temporary').mkdir()
+    parts = list_partitions_from_file_system(table).elements
+    assert sorted(p.spec['pt'] for p in parts) == ['a', 'b']
+    entry, = table.new_read_builder().with_partition_filter({'pt': 'b'}).new_scan().list_partition_entries()
+    assert entry.spec == {'pt': 'b'}
+    assert entry.record_count == entry.file_count == entry.file_size_in_bytes == -1
+    assert entry.last_file_creation_time == entry.total_buckets == -1
+
+
 def test_format_write_public_types_and_partitioned_rolling(tmp_path):
     table = _table(tmp_path, {'target-file-row-num': '2'})
     builder = table.new_batch_write_builder()

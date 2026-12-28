@@ -261,7 +261,7 @@ def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path
     expected = [_message()]
     with patch('pypaimon.execution.native.write.native_update._native_row_id_table', return_value=native_table), \
             patch('pypaimon.execution.native.write.native_update.from_native_commit_messages', return_value=expected), \
-            patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.initialize',
+            patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.__init__',
                   side_effect=AssertionError('Python row-id updater was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',
                   side_effect=AssertionError('Python file index was built')):
