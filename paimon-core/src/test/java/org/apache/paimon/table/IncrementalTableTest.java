@@ -19,6 +19,7 @@
 package org.apache.paimon.table;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -27,6 +28,7 @@ import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -35,7 +37,9 @@ import org.apache.paimon.table.sink.PostponeFixedBucketWriteBuilder;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.IncrementalSplit;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil.InconsistentTagBucketException;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -46,11 +50,17 @@ import org.apache.paimon.utils.TagManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.apache.paimon.CoreOptions.INCREMENTAL_BETWEEN;
@@ -801,40 +811,205 @@ public class IncrementalTableTest extends TableTestBase {
                 .containsExactly(GenericRow.of(2, 2));
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {8, -1})
+    public void testShardPruningBeforeDiff(int bucketCount) throws Exception {
+        Identifier identifier = identifier("T");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", String.valueOf(bucketCount))
+                        .option("bucket-function.type", "mod")
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        writeWithBucketAssigner(
+                table,
+                row -> row.getInt(0),
+                IntStream.range(0, 8)
+                        .mapToObj(i -> GenericRow.of(i, i))
+                        .toArray(InternalRow[]::new));
+        Snapshot before = table.snapshotManager().latestSnapshot();
+        writeWithBucketAssigner(table, row -> row.getInt(0), GenericRow.of(3, 30));
+        Snapshot after = table.snapshotManager().latestSnapshot();
+        List<Integer> changes = new ArrayList<>();
+        for (int shard = 0; shard < 8; shard++) {
+            Set<Integer> buckets = ConcurrentHashMap.newKeySet();
+            TableScan.Plan plan =
+                    table.newSnapshotReader()
+                            .withSnapshot(after)
+                            .withShard(shard, 8)
+                            .withManifestEntryFilter(
+                                    entry -> {
+                                        buckets.add(entry.bucket());
+                                        return true;
+                                    })
+                            .readIncrementalDiff(before);
+            assertThat(buckets).containsExactly(shard);
+            table.newReadBuilder()
+                    .newRead()
+                    .createReader(plan)
+                    .forEachRemaining(row -> changes.add(row.getInt(1)));
+        }
+        assertThat(changes).containsExactly(30);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"deduplicate,true", "first-row,false", "deduplicate,false"})
+    public void testShardedDiffAcrossBucketRescale(String engine, boolean dv) throws Exception {
+        Identifier identifier = identifier("T");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "2")
+                        .option("bucket-function.type", "mod")
+                        .option("merge-engine", engine)
+                        .option("deletion-vectors.enabled", String.valueOf(dv))
+                        .build(),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        write(table, ioManager, GenericRow.of(2, 2));
+        table.createTag("initial", table.snapshotManager().latestSnapshotId());
+        write(table, ioManager, GenericRow.of(1, 1));
+        table.createTag("before", table.snapshotManager().latestSnapshotId());
+        Table same =
+                table.copy(Collections.singletonMap(INCREMENTAL_BETWEEN.key(), "initial,before"));
+        List<Integer> keys = new ArrayList<>();
+        for (int shard = 0; shard < 2; shard++) {
+            ReadBuilder builder = same.newReadBuilder().withShard(shard, 2);
+            builder.newRead()
+                    .createReader(builder.newScan().plan())
+                    .forEachRemaining(row -> keys.add(row.getInt(0)));
+        }
+        assertThat(keys).containsExactly(1);
+
+        catalog.alterTable(identifier, SchemaChange.setOption("bucket", "4"), false);
+        table = (FileStoreTable) catalog.getTable(identifier);
+        overwriteKeys(table, 1, 2);
+        table.createTag("after", table.snapshotManager().latestSnapshotId());
+        Table diff =
+                table.copy(Collections.singletonMap(INCREMENTAL_BETWEEN.key(), "before,after"));
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "before,after"))).isEmpty();
+        // Keep both snapshots visible even when the shard uses file names.
+        assertThatThrownBy(() -> diff.newReadBuilder().withShard(0, 1).newScan().plan())
+                .isInstanceOf(InconsistentTagBucketException.class);
+    }
+
     @Test
-    public void testPostponeBucketNumberChangedInIncrementalDiff() throws Exception {
+    public void testFixedBucketRescaleWithDeletionVectors() throws Exception {
         Identifier identifier = identifier("T");
         Schema schema =
                 Schema.newBuilder()
                         .column("pk", DataTypes.INT())
-                        .column("col1", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("pk")
+                        .option("bucket", "2")
+                        .option("bucket-function.type", "mod")
+                        .option("deletion-vectors.enabled", "true")
+                        .build();
+        catalog.createTable(identifier, schema, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        write(table, ioManager, GenericRow.of(0, 0), GenericRow.of(2, 2));
+        table.createTag("before", table.snapshotManager().latestSnapshotId());
+
+        catalog.alterTable(identifier, SchemaChange.setOption("bucket", "4"), false);
+        table = (FileStoreTable) catalog.getTable(identifier);
+        overwriteKeys(table, 0, 2, 6);
+        // Bucket 2 shares a diff split with bucket 0. Its deletion vector must follow the file.
+        write(table, ioManager, GenericRow.ofKind(RowKind.DELETE, 2, 2));
+        table.createTag("after", table.snapshotManager().latestSnapshotId());
+        Table auditLog = catalog.getTable(identifier("T$audit_log"));
+        assertThat(read(auditLog, Pair.of(INCREMENTAL_BETWEEN, "before,after")))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(fromString("-D"), 2, 2),
+                        GenericRow.of(fromString("+I"), 6, 6));
+
+        Table diff =
+                table.copy(Collections.singletonMap(INCREMENTAL_BETWEEN.key(), "before,after"));
+        assertThatThrownBy(() -> diff.newReadBuilder().withBucket(0).newScan().plan())
+                .isInstanceOf(InconsistentTagBucketException.class);
+
+        // On scale-in, the moved file and its deletion vector are on the before side.
+        catalog.alterTable(identifier, SchemaChange.setOption("bucket", "2"), false);
+        table = (FileStoreTable) catalog.getTable(identifier);
+        overwriteKeys(table, 0, 6);
+        table.createTag("scaled_in", table.snapshotManager().latestSnapshotId());
+        assertThat(
+                        read(
+                                catalog.getTable(identifier("T$audit_log")),
+                                Pair.of(INCREMENTAL_BETWEEN, "after,scaled_in")))
+                .isEmpty();
+    }
+
+    private void overwriteKeys(Table table, int... keys) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.withIOManager(ioManager);
+            for (int key : keys) {
+                write.write(GenericRow.of(key, key));
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    @Test
+    public void testPostponeRescaleIncrementalDiff() throws Exception {
+        Identifier identifier = identifier("T");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.INT())
+                        .column("v", DataTypes.INT())
                         .primaryKey("pk")
                         .option("bucket", String.valueOf(BucketMode.POSTPONE_BUCKET))
+                        .option("bucket-function.type", "mod")
                         .build();
         catalog.createTable(identifier, schema, true);
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
-
-        PostponeFixedBucketWriteBuilder builder = table.newPostponeFixedBucketWriteBuilder();
-        try (TableWriteImpl<?> write = builder.newWrite();
-                BatchTableCommit commit = builder.newCommit()) {
-            write.writeAndReturn(GenericRow.of(1, 1), 0, 1);
-            commit.commit(write.prepareCommit());
-        }
+        overwriteBuckets(table, 2, new int[][] {{0, 1}, {1, 1}, {2, 1}, {3, 1}});
         table.createTag("TAG1", 1);
+        overwriteBuckets(table, 4, new int[][] {{0, 1}, {2, 1}, {3, 2}, {6, 1}});
+        table.createTag("TAG2", 2);
+        Table auditLog = catalog.getTable(identifier("T$audit_log"));
+        Table diff = table.copy(Collections.singletonMap(INCREMENTAL_BETWEEN.key(), "TAG1,TAG2"));
+        List<Split> splits = diff.newReadBuilder().newScan().plan().splits();
+        assertThat(splits).hasSize(2);
+        assertThat(splits)
+                .allSatisfy(
+                        split ->
+                                assertThat(((IncrementalSplit) split).totalBuckets()).isEqualTo(2));
+        // Key 2 changes buckets without changing value. Key 3 moves and is updated.
+        assertThat(read(auditLog, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
+                .containsExactlyInAnyOrder(
+                        GenericRow.of(fromString("-D"), 1, 1),
+                        GenericRow.of(fromString("+I"), 3, 2),
+                        GenericRow.of(fromString("+I"), 6, 1));
 
-        builder = table.newPostponeFixedBucketWriteBuilder().withOverwrite(Collections.emptyMap());
+        overwriteBuckets(table, 2, new int[][] {{0, 1}, {2, 1}, {3, 2}, {6, 1}});
+        assertThat(read(auditLog, Pair.of(INCREMENTAL_BETWEEN, "2,3"))).isEmpty();
+
+        // Coprime counts require one group even if only a subset of buckets is populated.
+        overwriteBuckets(table, 3, new int[][] {{0, 1}, {2, 1}, {3, 2}, {6, 1}});
+        assertThat(read(auditLog, Pair.of(INCREMENTAL_BETWEEN, "3,4"))).isEmpty();
+    }
+
+    private void overwriteBuckets(FileStoreTable table, int buckets, int[][] rows)
+            throws Exception {
+        PostponeFixedBucketWriteBuilder builder =
+                table.newPostponeFixedBucketWriteBuilder().withOverwrite(Collections.emptyMap());
         try (TableWriteImpl<?> write = builder.newWrite();
                 BatchTableCommit commit = builder.newCommit()) {
-            write.writeAndReturn(GenericRow.of(1, 2), 0, 2);
+            for (int[] row : rows) {
+                write.writeAndReturn(GenericRow.of(row[0], row[1]), row[0] % buckets, buckets);
+            }
             commit.commit(write.prepareCommit());
         }
-        table.createTag("TAG2", 2);
-
-        assertThatThrownBy(() -> read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
-                .isInstanceOf(InconsistentTagBucketException.class)
-                .hasMessageContaining(
-                        "The bucket number of two snapshots are different (1, 2), "
-                                + "which is not supported in incremental diff query.");
     }
 
     @Test
@@ -870,11 +1045,63 @@ public class IncrementalTableTest extends TableTestBase {
         }
         table.createTag("TAG2", 2);
 
-        assertThatThrownBy(() -> read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
-                .isInstanceOf(InconsistentTagBucketException.class)
-                .hasMessageContaining(
-                        "The bucket number of two snapshots are different (1, 2), "
-                                + "which is not supported in incremental diff query.");
+        assertThat(read(table, Pair.of(INCREMENTAL_BETWEEN, "TAG1,TAG2")))
+                .containsExactlyInAnyOrder(GenericRow.of(1, 1, 2), GenericRow.of(2, 2, 3));
+        Table diff = table.copy(Collections.singletonMap(INCREMENTAL_BETWEEN.key(), "TAG1,TAG2"));
+        assertThatThrownBy(() -> diff.newReadBuilder().withShard(0, 2).newScan().plan())
+                .isInstanceOf(InconsistentTagBucketException.class);
+    }
+
+    @Test
+    public void testMixedBucketShardPruning() throws Exception {
+        Identifier identifier = identifier("T");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pt", DataTypes.INT())
+                        .column("pk", DataTypes.INT())
+                        .column("col1", DataTypes.INT())
+                        .partitionKeys("pt")
+                        .primaryKey("pk", "pt")
+                        .option("bucket", String.valueOf(BucketMode.POSTPONE_BUCKET))
+                        .build();
+        catalog.createTable(identifier, schema, true);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+
+        PostponeFixedBucketWriteBuilder builder = table.newPostponeFixedBucketWriteBuilder();
+        try (TableWriteImpl<?> write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            for (int count : new int[] {2, 4}) {
+                for (int bucket = 0; bucket < count; bucket++) {
+                    write.writeAndReturn(GenericRow.of(count, bucket, 1), bucket, count);
+                }
+            }
+            commit.commit(write.prepareCommit());
+        }
+        Snapshot before = table.snapshotManager().latestSnapshot();
+        try (TableWriteImpl<?> write = builder.newWrite();
+                BatchTableCommit commit = builder.newCommit()) {
+            write.writeAndReturn(GenericRow.of(2, 0, 2), 0, 2);
+            write.writeAndReturn(GenericRow.of(4, 1, 3), 1, 4);
+            commit.commit(write.prepareCommit());
+        }
+        Set<Integer> buckets = ConcurrentHashMap.newKeySet();
+        TableScan.Plan plan =
+                table.newSnapshotReader()
+                        .withSnapshot(table.snapshotManager().latestSnapshot())
+                        .withShard(0, 4)
+                        .withManifestEntryFilter(
+                                entry -> {
+                                    buckets.add(entry.bucket());
+                                    return true;
+                                })
+                        .readIncrementalDiff(before);
+        assertThat(buckets).containsExactly(0);
+        List<Integer> changes = new ArrayList<>();
+        table.newReadBuilder()
+                .newRead()
+                .createReader(plan)
+                .forEachRemaining(row -> changes.add(row.getInt(2)));
+        assertThat(changes).containsExactly(2);
     }
 
     @Test
