@@ -29,6 +29,7 @@ import org.apache.spark.sql.connector.read.{InputPartition, ScanBuilder, Support
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
+import org.apache.spark.sql.functions.{col, expr}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.assertj.core.api.{Assertions => assertj}
 import org.junit.jupiter.api.Assertions
@@ -689,8 +690,10 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
       sql("CREATE TABLE T (s STRING) TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet')")
       sql("INSERT INTO T SELECT CAST(X'61FE' AS STRING) FROM range(100)")
 
-      checkAnswer(sql("SELECT count(*) FROM T WHERE endswith(s, CAST(X'FE' AS STRING))"), Row(100))
-      checkAnswer(sql("SELECT count(*) FROM T WHERE contains(s, CAST(X'FE' AS STRING))"), Row(100))
+      // through the Column API: the endswith and contains SQL functions need Spark 3.3
+      val malformed = expr("CAST(X'FE' AS STRING)")
+      assert(spark.table("T").where(col("s").endsWith(malformed)).count() == 100)
+      assert(spark.table("T").where(col("s").contains(malformed)).count() == 100)
     }
   }
 
