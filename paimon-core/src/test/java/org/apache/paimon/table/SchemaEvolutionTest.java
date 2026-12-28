@@ -1025,6 +1025,86 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testSetSequenceFieldAfterSwap() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("x", DataTypes.INT())
+                        .column("y", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("sequence.field", "x")
+                        .build());
+
+        TableSchema schema =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("x", "tmp"),
+                        SchemaChange.renameColumn("y", "x"),
+                        SchemaChange.renameColumn("tmp", "y"),
+                        SchemaChange.setOption("sequence.field", "x"));
+        assertThat(schema.fieldNames()).containsExactly("id", "y", "x");
+        assertThat(schema.options()).containsEntry("sequence.field", "x");
+
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1, 1, 100));
+            write.write(GenericRow.of(1, 2, 99));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+        assertThat(readRecords(table, null)).containsExactly("1, 1, 100");
+    }
+
+    @Test
+    public void testRenameThroughTemporaryColumnWithComma() throws Exception {
+        TableSchema original =
+                schemaManager.createTable(
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .column("quote", DataTypes.INT())
+                                .column("price", DataTypes.INT())
+                                .column("USD", DataTypes.INT())
+                                .primaryKey("id")
+                                .option("bucket", "1")
+                                .option("sequence.field", "quote")
+                                .build());
+
+        SchemaChange rename = SchemaChange.renameColumn("quote", "price,USD");
+        assertThatThrownBy(() -> schemaManager.commitChanges(rename))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sequence.field");
+        assertThat(schemaManager.listAllIds()).containsExactly(original.id());
+
+        TableSchema schema =
+                schemaManager.commitChanges(
+                        rename, SchemaChange.renameColumn("price,USD", "amount"));
+        assertThat(schema.options()).containsEntry("sequence.field", "amount");
+    }
+
+    @Test
+    public void testReuseRenameSource() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("bucket-key", "k")
+                        .option("sequence.field", "v")
+                        .build());
+
+        TableSchema schema =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("k", "id"),
+                        SchemaChange.renameColumn("v", "k"),
+                        SchemaChange.renameColumn("k", "amount"));
+        assertThat(schema.fieldNames()).containsExactly("id", "amount");
+        assertThat(schema.primaryKeys()).containsExactly("id");
+        assertThat(schema.bucketKeys()).containsExactly("id");
+        assertThat(schema.options()).containsEntry("sequence.field", "amount");
+    }
+
+    @Test
     public void testSwapPrimaryKeyColumns() throws Exception {
         schemaManager.createTable(
                 Schema.newBuilder()
@@ -1411,6 +1491,35 @@ public class SchemaEvolutionTest {
                     }
                 });
         return skus;
+    }
+
+    @Test
+    public void testSwapSequenceGroupsKeepsDeleteGroup() throws Exception {
+        String deleteGroup = CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key();
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("s", DataTypes.INT())
+                        .column("t", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.s.sequence-group", "a")
+                        .option("fields.t.sequence-group", "b")
+                        .option(deleteGroup, "s")
+                        .build());
+
+        TableSchema schema =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("s", "tmp"),
+                        SchemaChange.renameColumn("t", "s"),
+                        SchemaChange.renameColumn("tmp", "t"));
+        assertThat(schema.options())
+                .containsEntry("fields.t.sequence-group", "a")
+                .containsEntry("fields.s.sequence-group", "b")
+                .containsEntry(deleteGroup, "t");
     }
 
     @Test
