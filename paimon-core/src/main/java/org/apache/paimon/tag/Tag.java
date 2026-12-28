@@ -29,6 +29,7 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGet
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonInclude;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
 import javax.annotation.Nullable;
 
@@ -66,6 +67,17 @@ public class Tag extends Snapshot {
     @Nullable
     Long originalMtimeMillis() {
         return originalMtimeMillis;
+    }
+
+    public void copyToBranch(FileIO io, Path source, Path target) throws IOException {
+        if (originalMtimeMillis == null) {
+            io.copyFile(source, target, true);
+            return;
+        }
+        // The copy has its own mtime. Preserve all other fields, including unknown ones.
+        ObjectNode copy = JsonSerdeUtil.fromJson(io.readFileUtf8(source), ObjectNode.class);
+        copy.remove(FIELD_ORIGINAL_MTIME_MILLIS);
+        io.writeFile(target, JsonSerdeUtil.toJson(copy), true);
     }
 
     @JsonCreator

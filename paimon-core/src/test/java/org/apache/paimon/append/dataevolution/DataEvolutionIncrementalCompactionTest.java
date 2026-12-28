@@ -61,6 +61,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.StreamTableScan;
 import org.apache.paimon.tag.Tag;
 import org.apache.paimon.tag.TagRepacker;
 import org.apache.paimon.tag.TagTimeExpire;
@@ -893,11 +894,11 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         FileStoreTable table = writeVersions(false);
         table.createTag("release");
         update(table, "c", 400);
-        expireOldSnapshots(table);
+        compactAndExpire(table);
         Path path = table.tagManager().tagPath("release");
         Files.setLastModifiedTime(
                 Paths.get(path.toUri().getPath()),
-                FileTime.from(Instant.parse("2026-10-01T00:00:00Z")));
+                FileTime.from(Instant.parse("2020-10-01T00:00:00Z")));
         TimeZone original = TimeZone.getDefault();
         try {
             TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
@@ -908,8 +909,18 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
                     TagTimeExpire.create(
                             table.snapshotManager(), table.tagManager(), Collections.emptyList());
             // The original mtime is 08:00 in Shanghai, before and after repacking.
-            LocalDateTime cutoff = LocalDateTime.of(2026, 10, 1, 4, 0);
+            LocalDateTime cutoff = LocalDateTime.of(2020, 10, 1, 4, 0);
             assertThat(expire.withOlderThanTime(cutoff).expire()).isEmpty();
+            table.createBranch("dev", "release");
+            FileStoreTable dev = table.switchToBranch("dev");
+            assertThat(
+                            TagTimeExpire.create(
+                                            dev.snapshotManager(),
+                                            dev.tagManager(),
+                                            Collections.emptyList())
+                                    .withOlderThanTime(cutoff.plusHours(5))
+                                    .expire())
+                    .isEmpty();
             assertThat(expire.withOlderThanTime(cutoff.plusHours(5)).expire())
                     .containsExactly("release");
         } finally {
@@ -974,12 +985,103 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         assertThat(repacker.repack(null, false)).isOne();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testBranchCreatedAfterRepack(boolean dryRun) throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("B");
+        try (TableCommitImpl commit = table.newCommit("empty")) {
+            commit.ignoreEmptyCommit(false).commit(1L, Collections.emptyList());
+        }
+        table.createTag("C");
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+        long removable = new TagRepacker(reopen(table)).repack("B", dryRun);
+        table.createBranch("dev", "C");
+        table.deleteTag("C");
+        List<InternalRow> old = read(reopen(table).switchToBranch("dev"));
+        compactAndExpire(table);
+        assertThat(read(reopen(table).switchToBranch("dev")))
+                .containsExactlyInAnyOrderElementsOf(old);
+        assertThat(removable).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testRetainedBranchChangelogAfterRepack(boolean dryRun) throws Exception {
+        FileStoreTable table = writeBase(false);
+        update(table, "b", 100);
+        table.createTag("A");
+        long id = table.tagManager().getOrThrow("A").id();
+        table.createBranch("dev", "A");
+        FileStoreTable dev = table.switchToBranch("dev");
+        update(dev, "c", 500);
+        update(dev, "b", 600);
+        compact(dev, plan(dev));
+        try (BatchTableCommit commit = dev.newBatchWriteBuilder().newCommit()) {
+            commit.compactManifests();
+        }
+        dev.newExpireSnapshots()
+                .config(
+                        ExpireConfig.builder()
+                                .snapshotRetainMin(1)
+                                .snapshotRetainMax(1)
+                                .changelogRetainMax(100)
+                                .build())
+                .expire();
+        dev.deleteTag("A");
+        update(table, "b", 200);
+        update(table, "c", 300);
+        table.createTag("B");
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+        table.deleteTag("A");
+        long removable = new TagRepacker(reopen(table)).repack("B", dryRun);
+        checkRestore(table, id);
+        compactAndExpire(table);
+        checkRestore(table, id);
+        assertThat(removable).isZero();
+    }
+
+    private void checkRestore(FileStoreTable table, long id) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("snapshot.num-retained.min", "1");
+        options.put("snapshot.num-retained.max", "1");
+        options.put("changelog.num-retained.max", "100");
+        StreamTableScan scan =
+                reopen(table).switchToBranch("dev").copy(options).newReadBuilder().newStreamScan();
+        scan.restore(id);
+        assertThat(scan.plan().splits()).isNotEmpty();
+    }
+
+    @Test
+    public void testFailedMarkerWrite() throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("release");
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public void writeFile(Path path, String content, boolean overwrite)
+                            throws IOException {
+                        super.writeFile(path, content, overwrite);
+                        if (path.getName().startsWith("repack-")) {
+                            throw new IOException("marker close failed");
+                        }
+                    }
+                };
+        FileStoreTable failing = FileStoreTableFactory.create(io, table.location());
+        assertThatThrownBy(() -> new TagRepacker(failing).repack(null, false))
+                .hasMessageContaining("marker close failed");
+        table.createBranch("dev", "release");
+        assertThat(new TagRepacker(table).repack(null, false)).isZero();
+    }
+
     @Test
     public void testBranchCreationDuringRepack() throws Exception {
         FileStoreTable table = writeVersions(false);
         table.createTag("release");
         update(table, "c", 400);
-        expireOldSnapshots(table);
+        compactAndExpire(table);
         Path path = table.tagManager().tagPath("release");
         LocalFileIO io =
                 new LocalFileIO() {
@@ -1103,12 +1205,31 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
     }
 
     @Test
+    public void testRepackRequiresExclusiveFile() throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("first");
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+        TagRepacker repacker = new TagRepacker(table);
+        // Still referenced by the live snapshot.
+        assertThat(repacker.repack("first", true)).isZero();
+        table.createTag("second");
+        compactAndExpire(table);
+        // Both tags could independently discard the same update.
+        assertThat(repacker.repack(null, true)).isZero();
+        assertThat(repacker.repack(null, false)).isZero();
+        table.deleteTag("second");
+        assertThat(repacker.repack("first", true)).isOne();
+        assertThat(repacker.repack("first", false)).isOne();
+    }
+
+    @Test
     public void testRepackSkipsAliases() throws Exception {
         FileStoreTable table = writeVersions(false);
         table.createTag("first");
         table.createTag("second");
         update(table, "c", 400);
-        expireOldSnapshots(table);
+        compactAndExpire(table);
         TagRepacker repacker = new TagRepacker(table);
         assertThat(repacker.repack(null, false)).isZero();
         table.deleteTag("second");
@@ -1120,7 +1241,7 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         FileStoreTable table = writeVersions(false);
         table.createTag("release");
         update(table, "c", 400);
-        expireOldSnapshots(table);
+        compactAndExpire(table);
         Path path = table.tagManager().tagPath("release");
         String before = table.fileIO().readFileUtf8(path);
         LocalFileIO io =
@@ -1191,7 +1312,10 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
             String tag = "v" + round;
             table.createTag(tag);
             expected.put(tag, read(table));
-            if (random.nextBoolean()) {
+            if (round == 0) {
+                // Give the first tag private files even when later tags share all their updates.
+                compactAndExpire(table);
+            } else if (random.nextBoolean()) {
                 compact(table, plan(table));
             }
         }
@@ -1352,10 +1476,7 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         List<InternalRow> expected = read(table);
         table.createTag("release");
         Tag original = table.tagManager().getOrThrow("release");
-        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
-            commit.compactManifests();
-        }
-        expireOldSnapshots(table);
+        compactAndExpire(table);
         assertThat(new TagRepacker(reopen(table)).repack(null, false)).isEqualTo(count);
         new LocalOrphanFilesClean(table, System.currentTimeMillis() + 2000).clean();
         FileStoreTable fresh = reopen(table);

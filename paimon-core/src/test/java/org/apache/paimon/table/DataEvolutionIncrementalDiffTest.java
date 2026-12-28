@@ -250,6 +250,14 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 GenericRow.of(text("b2")));
         String changedFile =
                 table.store().newScan().withKind(ScanMode.DELTA).plan().files().get(0).fileName();
+        // A second update outside the selector must not hide the selected change.
+        update(
+                table,
+                new String[] {"f2"},
+                0,
+                GenericRow.of(text("b0")),
+                GenericRow.of(text("b1")),
+                GenericRow.of(text("b2")));
         write(table, row(3, "a3", "b3"));
         deleteRows(table, 1);
         Snapshot end = table.latestSnapshot().get();
@@ -858,7 +866,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
     }
 
     @Test
-    void testDiffAfterRepackingStartTag() throws Exception {
+    void testDiffPreservesFilesSharedWithEndTag() throws Exception {
         FileStoreTable table = create();
         write(table, row(0, "a", "base"));
         update(table, new String[] {"f2"}, 0, GenericRow.of(text("first")));
@@ -870,7 +878,7 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                 .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
                 .expire();
         for (boolean dryRun : new boolean[] {true, false}) {
-            assertThat(new TagRepacker(table).repack("start", dryRun)).isOne();
+            assertThat(new TagRepacker(table).repack("start", dryRun)).isZero();
             assertThat(
                             collect(
                                     diff(authorizedTable(table, "deny"), "start,end")

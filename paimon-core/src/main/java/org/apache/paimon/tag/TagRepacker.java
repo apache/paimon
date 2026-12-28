@@ -41,13 +41,14 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.function.Consumer;
 
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -90,86 +91,69 @@ public final class TagRepacker {
         }
         TagManager tags = table.tagManager();
         SortedMap<Snapshot, List<String>> groups = tags.tags();
-        // Expiration checks only the nearest preceding tag. A rollback can reintroduce
-        // files from any earlier tag, so keep their references in intervening tags.
-        Set<String> retained = new HashSet<>();
-        if (tagName != null) {
-            // Check the requested tag before reading any earlier manifests.
-            Snapshot target =
-                    groups.entrySet().stream()
-                            .filter(e -> e.getValue().size() == 1 && e.getValue().contains(tagName))
-                            .map(Map.Entry::getKey)
-                            .findFirst()
-                            .orElse(null);
-            if (target == null
-                    || target.id() >= earliest
-                    || snapshots.snapshotExists(target.id())
-                    || shared(target, retainOtherBranchFiles(retained))) {
-                return 0;
-            }
-            for (Snapshot earlier : groups.headMap(target).keySet()) {
-                retained.addAll(retainedFiles(earlier));
-            }
-            return repack(target, tags.tagPath(tagName), dryRun, retained);
-        }
-
-        Set<String> otherBranches = retainOtherBranchFiles(retained);
-        long removed = 0;
+        Map<Snapshot, Path> targets = new LinkedHashMap<>();
         for (Map.Entry<Snapshot, List<String>> group : groups.entrySet()) {
             Snapshot snapshot = group.getKey();
-            // Cleanup groups tags by snapshot ID. Never publish different manifests for aliases.
             if (snapshot.id() >= earliest) {
                 break;
             }
-            if (group.getValue().size() != 1
-                    || snapshots.snapshotExists(snapshot.id())
-                    || shared(snapshot, otherBranches)) {
-                retained.addAll(retainedFiles(snapshot));
-                continue;
+            List<String> names = group.getValue();
+            if (names.size() == 1
+                    && (tagName == null || names.contains(tagName))
+                    && !snapshots.snapshotExists(snapshot.id())) {
+                targets.put(snapshot, tags.tagPath(names.get(0)));
             }
-            removed += repack(snapshot, tags.tagPath(group.getValue().get(0)), dryRun, retained);
+        }
+        if (targets.isEmpty()) {
+            return 0;
+        }
+
+        // A later tag can become the source of a new branch after repacking. Keep all
+        // shared references, even when every tag could independently drop the file.
+        Set<String> shared = sharedFiles(groups.keySet());
+        long removed = 0;
+        for (Map.Entry<Snapshot, Path> target : targets.entrySet()) {
+            removed += repack(target.getKey(), target.getValue(), dryRun, shared);
         }
         return removed;
     }
 
-    private Set<String> retainOtherBranchFiles(Set<String> retained) throws IOException {
-        Map<String, ManifestFileMeta> other = new HashMap<>();
+    private Set<String> sharedFiles(Set<Snapshot> tags) throws IOException {
+        Map<String, ManifestFileMeta> unique = new HashMap<>();
+        Set<String> sharedManifests = new HashSet<>();
+        Consumer<Snapshot> collect =
+                snapshot -> {
+                    for (ManifestFileMeta meta : lists.readAllManifests(snapshot)) {
+                        if (unique.putIfAbsent(meta.fileName(), meta) != null) {
+                            sharedManifests.add(meta.fileName());
+                        }
+                    }
+                };
+        tags.forEach(collect);
         Set<String> branches = new HashSet<>(table.branchManager().branches());
         branches.add(DEFAULT_MAIN_BRANCH);
-        branches.remove(table.snapshotManager().branch());
         for (String branch : branches) {
-            SnapshotManager snapshots = table.snapshotManager().copyWithBranch(branch);
-            snapshots
-                    .snapshotIdStream()
-                    .map(snapshots::snapshot)
-                    .forEach(snapshot -> collectManifests(snapshot, other));
-            table.tagManager()
-                    .copyWithBranch(branch)
-                    .tagObjects()
-                    .forEach(tag -> collectManifests(tag.getLeft(), other));
+            FileStoreTable source = table.switchToBranch(branch);
+            if (!branch.equals(table.snapshotManager().branch())) {
+                source.tagManager().tagObjects().forEach(tag -> collect.accept(tag.getLeft()));
+            }
+            source.snapshotManager().safelyGetAllSnapshots().forEach(collect);
+            source.changelogManager().safelyGetAllChangelogs().forEach(collect);
         }
-        // Manifest compaction can leave different manifests pointing to the same data file.
-        FileEntry.readManifestEntries(manifests, new ArrayList<>(other.values()), null)
-                .forEach(entry -> retained.add(entry.fileName()));
-        return new HashSet<>(other.keySet());
-    }
 
-    private void collectManifests(Snapshot snapshot, Map<String, ManifestFileMeta> other) {
-        lists.readAllManifests(snapshot).forEach(meta -> other.putIfAbsent(meta.fileName(), meta));
-    }
-
-    private boolean shared(Snapshot snapshot, Set<String> names) {
-        return !names.isEmpty()
-                && lists.readAllManifests(snapshot).stream()
-                        .anyMatch(meta -> names.contains(meta.fileName()));
-    }
-
-    private Set<String> retainedFiles(Snapshot snapshot) {
-        Set<String> names = new HashSet<>();
-        List<ManifestFileMeta> data = lists.readDataManifests(snapshot);
-        FileEntry.readManifestEntries(manifests, data, null)
-                .forEach(entry -> names.add(entry.fileName()));
-        return names;
+        // Different manifests can reference the same physical file after manifest compaction.
+        // Count raw entries, including those cancelled by a later DELETE.
+        Set<String> seen = new HashSet<>();
+        Set<String> shared = new HashSet<>();
+        for (ManifestFileMeta meta : unique.values()) {
+            boolean reused = sharedManifests.contains(meta.fileName());
+            for (ManifestEntry entry : manifests.read(meta.fileName(), meta.fileSize())) {
+                if (reused || !seen.add(entry.fileName())) {
+                    shared.add(entry.fileName());
+                }
+            }
+        }
+        return shared;
     }
 
     private long repack(Snapshot snapshot, Path path, boolean dryRun, Set<String> retained)
@@ -177,12 +161,7 @@ public final class TagRepacker {
         List<ManifestFileMeta> base =
                 lists.read(snapshot.baseManifestList(), snapshot.baseManifestListSize());
         Map<FileEntry.Identifier, ManifestEntry> active = new HashMap<>();
-        // Include raw entries, even if a later delete cancels them in the merged view.
-        Set<String> names = new HashSet<>();
-        for (ManifestEntry entry : FileEntry.readManifestEntries(manifests, base, null)) {
-            names.add(entry.fileName());
-            FileEntry.mergeEntries(Collections.singletonList(entry), active);
-        }
+        FileEntry.mergeEntries(FileEntry.readManifestEntries(manifests, base, null), active);
         // Delta entries affect visibility but must remain intact for incremental reads.
         List<ManifestEntry> delta = new ArrayList<>();
         FileEntry.readManifestEntries(manifests, lists.readDeltaManifests(snapshot), null)
@@ -192,9 +171,6 @@ public final class TagRepacker {
                 DataEvolutionUtils.obsoleteColumnFiles(active.values());
         delta.forEach(entry -> obsolete.remove(entry.identifier()));
         obsolete.removeIf(id -> retained.contains(id.fileName));
-        obsolete.forEach(id -> names.remove(id.fileName));
-        retained.addAll(names);
-        delta.forEach(entry -> retained.add(entry.fileName()));
         if (dryRun || obsolete.isEmpty()) {
             return obsolete.size();
         }

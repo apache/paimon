@@ -151,12 +151,13 @@ public class FileSystemBranchManager implements BranchManager {
         boolean evolution =
                 new CoreOptions(schemaManager.latest().get().options()).dataEvolutionEnabled();
         try (Closeable ignored = evolution ? guardTagOperation(fileIO, tablePath, false) : null) {
-            Snapshot snapshot = tagManager.getOrThrow(tagName).trimToSnapshot();
+            Tag tag = tagManager.getOrThrow(tagName);
+            Snapshot snapshot = tag.trimToSnapshot();
             // Copy the corresponding tag, snapshot and schema files into the branch directory
-            fileIO.copyFile(
+            tag.copyToBranch(
+                    fileIO,
                     tagManager.tagPath(tagName),
-                    tagManager.copyWithBranch(branchName).tagPath(tagName),
-                    true);
+                    tagManager.copyWithBranch(branchName).tagPath(tagName));
             Path branchSnapshotPath =
                     snapshotManager.copyWithBranch(branchName).snapshotPath(snapshot.id());
             if (snapshotManager.snapshotExists(snapshot.id())) {
@@ -184,8 +185,8 @@ public class FileSystemBranchManager implements BranchManager {
         Path dir = new Path(table, "branch/.tag-operations");
         String name = (repack ? "repack-" : "branch-") + UUID.randomUUID();
         Path marker = new Path(dir, name);
-        io.writeFile(marker, "", false);
         try {
+            io.writeFile(marker, "", false);
             boolean visible = false;
             for (FileStatus status : io.listStatus(dir)) {
                 String other = status.getPath().getName();

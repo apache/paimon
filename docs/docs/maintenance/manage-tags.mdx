@@ -186,13 +186,13 @@ CALL sys.repack_tags(table => 'db.events');
 CALL sys.repack_tags(table => 'db.events', tag => 'release', dry_run => false);
 ```
 
-Only expired snapshots older than the earliest retained snapshot qualify, and each must
-have exactly one tag on the branch. Tags sharing manifests with another branch are skipped.
-A newer Parquet partial write must cover the same
-rows and columns under the same schema.
+Only expired snapshots older than the earliest retained snapshot qualify, with one tag per snapshot.
+A newer Parquet partial write must cover the same rows and columns under the same schema.
+The procedure checks all branches and skips files referenced by another tag, a retained snapshot
+or a retained changelog.
 
-The procedure preserves tagged data and retention. It removes references without deleting
-files. `obsolete_file_references` may count the same file across multiple tags.
+`obsolete_file_references` counts references removed or proposed for removal. The procedure
+preserves tagged data and retention and does not delete files.
 
 Use `dry_run => false` only for file-based tags on storage that supports atomic overwrites.
 The procedure updates tag files directly and does not notify a REST catalog that manages tags.
