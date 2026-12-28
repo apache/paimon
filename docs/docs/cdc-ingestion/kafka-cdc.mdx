@@ -286,6 +286,15 @@ field, in which case the computed value is null. Use `--including_dbs` and `--in
 restrict the definition to tables that have the field; a table which is not synchronized is never
 resolved, so it cannot fail the job.
 
+The known fields of a table accumulate over its records. A sparse record only provides the types of
+the fields it contains, so an absent field keeps the type resolved earlier while the whole
+dependency chain is resolved again with the types present in the record. The known fields are
+checkpointed, so a restart which replays a sparse record still resolves it.
+
+If the catalog is case insensitive, a computed column whose name only differs in case from a source
+field recomputes that field: the field keeps its name and type and the computed value is written to
+it, instead of adding a second column.
+
 If such a column is also a partition key, a row which omits the referenced field gets a null
 partition value.
 

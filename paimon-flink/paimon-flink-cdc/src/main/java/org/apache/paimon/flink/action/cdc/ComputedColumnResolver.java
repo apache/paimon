@@ -26,6 +26,7 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -37,12 +38,17 @@ import java.util.regex.Pattern;
  * columns are built from the fields carried by the record instead of the fields given to the
  * action.
  *
- * <p>The result is cached per source database and table and rebuilt when the fields or their types
- * change, because a computed column may depend on a source field and its type. A table which the
- * action discards because of {@code --including_dbs} / {@code --including_tables} is never
- * resolved, so a record of such a table cannot fail the job. A referenced field which is absent
- * from the record that discovers a table is reported as an error; records arriving later may omit
- * the field, in which case the column evaluates to null.
+ * <p>The fields known for a source database and table accumulate over the records of that table. A
+ * record only carries the types of the fields it contains, so an input which is absent from a
+ * sparse record keeps the type resolved earlier, while the whole dependency chain is re-resolved
+ * with the types present in this record. The result is cached until the known fields change.
+ *
+ * <p>A table which the action discards because of {@code --including_dbs} / {@code
+ * --including_tables} is never resolved, so a record of such a table cannot fail the job. A
+ * referenced field which is unknown for a table is reported as an error; records arriving later may
+ * omit the field, in which case the column evaluates to null. The known fields can be checkpointed
+ * with {@link #snapshot()} and {@link #restore(List)}, so a record which is preceded by a sparse
+ * record after a restart still resolves against the fields known before the restart.
  */
 public class ComputedColumnResolver implements Serializable {
 
@@ -52,8 +58,8 @@ public class ComputedColumnResolver implements Serializable {
     private final CdcMetadataConverter[] metadataConverters;
     private final boolean caseSensitive;
     @Nullable private final SourceTableFilter sourceTableFilter;
-    private transient Map<TableKey, List<ComputedColumn>> columnsByTable;
-    private transient Map<TableKey, List<DataField>> fieldsByTable;
+    private transient Map<TableKey, LinkedHashMap<String, DataField>> inputFieldsByTable;
+    private transient Map<TableKey, ResolvedColumns> resolvedByTable;
 
     public ComputedColumnResolver(
             List<String> computedColumnArgs,
@@ -74,6 +80,11 @@ public class ComputedColumnResolver implements Serializable {
         this.sourceTableFilter = sourceTableFilter;
     }
 
+    /** Whether the names of the source fields are case sensitive. */
+    public boolean isCaseSensitive() {
+        return caseSensitive;
+    }
+
     /**
      * Returns the computed columns resolved against the fields of a record, which are the fields of
      * the table the record belongs to. An empty list is returned for a table which the action
@@ -90,26 +101,54 @@ public class ComputedColumnResolver implements Serializable {
         }
 
         TableKey key = new TableKey(databaseName, tableName);
-        List<ComputedColumn> resolved = columns().get(key);
-        if (resolved != null && sameFields(fields().get(key), fields)) {
-            return resolved;
+        // A sparse record may omit the inputs of some expressions. The inputs present in this
+        // record replace the known types, so the whole chain is re-resolved when a type changes.
+        List<DataField> knownFields = registerFields(key, fields);
+
+        ResolvedColumns resolved = resolved().get(key);
+        if (resolved != null && sameFields(resolved.fields, knownFields)) {
+            return resolved.columns;
         }
 
         List<ComputedColumn> columns =
                 ComputedColumnUtils.buildComputedColumns(
-                        computedColumnArgs, fields, metadataConverters, caseSensitive, true);
+                        computedColumnArgs, knownFields, metadataConverters, caseSensitive, true);
         if (!allResolved(columns)) {
-            if (resolved != null) {
-                // A later record of the table may carry fewer fields than the record which
-                // discovered it. The types resolved from that record stay valid.
-                return resolved;
-            }
-            throw unresolvedReference(key, fields, columns);
+            throw unresolvedReference(key, knownFields, columns);
         }
 
-        columns().put(key, columns);
-        fields().put(key, fields);
+        resolved().put(key, new ResolvedColumns(knownFields, columns));
         return columns;
+    }
+
+    /** The fields known for every table, used to recover the resolution after a restart. */
+    public List<TableFields> snapshot() {
+        List<TableFields> tables = new ArrayList<>();
+        for (Map.Entry<TableKey, LinkedHashMap<String, DataField>> entry :
+                inputFields().entrySet()) {
+            tables.add(
+                    new TableFields(
+                            entry.getKey().database,
+                            entry.getKey().table,
+                            new ArrayList<>(entry.getValue().values())));
+        }
+        return tables;
+    }
+
+    /** Restores the fields known for the tables resolved before a restart or on another subtask. */
+    public void restore(List<TableFields> tables) {
+        for (TableFields table : tables) {
+            registerFields(new TableKey(table.database(), table.table()), table.fields());
+        }
+    }
+
+    private List<DataField> registerFields(TableKey key, List<DataField> fields) {
+        Map<String, DataField> known =
+                inputFields().computeIfAbsent(key, k -> new LinkedHashMap<>());
+        for (DataField field : fields) {
+            known.put(field.name(), field);
+        }
+        return new ArrayList<>(known.values());
     }
 
     private IllegalArgumentException unresolvedReference(
@@ -164,18 +203,32 @@ public class ComputedColumnResolver implements Serializable {
         return true;
     }
 
-    private Map<TableKey, List<ComputedColumn>> columns() {
-        if (columnsByTable == null) {
-            columnsByTable = new HashMap<>();
+    private Map<TableKey, LinkedHashMap<String, DataField>> inputFields() {
+        if (inputFieldsByTable == null) {
+            inputFieldsByTable = new HashMap<>();
         }
-        return columnsByTable;
+        return inputFieldsByTable;
     }
 
-    private Map<TableKey, List<DataField>> fields() {
-        if (fieldsByTable == null) {
-            fieldsByTable = new HashMap<>();
+    private Map<TableKey, ResolvedColumns> resolved() {
+        if (resolvedByTable == null) {
+            resolvedByTable = new HashMap<>();
         }
-        return fieldsByTable;
+        return resolvedByTable;
+    }
+
+    /** The columns resolved for a table together with the fields they were resolved from. */
+    private static class ResolvedColumns implements Serializable {
+
+        private static final long serialVersionUID = 1L;
+
+        private final List<DataField> fields;
+        private final List<ComputedColumn> columns;
+
+        private ResolvedColumns(List<DataField> fields, List<ComputedColumn> columns) {
+            this.fields = fields;
+            this.columns = columns;
+        }
     }
 
     /** A table of one source database, the two together identify the fields of a source table. */
@@ -211,6 +264,37 @@ public class ComputedColumnResolver implements Serializable {
         @Override
         public int hashCode() {
             return Objects.hash(database, table);
+        }
+    }
+
+    /** The fields known for one source table, they are checkpointed to recover a restart. */
+    public static class TableFields implements Serializable {
+
+        private static final long serialVersionUID = 1L;
+
+        @Nullable private final String database;
+        @Nullable private final String table;
+        private final List<DataField> fields;
+
+        public TableFields(
+                @Nullable String database, @Nullable String table, List<DataField> fields) {
+            this.database = database;
+            this.table = table;
+            this.fields = new ArrayList<>(fields);
+        }
+
+        @Nullable
+        public String database() {
+            return database;
+        }
+
+        @Nullable
+        public String table() {
+            return table;
+        }
+
+        public List<DataField> fields() {
+            return fields;
         }
     }
 

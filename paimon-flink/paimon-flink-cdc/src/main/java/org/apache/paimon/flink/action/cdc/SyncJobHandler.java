@@ -211,6 +211,9 @@ public class SyncJobHandler {
                 provideRecordParser(computedColumns, typeMapping, metadataConverters);
         if (computedColumnResolver != null && parser instanceof AbstractRecordParser) {
             ((AbstractRecordParser) parser).withComputedColumnResolver(computedColumnResolver);
+            // The fields resolved for a table are checkpointed, so a restart which resumes before a
+            // sparse record still resolves that record against the fields known before.
+            return new ComputedColumnsStatefulParser(parser, computedColumnResolver);
         }
         return parser;
     }

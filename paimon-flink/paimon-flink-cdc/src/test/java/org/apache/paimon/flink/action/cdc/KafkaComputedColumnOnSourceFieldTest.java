@@ -30,6 +30,7 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 
 import org.apache.flink.api.common.functions.util.ListCollector;
+import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -195,6 +196,88 @@ class KafkaComputedColumnOnSourceFieldTest {
                 .hasMessageContaining("table 'shop_b.orders'");
     }
 
+    @Test
+    void testCaseInsensitiveComputedColumnReplacesSourceField() {
+        AbstractRecordParser parser =
+                createParser(
+                        "canal-json",
+                        Collections.singletonList("dt=date_format(a1,yyyyMMdd)"),
+                        null,
+                        false);
+
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                                + "\"mysqlType\":{\"id\":\"int\",\"a1\":\"varchar(255)\","
+                                + "\"DT\":\"bigint\"},"
+                                + "\"data\":[{\"id\":1,\"a1\":\"2024-12-30 10:00:00.000\","
+                                + "\"DT\":9999999999}]}"),
+                new ListCollector<>(records));
+
+        // The case insensitive field keeps its name and type, no second column appears.
+        assertThat(records.get(0).cdcSchema().fields())
+                .extracting(DataField::name)
+                .containsExactly("id", "a1", "DT");
+        assertThat(records.get(0).cdcSchema().fields().get(2).type()).isEqualTo(DataTypes.BIGINT());
+        assertThat(records.get(0).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("DT", "20241230")
+                .doesNotContainKey("dt");
+    }
+
+    @Test
+    void testStatefulParserIsSerializable() throws Exception {
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+        InstantiationUtil.clone(
+                        statefulParser(resolverOf("dt=date_format(create_time,yyyy-MM-dd)")))
+                .flatMap(recordFromJson(CANAL_ORDERS_RECORD), new ListCollector<>(records));
+
+        assertThat(records.get(0).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("dt", "2024-12-30");
+    }
+
+    @Test
+    void testCheckpointedFieldsResolveSparseRecordAfterRestart() throws Exception {
+        ComputedColumnResolver resolver = resolverOf("dt=date_format(create_time,yyyy-MM-dd)");
+        statefulParser(resolver)
+                .flatMap(
+                        recordFromJson(CANAL_ORDERS_RECORD),
+                        new ListCollector<>(new ArrayList<>()));
+
+        // A parser which restarts resumes with the fields checkpointed before the restart.
+        ComputedColumnResolver restored = resolverOf("dt=date_format(create_time,yyyy-MM-dd)");
+        restored.restore(resolver.snapshot());
+        List<RichCdcMultiplexRecord> sparseRecords = new ArrayList<>();
+        statefulParser(restored)
+                .flatMap(
+                        recordFromJson(CANAL_SPARSE_ORDERS_RECORD),
+                        new ListCollector<>(sparseRecords));
+
+        assertThat(sparseRecords.get(0).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("id", "2")
+                .containsEntry("dt", null);
+    }
+
+    private static ComputedColumnResolver resolverOf(String... computedColumnArgs) {
+        return new ComputedColumnResolver(
+                Arrays.asList(computedColumnArgs), new CdcMetadataConverter[0], true);
+    }
+
+    private static ComputedColumnsStatefulParser statefulParser(ComputedColumnResolver resolver) {
+        AbstractRecordParser parser =
+                new CanalRecordParser(TypeMapping.defaultMapping(), Collections.emptyList())
+                        .withComputedColumnResolver(resolver);
+        return new ComputedColumnsStatefulParser(parser, resolver);
+    }
+
+    private static final String CANAL_ORDERS_RECORD =
+            "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                    + "\"data\":[{\"id\":1,\"create_time\":\"2024-12-30 10:00:00.000\"}]}";
+
+    private static final String CANAL_SPARSE_ORDERS_RECORD =
+            "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                    + "\"data\":[{\"id\":2}]}";
+
     private static CdcSourceRecord recordFromJson(String value) {
         JsonNode json = JsonSerdeUtil.fromJson(value, JsonNode.class);
         return new CdcSourceRecord("test-topic", null, json);
@@ -202,13 +285,21 @@ class KafkaComputedColumnOnSourceFieldTest {
 
     private static AbstractRecordParser createParser(
             String format, List<String> computedColumnArgs) {
-        return createParser(format, computedColumnArgs, null);
+        return createParser(format, computedColumnArgs, null, true);
     }
 
     private static AbstractRecordParser createParser(
             String format,
             List<String> computedColumnArgs,
             ComputedColumnResolver.SourceTableFilter sourceTableFilter) {
+        return createParser(format, computedColumnArgs, sourceTableFilter, true);
+    }
+
+    private static AbstractRecordParser createParser(
+            String format,
+            List<String> computedColumnArgs,
+            ComputedColumnResolver.SourceTableFilter sourceTableFilter,
+            boolean caseSensitive) {
         AbstractRecordParser parser;
         TypeMapping mapping = TypeMapping.defaultMapping();
         switch (format) {
@@ -226,7 +317,10 @@ class KafkaComputedColumnOnSourceFieldTest {
         }
         return parser.withComputedColumnResolver(
                 new ComputedColumnResolver(
-                        computedColumnArgs, new CdcMetadataConverter[0], true, sourceTableFilter));
+                        computedColumnArgs,
+                        new CdcMetadataConverter[0],
+                        caseSensitive,
+                        sourceTableFilter));
     }
 
     private static CdcSourceRecord record(String format) {

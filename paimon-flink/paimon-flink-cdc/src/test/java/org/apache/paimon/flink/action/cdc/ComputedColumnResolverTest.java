@@ -121,7 +121,59 @@ class ComputedColumnResolverTest {
         // A record which omits the referenced field keeps the types resolved earlier.
         List<ComputedColumn> later =
                 resolver.resolve(null, "orders", fields(new DataField(0, "id", DataTypes.INT())));
-        assertThat(later).isSameAs(columns);
+        assertThat(later.get(0).columnType()).isEqualTo(DataTypes.STRING());
+        assertThat(later.get(0).evalFromRecord(Collections.singletonMap("id", "1"))).isNull();
+    }
+
+    @Test
+    void testTypesPresentInRecordAreUsedForTheWholeChain() {
+        ComputedColumnResolver resolver =
+                new ComputedColumnResolver(
+                        Arrays.asList(
+                                "prefix=truncate(num,2)", "dt=date_format(create_time,yyyy-MM-dd)"),
+                        new CdcMetadataConverter[0],
+                        true);
+        resolver.resolve(
+                null,
+                "orders",
+                fields(
+                        new DataField(0, "num", DataTypes.STRING()),
+                        new DataField(1, "create_time", DataTypes.STRING())));
+
+        // The record changes the type of num and omits create_time.
+        List<ComputedColumn> columns =
+                resolver.resolve(null, "orders", fields(new DataField(0, "num", DataTypes.INT())));
+
+        Map<String, String> row = new HashMap<>();
+        row.put("num", "12345");
+        for (ComputedColumn column : columns) {
+            row.put(column.columnName(), column.evalFromRecord(row));
+        }
+        // The chain is re-resolved with the type present in this record.
+        assertThat(row).containsEntry("prefix", "12344").containsEntry("dt", null);
+    }
+
+    @Test
+    void testSparseRecordResolvesAfterRestore() {
+        ComputedColumnResolver resolver =
+                new ComputedColumnResolver(
+                        Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"),
+                        new CdcMetadataConverter[0],
+                        true);
+        resolver.resolve(
+                null, "orders", fields(new DataField(0, "create_time", DataTypes.STRING())));
+
+        // A parser which continues after a restart or on another subtask restores these fields.
+        ComputedColumnResolver restored =
+                new ComputedColumnResolver(
+                        Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"),
+                        new CdcMetadataConverter[0],
+                        true);
+        restored.restore(resolver.snapshot());
+
+        List<ComputedColumn> columns =
+                restored.resolve(null, "orders", fields(new DataField(0, "id", DataTypes.INT())));
+        assertThat(columns.get(0).columnType()).isEqualTo(DataTypes.STRING());
         assertThat(columns.get(0).evalFromRecord(Collections.singletonMap("id", "1"))).isNull();
     }
 
