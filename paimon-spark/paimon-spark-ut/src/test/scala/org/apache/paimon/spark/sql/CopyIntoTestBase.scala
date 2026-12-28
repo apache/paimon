@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.schema.SchemaChange
 import org.apache.paimon.spark.PaimonSparkTestBase
 
 import org.apache.spark.sql.Row
@@ -563,6 +565,36 @@ class CopyIntoTestBase extends PaimonSparkTestBase {
     }
 
     spark.sql(s"DROP TABLE IF EXISTS $dbName0.copy_default")
+  }
+
+  test("COPY INTO: complex default value with strings") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      sql("""CREATE TABLE t (
+            |  id INT,
+            |  a ARRAY<STRING> DEFAULT ARRAY('say "hi"', NULL),
+            |  legacy ARRAY<STRING>)
+            |""".stripMargin)
+      // the SQL text as earlier versions stored it
+      paimonCatalog.alterTable(
+        Identifier.create(dbName0, "t"),
+        SchemaChange.updateColumnDefaultValue(Array("legacy"), "ARRAY('say \"hi\"', NULL)"),
+        false)
+      withSparkSQLConf(
+        "spark.sql.ansi.enabled" -> "true",
+        "spark.sql.ansi.doubleQuotedIdentifiers" -> "true") {
+        withCsvDir {
+          dir =>
+            createCsvFile(dir, "data.csv", "1\n")
+            sql(s"""COPY INTO $dbName0.t (id)
+                   |FROM '${dir.getAbsolutePath}'
+                   |FILE_FORMAT = (TYPE = CSV)
+                   |""".stripMargin)
+        }
+      }
+      val expected = Seq("say \"hi\"", null)
+      checkAnswer(sql("SELECT * FROM t"), Row(1, expected, expected))
+    }
   }
 
   test("COPY INTO: too many CSV columns fails") {

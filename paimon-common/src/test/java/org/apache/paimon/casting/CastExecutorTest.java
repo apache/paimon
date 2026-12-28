@@ -752,6 +752,28 @@ public class CastExecutorTest {
     }
 
     @Test
+    public void testStringToComplexTypesWithLineBreak() {
+        BinaryString value = BinaryString.fromString("a\nb");
+        compareCastResult(
+                CastExecutors.resolve(VarCharType.STRING_TYPE, DataTypes.ARRAY(DataTypes.STRING())),
+                BinaryString.fromString("ARRAY(\"a\nb\", null)"),
+                new GenericArray(new Object[] {value, null}));
+        compareCastResult(
+                CastExecutors.resolve(
+                        VarCharType.STRING_TYPE, RowType.of(DataTypes.STRING(), DataTypes.INT())),
+                BinaryString.fromString("STRUCT(\"a\nb\", 1)"),
+                GenericRow.of(value, 1));
+        Map<Object, Object> expected = new HashMap<>();
+        expected.put(1, value);
+        compareCastResult(
+                CastExecutors.resolve(
+                        VarCharType.STRING_TYPE,
+                        DataTypes.MAP(DataTypes.INT(), DataTypes.STRING())),
+                BinaryString.fromString("MAP(1, \"a\nb\")"),
+                new GenericMap(expected));
+    }
+
+    @Test
     public void testStringToComplexTypesErrorHandling() {
         // Test invalid array format
         CastExecutor<BinaryString, InternalArray> stringToIntArray =

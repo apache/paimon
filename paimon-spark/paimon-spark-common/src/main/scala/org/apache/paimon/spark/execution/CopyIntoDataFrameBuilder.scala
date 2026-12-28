@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.execution
 
 import org.apache.paimon.spark.catalyst.plans.logical.{CopyFileFormat, FileFormatType}
+import org.apache.paimon.spark.util.DefaultValueConverter
 import org.apache.paimon.types.DataField
 
 import org.apache.spark.internal.Logging
@@ -166,7 +167,7 @@ private[execution] class CopyIntoDataFrameBuilder(
 
   /** Resolve the default value expression for a column not populated from source data. */
   private def resolveDefaultColumn(field: DataField, colName: String): Column = {
-    val defaultVal = field.defaultValue()
+    val defaultVal = DefaultValueConverter.toSparkDefaultValue(field.defaultValue())
     if (defaultVal != null) {
       val sparkType =
         org.apache.paimon.spark.SparkTypeUtils.fromPaimonType(field.`type`())

@@ -37,6 +37,7 @@ import org.apache.paimon.spark.catalog.SupportView;
 import org.apache.paimon.spark.catalog.functions.FunctionIdentifierConverter;
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions;
 import org.apache.paimon.spark.catalyst.analysis.PaimonGeneratedColumn;
+import org.apache.paimon.spark.util.DefaultValueConverter;
 import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
@@ -122,7 +123,6 @@ import static org.apache.paimon.spark.util.OptionUtils.withBranch;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNamespace;
 import static org.apache.paimon.spark.utils.CatalogUtils.checkNoDefaultValue;
 import static org.apache.paimon.spark.utils.CatalogUtils.isUpdateColumnDefaultValue;
-import static org.apache.paimon.spark.utils.CatalogUtils.normalizeDefaultValue;
 import static org.apache.paimon.spark.utils.CatalogUtils.removeCatalogName;
 import static org.apache.paimon.spark.utils.CatalogUtils.toIdentifier;
 import static org.apache.paimon.spark.utils.CatalogUtils.toUpdateColumnDefaultValue;
@@ -802,7 +802,7 @@ public class SparkCatalog extends SparkBaseCatalog
                     type,
                     comment,
                     field.metadata().contains(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
-                            ? normalizeDefaultValue(
+                            ? DefaultValueConverter.toPaimonDefaultValue(
                                     field.metadata().getString(CURRENT_DEFAULT_COLUMN_METADATA_KEY))
                             : null,
                     generationExpression);
