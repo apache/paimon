@@ -19,10 +19,8 @@ from contextlib import closing
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from pypaimon.execution.python.rest.api_response import (
-    ErrorResponse, GetSemanticViewResponse, GetTableResponse, GetTagResponse, PagedList, Partition,
-    SemanticViewDefinition
-)
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition, SemanticView, SemanticViewDefinition
+from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableResponse
 from pypaimon.execution.python.rest.model import CreateModelRequest
 from pypaimon.execution.python.rest.rest_api import RESTApi
 from pypaimon.execution.python.rest.rest_exception import (
@@ -602,13 +600,13 @@ class RESTCatalog(Catalog):
 
     def upsert_semantic_view(
             self, identifier: Union[str, Identifier], definition: SemanticViewDefinition,
-    ) -> GetSemanticViewResponse:
+    ) -> SemanticView:
         """Create or replace the complete definition and return the stored semantic view."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         return self.rest_api.upsert_semantic_view(identifier, definition)
 
-    def get_semantic_view(self, identifier: Union[str, Identifier]) -> GetSemanticViewResponse:
+    def get_semantic_view(self, identifier: Union[str, Identifier]) -> SemanticView:
         """Read the name and complete stored definition of a semantic view."""
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)

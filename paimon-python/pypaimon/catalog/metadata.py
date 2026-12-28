@@ -77,7 +77,7 @@ class SemanticViewDefinition:
 
 
 @dataclass
-class GetSemanticViewResponse:
+class SemanticView:
     name: str
     definition: SemanticViewDefinition
 

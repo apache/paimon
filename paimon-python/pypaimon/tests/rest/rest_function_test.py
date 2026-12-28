@@ -77,6 +77,35 @@ def _mock_function(identifier: Identifier) -> FunctionImpl:
     )
 
 
+def test_function_metadata_round_trip(rest_client):
+    identifier = Identifier.create("default", "area")
+    function = _mock_function(identifier)
+    rest_client.create_function(identifier, function, False)
+
+    def check_metadata():
+        stored = rest_client.get_function(identifier)
+        page = rest_client.list_function_details_paged("default")
+        assert page.elements == [stored]
+        assert rest_client.list_functions_paged_globally().elements == [identifier]
+        assert stored.input_params() == function.input_params()
+        assert stored.return_params() == function.return_params()
+        return stored
+
+    assert check_metadata() == function
+    rest_client.alter_function(identifier, [
+        FunctionChange.set_option("k", "v"),
+        FunctionChange.remove_option("k"),
+        FunctionChange.update_comment(None),
+        FunctionChange.add_definition("extra", FunctionDefinition.sql("x")),
+        FunctionChange.update_definition("extra", FunctionDefinition.sql("x + 1")),
+        FunctionChange.drop_definition("flink"),
+    ])
+    stored = check_metadata()
+    assert stored.options() == {} and stored.comment() is None
+    assert stored.definition("extra") == FunctionDefinition.sql("x + 1")
+    assert stored.definition("flink") is None
+
+
 class RESTFunctionTest(unittest.TestCase):
 
     def setUp(self):

@@ -25,14 +25,14 @@ from pypaimon.execution.python.rest.api_request import (
     CreateTableRequest, CreateTagRequest, DropPolicyRequest, ForwardBranchRequest, GrantPermissionRequest,
     PolicyRequest, RenameTableRequest, RevokePermissionRequest, RollbackTableRequest
 )
+from pypaimon.catalog.metadata import SemanticView, SemanticViewDefinition
 from pypaimon.execution.python.rest.api_response import (
     CommitLockResponse, CommitTableResponse, ConfigResponse, ErrorResponse, GetDatabaseResponse,
-    GetFunctionResponse, GetSemanticViewResponse, GetTableResponse, GetTableTokenResponse, GetTagResponse,
+    GetFunctionResponse, GetTableResponse, GetTableTokenResponse, GetTagResponse,
     ListBranchesResponse, ListDatabasesResponse, ListFunctionDetailsResponse, ListFunctionsGloballyResponse,
     ListFunctionsResponse, ListPermissionsResponse, ListPoliciesResponse, ListSemanticViewsResponse,
     CreatePartitionsResponse, ListPartitionsResponse, ListTablesResponse, ListTagsResponse, PagedList,
     PagedResponse, GetTableSnapshotResponse, Partition, AuthTableQueryRequest, AuthTableQueryResponse,
-    SemanticViewDefinition
 )
 from pypaimon.execution.python.rest.auth import AuthProviderFactory, RESTAuthFunction
 from pypaimon.execution.python.rest.client import HttpClient
@@ -753,11 +753,11 @@ class RESTApi:
 
     def upsert_semantic_view(
             self, identifier: Identifier, definition: SemanticViewDefinition,
-    ) -> GetSemanticViewResponse:
+    ) -> SemanticView:
         response = self.client.post_with_response_type(
             self._semantic_view_path(identifier),
             UpsertSemanticViewRequest(definition),
-            GetSemanticViewResponse,
+            SemanticView,
             self.rest_auth_function,
             preserve_encoded_dots=True,
             expected_status=200,
@@ -766,11 +766,11 @@ class RESTApi:
             raise RESTException("Semantic view response must not be null")
         return response
 
-    def get_semantic_view(self, identifier: Identifier) -> GetSemanticViewResponse:
+    def get_semantic_view(self, identifier: Identifier) -> SemanticView:
         response = self.client.get_with_params(
             self._semantic_view_path(identifier),
             {},
-            GetSemanticViewResponse,
+            SemanticView,
             self.rest_auth_function,
             preserve_encoded_dots=True,
         )

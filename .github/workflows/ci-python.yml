@@ -67,6 +67,7 @@ jobs:
             7e023f540c0aa2c4be0c0a81d67e115b9d7266a0  # paimon-rust #1896
             d880b5b6027c5a1467c15b9f196177959c39bee6  # paimon-rust #1898
             d9e090e4f478c5d2b44c7f3788c94499b35decb2  # paimon-rust #1899
+            b7923129362f95039afbfe79e3dc171419777e7c  # paimon-rust #1899 Typed catalog metadata and requests
             8432cb6426b8d5283caf2e52a7ff10534bfbb51f  # paimon-rust #1900
           )
           # The container runs as a different user from the checkout owner.
