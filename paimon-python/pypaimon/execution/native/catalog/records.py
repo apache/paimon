@@ -17,8 +17,6 @@
 
 """Conversions between PyPaimon catalog objects and their native counterparts."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING, Union
 
 from pypaimon.catalog.metadata import SemanticView, SemanticViewDefinition
@@ -41,11 +39,11 @@ if TYPE_CHECKING:
     import pypaimon_rust as rust
 
 
-def identifier(value: rust.Identifier) -> Identifier:
+def identifier(value: 'rust.Identifier') -> Identifier:
     return Identifier.create(value.database, value.object_name)
 
 
-def native_identifier(value: Union[Identifier, str]) -> rust.Identifier:
+def native_identifier(value: Union[Identifier, str]) -> 'rust.Identifier':
     import pypaimon_rust as rust
 
     if isinstance(value, str):
@@ -53,7 +51,7 @@ def native_identifier(value: Union[Identifier, str]) -> rust.Identifier:
     return rust.Identifier(value.get_database_name(), value.get_object_name())
 
 
-def _native_definition(value: FunctionDefinition) -> rust.FunctionDefinition:
+def _native_definition(value: FunctionDefinition) -> 'rust.FunctionDefinition':
     import pypaimon_rust as rust
 
     if isinstance(value, SQLFunctionDefinition):
@@ -66,7 +64,7 @@ def _native_definition(value: FunctionDefinition) -> rust.FunctionDefinition:
     raise TypeError(f"Unsupported function definition {type(value).__name__}")
 
 
-def _definition(value: rust.FunctionDefinition) -> FunctionDefinition:
+def _definition(value: 'rust.FunctionDefinition') -> FunctionDefinition:
     import pypaimon_rust as rust
 
     if isinstance(value, rust.FunctionDefinition.Sql):
@@ -77,7 +75,7 @@ def _definition(value: rust.FunctionDefinition) -> FunctionDefinition:
     return FunctionDefinition.file(files, value.language, value.class_name, value.function_name)
 
 
-def native_function(database: str, value: Function) -> rust.Function:
+def native_function(database: str, value: Function) -> 'rust.Function':
     import pypaimon_rust as rust
 
     def fields(params):
@@ -90,7 +88,7 @@ def native_function(database: str, value: Function) -> rust.Function:
         value.comment(), value.options())
 
 
-def function(value: rust.Function) -> FunctionImpl:
+def function(value: 'rust.Function') -> FunctionImpl:
     def fields(params):
         return None if params is None else [
             DataField(f.id(), f.name(), DataTypeParser.parse_data_type(f.data_type()),
@@ -101,7 +99,7 @@ def function(value: rust.Function) -> FunctionImpl:
         value.deterministic, {k: _definition(v) for k, v in value.definitions.items()}, value.comment, value.options)
 
 
-def native_change(change: changes.FunctionChange) -> rust.FunctionChange:
+def native_change(change: changes.FunctionChange) -> 'rust.FunctionChange':
     import pypaimon_rust as rust
 
     if isinstance(change, changes.SetFunctionOption):
@@ -127,24 +125,24 @@ def _provider(value, definition_type, field_type):
                            value.options)
 
 
-def native_model(value: Model) -> rust.Model:
+def native_model(value: Model) -> 'rust.Model':
     import pypaimon_rust as rust
 
     definition = _provider(value.definition, rust.ProviderModelDefinition, rust.ModelField)
     return rust.Model(native_identifier(value.identifier), definition, value.comment)
 
 
-def model(value: rust.Model) -> Model:
+def model(value: 'rust.Model') -> Model:
     definition = _provider(value.definition, ProviderModelDefinition, ModelField)
     return Model(identifier(value.identifier), definition, value.comment)
 
 
-def semantic_view(value: rust.SemanticView) -> SemanticView:
+def semantic_view(value: 'rust.SemanticView') -> SemanticView:
     definition = value.definition
     return SemanticView(value.name, SemanticViewDefinition(definition.format, definition.content))
 
 
-def native_resource(value: PermissionResource) -> rust.PermissionResource:
+def native_resource(value: PermissionResource) -> 'rust.PermissionResource':
     import pypaimon_rust as rust
 
     kind = rust.ResourceType(value.get_type().name)
@@ -152,11 +150,11 @@ def native_resource(value: PermissionResource) -> rust.PermissionResource:
         kind, value.get_database(), value.get_table(), value.get_function(), value.get_view())
 
 
-def _resource(value: rust.PermissionResource) -> PermissionResource:
+def _resource(value: 'rust.PermissionResource') -> PermissionResource:
     return PermissionResource(value.resource_type.name, value.database, value.table, value.function, value.view)
 
 
-def native_assignment(value: PermissionAssignment) -> rust.PermissionAssignment:
+def native_assignment(value: PermissionAssignment) -> 'rust.PermissionAssignment':
     import pypaimon_rust as rust
 
     columns = value.get_columns()
@@ -168,14 +166,14 @@ def native_assignment(value: PermissionAssignment) -> rust.PermissionAssignment:
                                      columns, value.get_expire_time())
 
 
-def assignment(value: rust.PermissionAssignment) -> PermissionAssignment:
+def assignment(value: 'rust.PermissionAssignment') -> PermissionAssignment:
     columns = value.columns
     if columns is not None:
         columns = PermissionColumns(columns.column_names, columns.excluded_column_names)
     return PermissionAssignment(_resource(value.resource), value.access, value.principal, columns, value.expire_time)
 
 
-def native_policy(value: DataPolicy) -> rust.DataPolicy:
+def native_policy(value: DataPolicy) -> 'rust.DataPolicy':
     import pypaimon_rust as rust
 
     row = value.get_row_filter()
@@ -185,7 +183,7 @@ def native_policy(value: DataPolicy) -> rust.DataPolicy:
                            column_mask=rust.ColumnMask(mask.get_on_column(), mask.get_transform()) if mask else None)
 
 
-def policy(value: rust.DataPolicy) -> DataPolicy:
+def policy(value: 'rust.DataPolicy') -> DataPolicy:
     row, mask = value.row_filter, value.column_mask
     return DataPolicy(_resource(value.resource), RowFilter(row.predicate) if row else None,
                       ColumnMask(mask.on_column, mask.transform) if mask else None, value.principal)
