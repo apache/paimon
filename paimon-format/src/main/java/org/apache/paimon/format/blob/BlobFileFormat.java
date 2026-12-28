@@ -116,7 +116,7 @@ public class BlobFileFormat extends FileFormat {
     public void validateDataFields(RowType rowType) {
         checkArgument(rowType.getFieldCount() == 1, "BlobFileFormat only support one field.");
         checkArgument(
-                BlobElementSerializerFactory.supports(rowType.getField(0).type()),
+                BlobElementSerializerFactory.supports(rowType.getTypeAt(0)),
                 "BlobFileFormat only supports BLOB, ARRAY<BLOB>, or supported MAP<X, BLOB> types.");
     }
 
