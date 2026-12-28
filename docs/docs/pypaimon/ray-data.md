@@ -232,6 +232,13 @@ write_paimon(
 write through Ray's Datasink API — there is no separate `prepare_commit` or
 `close` step to run.
 
+Ray re-infers column types when a transform returns Python rows or NumPy
+batches, for example `BIGINT` for an `INT` column. The write restores the table's
+column types when every value converts exactly, and accepts one-dimensional tensor
+columns for `ARRAY` and `VECTOR`. Values that would overflow or be rounded are
+rejected, so convert those first, for example with `astype("float32")` for a
+`FLOAT` embedding. Column names and order must match the table.
+
 **Overwrite mode:**
 
 ```python
