@@ -44,11 +44,14 @@ class ResolvingFileIO(FileIO):
         uri = urlparse(path)
         return (uri.scheme or 'file', uri.netloc or '')
 
+    def _create_fileio(self, path: str) -> FileIO:
+        return FileIO.get(path, self._options)
+
     def _get_fileio(self, path: str) -> FileIO:
         cache_key = self._cache_key(path)
         fileio = self._fileio_cache.get(cache_key)
         if fileio is None:
-            created = FileIO.get(path, self._options)
+            created = self._create_fileio(path)
             fileio = self._fileio_cache.setdefault(cache_key, created)
             if fileio is not created:
                 created.close()

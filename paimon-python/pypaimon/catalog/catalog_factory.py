@@ -29,7 +29,7 @@ class _CatalogRegistry(MutableMapping):
 
     def __init__(self):
         self._lazy = object()
-        self._entries = dict.fromkeys(("filesystem", "jdbc", "rest"), self._lazy)
+        self._entries = dict.fromkeys(("filesystem", "hive", "jdbc", "rest"), self._lazy)
 
     def __getitem__(self, key):
         entry = self._entries[key]
@@ -40,6 +40,9 @@ class _CatalogRegistry(MutableMapping):
         if key == "filesystem":
             from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
             return FileSystemCatalog
+        if key == "hive":
+            from pypaimon.execution.python.catalog.hive_catalog import HiveCatalog
+            return HiveCatalog
         if key == "jdbc":
             from pypaimon.catalog.jdbc_catalog import JdbcCatalog
             return JdbcCatalog
@@ -47,8 +50,8 @@ class _CatalogRegistry(MutableMapping):
         return RESTCatalog
 
     def __setitem__(self, key, value):
-        # Restoring the registry from a copy must also restore native selection.
-        if key in ("filesystem", "rest") and value is self._builtin(key):
+        # Restoring a registry copy must preserve built-in dispatch.
+        if key in ("filesystem", "hive", "rest") and value is self._builtin(key):
             value = self._lazy
         self._entries[key] = value
 
@@ -109,7 +112,7 @@ class CatalogFactory:
             if identifier in ("rest", "jdbc"):
                 return catalog_class(CatalogContext.create_from_options(options))
             return catalog_class(options)
-        if identifier == "filesystem":
+        if identifier == "filesystem" or (identifier == "hive" and registry.is_builtin(identifier)):
             return catalog_class(options, context)
         if identifier == "rest":
             return catalog_class(context, config_required=config_required)

@@ -105,6 +105,28 @@ catalog_options = {
 
 </TabItem>
 
+<TabItem value="hive-catalog" label="Hive">
+
+Install `pypaimon[hive]` (Python 3.8+); HDFS also needs `pypaimon[hdfs]`
+(Python 3.10+).
+
+```python
+from pypaimon import CatalogFactory
+
+catalog = CatalogFactory.create({
+    'metastore': 'hive',
+    'warehouse': 'hdfs://namenode:8020/paimon',
+    'uri': 'thrift://metastore:9083',
+})
+table = catalog.get_table('db.table')
+```
+
+PyPaimon's Hive catalog is read-only and supports plain Thrift (no Kerberos/SASL). Set
+`location-in-properties=true` if the table uses it. The HMS socket timeout
+defaults to `60s` (`hive.metastore.client.socket.timeout`).
+
+</TabItem>
+
 <TabItem value="jdbc-catalog" label="JDBC">
 
 PyPaimon keeps the catalog type `jdbc` for compatibility with Paimon catalog options,
@@ -172,9 +194,9 @@ credential refresh according to its `Expiration` field.
 
 </Tabs>
 
-PyPaimon supports filesystem, JDBC, and REST catalogs. See [Catalog](../concepts/catalog).
+PyPaimon supports filesystem, Hive, JDBC, and REST catalogs. See [Catalog](../concepts/catalog).
 
-Use this catalog for the database and table operations below.
+Use the selected catalog for the operations below; Hive supports reads only.
 
 ## OSS and custom S3 checksums
 
