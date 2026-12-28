@@ -22,11 +22,9 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.VectoredReadable;
-import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.IOUtils;
 
 import java.io.IOException;
-import java.nio.channels.ClosedChannelException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -34,10 +32,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>{@link #pread} and {@link #preadFully} are thread-safe, as {@link VectoredReadable} requires,
  * and open exactly one remote stream between them. {@link #close} is safe to call concurrently with
- * them and never leaks that stream. A read that loses a race with close reports a {@link
- * ClosedChannelException} unless the failure already indicates cancellation, timeout or a missing
- * file. The positional methods {@link #seek}, {@link #read} and {@link #getPos} are not
- * thread-safe, exactly as for any other stream.
+ * them and never leaks that stream, but a read already in flight may fail with an
+ * implementation-specific {@link IOException} from the remote. The positional methods {@link
+ * #seek}, {@link #read} and {@link #getPos} are not thread-safe, exactly as for any other stream.
  */
 public class CachingSeekableInputStream extends SeekableInputStream implements VectoredReadable {
 
@@ -83,11 +80,7 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
             if (current < 0) {
                 current = cache.getFileSize(cacheKey);
                 if (current < 0) {
-                    try {
-                        current = fileIO.getFileStatus(path).getLen();
-                    } catch (IOException e) {
-                        throw translateIfClosed(e);
-                    }
+                    current = fileIO.getFileStatus(path).getLen();
                     cache.putFileSize(cacheKey, current);
                 }
                 fileSize = current;
@@ -200,22 +193,18 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
 
     private byte[] readRemote(long offset, int size) throws IOException {
         SeekableInputStream stream = getRemoteStream();
-        try {
-            if (stream instanceof VectoredReadable) {
-                byte[] buf = new byte[size];
-                ((VectoredReadable) stream).preadFully(offset, buf, 0, size);
-                return buf;
-            }
-            synchronized (stream) {
-                stream.seek(offset);
-                // must not tolerate a short read: the block is handed to putBlock, so a zero-padded
-                // tail would be cached and returned as file content for every later read
-                byte[] buf = new byte[size];
-                IOUtils.readFully(stream, buf, 0, size);
-                return buf;
-            }
-        } catch (IOException e) {
-            throw translateIfClosed(e);
+        if (stream instanceof VectoredReadable) {
+            byte[] buf = new byte[size];
+            ((VectoredReadable) stream).preadFully(offset, buf, 0, size);
+            return buf;
+        }
+        synchronized (stream) {
+            stream.seek(offset);
+            // must not tolerate a short read: the block is handed to putBlock, so a zero-padded
+            // tail would be cached and returned as file content for every later read
+            byte[] buf = new byte[size];
+            IOUtils.readFully(stream, buf, 0, size);
+            return buf;
         }
     }
 
@@ -234,11 +223,7 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
             if (current == null) {
                 // close() may have won while this call was queued for the lock
                 checkNotClosed();
-                try {
-                    current = fileIO.newInputStream(path);
-                } catch (IOException e) {
-                    throw translateIfClosed(e);
-                }
+                current = fileIO.newInputStream(path);
                 remoteStream.set(current);
                 opened = true;
             }
@@ -254,22 +239,10 @@ public class CachingSeekableInputStream extends SeekableInputStream implements V
         return current;
     }
 
-    private void checkNotClosed() throws ClosedChannelException {
+    private void checkNotClosed() throws IOException {
         if (closed) {
-            throw new ClosedChannelException();
+            throw new IOException("Stream is closed: " + path);
         }
-    }
-
-    private IOException translateIfClosed(IOException e) {
-        if (closed
-                && !ExceptionUtils.isTimeoutException(e)
-                && !ExceptionUtils.isFileNotFoundException(e)
-                && !ExceptionUtils.isCancellationException(e)) {
-            ClosedChannelException failure = new ClosedChannelException();
-            failure.initCause(e);
-            return failure;
-        }
-        return e;
     }
 
     @Override

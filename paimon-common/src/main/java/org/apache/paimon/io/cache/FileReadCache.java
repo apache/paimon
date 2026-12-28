@@ -25,14 +25,22 @@ import org.apache.paimon.utils.SupplierWithIOException;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
+import java.nio.channels.InterruptedByTimeoutException;
+import java.nio.file.NoSuchFileException;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.function.ToLongFunction;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -43,11 +51,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  */
 public final class FileReadCache {
 
-    /**
-     * Ask waiters to retry when the owner was cancelled or its read buffer failed. {@link
-     * CompletableFuture#get()} cannot distinguish {@link CompletableFuture#cancel(boolean)} from a
-     * loader-thrown {@link CancellationException}.
-     */
+    /** Let waiters compete for a fresh load using their own streams. */
     private static final Object RETRY_SIGNAL = new Object();
 
     private final long maxBytes;
@@ -70,7 +74,7 @@ public final class FileReadCache {
     }
 
     @VisibleForTesting
-    public synchronized int waitingReaders(Path path) {
+    synchronized int waitingReaders(Path path) {
         return loading.entrySet().stream()
                 .filter(entry -> entry.getKey().path.equals(path))
                 .mapToInt(entry -> entry.getValue().getNumberOfDependents())
@@ -106,6 +110,9 @@ public final class FileReadCache {
                 if (hit != null) {
                     return hit;
                 }
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new InterruptedIOException("Interrupted waiting for a file cache load.");
+                }
                 load = loading.get(key);
                 if (load == null) {
                     load = new CompletableFuture<>();
@@ -117,7 +124,6 @@ public final class FileReadCache {
             try {
                 Object result = load.get();
                 if (result == RETRY_SIGNAL) {
-                    // Compete for a fresh load with our own reader.
                     continue;
                 }
                 return key.type.cast(result);
@@ -127,10 +133,9 @@ public final class FileReadCache {
                         new InterruptedIOException("Interrupted waiting for a file cache load.");
                 interrupted.initCause(e);
                 throw interrupted;
-            } catch (CancellationException e) {
-                throw e;
             } catch (ExecutionException e) {
                 ExceptionUtils.rethrowIOException(e.getCause());
+                throw new AssertionError("Unreachable");
             }
         }
 
@@ -144,17 +149,16 @@ public final class FileReadCache {
             failure = e;
             throw e;
         } finally {
+            // Release the key before waking waiters so retries never see the stale future.
             synchronized (this) {
                 loading.remove(key);
             }
-            // Release the key before waking waiters so retries and new callers never see a stale
-            // future.
             if (failure == null) {
                 load.complete(value);
             } else {
                 boolean retry = false;
                 try {
-                    retry = !(failure instanceof Error) && shouldRetry(failure);
+                    retry = shouldRetry(failure);
                 } finally {
                     if (retry) {
                         load.complete(RETRY_SIGNAL);
@@ -167,13 +171,45 @@ public final class FileReadCache {
     }
 
     private static boolean shouldRetry(Throwable failure) {
-        if (ExceptionUtils.isTimeoutException(failure)
-                || ExceptionUtils.isFileNotFoundException(failure)) {
+        if (failure instanceof Error) {
             return false;
         }
-        return Thread.currentThread().isInterrupted()
-                || ExceptionUtils.isCancellationException(failure)
-                || ExceptionUtils.isReadBufferException(failure);
+
+        boolean retryable = Thread.currentThread().isInterrupted();
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Throwable cause = failure;
+                cause != null && seen.add(cause);
+                cause = cause.getCause()) {
+            // Avoid repeating a timeout or a missing-file open for every waiter.
+            if (isTimeout(cause)
+                    || cause instanceof FileNotFoundException
+                    || cause instanceof NoSuchFileException) {
+                return false;
+            }
+            // Some file systems report a cancelled or closed stream as a plain IOException.
+            if (cause instanceof IOException
+                    || cause instanceof InterruptedException
+                    || cause instanceof CancellationException) {
+                retryable = true;
+            }
+        }
+        return retryable;
+    }
+
+    private static boolean isTimeout(Throwable cause) {
+        if (cause instanceof SocketTimeoutException
+                || cause instanceof TimeoutException
+                || cause instanceof InterruptedByTimeoutException) {
+            return true;
+        }
+        for (Class<?> type = cause.getClass();
+                type != null && type != Throwable.class;
+                type = type.getSuperclass()) {
+            if (type.getSimpleName().endsWith("TimeoutException")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public synchronized <T> void put(Key<T> key, T value, long size) {

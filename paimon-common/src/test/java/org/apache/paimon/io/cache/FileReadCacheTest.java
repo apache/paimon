@@ -19,31 +19,37 @@
 package org.apache.paimon.io.cache;
 
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.fs.ReadBufferIOException;
 import org.apache.paimon.io.cache.FileReadCache.Key;
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.SupplierWithIOException;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
+import java.io.UncheckedIOException;
+import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.ClosedByInterruptException;
-import java.nio.channels.ClosedChannelException;
 import java.nio.channels.InterruptedByTimeoutException;
 import java.nio.file.NoSuchFileException;
 import java.time.Duration;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.utils.CommonTestUtils.waitUtil;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -115,170 +121,6 @@ class FileReadCacheTest {
     }
 
     @Test
-    void waitersRetryAfterReadBufferFailureWithoutInterrupt() throws Exception {
-        ReadBufferIOException failure =
-                new ReadBufferIOException("Read buffer failed", new IOException("Null IO stream"));
-        checkFailedLoad(failure, false, true);
-        checkFailedLoad(new IOException(failure), false, true);
-        checkFailedLoad(new IOException("Null IO stream"), false, false);
-    }
-
-    @Test
-    void waitersShareOneReplacementAfterCancellation() throws Exception {
-        checkFailedLoad(new IOException(new InterruptedException()), false, true);
-        checkFailedLoad(new ClosedByInterruptException(), false, true);
-        checkFailedLoad(new AsynchronousCloseException(), false, true);
-        checkFailedLoad(new ClosedChannelException(), false, true);
-        checkFailedLoad(new InterruptedIOException("cancelled"), false, true);
-        checkFailedLoad(new CancellationException("cancelled"), false, true);
-        checkFailedLoad(new IOException("aborted"), true, true);
-
-        ClosedChannelException closedWithTimeout = new ClosedChannelException();
-        closedWithTimeout.initCause(new SocketTimeoutException("timed out"));
-        checkFailedLoad(closedWithTimeout, false, false);
-        ClosedChannelException closedWithNotFound = new ClosedChannelException();
-        closedWithNotFound.initCause(new FileNotFoundException("missing"));
-        checkFailedLoad(closedWithNotFound, false, false);
-
-        checkFailedLoad(new IOException("failed"), false, false);
-        checkFailedLoad(new SocketTimeoutException(), false, false);
-        checkFailedLoad(new SocketTimeoutException(), true, false);
-        checkFailedLoad(new InterruptedByTimeoutException(), false, false);
-        checkFailedLoad(new InterruptedByTimeoutException(), true, false);
-        checkFailedLoad(new ConnectTimeoutException("connect timed out"), false, false);
-        checkFailedLoad(new ConnectTimeoutException("connect timed out"), true, false);
-        checkFailedLoad(
-                new ConnectTimeoutException("anonymous connect timed out") {}, false, false);
-        checkFailedLoad(new ConnectTimeoutException("anonymous connect timed out") {}, true, false);
-        InterruptedIOException wrappedTimeout = new InterruptedIOException("read failed");
-        wrappedTimeout.initCause(new SocketTimeoutException());
-        checkFailedLoad(wrappedTimeout, false, false);
-        CancellationException cancelledTimeout = new CancellationException("cancelled");
-        cancelledTimeout.initCause(new SocketTimeoutException());
-        checkFailedLoad(cancelledTimeout, false, false);
-        CancellationException cancelledNotFound = new CancellationException("cancelled");
-        cancelledNotFound.initCause(new FileNotFoundException("missing"));
-        checkFailedLoad(cancelledNotFound, false, false);
-        checkFailedLoad(new IOException(new TimeoutException("timed out")), true, false);
-        checkFailedLoad(new FileNotFoundException("missing"), false, false);
-        checkFailedLoad(new FileNotFoundException("missing"), true, false);
-        InterruptedIOException wrappedNotFound = new InterruptedIOException("missing");
-        wrappedNotFound.initCause(new FileNotFoundException("missing"));
-        checkFailedLoad(wrappedNotFound, false, false);
-        checkFailedLoad(new IOException(new NoSuchFileException("missing")), true, false);
-
-        IOException cyclicA = new IOException("cyclic-a");
-        IOException cyclicB = new IOException("cyclic-b");
-        cyclicA.initCause(cyclicB);
-        cyclicB.initCause(cyclicA);
-        checkFailedLoad(cyclicA, false, false);
-    }
-
-    @Test
-    void failedLoadReleasesKeyBeforeWakingWaiters() throws Exception {
-        FileReadCache cache = new FileReadCache(4096);
-        IOException failure = new IOException("transient");
-        CountDownLatch started = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        SupplierWithIOException<byte[]> failing = failingLoader(started, release, failure, false);
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        try {
-            Future<byte[]> owner =
-                    pool.submit(() -> cache.getOrLoad(first, failing, b -> b.length));
-            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
-            Future<byte[]> waiter =
-                    pool.submit(
-                            () -> {
-                                assertThatThrownBy(
-                                                () ->
-                                                        cache.getOrLoad(
-                                                                first,
-                                                                () -> new byte[4],
-                                                                b -> b.length))
-                                        .isSameAs(failure);
-                                return cache.getOrLoad(first, () -> new byte[8], b -> b.length);
-                            });
-            waitUtil(
-                    () -> cache.waitingReaders(path) == 1,
-                    Duration.ofSeconds(10),
-                    Duration.ofMillis(5));
-            release.countDown();
-            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS)).hasCause(failure);
-            byte[] loaded = waiter.get(10, TimeUnit.SECONDS);
-            assertThat(loaded).hasSize(8);
-            assertThat(cache.get(first)).isSameAs(loaded);
-        } finally {
-            release.countDown();
-            pool.shutdownNow();
-        }
-    }
-
-    private static SupplierWithIOException<byte[]> failingLoader(
-            CountDownLatch started,
-            CountDownLatch release,
-            Throwable failure,
-            boolean setInterruptFlag) {
-        return () -> {
-            started.countDown();
-            try {
-                assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
-            } catch (InterruptedException e) {
-                throw new IOException(e);
-            }
-            if (setInterruptFlag) {
-                Thread.currentThread().interrupt();
-            }
-            if (failure instanceof IOException) {
-                throw (IOException) failure;
-            }
-            throw (RuntimeException) failure;
-        };
-    }
-
-    private void checkFailedLoad(Throwable failure, boolean setInterruptFlag, boolean retry)
-            throws Exception {
-        FileReadCache cache = new FileReadCache(4096);
-        CountDownLatch started = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        SupplierWithIOException<byte[]> loader =
-                failingLoader(started, release, failure, setInterruptFlag);
-        AtomicInteger replacements = new AtomicInteger();
-        ExecutorService pool = Executors.newFixedThreadPool(3);
-        try {
-            Future<byte[]> owner = pool.submit(() -> cache.getOrLoad(first, loader, b -> b.length));
-            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
-            Callable<byte[]> read =
-                    () ->
-                            cache.getOrLoad(
-                                    first,
-                                    () -> new byte[8 + replacements.incrementAndGet()],
-                                    b -> b.length);
-            Future<byte[]> a = pool.submit(read);
-            Future<byte[]> b = pool.submit(read);
-            waitUtil(
-                    () -> cache.waitingReaders(path) == 2,
-                    Duration.ofSeconds(10),
-                    Duration.ofMillis(5));
-            release.countDown();
-            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS)).hasCause(failure);
-            if (retry) {
-                byte[] replacement = a.get(10, TimeUnit.SECONDS);
-                assertThat(b.get(10, TimeUnit.SECONDS)).isSameAs(replacement);
-                assertThat(replacements).hasValue(1);
-                assertThat(cache.get(first)).isSameAs(replacement);
-            } else {
-                assertThatThrownBy(() -> a.get(10, TimeUnit.SECONDS)).hasCause(failure);
-                assertThatThrownBy(() -> b.get(10, TimeUnit.SECONDS)).hasCause(failure);
-                assertThat(replacements).hasValue(0);
-                assertThat(cache.retainedBytes()).isZero();
-            }
-        } finally {
-            release.countDown();
-            pool.shutdownNow();
-        }
-    }
-
-    @Test
     void concurrentReadersShareOneLoadWithoutBlockingOtherFiles() throws Exception {
         FileReadCache cache = new FileReadCache(4096);
         CountDownLatch started = new CountDownLatch(1);
@@ -313,20 +155,6 @@ class FileReadCacheTest {
                                             () -> new byte[loads.incrementAndGet()],
                                             b -> b.length));
             cache.getOrLoad(second, () -> new byte[8], b -> b.length);
-            waitUtil(
-                    () -> cache.waitingReaders(path) == 1,
-                    Duration.ofSeconds(5),
-                    Duration.ofMillis(5));
-            // Interrupting another waiter must leave the shared load running and preserve cause.
-            try {
-                Thread.currentThread().interrupt();
-                assertThatThrownBy(() -> cache.getOrLoad(first, () -> new byte[8], b -> b.length))
-                        .isInstanceOf(InterruptedIOException.class)
-                        .hasCauseInstanceOf(InterruptedException.class);
-                assertThat(Thread.currentThread().isInterrupted()).isTrue();
-            } finally {
-                Thread.interrupted();
-            }
             release.countDown();
             assertThat(secondRead.get(10, TimeUnit.SECONDS)).isSameAs(firstRead.get());
             assertThat(loads).hasValue(1);
@@ -336,10 +164,242 @@ class FileReadCacheTest {
         }
     }
 
-    /** Mirrors Apache HttpClient's ConnectTimeoutException extending InterruptedIOException. */
-    private static class ConnectTimeoutException extends InterruptedIOException {
-        private ConnectTimeoutException(String message) {
-            super(message);
+    @Test
+    void interruptedReaderCanHitButCannotStartALoad() throws Exception {
+        try (Readers readers = new Readers()) {
+            FutureTask<Boolean> miss =
+                    new FutureTask<>(
+                            () -> {
+                                assertThatThrownBy(() -> readers.read(() -> new byte[8]))
+                                        .isInstanceOf(InterruptedIOException.class);
+                                return Thread.currentThread().isInterrupted();
+                            });
+            Thread worker = new Thread(miss);
+            synchronized (readers.cache) {
+                worker.start();
+                waitUtil(
+                        () -> worker.getState() == Thread.State.BLOCKED,
+                        Duration.ofSeconds(10),
+                        Duration.ofMillis(5));
+                worker.interrupt();
+            }
+            assertThat(miss.get(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(readers.loads).hasValue(0);
+            assertThat(readers.cache.waitingReaders(path)).isZero();
+
+            byte[] value = readers.read(() -> new byte[8]);
+            assertThat(readers.cache.get(first)).isSameAs(value);
+            Future<byte[]> hit =
+                    readers.pool.submit(
+                            () -> {
+                                Thread.currentThread().interrupt();
+                                return readers.read(() -> new byte[8]);
+                            });
+            assertThat(hit.get(10, TimeUnit.SECONDS)).isSameAs(value);
+            assertThat(readers.loads).hasValue(1);
+        }
+    }
+
+    @Test
+    void interruptedWaiterLeavesSharedLoadRunning() throws Exception {
+        try (Readers readers = new Readers()) {
+            Future<byte[]> owner = readers.startOwner(() -> new byte[8]);
+            Future<byte[]> waiter = readers.submit(() -> new byte[8]);
+            AtomicReference<Thread> thread = new AtomicReference<>();
+            Future<?> interrupted =
+                    readers.pool.submit(
+                            () -> {
+                                thread.set(Thread.currentThread());
+                                assertThatThrownBy(() -> readers.read(() -> new byte[8]))
+                                        .isInstanceOf(InterruptedIOException.class)
+                                        .hasCauseInstanceOf(InterruptedException.class);
+                                assertThat(Thread.currentThread().isInterrupted()).isTrue();
+                            });
+
+            readers.awaitWaiters(2);
+            thread.get().interrupt();
+            interrupted.get(10, TimeUnit.SECONDS);
+            readers.awaitWaiters(1);
+            readers.release.countDown();
+
+            byte[] value = owner.get(10, TimeUnit.SECONDS);
+            assertThat(waiter.get(10, TimeUnit.SECONDS)).isSameAs(value);
+            assertThat(readers.read(() -> new byte[8])).isSameAs(value);
+            assertThat(readers.loads).hasValue(1);
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("streamFailures")
+    void waitersShareOneReplacementLoad(Throwable failure, boolean interrupt) throws Exception {
+        try (Readers readers = new Readers()) {
+            Future<byte[]> owner = readers.startOwner(failingLoader(failure, interrupt));
+            CountDownLatch releaseReplacement = new CountDownLatch(1);
+            SupplierWithIOException<byte[]> replacement =
+                    () -> {
+                        await(releaseReplacement);
+                        return new byte[8];
+                    };
+            Future<byte[]> a = readers.submit(replacement);
+            Future<byte[]> b = readers.submit(replacement);
+            readers.awaitWaiters(2);
+            readers.release.countDown();
+            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS)).hasCause(failure);
+
+            readers.awaitWaiters(1);
+            releaseReplacement.countDown();
+            byte[] value = a.get(10, TimeUnit.SECONDS);
+            assertThat(b.get(10, TimeUnit.SECONDS)).isSameAs(value);
+            assertThat(readers.cache.get(first)).isSameAs(value);
+            assertThat(readers.loads).hasValue(2);
+        }
+    }
+
+    private static Stream<Arguments> streamFailures() {
+        IOException cyclic = new IOException("cyclic");
+        cyclic.initCause(new IOException(cyclic));
+        return Stream.of(
+                Arguments.of(new InterruptedIOException(), false),
+                Arguments.of(new ClosedByInterruptException(), false),
+                Arguments.of(new AsynchronousCloseException(), false),
+                Arguments.of(new CancellationException(), false),
+                Arguments.of(new IOException("aborted"), true),
+                Arguments.of(new IOException("Null IO stream"), false),
+                Arguments.of(new IOException("Stream is closed."), false),
+                Arguments.of(new UncheckedIOException(new IOException()), false),
+                Arguments.of(new RuntimeException(new InterruptedException()), false),
+                Arguments.of(new RuntimeException("interrupted"), true),
+                Arguments.of(cyclic, false));
+    }
+
+    @Test
+    void repeatedFailuresTryEachReaderOnce() throws Exception {
+        try (Readers readers = new Readers()) {
+            IOException firstFailure = new IOException("first");
+            IOException secondFailure = new IOException("second");
+            IOException thirdFailure = new IOException("third");
+            Future<byte[]> owner = readers.startOwner(failingLoader(firstFailure, false));
+            Future<byte[]> a = readers.submit(failingLoader(secondFailure, false));
+            Future<byte[]> b = readers.submit(failingLoader(thirdFailure, false));
+            readers.awaitWaiters(2);
+            readers.release.countDown();
+
+            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS)).hasCause(firstFailure);
+            assertThatThrownBy(() -> a.get(10, TimeUnit.SECONDS)).hasCause(secondFailure);
+            assertThatThrownBy(() -> b.get(10, TimeUnit.SECONDS)).hasCause(thirdFailure);
+            assertThat(readers.loads).hasValue(3);
+            assertThat(readers.cache.waitingReaders(path)).isZero();
+            byte[] value = readers.read(() -> new byte[8]);
+            assertThat(readers.cache.get(first)).isSameAs(value);
+            assertThat(readers.loads).hasValue(4);
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("sharedFailures")
+    void waitersPropagateSharedFailure(Throwable failure, boolean interrupt) throws Exception {
+        try (Readers readers = new Readers()) {
+            Future<byte[]> owner = readers.startOwner(failingLoader(failure, interrupt));
+            Future<byte[]> a = readers.submit(() -> new byte[8]);
+            Future<byte[]> b = readers.submit(() -> new byte[8]);
+            readers.awaitWaiters(2);
+            readers.release.countDown();
+
+            assertThatThrownBy(() -> owner.get(10, TimeUnit.SECONDS)).hasCause(failure);
+            assertThatThrownBy(() -> a.get(10, TimeUnit.SECONDS)).hasCause(failure);
+            assertThatThrownBy(() -> b.get(10, TimeUnit.SECONDS)).hasCause(failure);
+            assertThat(readers.loads).hasValue(1);
+            assertThat(readers.cache.get(first)).isNull();
+        }
+    }
+
+    private static Stream<Arguments> sharedFailures() {
+        return Stream.of(
+                Arguments.of(new SocketTimeoutException(), false),
+                Arguments.of(new IOException(new TimeoutException()), true),
+                Arguments.of(new InterruptedByTimeoutException(), false),
+                Arguments.of(new CustomTimeoutException(), false),
+                Arguments.of(new CustomTimeoutException() {}, true),
+                Arguments.of(new CustomConnectTimeoutException(), false),
+                Arguments.of(new CustomConnectTimeoutException() {}, true),
+                Arguments.of(new IOException(new CustomRuntimeTimeoutException()), false),
+                Arguments.of(new FileNotFoundException("missing"), false),
+                Arguments.of(new NoSuchFileException("missing"), false),
+                Arguments.of(new IOException(new NoSuchFileException("missing")), true),
+                Arguments.of(new IllegalStateException(), false),
+                Arguments.of(new AssertionError(), true));
+    }
+
+    private static class CustomTimeoutException extends InterruptedIOException {}
+
+    private static class CustomConnectTimeoutException extends ConnectException {}
+
+    private static class CustomRuntimeTimeoutException extends RuntimeException {}
+
+    private static SupplierWithIOException<byte[]> failingLoader(
+            Throwable failure, boolean interrupt) {
+        return () -> {
+            if (interrupt) {
+                Thread.currentThread().interrupt();
+            }
+            ExceptionUtils.rethrowIOException(failure);
+            throw new AssertionError("Unreachable");
+        };
+    }
+
+    private static void await(CountDownLatch latch) throws IOException {
+        try {
+            assertThat(latch.await(30, TimeUnit.SECONDS)).isTrue();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
+        }
+    }
+
+    private class Readers implements AutoCloseable {
+        private final FileReadCache cache = new FileReadCache(4096);
+        private final ExecutorService pool = Executors.newFixedThreadPool(3);
+        private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicInteger loads = new AtomicInteger();
+
+        private Future<byte[]> startOwner(SupplierWithIOException<byte[]> loader) throws Exception {
+            CountDownLatch started = new CountDownLatch(1);
+            Future<byte[]> owner =
+                    submit(
+                            () -> {
+                                started.countDown();
+                                await(release);
+                                return loader.get();
+                            });
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            return owner;
+        }
+
+        private Future<byte[]> submit(SupplierWithIOException<byte[]> loader) {
+            return pool.submit(() -> read(loader));
+        }
+
+        private byte[] read(SupplierWithIOException<byte[]> loader) throws IOException {
+            return cache.getOrLoad(
+                    first,
+                    () -> {
+                        loads.incrementAndGet();
+                        return loader.get();
+                    },
+                    b -> b.length);
+        }
+
+        private void awaitWaiters(int count) throws Exception {
+            waitUtil(
+                    () -> cache.waitingReaders(path) == count,
+                    Duration.ofSeconds(10),
+                    Duration.ofMillis(5));
+        }
+
+        @Override
+        public void close() {
+            release.countDown();
+            pool.shutdownNow();
         }
     }
 }

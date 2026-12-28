@@ -33,7 +33,6 @@ import org.apache.paimon.disk.ChannelWriterOutputView;
 import org.apache.paimon.disk.FileChannelUtil;
 import org.apache.paimon.disk.FileIOChannel;
 import org.apache.paimon.disk.IOManager;
-import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.memory.CachelessSegmentPool;
 import org.apache.paimon.memory.MemorySegmentPool;
 import org.apache.paimon.mergetree.compact.MergeFunctionWrapper;
@@ -44,7 +43,6 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.reader.RecordReader.RecordIterator;
 import org.apache.paimon.reader.SizedReaderSupplier;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.FieldsComparator;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.KeyValueWithLevelNoReusingSerializer;
@@ -54,9 +52,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -135,19 +131,18 @@ public class MergeSorter {
             MergeFunctionWrapper<T> mergeFunction)
             throws IOException {
         List<RecordReader<KeyValue>> readers = new ArrayList<>(lazyReaders.size());
-        try {
-            for (ReaderSupplier<KeyValue> supplier : lazyReaders) {
+        for (ReaderSupplier<KeyValue> supplier : lazyReaders) {
+            try {
                 readers.add(supplier.get());
+            } catch (IOException | RuntimeException e) {
+                // if one of the readers creating failed, we need to close them all.
+                readers.forEach(IOUtils::closeQuietly);
+                throw e;
             }
-
-            return SortMergeReader.createSortMergeReader(
-                    readers, keyComparator, userDefinedSeqComparator, mergeFunction, sortEngine);
-        } catch (Throwable t) {
-            // If creating any reader or the sort-merge reader fails, close all opened readers.
-            readers.forEach(IOUtils::closeQuietly);
-            ExceptionUtils.rethrowIOException(t);
-            throw new AssertionError("Unreachable");
         }
+
+        return SortMergeReader.createSortMergeReader(
+                readers, keyComparator, userDefinedSeqComparator, mergeFunction, sortEngine);
     }
 
     private <T> RecordReader<T> spillMergeSort(
@@ -162,61 +157,49 @@ public class MergeSorter {
 
         List<ReaderSupplier<KeyValue>> readers =
                 new ArrayList<>(sortedReaders.subList(spillSize, sortedReaders.size()));
-        // A spill belongs to this call until its supplier hands it off to a reader.
-        Set<FileIOChannel.ID> pendingChannels = new LinkedHashSet<>();
-        try {
-            for (ReaderSupplier<KeyValue> supplier : sortedReaders.subList(0, spillSize)) {
-                readers.add(spill(supplier, pendingChannels));
-            }
-            return mergeSortNoSpill(
-                    readers, keyComparator, userDefinedSeqComparator, mergeFunction);
-        } finally {
-            for (FileIOChannel.ID channel : pendingChannels) {
-                IOManagerImpl.deleteChannel(channel);
-            }
+        for (ReaderSupplier<KeyValue> supplier : sortedReaders.subList(0, spillSize)) {
+            readers.add(spill(supplier));
         }
+
+        return mergeSortNoSpill(readers, keyComparator, userDefinedSeqComparator, mergeFunction);
     }
 
-    private ReaderSupplier<KeyValue> spill(
-            ReaderSupplier<KeyValue> readerSupplier, Set<FileIOChannel.ID> pendingChannels)
+    private ReaderSupplier<KeyValue> spill(ReaderSupplier<KeyValue> readerSupplier)
             throws IOException {
         checkArgument(ioManager != null);
 
         FileIOChannel.ID channel = ioManager.createChannel();
-        pendingChannels.add(channel);
         KeyValueWithLevelNoReusingSerializer serializer =
                 new KeyValueWithLevelNoReusingSerializer(keyType, valueType);
         BlockCompressionFactory compressFactory = BlockCompressionFactory.create(compression);
         int compressBlock = (int) MemorySize.parse("64 kb").getBytes();
 
+        ChannelWithMeta channelWithMeta;
         ChannelWriterOutputView out =
                 FileChannelUtil.createOutputView(
                         ioManager, channel, compressFactory, compressBlock);
-        try (ChannelWriterOutputView output = out;
-                RecordReader<KeyValue> reader = readerSupplier.get()) {
+        try (RecordReader<KeyValue> reader = readerSupplier.get(); ) {
             RecordIterator<KeyValue> batch;
+            KeyValue record;
             while ((batch = reader.readBatch()) != null) {
-                try {
-                    KeyValue record;
-                    while ((record = batch.next()) != null) {
-                        serializer.serialize(record, output);
-                    }
-                } finally {
-                    batch.releaseBatch();
+                while ((record = batch.next()) != null) {
+                    serializer.serialize(record, out);
                 }
+                batch.releaseBatch();
             }
+        } finally {
+            out.close();
+            channelWithMeta =
+                    new ChannelWithMeta(channel, out.getBlockCount(), out.getWriteBytes());
         }
 
-        ChannelWithMeta channelWithMeta =
-                new ChannelWithMeta(channel, out.getBlockCount(), out.getWriteBytes());
         return new SpilledReaderSupplier(
-                channelWithMeta, compressFactory, compressBlock, serializer, pendingChannels);
+                channelWithMeta, compressFactory, compressBlock, serializer);
     }
 
     private class SpilledReaderSupplier implements ReaderSupplier<KeyValue> {
 
         private final ChannelWithMeta channel;
-        private final Set<FileIOChannel.ID> pendingChannels;
         private final BlockCompressionFactory compressFactory;
         private final int compressBlock;
         private final KeyValueWithLevelNoReusingSerializer serializer;
@@ -225,10 +208,8 @@ public class MergeSorter {
                 ChannelWithMeta channel,
                 BlockCompressionFactory compressFactory,
                 int compressBlock,
-                KeyValueWithLevelNoReusingSerializer serializer,
-                Set<FileIOChannel.ID> pendingChannels) {
+                KeyValueWithLevelNoReusingSerializer serializer) {
             this.channel = channel;
-            this.pendingChannels = pendingChannels;
             this.compressFactory = compressFactory;
             this.compressBlock = compressBlock;
             this.serializer = serializer;
@@ -239,17 +220,10 @@ public class MergeSorter {
             ChannelReaderInputView view =
                     FileChannelUtil.createInputView(
                             ioManager, channel, new ArrayList<>(), compressFactory, compressBlock);
-            try {
-                BinaryRowSerializer rowSerializer = new BinaryRowSerializer(serializer.numFields());
-                ChannelReaderInputViewIterator iterator =
-                        new ChannelReaderInputViewIterator(view, null, rowSerializer);
-                ChannelReaderReader reader = new ChannelReaderReader(view, iterator, serializer);
-                pendingChannels.remove(channel.getChannel());
-                return reader;
-            } catch (Throwable t) {
-                IOUtils.closeQuietly(view.getChannel()::close);
-                throw t;
-            }
+            BinaryRowSerializer rowSerializer = new BinaryRowSerializer(serializer.numFields());
+            ChannelReaderInputViewIterator iterator =
+                    new ChannelReaderInputViewIterator(view, null, rowSerializer);
+            return new ChannelReaderReader(view, iterator, serializer);
         }
     }
 

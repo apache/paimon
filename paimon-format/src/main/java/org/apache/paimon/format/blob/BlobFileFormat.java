@@ -176,9 +176,9 @@ public class BlobFileFormat extends FileFormat {
                                         () -> BlobFileMeta.readIndex(in, context.fileSize()),
                                         BlobFileMeta.Index::retainedSizeInBytes);
                 fileMeta = new BlobFileMeta(index, context.selection());
-            } catch (Throwable t) {
+            } catch (Exception e) {
                 IOUtils.closeQuietly(in);
-                throw t;
+                throw e;
             }
 
             return new BlobFormatReader(
