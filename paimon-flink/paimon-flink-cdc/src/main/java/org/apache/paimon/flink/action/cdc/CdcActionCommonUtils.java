@@ -153,16 +153,28 @@ public class CdcActionCommonUtils {
                 return false;
             }
             DataType type = paimonSchema.fields().get(idx).type();
-            UpdatedDataFieldsProcessFunction.ConvertAction sourceToPaimon =
-                    UpdatedDataFieldsProcessFunction.canConvert(
-                            field.type(), type, effectiveTypeMapping);
-            UpdatedDataFieldsProcessFunction.ConvertAction paimonToSource =
+            if (type.copy(true).equalsIgnoreFieldId(field.type().copy(true))) {
+                continue;
+            }
+            UpdatedDataFieldsProcessFunction.ConvertAction action =
                     UpdatedDataFieldsProcessFunction.canConvert(
                             type, field.type(), effectiveTypeMapping);
-            if (sourceToPaimon != UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT
-                    && paimonToSource != UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT) {
+            if (action == UpdatedDataFieldsProcessFunction.ConvertAction.EXCEPTION
+                    && UpdatedDataFieldsProcessFunction.canConvert(
+                                    field.type(), type, TypeMapping.defaultMapping())
+                            != UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT) {
                 LOG.info(
                         "Cannot convert field '{}': Paimon type '{}' and source table type '{}' are incompatible.",
+                        field.name(),
+                        type,
+                        field.type());
+                return false;
+            }
+            if (action == UpdatedDataFieldsProcessFunction.ConvertAction.CONVERT
+                    && (paimonSchema.primaryKeys().contains(field.name())
+                            || paimonSchema.partitionKeys().contains(field.name()))) {
+                LOG.info(
+                        "Cannot evolve primary or partition key field '{}' from Paimon type '{}' to source table type '{}'.",
                         field.name(),
                         type,
                         field.type());

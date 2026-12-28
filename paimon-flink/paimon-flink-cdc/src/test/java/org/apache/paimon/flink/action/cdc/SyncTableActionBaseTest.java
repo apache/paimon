@@ -248,21 +248,30 @@ class SyncTableActionBaseTest {
     }
 
     @Test
-    void testPreCreatedStringColumnWithNonStringSource() throws Exception {
+    void testAllowNonStringToStringSchemaEvolution() throws Exception {
+        TypeMapping allowNonStringToString =
+                new TypeMapping(
+                        Collections.singleton(
+                                TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING));
         try (TestingKafkaSyncTableAction action = new TestingKafkaSyncTableAction(warehouse)) {
             action.withTableConfig(Collections.singletonMap("bucket", "1"));
             action.sourceSchema =
                     Schema.newBuilder()
                             .column("id", DataTypes.INT().notNull())
-                            .column("s", DataTypes.STRING())
+                            .column("s", DataTypes.VARCHAR(11))
+                            .column("v", DataTypes.INT().notNull())
+                            .column("w", DataTypes.INT())
                             .primaryKey("id")
                             .build();
             action.beforeBuildingSourceSink();
+            action.writeRecord(1, "init", "10", "20");
 
             action.sourceSchema =
                     Schema.newBuilder()
                             .column("id", DataTypes.INT().notNull())
-                            .column("s", DataTypes.INT())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.STRING())
+                            .column("w", DataTypes.STRING().notNull())
                             .primaryKey("id")
                             .build();
             assertThatThrownBy(action::beforeBuildingSourceSink)
@@ -270,74 +279,44 @@ class SyncTableActionBaseTest {
                     .hasMessageContaining(
                             "Paimon schema and source table schema are not compatible");
 
-            action.withTypeMapping(
-                    new TypeMapping(
-                            Collections.singleton(
-                                    TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING)));
+            action.withTypeMapping(allowNonStringToString);
             action.beforeBuildingSourceSink();
 
-            // First schema event keeps the pre-created STRING column instead of throwing.
-            CdcSchema firstSchemaEvent =
+            // First schema event keeps s as VARCHAR(11) and widens v/w to nullable STRING.
+            action.evolveSchema(
                     CdcSchema.newBuilder()
                             .column("id", DataTypes.INT().notNull())
-                            .column("s", DataTypes.INT())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.STRING())
+                            .column("w", DataTypes.STRING().notNull())
                             .primaryKey("id")
-                            .build();
-            action.evolveSchema(firstSchemaEvent);
+                            .build());
             assertThat(action.fileStoreTable().schema().fields())
                     .extracting(DataField::name, DataField::type)
                     .containsExactly(
-                            tuple("id", DataTypes.INT().notNull()), tuple("s", DataTypes.STRING()));
+                            tuple("id", DataTypes.INT().notNull()),
+                            tuple("s", DataTypes.VARCHAR(11)),
+                            tuple("v", DataTypes.STRING()),
+                            tuple("w", DataTypes.STRING()));
 
-            // Incoming non-string value is written into the pre-created STRING column.
-            assertThat(action.writeAndRead(1, "42")).containsExactly("1,42");
-        }
-    }
+            // Write full-width INT into kept VARCHAR(11) and strings into evolved v/w, then read.
+            action.writeRecord(2, "-2147483648", "hello", "world");
+            assertThat(action.readRecords())
+                    .containsExactlyInAnyOrder("1,init,10,20", "2,-2147483648,hello,world");
 
-    @Test
-    void testNonStringColumnWidensToString() throws Exception {
-        try (TestingKafkaSyncTableAction action = new TestingKafkaSyncTableAction(warehouse)) {
-            action.withTableConfig(Collections.singletonMap("bucket", "1"));
+            // Primary key type change (INT -> STRING) is rejected at startup.
             action.sourceSchema =
                     Schema.newBuilder()
-                            .column("id", DataTypes.INT().notNull())
-                            .column("s", DataTypes.INT())
-                            .primaryKey("id")
-                            .build();
-            action.beforeBuildingSourceSink();
-
-            action.sourceSchema =
-                    Schema.newBuilder()
-                            .column("id", DataTypes.INT().notNull())
-                            .column("s", DataTypes.STRING())
+                            .column("id", DataTypes.STRING().notNull())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.STRING())
+                            .column("w", DataTypes.STRING().notNull())
                             .primaryKey("id")
                             .build();
             assertThatThrownBy(action::beforeBuildingSourceSink)
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining(
                             "Paimon schema and source table schema are not compatible");
-
-            action.withTypeMapping(
-                    new TypeMapping(
-                            Collections.singleton(
-                                    TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING)));
-            action.beforeBuildingSourceSink();
-
-            // First schema event widens the Paimon INT column to STRING.
-            CdcSchema firstSchemaEvent =
-                    CdcSchema.newBuilder()
-                            .column("id", DataTypes.INT().notNull())
-                            .column("s", DataTypes.STRING())
-                            .primaryKey("id")
-                            .build();
-            action.evolveSchema(firstSchemaEvent);
-            assertThat(action.fileStoreTable().schema().fields())
-                    .extracting(DataField::name, DataField::type)
-                    .containsExactly(
-                            tuple("id", DataTypes.INT().notNull()), tuple("s", DataTypes.STRING()));
-
-            // Incoming string value is written into the evolved STRING column.
-            assertThat(action.writeAndRead(1, "hello")).containsExactly("1,hello");
         }
     }
 
@@ -414,13 +393,17 @@ class SyncTableActionBaseTest {
             fileStoreTable = (FileStoreTable) catalog.getTable(identifier);
         }
 
-        private List<String> writeAndRead(int id, String sValue) throws Exception {
+        private void writeRecord(int id, String s, String v, String w) throws Exception {
             Map<String, String> data = new HashMap<>();
             data.put("id", String.valueOf(id));
-            data.put("s", sValue);
-            CdcRecord record = new CdcRecord(RowKind.INSERT, data);
+            data.put("s", s);
+            data.put("v", v);
+            data.put("w", w);
             GenericRow row =
-                    CdcRecordUtils.toGenericRow(record, fileStoreTable.schema().fields(), false)
+                    CdcRecordUtils.toGenericRow(
+                                    new CdcRecord(RowKind.INSERT, data),
+                                    fileStoreTable.schema().fields(),
+                                    false)
                             .orElseThrow(AssertionError::new);
             BatchWriteBuilder writeBuilder = fileStoreTable.newBatchWriteBuilder();
             try (BatchTableWrite write = writeBuilder.newWrite();
@@ -428,6 +411,9 @@ class SyncTableActionBaseTest {
                 write.write(row);
                 commit.commit(write.prepareCommit());
             }
+        }
+
+        private List<String> readRecords() throws Exception {
             ReadBuilder readBuilder = fileStoreTable.newReadBuilder();
             List<String> rows = new ArrayList<>();
             try (RecordReaderIterator<InternalRow> it =
@@ -435,7 +421,14 @@ class SyncTableActionBaseTest {
                             readBuilder.newRead().createReader(readBuilder.newScan().plan()))) {
                 while (it.hasNext()) {
                     InternalRow r = it.next();
-                    rows.add(r.getInt(0) + "," + r.getString(1));
+                    rows.add(
+                            r.getInt(0)
+                                    + ","
+                                    + r.getString(1)
+                                    + ","
+                                    + r.getString(2)
+                                    + ","
+                                    + r.getString(3));
                 }
             }
             return rows;

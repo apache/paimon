@@ -262,53 +262,77 @@ public class SchemaEvolutionTest extends TableTestBase {
         Schema baseSchema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.INT())
                         .column("int_col", DataTypes.INT())
                         .column("str_col", DataTypes.STRING())
-                        .primaryKey("id")
+                        .column("narrow_str", DataTypes.VARCHAR(2))
+                        .column("wide_str", DataTypes.VARCHAR(11))
+                        .column("arr_col", DataTypes.ARRAY(DataTypes.BIGINT()))
+                        .partitionKeys("pt")
+                        .primaryKey("id", "pt")
                         .build();
         TableSchema tableSchema =
                 SchemaUtils.forceCommit(new FileSystemSchemaManager(fileIO, tablePath), baseSchema);
-        TypeMapping allowNonStringToString =
+        TypeMapping allow =
                 new TypeMapping(
                         Collections.singleton(
                                 TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING));
 
-        // Paimon STRING, source INT: compatible only when ALLOW_NON_STRING_TO_STRING is enabled.
-        List<DataField> sourceIntFields =
+        // Pre-created STRING/VARCHAR(11) with source INT: allowed only when enabled.
+        List<DataField> sourceInt =
                 Arrays.asList(
                         new DataField(0, "id", DataTypes.INT()),
-                        new DataField(1, "str_col", DataTypes.INT()));
-        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceIntFields));
-        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceIntFields, null));
-        assertTrue(
-                CdcActionCommonUtils.schemaCompatible(
-                        tableSchema, sourceIntFields, allowNonStringToString));
+                        new DataField(1, "pt", DataTypes.INT()),
+                        new DataField(2, "str_col", DataTypes.INT()),
+                        new DataField(3, "wide_str", DataTypes.INT()));
+        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceInt));
+        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceInt, null));
+        assertTrue(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceInt, allow));
 
-        // Paimon INT, source STRING: compatible only when ALLOW_NON_STRING_TO_STRING is enabled.
-        List<DataField> sourceStringFields =
-                Arrays.asList(
-                        new DataField(0, "id", DataTypes.INT()),
-                        new DataField(1, "int_col", DataTypes.STRING()));
+        // Narrow VARCHAR(2) cannot store arbitrary INT values.
+        List<DataField> narrowTarget =
+                Collections.singletonList(new DataField(0, "narrow_str", DataTypes.INT()));
+        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, narrowTarget, allow));
+
+        // Non-key INT -> STRING widening: allowed only when enabled.
+        List<DataField> sourceString =
+                Collections.singletonList(new DataField(0, "int_col", DataTypes.STRING()));
         assertFalse(
                 CdcActionCommonUtils.schemaCompatible(
-                        tableSchema, sourceStringFields, TypeMapping.defaultMapping()));
+                        tableSchema, sourceString, TypeMapping.defaultMapping()));
+        assertTrue(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceString, allow));
+
+        // Existing nested nullable compatibility (ARRAY<BIGINT> NULL vs ARRAY<INT> NOT NULL).
         assertTrue(
                 CdcActionCommonUtils.schemaCompatible(
-                        tableSchema, sourceStringFields, allowNonStringToString));
+                        tableSchema,
+                        Collections.singletonList(
+                                new DataField(
+                                        0,
+                                        "arr_col",
+                                        DataTypes.ARRAY(DataTypes.INT()).notNull()))));
 
-        // Incompatible non-string types (Paimon INT, source DATE) are still rejected.
-        List<DataField> incompatibleDateFields =
-                Arrays.asList(
-                        new DataField(0, "id", DataTypes.INT()),
-                        new DataField(1, "int_col", DataTypes.DATE()));
+        // Primary key and partition key type changes are rejected at startup.
         assertFalse(
                 CdcActionCommonUtils.schemaCompatible(
-                        tableSchema, incompatibleDateFields, allowNonStringToString));
+                        tableSchema,
+                        Collections.singletonList(new DataField(0, "id", DataTypes.STRING())),
+                        allow));
+        assertFalse(
+                CdcActionCommonUtils.schemaCompatible(
+                        tableSchema,
+                        Collections.singletonList(new DataField(0, "pt", DataTypes.STRING())),
+                        allow));
+
+        // Incompatible non-string types remain rejected.
+        List<DataField> incompatibleDate =
+                Collections.singletonList(new DataField(0, "int_col", DataTypes.DATE()));
+        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, incompatibleDate, allow));
         assertThrows(
                 IllegalArgumentException.class,
                 () ->
                         CdcActionCommonUtils.assertSchemaCompatible(
-                                tableSchema, incompatibleDateFields, allowNonStringToString));
+                                tableSchema, incompatibleDate, allow));
     }
 
     @Test
