@@ -244,12 +244,16 @@ class VideoClip:
             raise ValueError("validity must contain positive whole seconds.")
         if not isinstance(internal, bool):
             raise TypeError("internal must be boolean.")
-        url, cleanup, plan = self.file_io._presign_video_clip(
-            self, validity, staging_prefix=staging_prefix, internal=internal,
-            width=width, height=height)
-        self._cleanup.callback(cleanup)
+        plan = self.plan(width=width, height=height)
+        source = self.first_frame
+        if plan.offset < source.offset or plan.length <= 0 or plan.offset + plan.length > source.offset + source.length:
+            raise ValueError("Copy plan is outside the video payload.")
+        blob = self.file_io.create_temporary_presigned_blob(
+            self.table_root, BlobDescriptor(source.uri, plan.offset, plan.length), validity,
+            header=plan.header, content_type="video/mp4", staging_prefix=staging_prefix, internal=internal)
+        self._cleanup.callback(blob.close)
         self.last_plan = plan
-        return url
+        return blob.url
 
     def __enter__(self):
         if self._closed:

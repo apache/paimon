@@ -253,17 +253,18 @@ class RESTTokenFileIO(FileIO):
     def try_to_write_atomic(self, path: str, content: str) -> bool:
         return self.file_io().try_to_write_atomic(path, content)
 
-    def _presign_video_clip(self, clip, validity, **options):
-        if clip.table_root != self.path:
+    def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
+        if table_root != self.path:
             raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
         lifetime = int(validity.total_seconds() * 1000)
         file_io, token = self._file_io_with_token(lifetime)
-        # A consumer can keep the clip open beyond the signing token's lifetime.
-        result = file_io._presign_video_clip(clip, validity, cleanup_file_io=self.file_io, **options)
+        # Cleanup may need fresh credentials after the signing token expires.
+        blob = file_io.create_temporary_presigned_blob(
+            table_root, descriptor, validity, cleanup_file_io=self.file_io, **options)
         if not self._has_remaining_lifetime(token, lifetime):
-            result[1]()
-            raise ValueError("REST credential lifetime cannot cover the requested video URL.")
-        return result
+            blob.close()
+            raise ValueError("REST credential lifetime cannot cover the requested blob URL.")
+        return blob
 
     def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
         if table_root != self.path:

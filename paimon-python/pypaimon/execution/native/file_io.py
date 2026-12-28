@@ -77,9 +77,6 @@ class RustFileIO(FileIO):
     def create_blob_presigned_url(self, table_root, descriptor, validity):
         return self._io.create_blob_presigned_url(str(table_root), descriptor.serialize(), validity)
 
-    def _presign_video_clip(self, clip, validity, *, staging_prefix, internal, width, height):
-        plan = clip.plan(width=width, height=height)
-        video = self._io.create_video_presigned_url(
-            str(clip.table_root), clip.first_frame.payload_descriptor.serialize(), plan, validity,
-            staging_prefix=staging_prefix, internal=internal)
-        return video.url, video.close, plan
+    def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
+        return self._io.create_temporary_presigned_blob(
+            str(table_root), descriptor.serialize(), validity, **options)

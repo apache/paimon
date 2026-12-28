@@ -614,10 +614,16 @@ class FileIO(ABC):
             "{} does not support creating blob presigned URLs.".format(
                 type(self).__name__))
 
-    def _presign_video_clip(self, clip, validity, **options):
-        """Return (URL, cleanup callback, copy plan) for a frame-bounded MP4."""
+    def create_temporary_presigned_blob(self, table_root, descriptor, validity, *,
+                                        header=b"", content_type="application/octet-stream",
+                                        staging_prefix=None, internal=False):
+        """Return a private copy with a GET URL. Call close() to remove the copy.
+
+        The optional header precedes the descriptor range. For OSS it forms
+        the first multipart part and must meet the minimum size if data follows.
+        """
         raise NotImplementedError(
-            "{} does not support video clip URLs.".format(type(self).__name__))
+            "{} does not support temporary presigned blobs.".format(type(self).__name__))
 
     def read_overwritten_file_utf8(self, path: str) -> Optional[str]:
         retry_number = 0

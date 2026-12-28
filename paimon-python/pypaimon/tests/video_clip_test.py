@@ -35,7 +35,7 @@ from pypaimon.execution.python.rest.rest_token import RESTToken
 from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.options import Options
 from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-from pypaimon.filesystem.oss_blob_presigner import presign_video
+from pypaimon.filesystem.oss_blob_presigner import create_temporary_presigned_blob
 from pypaimon.filesystem.oss_file_io import OssFileIO
 from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
 from pypaimon.multimodal import (
@@ -217,17 +217,19 @@ def test_video_store_frame_ranges_and_ranged_blobs(tmp_path, monkeypatch):
 
     live = []
 
-    def presign(self, clip, validity, **options):
+    def presign(self, root, descriptor, validity, **options):
         assert validity == timedelta(minutes=30)
-        assert clip.first_frame.frame_index == 48
-        plan = clip.plan()
-        assert plan.frames == 24
+        assert root == video.table_root
+        assert descriptor.uri == video.first_frame.uri
+        assert options["content_type"] == "video/mp4"
         live.append("https://mock/video.mp4")
-        return live[0], live.clear, plan
+        return SimpleNamespace(url=live[0], close=live.clear)
 
-    monkeypatch.setattr(type(table.raw_table.file_io), "_presign_video_clip", presign)
+    monkeypatch.setattr(type(table.raw_table.file_io), "create_temporary_presigned_blob", presign)
     with store.get_object(key="video_001", range="frames=48-71") as video:
+        assert video.first_frame.frame_index == 48
         assert video.to_presigned_url(validity=timedelta(minutes=30)) == live[0]
+        assert video.last_plan.frames == 24
     assert not live
     with pytest.raises(NoSuchKey):
         store.get_object(key="unknown")
@@ -801,11 +803,7 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
     bucket.upload_part_copy.return_value.etag = "part-etag"
     bucket.complete_multipart_upload.return_value = SimpleNamespace(versionid=version_id)
     file_io._create_oss_bucket.return_value = bucket
-    table = _clip_table("oss://bucket/table", file_io)
-    d = VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0)
-    clip = VideoClip(table, d, 48)
-    plan = VideoCopyPlan(b"", 57, 500, 48, 320, 180)
-    monkeypatch.setattr(clip, "plan", lambda **kwargs: plan)
+    descriptor = BlobDescriptor("oss://bucket/table/video", 57, 500)
     suffix = "-internal" if internal else ""
     endpoint = "https://oss-cn-hangzhou{}.aliyuncs.com".format(suffix)
     signer = MagicMock(endpoint=endpoint, bucket_name="bucket")
@@ -813,18 +811,18 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
         endpoint.replace("https://", "https://bucket.") + "/" + key + "?signature=test")
     factory = MagicMock(return_value=signer)
     monkeypatch.setattr(oss2, "Bucket", factory)
-    url, cleanup, _ = presign_video(
-        file_io, clip, timedelta(minutes=5), staging_prefix=None, internal=internal,
-        width=None, height=None, has_security_token=True)
-    key = urlsplit(url).path.lstrip("/")
-    assert key.startswith("table/_videourl_") and key.endswith(".mp4")
+    blob = create_temporary_presigned_blob(
+        file_io, "oss://bucket/table", descriptor, timedelta(minutes=5),
+        content_type="video/mp4", internal=internal, has_security_token=True)
+    key = urlsplit(blob.url).path.lstrip("/")
+    assert key.startswith("table/_tmp_bloburl_")
     assert factory.call_args[0][1] == endpoint
     signer.sign_url.assert_called_once_with("GET", key, 300, slash_safe=True)
-    marker = bucket.init_multipart_upload.call_args[1]["headers"]["x-oss-meta-paimon-video-upload-id"]
+    marker = bucket.init_multipart_upload.call_args[1]["headers"]["x-oss-meta-paimon-blob-upload-id"]
     assert marker and marker not in key
     bucket.init_multipart_upload.assert_called_once_with(key, headers={
         "Content-Type": "video/mp4", "x-oss-object-acl": "private",
-        "x-oss-meta-paimon-video-upload-id": marker,
+        "x-oss-meta-paimon-blob-upload-id": marker,
         "x-oss-server-side-encryption": "AES256",
     })
     bucket.upload_part.assert_not_called()
@@ -833,7 +831,8 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
         headers={"x-oss-copy-source-if-match": '"v1"'})
     assert bucket.complete_multipart_upload.call_args[1]["headers"] == {"x-oss-forbid-overwrite": "true"}
     bucket.delete_object.assert_not_called()
-    cleanup()
+    blob.close()
+    blob.close()
     if version_id is None:
         bucket.delete_object.assert_called_once_with(key)
     else:
@@ -856,7 +855,7 @@ def oss_clip(monkeypatch):
     monkeypatch.setattr(clip, "plan", lambda **kw: VideoCopyPlan(b"", 57, 500, 48, 320, 180))
     signer = MagicMock(endpoint="https://oss-cn-hangzhou.aliyuncs.com", bucket_name="bucket")
     signer.sign_url.side_effect = lambda method, key, *a, **kw: "https://bucket.oss-cn-hangzhou.aliyuncs.com/" + key
-    monkeypatch.setattr("pypaimon.filesystem.oss_blob_presigner._video_signer", lambda *args: signer)
+    monkeypatch.setattr("pypaimon.filesystem.oss_blob_presigner._temporary_signer", lambda *args: signer)
     return clip, bucket
 
 
@@ -908,7 +907,7 @@ def test_ambiguous_completion_only_deletes_our_upload(oss_clip, outcome):
         if outcome == "head_error":
             bucket.head_object.side_effect = OSError("HEAD failed")
         else:
-            marker = "x-oss-meta-paimon-video-upload-id"
+            marker = "x-oss-meta-paimon-blob-upload-id"
             if outcome == "conflict":
                 headers[marker] = "other-writer"
             if outcome == "missing_marker":
@@ -945,21 +944,28 @@ def test_part_failure_does_not_probe_or_delete_destination(oss_clip):
     bucket.delete_object.assert_not_called()
 
 
-def test_generic_signed_urls_and_cleanup():
+def test_generic_signed_urls_and_cleanup(monkeypatch):
     live = []
+    plan = VideoCopyPlan(b"header", 61, 40, 2, 320, 180)
 
-    def presign(clip, validity, **options):
+    def presign(root, descriptor, validity, **options):
         assert validity == timedelta(minutes=15)
-        assert clip.first_frame.frame_index == 48
-        assert clip.frame_count == 2
+        assert root == "oss://test/table"
+        assert descriptor.uri == "oss://test/table/f.video"
+        assert (descriptor.offset, descriptor.length) == (61, 40)
+        assert options == dict(header=b"header", content_type="video/mp4", staging_prefix=None, internal=False)
         url = "https://mock/{}.mp4".format(len(live))
         live.append(url)
-        return url, lambda: live.remove(url), None
+        return SimpleNamespace(url=url, close=lambda: live.remove(url))
 
-    raw = _clip_table("oss://test/table", SimpleNamespace(_presign_video_clip=presign))
+    raw = _clip_table("oss://test/table", SimpleNamespace(create_temporary_presigned_blob=presign))
     blob = BlobDescriptor("oss://test/table/f.video", 57, 500)
     with VideoClip.from_blob(raw, blob, start_frame=48, frame_count=2) as clip:
+        assert clip.first_frame.frame_index == 48
+        assert clip.frame_count == 2
+        monkeypatch.setattr(clip, "plan", lambda **kw: plan)
         assert clip.to_presigned_url() == "https://mock/0.mp4"
+        assert clip.last_plan is plan
         assert clip.to_presigned_url() == "https://mock/1.mp4"
         assert len(live) == 2
         with pytest.raises(ValueError, match="validity"):
@@ -970,19 +976,32 @@ def test_generic_signed_urls_and_cleanup():
                             start_frame=0, frame_count=1)
 
 
-def test_ordered_frame_descriptors_and_cleanup_on_error():
+def test_ordered_frame_descriptors_and_cleanup_on_error(monkeypatch):
     live = []
 
-    def presign(clip, validity, **options):
-        assert clip.first_frame.frame_index == 48
-        assert clip.frame_count == 2
+    def presign(root, descriptor, validity, **options):
         live.append("https://mock/video.mp4")
-        return live[0], live.clear, None
+        return SimpleNamespace(url=live[0], close=live.clear)
 
-    raw = _clip_table("oss://test/table", SimpleNamespace(_presign_video_clip=presign))
+    raw = _clip_table("oss://test/table", SimpleNamespace(create_temporary_presigned_blob=presign))
     rows = [VideoFrameDescriptor("oss://test/table/video", 57, 500, i).serialize() for i in (48, 49)]
     with pytest.raises(RuntimeError, match="consumer failed"):
         with VideoClip.from_frames(raw, rows) as clip:
+            assert clip.first_frame.frame_index == 48
+            assert clip.frame_count == 2
+            monkeypatch.setattr(clip, "plan", lambda **kw: VideoCopyPlan(b"", 57, 500, 2, 320, 180))
             assert clip.to_presigned_url() == live[0]
             raise RuntimeError("consumer failed")
     assert not live
+
+
+@pytest.mark.parametrize("offset,length", [(56, 1), (57, 501), (60, 0)])
+def test_clip_copy_stays_inside_its_payload(monkeypatch, offset, length):
+    file_io = MagicMock()
+    table = _clip_table("oss://test/table", file_io)
+    source = BlobDescriptor("oss://test/table/video", 57, 500)
+    with VideoClip.from_blob(table, source) as clip:
+        monkeypatch.setattr(clip, "plan", lambda **kw: VideoCopyPlan(b"", offset, length, 1, 320, 180))
+        with pytest.raises(ValueError, match="outside the video payload"):
+            clip.to_presigned_url()
+        file_io.create_temporary_presigned_blob.assert_not_called()

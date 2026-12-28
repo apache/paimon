@@ -22,6 +22,7 @@ import json
 import pickle
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import timedelta
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -309,6 +310,18 @@ def test_table_file_io_survives_transfer_without_python_storage(catalog):
         assert worker.file_io.get_file_status(path).size == 7
         assert worker.file_io.delete(path)
         assert not table.file_io.exists(path)
+
+
+def test_table_file_io_presigning_checks_the_blob_location(catalog):
+    from pypaimon.table.row.blob import BlobDescriptor
+
+    _create(catalog)
+    file_io = catalog.get_table('default.t').file_io
+    descriptor = BlobDescriptor('oss://bucket/other/source', 10, 20)
+    with pytest.raises(ValueError, match='under table root'):
+        file_io.create_temporary_presigned_blob(
+            'oss://bucket/table', descriptor, timedelta(minutes=5),
+            header=b'prefix', content_type='application/example', internal=True)
 
 
 def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):

@@ -527,6 +527,29 @@ def test_file_io_wrappers_delegate_presigning():
             "oss://bucket/table", descriptor, validity) == "https://example"
 
 
+def test_temporary_blob_delegation_and_expired_token_cleanup():
+    descriptor = _descriptor()
+    root = "oss://bucket/table"
+    validity = timedelta(minutes=5)
+    delegate = mock.MagicMock(spec=FileIO)
+    blob = delegate.create_temporary_presigned_blob.return_value
+    resolving = ResolvingFileIO(Options({}))
+    caching = CachingFileIO(resolving, None)
+    with mock.patch.object(resolving, "_get_fileio", return_value=delegate) as resolve:
+        assert caching.create_temporary_presigned_blob(
+            root, descriptor, validity, content_type="audio/wav") is blob
+        resolve.assert_called_once_with(descriptor.uri)
+        delegate.create_temporary_presigned_blob.assert_called_once_with(
+            root, descriptor, validity, content_type="audio/wav")
+    rest = RESTTokenFileIO.__new__(RESTTokenFileIO)
+    rest.path = root
+    with mock.patch.object(rest, "_file_io_with_token", return_value=(delegate, None)), \
+            mock.patch.object(rest, "_has_remaining_lifetime", return_value=False):
+        with pytest.raises(ValueError, match="REST credential lifetime"):
+            rest.create_temporary_presigned_blob(root, descriptor, validity)
+    blob.close.assert_called_once_with()
+
+
 @pytest.mark.parametrize("has_security_token, maximum", [
     (False, 604800), (True, 43200),
 ])

@@ -250,8 +250,10 @@ selection may require decoding most of the payload.
 
 ### Create a temporary URL for a video clip
 
-With `pypaimon[oss]`, use `table.videos()` when each key identifies one
-complete MP4 BLOB. It uses the same key lookup as `table.blobs()`.
+Use `table.videos()` when each key identifies one complete MP4 BLOB.
+It uses the same key lookup as `table.blobs()`. Native execution signs
+OSS URLs through the table's Rust FileIO. For Python execution, install
+`pypaimon[oss]`.
 
 ```python
 from datetime import timedelta
@@ -332,7 +334,8 @@ concurrently. Direct OSS reads can run in parallel.
 A cut that would add or omit frames raises `VideoClipError`. No re-encoding
 or automatic resizing occurs.
 
-The default placement is a unique `_videourl_*.mp4` object beside the source.
+Each URL points to a private `_tmp_bloburl_*` object with content type
+`video/mp4`. By default, FileIO places it beside the source.
 Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
 same-region prefix. Credentials must allow source reads, target writes, reads
 and deletion. The signed HTTPS endpoint is public by default. Set
