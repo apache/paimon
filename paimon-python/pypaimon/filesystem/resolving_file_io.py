@@ -106,6 +106,14 @@ class ResolvingFileIO(FileIO):
         return self._get_fileio(descriptor.uri).create_blob_presigned_url(
             table_root, descriptor, validity)
 
+    def _presign_video_clip(self, clip, validity, **options):
+        uri = clip.first_frame.uri
+        resolve = options.get("cleanup_file_io")
+        if resolve is not None:
+            # Refreshed REST credentials yield a new resolver with its own delegates.
+            options["cleanup_file_io"] = lambda: resolve()._get_fileio(uri)
+        return self._get_fileio(uri)._presign_video_clip(clip, validity, **options)
+
     def get_file_size(self, path: str) -> int:
         return self._get_fileio(path).get_file_size(path)
 

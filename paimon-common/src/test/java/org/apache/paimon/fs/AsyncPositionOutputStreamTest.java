@@ -22,7 +22,9 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -182,14 +184,61 @@ class AsyncPositionOutputStreamTest {
         assertThatCode(asyncPositionOutputStream::flush).hasMessage("Already closed");
     }
 
+    @Test
+    public void testCloseWhenInterruptedWithEmptyBuffer() throws Exception {
+        CountDownLatch allowClose = new CountDownLatch(1);
+        ByteArrayPositionOutputStream byteOut = new ByteArrayPositionOutputStream(allowClose);
+        AsyncPositionOutputStream out = new AsyncPositionOutputStream(byteOut);
+        try {
+            Thread.currentThread().interrupt();
+            assertThatThrownBy(out::close)
+                    .isInstanceOf(RuntimeException.class)
+                    .hasCauseInstanceOf(InterruptedException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+            allowClose.countDown();
+        }
+        assertThat(byteOut.closeLatch.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(byteOut.closed).isTrue();
+    }
+
+    @Test
+    public void testCloseWhenInterruptedWithBufferedData() throws Exception {
+        CountDownLatch allowClose = new CountDownLatch(1);
+        ByteArrayPositionOutputStream byteOut = new ByteArrayPositionOutputStream(allowClose);
+        AsyncPositionOutputStream out = new AsyncPositionOutputStream(byteOut);
+        out.write(new byte[] {1, 2, 3});
+        try {
+            Thread.currentThread().interrupt();
+            assertThatThrownBy(out::close)
+                    .isInstanceOf(RuntimeException.class)
+                    .hasCauseInstanceOf(InterruptedException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+            allowClose.countDown();
+        }
+        assertThat(byteOut.closeLatch.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(byteOut.closed).isTrue();
+        assertThat(byteOut.out.toByteArray()).isEqualTo(new byte[] {1, 2, 3});
+    }
+
     private static class ByteArrayPositionOutputStream extends PositionOutputStream {
 
         private final ByteArrayOutputStream out;
+        private final CountDownLatch closeLatch = new CountDownLatch(1);
+        private final CountDownLatch allowClose;
 
         private boolean closed;
 
         private ByteArrayPositionOutputStream() {
+            this(null);
+        }
+
+        private ByteArrayPositionOutputStream(CountDownLatch allowClose) {
             this.out = new ByteArrayOutputStream();
+            this.allowClose = allowClose;
         }
 
         @Override
@@ -219,8 +268,17 @@ class AsyncPositionOutputStreamTest {
 
         @Override
         public void close() throws IOException {
+            if (allowClose != null) {
+                try {
+                    allowClose.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            }
             out.close();
             closed = true;
+            closeLatch.countDown();
         }
     }
 }

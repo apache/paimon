@@ -64,6 +64,99 @@ def _writer(table, native_writer, partition=None):
     return NativeTableWrite(table, 'job', partition, False, native_writer)
 
 
+@pytest.mark.parametrize('impl', [None, 'jindo', 'cpp', 'legacy'])
+@pytest.mark.parametrize('catalogless', [False, True])
+def test_native_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl, catalogless):
+    from pypaimon.execution.native.table import _resolved_schema_file_io_options
+    from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+    from pypaimon.table.file_store_table import FileStoreTable
+
+    table = _table(tmp_path, use_native=True)
+    options = table.catalog_environment.catalog_loader.context().options
+    if impl is not None:
+        options.data['fs.oss.impl'] = impl
+    options.data['fs.oss.securityToken'] = 'test-token'
+    table = FileStoreTable(ResolvingFileIO(options), table.identifier, 'oss://bucket/t',
+                           table.table_schema, None if catalogless else table.catalog_environment)
+    module = ModuleType('pypaimon_rust.datafusion')
+    module.Table = Mock()
+    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
+            patch('pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True):
+        assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
+        write_options = module.Table.from_resolved_schema.call_args[1]['options']
+        assert write_options['fs.oss.impl'] == 'legacy'
+        assert write_options['fs.oss.securityToken'] == 'test-token'
+        assert _resolved_schema_file_io_options(table).get('fs.oss.impl') == (
+            impl if catalogless else impl or 'jindo')
+        assert options.to_map().get('fs.oss.impl') == impl
+
+
+@native
+@pytest.mark.parametrize('guarded', [False, True])
+def test_native_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from pypaimon.catalog.rest.rest_token import RESTToken
+    from pypaimon.execution.native.table import _catalog_options, _native_table
+
+    uploads = {}
+
+    class Store(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            uploads[self.path] = (self.headers.get('x-oss-security-token'),
+                                  self.rfile.read(int(self.headers['Content-Length'])))
+            self.send_response(200)
+            self.send_header('ETag', '"test"')
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    catalog, server = rest_catalog
+    original = _table(None, 'data-evolution', catalog, use_native=True, guarded=guarded)
+    response = catalog.rest_api.get_table(original.identifier)
+    # OpenDAL prepends the bucket to the endpoint, forming 127.0.0.1.
+    response.path = 'oss://127/segment'
+    options = dict(catalog.context.options.to_map(), **{'data-token.enabled': 'true'})
+    with ThreadingHTTPServer(('127.0.0.1', 0), Store) as store, \
+            patch.object(server, 'mock_table', return_value=response), \
+            patch('pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True), \
+            patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
+                  side_effect=AssertionError('Python commit')):
+        server.set_table_token(original.identifier, RESTToken({
+            'fs.oss.endpoint': 'http://0.0.1:%s' % store.server_port,
+            'fs.oss.accessKeyId': 'test-ak', 'fs.oss.accessKeySecret': 'test-sk',
+            'fs.oss.securityToken': 'test-token',
+        }, int(time.time() * 1000) + 7_200_000))
+        table = CatalogFactory.create(options).get_table(original.identifier).copy({'write-only': 'true'})
+        if guarded:
+            # Warm the pinned read cache before the authorization-aware writer uses it.
+            table = table._copy_with_snapshot(None)
+            _native_table(table)
+        thread = Thread(target=store.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                assert isinstance(writer, NativeTableWrite)
+                writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='p', value='test')], schema=SCHEMA))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+        finally:
+            store.shutdown()
+            thread.join()
+        assert _catalog_options(table)['fs.oss.impl'] == 'jindo'
+        assert original.snapshot_manager().get_latest_snapshot().id == 1
+        assert any(path.endswith('.parquet') and body.startswith(b'PAR1') for path, (_, body) in uploads.items())
+        assert any(path.startswith('/segment/manifest/') for path in uploads)
+        assert all(token == 'test-token' for token, _ in uploads.values())
+
+
 @pytest.mark.parametrize('mode', ['append', 'fixed'])
 @pytest.mark.parametrize('staged', [False, True])
 @pytest.mark.parametrize('partition', [None, {'pt': 'a'}, {}])
@@ -257,10 +350,10 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
         if invalid == 'fresh-uuid':
             restore.assert_not_called()
         else:
-            restore.assert_called_once_with(table)
+            restore.assert_called_once_with(table, for_write=True)
         return
     assert result is captured
-    restore.assert_called_once_with(table)
+    restore.assert_called_once_with(table, for_write=True)
     captured.copy_with_resolved_schema.assert_called_once()
     schema = json.loads(captured.copy_with_resolved_schema.call_args[0][0])
     assert schema['options']['query-auth.enabled'] == 'true'

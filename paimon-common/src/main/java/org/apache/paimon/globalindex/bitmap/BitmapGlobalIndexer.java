@@ -20,6 +20,7 @@ package org.apache.paimon.globalindex.bitmap;
 
 import org.apache.paimon.compression.BlockCompressionFactory;
 import org.apache.paimon.compression.CompressOptions;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -83,7 +84,24 @@ public class BitmapGlobalIndexer implements SortedGlobalIndexer {
             long totalRowCount,
             @Nullable List<Range> rowRanges,
             ExecutorService executor) {
+        return createReader(fileReader, files, totalRowCount, rowRanges, executor, null);
+    }
+
+    @Override
+    public GlobalIndexReader createReader(
+            GlobalIndexFileReader fileReader,
+            List<GlobalIndexIOMeta> files,
+            long totalRowCount,
+            @Nullable List<Range> rowRanges,
+            ExecutorService executor,
+            @Nullable GlobalIndexCache sharedCache) {
         return new LazyFilteredBitmapReader(
-                fileReader, files, keySerializer, fallbackScanMaxSize, totalRowCount, executor);
+                fileReader,
+                files,
+                keySerializer,
+                fallbackScanMaxSize,
+                totalRowCount,
+                executor,
+                sharedCache);
     }
 }

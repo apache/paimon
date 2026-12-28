@@ -19,6 +19,8 @@
 package org.apache.paimon.index.pkvector;
 
 import org.apache.paimon.globalindex.VectorSearchMetric;
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
+import org.apache.paimon.predicate.VectorDistanceRange;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -30,7 +32,7 @@ import java.util.function.LongPredicate;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
-/** Exact Top-K over one sequential physical-row vector source. */
+/** Exact search over one sequential physical-row vector source. */
 public final class PkVectorExactSearcher {
 
     private PkVectorExactSearcher() {}
@@ -106,6 +108,60 @@ public final class PkVectorExactSearcher {
             results.add(Collections.unmodifiableList(result));
         }
         return Collections.unmodifiableList(results);
+    }
+
+    static void searchRange(
+            String dataFileName,
+            PkVectorReader reader,
+            float[][] queries,
+            String metric,
+            VectorDistanceRange range,
+            LongPredicate excludedPosition,
+            PrimaryKeyVectorBucketSearch.RangeConsumer consumer)
+            throws IOException {
+        PkVectorRangeDistance distance = new PkVectorRangeDistance(queries, metric);
+        // Bound the combined buffers for a large batch of queries.
+        int chunkSize = Math.max(1, BatchVectorRangeSearch.CHUNK_SIZE / queries.length);
+        List<List<PkVectorSearchResult>> batches = new ArrayList<>(queries.length);
+        for (int i = 0; i < queries.length; i++) {
+            batches.add(new ArrayList<>());
+        }
+        float[] vector = new float[reader.dimension()];
+        for (long position = 0; position < reader.rowCount(); position++) {
+            if (!reader.readNextVector(vector) || excludedPosition.test(position)) {
+                continue;
+            }
+            distance.prepare(vector);
+            for (int i = 0; i < queries.length; i++) {
+                float value = distance.compute(i, vector);
+                if (!Float.isFinite(value)) {
+                    if ("l2".equals(metric)
+                            && value == Float.POSITIVE_INFINITY
+                            && range.maxDistance() != null
+                            && range.maxDistance() < Float.MAX_VALUE) {
+                        continue;
+                    }
+                    throw new IOException(
+                            "Non-finite vector distance "
+                                    + value
+                                    + " computed for row "
+                                    + position);
+                }
+                if (range.contains(value)) {
+                    List<PkVectorSearchResult> hits = batches.get(i);
+                    hits.add(new PkVectorSearchResult(dataFileName, position, value));
+                    if (hits.size() == chunkSize) {
+                        consumer.accept(i, hits);
+                        batches.set(i, new ArrayList<>());
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < queries.length; i++) {
+            if (!batches.get(i).isEmpty()) {
+                consumer.accept(i, batches.get(i));
+            }
+        }
     }
 
     private static void validateQuery(float[] query, int dimension) {

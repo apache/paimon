@@ -30,6 +30,7 @@ import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.OrcFormatReaderContext;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
@@ -76,6 +77,7 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
     private final BinaryRow partition;
     protected final DeletionVector.Factory dvFactory;
     @Nullable private final ReadBatchSizer readBatchSizer;
+    @Nullable private final FileReadCache fileFormatMetadataCache;
 
     protected KeyValueFileReaderFactory(
             FileIO fileIO,
@@ -88,7 +90,8 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
             BinaryRow partition,
             DeletionVector.Factory dvFactory,
             CoreOptions coreOptions,
-            @Nullable ReadBatchSizer readBatchSizer) {
+            @Nullable ReadBatchSizer readBatchSizer,
+            @Nullable FileReadCache fileFormatMetadataCache) {
         this.fileIO = fileIO;
         this.schemaManager = schemaManager;
         this.schema = schema;
@@ -104,6 +107,7 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
         this.formatReaderMappings = new ConcurrentHashMap<>();
         this.dvFactory = dvFactory;
         this.readBatchSizer = readBatchSizer;
+        this.fileFormatMetadataCache = fileFormatMetadataCache;
     }
 
     public TableSchema schema() {
@@ -177,7 +181,12 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
                         formatReaderMapping.getReaderFactory(),
                         orcPoolSize == null
                                 ? new FormatReaderContext(
-                                        fileIO, filePath, fileSize, null, readBatchSizer)
+                                        fileIO,
+                                        filePath,
+                                        fileSize,
+                                        null,
+                                        readBatchSizer,
+                                        fileFormatMetadataCache)
                                 : new OrcFormatReaderContext(
                                         fileIO, filePath, fileSize, orcPoolSize, readBatchSizer),
                         ignoreCorruptFiles,
@@ -246,6 +255,7 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
         protected RowType readKeyType;
         protected RowType readValueType;
         @Nullable protected ReadBatchSizer readBatchSizer;
+        @Nullable protected FileReadCache fileFormatMetadataCache;
 
         private Builder(
                 FileIO fileIO,
@@ -284,6 +294,7 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
                             extractor,
                             options);
             copy.readBatchSizer = readBatchSizer;
+            copy.fileFormatMetadataCache = fileFormatMetadataCache;
             return copy;
         }
 
@@ -300,6 +311,7 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
                             extractor,
                             options);
             copy.readBatchSizer = readBatchSizer;
+            copy.fileFormatMetadataCache = fileFormatMetadataCache;
             return copy;
         }
 
@@ -310,6 +322,11 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
 
         public Builder withReadValueType(RowType readValueType) {
             this.readValueType = readValueType;
+            return this;
+        }
+
+        public Builder withFileFormatMetadataCache(@Nullable FileReadCache cache) {
+            this.fileFormatMetadataCache = cache;
             return this;
         }
 
@@ -359,7 +376,8 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
                     partition,
                     dvFactory,
                     options,
-                    readBatchSizer);
+                    readBatchSizer,
+                    fileFormatMetadataCache);
         }
 
         protected FormatReaderMapping.Builder formatReaderMappingBuilder(

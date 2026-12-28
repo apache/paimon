@@ -19,8 +19,9 @@
 package org.apache.paimon.globalindex.btree;
 
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
@@ -28,8 +29,6 @@ import org.apache.paimon.globalindex.SortedFileMetaSelector;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.TopNGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
-import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.memory.MemorySliceInput;
 import org.apache.paimon.predicate.SortValue;
@@ -145,22 +144,7 @@ public class BTreeIndexReader implements Closeable {
             KeySerializer keySerializer,
             GlobalIndexFileReader fileReader,
             GlobalIndexIOMeta globalIndexIOMeta,
-            CacheManager cacheManager,
-            @Nullable RoaringNavigableMap64 rowIdFilter)
-            throws IOException {
-        this(keySerializer, fileReader, globalIndexIOMeta, cacheManager, false, rowIdFilter);
-    }
-
-    /**
-     * @param sharedCache whether {@code cacheManager} is shared beyond this reader. If so, cached
-     *     blocks of this immutable file are kept on close for later readers.
-     */
-    public BTreeIndexReader(
-            KeySerializer keySerializer,
-            GlobalIndexFileReader fileReader,
-            GlobalIndexIOMeta globalIndexIOMeta,
-            CacheManager cacheManager,
-            boolean sharedCache,
+            GlobalIndexCache cache,
             @Nullable RoaringNavigableMap64 rowIdFilter)
             throws IOException {
         this.keySerializer = keySerializer;
@@ -168,38 +152,41 @@ public class BTreeIndexReader implements Closeable {
         this.rowIdFilter = rowIdFilter;
         SortedIndexFileMeta indexMeta =
                 SortedIndexFileMeta.deserialize(globalIndexIOMeta.metadata());
-        // with a shared cache, open on the first miss so fully cached lookups never touch the file
         this.input =
-                sharedCache
-                        ? new LazySeekableInputStream(
-                                () -> fileReader.getInputStream(globalIndexIOMeta))
-                        : fileReader.getInputStream(globalIndexIOMeta);
-        SstFileReader openedReader = null;
+                new LazySeekableInputStream(() -> fileReader.getInputStream(globalIndexIOMeta));
         try {
             // prepare file footer
             long fileSize = globalIndexIOMeta.fileSize();
-            Path filePath = globalIndexIOMeta.filePath();
-            BlockCache blockCache = new BlockCache(filePath, input, cacheManager, !sharedCache);
-            BTreeFileFooter footer = readFooter(blockCache, fileSize);
+            BlockCache blockCache =
+                    new BlockCache(
+                            globalIndexIOMeta.filePath(),
+                            fileSize,
+                            input,
+                            cache.metadata(),
+                            cache.content());
+            int length = BTreeFileFooter.ENCODED_LENGTH;
+            Preconditions.checkArgument(
+                    fileSize >= length, "File too small for BTree footer: %s", fileSize);
+            BTreeFileFooter footer =
+                    blockCache.readMetadata(
+                            fileSize - length,
+                            length,
+                            BTreeFileFooter.class,
+                            128L,
+                            bytes -> decodeFooter(MemorySlice.wrap(bytes), fileSize));
             this.fileVersion = footer.getVersion();
 
             // prepare nullBitmap and SstFileReader
             this.nullBitmap =
                     new LazyField<>(() -> readNullBitmap(blockCache, footer.getNullBitmapHandle()));
             FileBasedBloomFilter bloomFilter =
-                    FileBasedBloomFilter.create(
-                            input,
-                            filePath,
-                            cacheManager,
-                            footer.getBloomFilterHandle(),
-                            !sharedCache);
+                    FileBasedBloomFilter.create(blockCache, footer.getBloomFilterHandle());
             this.reader =
                     new SstFileReader(
                             keySerializer.createSliceComparator(),
                             blockCache,
                             footer.getIndexBlockHandle(),
                             bloomFilter);
-            openedReader = this.reader;
             if (indexMeta.hasAmbiguousNullBounds()) {
                 // Both legacy bounds have zero length. If the SST has a non-null key, it is the
                 // empty key and is both bounds; otherwise this really is an all-null file.
@@ -219,24 +206,9 @@ public class BTreeIndexReader implements Closeable {
             }
         } catch (IOException | RuntimeException e) {
             // Bound recovery can fail after the SST reader has been opened.
-            IOUtils.closeQuietly(openedReader);
             IOUtils.closeQuietly(input);
             throw e;
         }
-    }
-
-    private BTreeFileFooter readFooter(BlockCache blockCache, long fileSize) {
-        MemorySegment footerEncodings =
-                blockCache.getBlock(
-                        fileSize - BTreeFileFooter.ENCODED_LENGTH,
-                        BTreeFileFooter.ENCODED_LENGTH,
-                        // validate before admission, so a shared cache never keeps a bad footer
-                        b -> {
-                            decodeFooter(MemorySlice.wrap(b), fileSize);
-                            return b;
-                        },
-                        true);
-        return decodeFooter(MemorySlice.wrap(footerEncodings), fileSize);
     }
 
     /** Decodes the footer and rejects every field a later read of this file would trip over. */
@@ -319,15 +291,7 @@ public class BTreeIndexReader implements Closeable {
 
     @Override
     public void close() throws IOException {
-        // input is this reader's own handle, so it has to be released even when the reader
-        // itself fails to close. Rethrow the original failure rather than a wrapper.
-        try {
-            IOUtils.closeAll(reader, input);
-        } catch (IOException | RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IOException(e);
-        }
+        input.close();
     }
 
     /** Returns a sequential iterator over all non-null key entries in this index file. */

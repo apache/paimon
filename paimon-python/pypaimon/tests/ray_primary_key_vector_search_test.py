@@ -267,6 +267,86 @@ def test_metric_mismatch_on_empty_bucket_closes_pending_results(table, batch):
     assert closed == [True]
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("mode,raw_filter", [
+    ("fast", None), ("full", "empty_ranges"), ("full", "deleted"),
+    ("detail", "deleted"), ("full", "unknown_cardinality"),
+])
+def test_empty_row_id_filter_skips_deleted_payload(table, tmp_path, batch, mode, raw_filter):
+    from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.table.source.deletion_file import DeletionFile
+
+    table = table.copy({"vector-index.search-mode": mode})
+    original = two_bucket_plan(table)
+    split, raw = original.splits()
+    # FAST ignores uncovered rows. Otherwise ranges or a DV exclude every raw row.
+    names = tuple(f.file_name for f in raw.data_split.files)
+    raw = replace(raw, payloads=(), uncovered_data_files=names,
+                  row_ranges_by_file={name: () for name in names} if raw_filter == "empty_ranges" else {})
+    plan = PrimaryKeyVectorScanPlan(original.snapshot_id, [split, raw], original.snapshot())
+    payload, = split.payloads
+    vector = BitmapDeletionVector()
+    for position in range(payload.row_count):
+        vector.delete(position)
+    data = vector.serialize()
+    path = tmp_path / "all-deleted.dv"
+    path.write_bytes(data)
+    deletion = DeletionFile(str(path), 0, len(data) - 8, payload.row_count)
+    split.data_split.data_deletion_files = [deletion]
+    if raw_filter == "deleted":
+        raw.data_split.data_deletion_files = [deletion]
+    elif raw_filter == "unknown_cardinality":
+        raw.data_split.data_deletion_files = [replace(deletion, cardinality=None)]
+
+    reader = batch_builder(table).new_batch_vector_search_read() if batch else builder(table).new_vector_search_read()
+    with patch.object(table.file_io, "new_input_stream", wraps=table.file_io.new_input_stream) as opened:
+        for executor in (None, InlineExecutor()):
+            results = (reader.read_batch_plan(plan, executor=executor) if batch
+                       else [reader.read_plan(plan, executor=executor)])
+            assert len(results) == (len(QUERIES) if batch else 1)
+            assert all(not result.positions for result in results)
+    assert not any(payload.file_name in str(call.args[0]) for call in opened.call_args_list)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_local_raw_search_reads_index_metrics_on_caller_thread(table, batch):
+    from threading import get_ident
+    from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit
+
+    plan = two_bucket_plan(table)
+    indexes = [IndexVectorSearchSplit(0, payload.row_count - 1, [payload])
+               for split in plan.splits() for payload in split.payloads]
+    reader = batch_builder(table).new_batch_vector_search_read() if batch else builder(table).new_vector_search_read()
+    threads = []
+    open_stream = table.file_io.new_input_stream
+
+    def record_open(path):
+        threads.append(get_ident())
+        return open_stream(path)
+
+    with patch.object(table.file_io, "new_input_stream", record_open):
+        reader._load_raw_search_metrics(indexes)
+    assert threads == [get_ident(), get_ident()]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_empty_row_id_filter_preserves_metric_for_raw_bucket(table, ray_cluster, batch):
+    table = table.copy({"fields.embedding.pk-vector.distance.metric": "cosine"})
+    plan = two_bucket_plan(table)
+    indexed, raw = plan.splits()
+    indexed = replace(indexed, row_ranges_by_file={f.file_name: () for f in indexed.data_split.files})
+    raw = replace(raw, payloads=(), uncovered_data_files=tuple(f.file_name for f in raw.data_split.files))
+    plan = PrimaryKeyVectorScanPlan(plan.snapshot_id, [indexed, raw], plan.snapshot())
+
+    reader = batch_builder(table).new_batch_vector_search_read() if batch else builder(table).new_vector_search_read()
+    for executor in (None, RaySearchTaskExecutor(concurrency=2)):
+        results = (reader.read_batch_plan(plan, executor=executor) if batch
+                   else [reader.read_plan(plan, executor=executor)])
+        assert {p.bucket for result in results for p in result.positions} == {1}
+        # The persisted inner product is 0.9, while cosine would give ~0.994.
+        assert results[0].positions[1].score == pytest.approx(0.9)
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 def test_deletion_vectors_filter_worker_candidates(table, ray_cluster, tmp_path, indexed):
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector

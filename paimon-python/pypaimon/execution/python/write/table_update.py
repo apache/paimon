@@ -29,6 +29,7 @@ from pypaimon.common.options.core_options import (
     GlobalIndexSearchMode,
 )
 from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate_builder import _fold_constants
 from pypaimon.globalindex import Range
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -394,6 +395,10 @@ class PythonTableUpdate:
         context = self._context
         if predicate is None or not context.table.partition_keys:
             return None
+        # Constants select all or no partitions without referencing a partition field.
+        predicate = _fold_constants(predicate, recursive=True)
+        if predicate.constant_value() is not None:
+            return predicate
         fields = predicate_fields(predicate)
         if not fields:
             return None

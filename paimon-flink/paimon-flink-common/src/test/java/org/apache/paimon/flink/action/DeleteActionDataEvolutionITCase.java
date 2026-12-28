@@ -119,6 +119,23 @@ public class DeleteActionDataEvolutionITCase extends ActionITCaseBase {
     }
 
     @Test
+    public void testDeleteFromEmptySnapshotIsNoOp() throws Exception {
+        createDataEvolutionTable(TABLE, false, true);
+        insertInto(TABLE, "(1, 'one', 'A')");
+        sEnv.executeSql("ALTER TABLE " + TABLE + " DROP PARTITION (dt = 'A')").await();
+
+        FileStoreTable table = getFileStoreTable(TABLE);
+        assertThat(table.latestSnapshot()).isPresent();
+        assertThat(plannedFiles(table)).isEmpty();
+        long emptySnapshotId = table.latestSnapshot().get().id();
+
+        action(TABLE, "id = 1", 2).run();
+
+        assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(emptySnapshotId);
+        assertThat(deletionVectorCardinality(table)).isZero();
+    }
+
+    @Test
     public void testDeleteUnindexedRowWithFastSearchMode() throws Exception {
         createDataEvolutionTable(TABLE, false, true);
         insertInto(TABLE, "(1, 'old', 'A')");

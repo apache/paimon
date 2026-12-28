@@ -25,6 +25,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -255,7 +256,8 @@ class MultiValueBitmapIndexReaderTest {
                         serializer,
                         0,
                         2,
-                        newDirectExecutorService())) {
+                        newDirectExecutorService(),
+                        null)) {
             FieldRef normalized = new FieldRef(0, "key", DataTypes.BYTES());
             assertRows(reader.visitEqual(normalized, keys.get(0)).join(), 0L);
             assertRows(reader.visitEqual(normalized, keys.get(1)).join(), 0L);
@@ -320,6 +322,35 @@ class MultiValueBitmapIndexReaderTest {
         data[0]++;
         assertThatThrownBy(() -> MultiValueIndexFileMeta.deserialize(data))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testCatalogCacheReusesDictionaryAndBitmap() throws Exception {
+        GlobalIndexSingleColumnWriter writer =
+                (GlobalIndexSingleColumnWriter) globalIndexer.createWriter(fileWriter);
+        writer.write(str("A"), 0);
+        writer.write(str("B"), 1);
+        ResultEntry result = writer.finish(2).get(0);
+        Path path = new Path(result.filePath());
+        GlobalIndexIOMeta meta =
+                new GlobalIndexIOMeta(path, fileIO.getFileSize(path), result.meta());
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 1 << 20);
+        for (int scan = 0; scan < 2; scan++) {
+            try (GlobalIndexReader reader =
+                    globalIndexer.createReader(
+                            fileReader,
+                            Collections.singletonList(meta),
+                            2,
+                            null,
+                            newDirectExecutorService(),
+                            cache)) {
+                assertRows(reader.visitArrayContains(fieldRef, str("A")).join(), 0L);
+            }
+            fileReader =
+                    ignored -> {
+                        throw new AssertionError("Reopened cached index");
+                    };
+        }
     }
 
     @Test

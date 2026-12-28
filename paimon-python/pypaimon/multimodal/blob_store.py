@@ -67,11 +67,14 @@ class BlobObject:
 
     @property
     def content_length(self) -> int:
-        descriptor = _descriptor_for_range(self.descriptor, self.range_header)
-        return descriptor.length
+        return self.to_descriptor().length
+
+    def to_descriptor(self) -> BlobDescriptor:
+        """Return the physical byte range selected by get_object."""
+        return _descriptor_for_range(self.descriptor, self.range_header)
 
     def open(self) -> BinaryIO:
-        descriptor = _descriptor_for_range(self.descriptor, self.range_header)
+        descriptor = self.to_descriptor()
         if self.table_root is not None:
             parsed = urlparse(descriptor.uri)
             if not (parsed.params or parsed.query or parsed.fragment):
@@ -100,9 +103,8 @@ class BlobObject:
         """
         if self.table_root is None:
             raise ValueError("BlobObject must be bound to a table root for presigning.")
-        descriptor = _descriptor_for_range(self.descriptor, self.range_header)
         return self.file_io.create_blob_presigned_url(
-            self.table_root, descriptor, validity)
+            self.table_root, self.to_descriptor(), validity)
 
 
 class BlobStore:

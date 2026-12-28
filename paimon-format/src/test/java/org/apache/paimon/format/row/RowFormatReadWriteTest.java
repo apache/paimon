@@ -34,7 +34,10 @@ import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.SeekableInputStreamWrapper;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
@@ -736,6 +739,46 @@ public class RowFormatReadWriteTest {
         reader.close();
 
         assertThat(result).containsExactly(0, 10, 100, 499);
+    }
+
+    @Test
+    public void testCachedRowMetadataSkipsTailRead() throws IOException {
+        RowType rowType = RowType.of(new IntType());
+        Path path = new Path(tempDir.toUri().toString(), "cached.row");
+        FileFormat format = FileFormat.fromIdentifier("row", new Options());
+        writeRows(format, rowType, path, Arrays.asList(GenericRow.of(1), GenericRow.of(2)));
+        FileReadCache cache = new FileReadCache(4096);
+        FormatReaderFactory factory =
+                format.createReaderFactory(rowType, rowType, new ArrayList<>());
+        LocalFileIO fileIO = new LocalFileIO();
+        long size = fileIO.getFileSize(path);
+        try (FileRecordReader<InternalRow> reader =
+                factory.createReader(
+                        new FormatReaderContext(
+                                fileIO, path, size, new RoaringBitmap32(), null, cache))) {
+            assertThat(reader.readBatch()).isNull();
+        }
+
+        LocalFileIO dataOnly =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path file) throws IOException {
+                        return new SeekableInputStreamWrapper(super.newInputStream(file)) {
+                            @Override
+                            public int read(byte[] bytes, int off, int len) throws IOException {
+                                assertThat(getPos() + len).isLessThan(size);
+                                return super.read(bytes, off, len);
+                            }
+                        };
+                    }
+                };
+        RoaringBitmap32 selection = new RoaringBitmap32();
+        selection.add(1);
+        try (FileRecordReader<InternalRow> reader =
+                factory.createReader(
+                        new FormatReaderContext(dataOnly, path, size, selection, null, cache))) {
+            assertThat(reader.readBatch().next().getInt(0)).isEqualTo(2);
+        }
     }
 
     @Test

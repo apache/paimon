@@ -16,3 +16,4 @@
 org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory
 
 org.apache.paimon.spark.read.SparkDataEvolutionVectorReadTest$OptionsVectorIndexerFactory
+org.apache.paimon.spark.read.SparkDataEvolutionVectorReadTest$SplitAwareVectorIndexerFactory

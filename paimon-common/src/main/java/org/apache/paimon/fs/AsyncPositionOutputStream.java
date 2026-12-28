@@ -220,12 +220,7 @@ public class AsyncPositionOutputStream extends PositionOutputStream {
     }
 
     private void putEvent(AsyncEvent event) {
-        try {
-            eventQueue.put(event);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
-        }
+        eventQueue.add(event);
     }
 
     private void checkException() throws IOException {

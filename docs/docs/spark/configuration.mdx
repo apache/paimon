@@ -94,6 +94,13 @@ If the option is unset, zero, or negative, Spark determines the write shuffle pa
 each statement using its usual planning rules. Supports table, session and DataSource write
 options with the standard option precedence.
 
+## Batch scan sizing
+
+When `spark.paimon.source.split.target-size-with-column-pruning=true`, split packing
+uses the projected data size for both the bytes per file and the target bytes per task.
+File open costs and deletion files are charged in full. Compare task counts and task
+duration on narrow projections before enabling this option.
+
 ## Shared Paimon Options
 
 See [CatalogOptions](../maintenance/configurations#catalogoptions) for catalog settings and

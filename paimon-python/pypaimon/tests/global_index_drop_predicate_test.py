@@ -113,7 +113,7 @@ def test_drop_rebinds_partition_selection_without_mutating_the_users_predicate(
 
 
 @pytest.mark.parametrize('native', [False, True])
-@pytest.mark.parametrize('invalid', ['non-partition', 'mixed', 'unknown', 'nested-alias'])
+@pytest.mark.parametrize('invalid', ['non-partition', 'mixed', 'unknown', 'nested-alias', 'missing-children'])
 def test_invalid_index_partition_filter_is_rejected_before_selecting_execution(tmp_path, native, invalid):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('default', True)
@@ -126,7 +126,9 @@ def test_invalid_index_partition_filter_is_rejected_before_selecting_execution(t
         'mixed': builder.and_predicates([builder.equal('second', 'x'), builder.equal('id', 1)]),
         'unknown': Predicate('equal', 99, 'absent', ['x']),
         'nested-alias': Predicate('equal', 0, 'second', ['x'], ['id', 'child']),
+        'missing-children': Predicate('and', None, None),
     }[invalid]
+    error = 'child list' if invalid == 'missing-children' else 'only partition keys'
     original = deepcopy(selection)
     before = table.snapshot_manager().get_latest_snapshot().id
     files = {entry.index_file.file_name for entry in IndexFileHandler(table).scan(None)}
@@ -136,7 +138,7 @@ def test_invalid_index_partition_filter_is_rejected_before_selecting_execution(t
                    side_effect=AssertionError('Invalid selection reached index build')) as build, \
                 patch('pypaimon.globalindex.index_dispatch.build_global_index_drop',
                       side_effect=AssertionError('Invalid selection reached index drop')) as drop:
-            with pytest.raises(ValueError, match='only partition keys'):
+            with pytest.raises(ValueError, match=error):
                 request.build()
             build.assert_not_called()
             drop.assert_not_called()

@@ -83,6 +83,13 @@ class _VindexReaderExecution:
 
 
 def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+    if partition_filter is not None:
+        constant = partition_filter.constant_value()
+        if constant is False:
+            return []
+        if constant is True:
+            partition_filter = None
+
     if request._table.options.native_write_enabled():
         from pypaimon.execution.native.write.native_index_build import build_native_global_index
         messages = build_native_global_index(
@@ -102,6 +109,13 @@ def build_global_index(request, partition_filter, *, execution="local", concurre
 
 
 def build_global_index_drop(request, partition_filter):
+    if partition_filter is not None:
+        constant = partition_filter.constant_value()
+        if constant is False:
+            return []
+        if constant is True:
+            partition_filter = None
+
     if request._table.options.native_write_enabled():
         from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
         messages = build_native_global_index_drop(request, partition_filter)

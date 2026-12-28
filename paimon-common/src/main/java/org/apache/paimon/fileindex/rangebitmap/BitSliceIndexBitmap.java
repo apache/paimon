@@ -44,7 +44,7 @@ public class BitSliceIndexBitmap {
     private final long bodyOffset;
 
     private RoaringBitmap32 ebm;
-    private boolean initialized = false;
+    private int loadedFrom;
 
     public BitSliceIndexBitmap(SeekableInputStream in, long offset) throws IOException {
         in.seek(offset);
@@ -66,6 +66,7 @@ public class BitSliceIndexBitmap {
 
         // slices size
         slices = new RoaringBitmap32[headers.get()];
+        this.loadedFrom = slices.length;
 
         // ebm length
         ebmLength = headers.getInt();
@@ -93,6 +94,10 @@ public class BitSliceIndexBitmap {
     }
 
     public RoaringBitmap32 eq(int code) {
+        if (code < 0 || code > maxRepresentableCode()) {
+            return new RoaringBitmap32();
+        }
+
         RoaringBitmap32 state = isNotNull();
         if (state.isEmpty()) {
             return new RoaringBitmap32();
@@ -113,6 +118,9 @@ public class BitSliceIndexBitmap {
     public RoaringBitmap32 gt(int code) {
         if (code < 0) {
             return isNotNull();
+        }
+        if (code >= maxRepresentableCode()) {
+            return new RoaringBitmap32();
         }
 
         RoaringBitmap32 foundSet = isNotNull();
@@ -149,7 +157,11 @@ public class BitSliceIndexBitmap {
     }
 
     public RoaringBitmap32 gte(int code) {
-        return gt(code - 1);
+        return code <= 0 ? isNotNull() : gt(code - 1);
+    }
+
+    private int maxRepresentableCode() {
+        return slices.length >= 31 ? Integer.MAX_VALUE : (int) ((1L << slices.length) - 1L);
     }
 
     /**
@@ -285,19 +297,21 @@ public class BitSliceIndexBitmap {
     }
 
     private void loadSlices(int begin, int end) {
-        if (initialized) {
+        int loadEnd = Math.min(end, loadedFrom);
+        if (begin >= loadEnd) {
             return;
         }
 
         indexes.position(2 * Integer.BYTES * begin);
         int offset = indexes.getInt();
         int length = indexes.getInt();
-        int[] lengths = new int[end];
-        lengths[begin] = length;
-        for (int i = begin + 1; i < end; i++) {
+        int[] lengths = new int[loadEnd - begin];
+        lengths[0] = length;
+        for (int i = begin + 1; i < loadEnd; i++) {
             indexes.getInt();
-            lengths[i] = indexes.getInt();
-            length += lengths[i];
+            int sliceLength = indexes.getInt();
+            lengths[i - begin] = sliceLength;
+            length += sliceLength;
         }
 
         try {
@@ -307,18 +321,23 @@ public class BitSliceIndexBitmap {
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
 
             int position = 0;
-            for (int i = begin; i < end; i++) {
-                buffer.position(position);
-                RoaringBitmap32 slice = new RoaringBitmap32();
-                slice.deserialize((ByteBuffer) buffer.slice().limit(lengths[i]));
-                slices[i] = slice;
-                position += lengths[i];
+            for (int i = begin; i < loadEnd; i++) {
+                int sliceLength = lengths[i - begin];
+                if (slices[i] == null) {
+                    buffer.position(position);
+                    RoaringBitmap32 slice = new RoaringBitmap32();
+                    slice.deserialize((ByteBuffer) buffer.slice().limit(sliceLength));
+                    slices[i] = slice;
+                }
+                position += sliceLength;
             }
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
 
-        initialized = true;
+        if (end >= loadedFrom) {
+            loadedFrom = begin;
+        }
     }
 
     private RoaringBitmap32 getSlice(int index) {

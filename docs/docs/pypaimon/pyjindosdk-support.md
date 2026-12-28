@@ -24,6 +24,12 @@ pip install pyjindosdk
 
 Once installed, PyPaimon will automatically use PyJindoSDK as the default file I/O implementation for accessing OSS. No additional configuration is required.
 
+The Jindo and C++ OSS adapters in `pypaimon-rust` are read-only. PyPaimon keeps
+the selected adapter for native scans and uses OpenDAL's built-in OSS client
+(`fs.oss.impl=legacy`) for native writes and commits. These operations still run
+in Rust and use the OSS endpoint and credentials from the catalog or REST data
+token. You can keep PyJindoSDK installed.
+
 With multiprocessing, use `spawn` or initialize PyPaimon inside each worker;
 JindoSDK state created before `fork` cannot be reused.
 

@@ -23,16 +23,15 @@ import org.apache.paimon.fs.ByteArraySeekableStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.globalindex.CompositeKeySerializer;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySlice;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.sst.BloomFilterHandle;
 import org.apache.paimon.types.DataField;
@@ -100,14 +99,13 @@ class BTreeBloomFilterTest {
         GlobalIndexIOMeta meta =
                 new GlobalIndexIOMeta(
                         new Path(entry.filePath()), bytes.length, entry.rowCount(), entry.meta());
-        try (CacheManager cacheManager = new CacheManager(MemorySize.ofMebiBytes(1), 0.5);
-                BTreeIndexReader reader =
-                        new BTreeIndexReader(
-                                new CompositeKeySerializer(type),
-                                ignored -> new ByteArraySeekableStream(bytes),
-                                meta,
-                                cacheManager,
-                                null)) {
+        try (BTreeIndexReader reader =
+                new BTreeIndexReader(
+                        new CompositeKeySerializer(type),
+                        ignored -> new ByteArraySeekableStream(bytes),
+                        meta,
+                        new GlobalIndexCache(),
+                        null)) {
             assertThat(
                             reader.visitEqual(GenericRow.of(Float.NaN, Double.NaN))
                                     .get()
@@ -139,14 +137,13 @@ class BTreeBloomFilterTest {
     private void assertMissingLookupReadsOnlyBloom(
             Fixture fixture, BloomFilterHandle bloomHandle, Lookup lookup) throws Exception {
         CountingInput input = new CountingInput(fixture.bytes);
-        try (CacheManager cacheManager = new CacheManager(MemorySize.ofMebiBytes(1), 0.5);
-                BTreeIndexReader reader =
-                        new BTreeIndexReader(
-                                KeySerializer.create(new IntType()),
-                                ignored -> input,
-                                fixture.meta,
-                                cacheManager,
-                                null)) {
+        try (BTreeIndexReader reader =
+                new BTreeIndexReader(
+                        KeySerializer.create(new IntType()),
+                        ignored -> input,
+                        fixture.meta,
+                        new GlobalIndexCache(),
+                        null)) {
             input.resetCount();
 
             assertThat(lookup.apply(reader).get().results()).isEmpty();

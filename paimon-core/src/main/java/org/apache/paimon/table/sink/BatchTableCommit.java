@@ -21,10 +21,12 @@ package org.apache.paimon.table.sink;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
 import org.apache.paimon.annotation.Public;
+import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.stats.Statistics;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * A {@link TableCommit} for batch processing. Recommended for one-time committing.
@@ -74,6 +76,11 @@ public interface BatchTableCommit extends TableCommit {
 
     /** Compact the manifest entries. Generates a snapshot with {@link CommitKind#COMPACT}. */
     void compactManifests();
+
+    /** Compact using an engine-specific manifest merger and the normal snapshot publication. */
+    default void compactManifests(Function<List<ManifestFileMeta>, List<ManifestFileMeta>> merger) {
+        throw new UnsupportedOperationException("Engine manifest merge is not supported");
+    }
 
     /** Set the logical operation type (e.g. WRITE, DELETE, MERGE) recorded in the snapshot. */
     default BatchTableCommit withOperation(Snapshot.Operation operation) {

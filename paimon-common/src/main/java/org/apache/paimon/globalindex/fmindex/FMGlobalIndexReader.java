@@ -19,11 +19,13 @@
 package org.apache.paimon.globalindex.fmindex;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.globalindex.ContainsRefiningGlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.utils.Preconditions;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -52,6 +54,7 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
     @Nullable private final ContainerMetadataLoader containerLoader;
     @Nullable private final FMIndexFile.PartitionMeta partition;
     private final int demandPageSize;
+    private final long cacheKeyBytes;
     private final double locateCostRatio;
 
     @Nullable private volatile Metadata metadata;
@@ -71,7 +74,8 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         this.readContext = readContext;
         this.containerLoader = containerLoader;
         this.partition = partition;
-        this.demandPageSize = readContext.effectiveDemandPageSize(demandPageSize);
+        this.demandPageSize = demandPageSize;
+        this.cacheKeyBytes = FileReadCache.Key.overhead(file.filePath());
         this.locateCostRatio = locateCostRatio;
     }
 
@@ -86,7 +90,8 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         this.readContext = readContext;
         this.containerLoader = null;
         this.partition = null;
-        this.demandPageSize = readContext.effectiveDemandPageSize(demandPageSize);
+        this.demandPageSize = demandPageSize;
+        this.cacheKeyBytes = 0;
         this.locateCostRatio = locateCostRatio;
     }
 
@@ -181,7 +186,7 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
                     break;
                 }
             }
-            if (hasNonEmptyNeedle && !readContext.supportsLocate()) {
+            if (hasNonEmptyNeedle && !readContext.supportsLocate(cacheKeyBytes)) {
                 return Optional.empty();
             }
             // Like Milvus, decline index evaluation when occurrence-level SA location is too
@@ -265,7 +270,7 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
     }
 
     private boolean shouldLocate(Metadata metadata, SearchInterval interval) {
-        if (!readContext.supportsLocate()) {
+        if (!readContext.supportsLocate(cacheKeyBytes)) {
             return false;
         }
         FMIndexFile.Directory directory = metadata.directory;
@@ -463,6 +468,15 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             throws IOException {
         Preconditions.checkState(file != null, "Missing FM index file.");
         FMIndexFile.BlockInfo key = info.apply(blocks.get(requested));
+        // Rank blocks discard the word and prefix counts on decode. Sample arrays have no header.
+        long overhead = cacheKeyBytes - (type == int[].class ? 0 : 2 * Integer.BYTES);
+        if (key.uncompressedLength + overhead > readContext.contentBytes) {
+            // No other scan can reuse this read. Do not serialize scans on the same page.
+            byte[] bytes =
+                    FMIndexFile.readBlocks(input, Collections.singletonList(key), file.fileSize())
+                            .get(0);
+            return decoder.decode(bytes, blocks.get(requested));
+        }
         B hit = readContext.get(file, key, type);
         if (hit != null) {
             return hit;
@@ -470,11 +484,15 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
         // Validated vectors have fixed-width blocks, except for the last one. A short
         // final block can still fit on the preceding demand page.
         int full = info.apply(blocks.get(0)).uncompressedLength;
-        int width = Math.max(1, demandPageSize / full);
+        // Limit both the read size and the cached page so read-ahead cannot evict the demand block.
+        long cacheWidth = readContext.contentBytes / (full + overhead);
+        int width = (int) Math.max(1, Math.min(demandPageSize / full, cacheWidth));
         int last = blocks.size() - 1;
         int start = requested / width * width;
         int end = Math.min(blocks.size(), start + width);
-        if (width * full + info.apply(blocks.get(last)).uncompressedLength <= demandPageSize) {
+        int tail = info.apply(blocks.get(last)).uncompressedLength;
+        if (width * full + tail <= demandPageSize
+                && width * (full + overhead) + tail + overhead <= readContext.contentBytes) {
             if (end == last) {
                 end++;
             } else if (start == last && last > 0) {
@@ -482,9 +500,8 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             }
         }
 
-        // Lock the first block of the original page so concurrent lookups on this reader
-        // share the same read even when they request different blocks.
-        synchronized (info.apply(blocks.get(start))) {
+        // Use the original page start before trimming any resident blocks.
+        synchronized (readContext.pageLock(file, info.apply(blocks.get(start)), type)) {
             hit = readContext.get(file, key, type);
             if (hit != null) {
                 return hit;
@@ -591,24 +608,40 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
                 Preconditions.checkState(
                         containerLoader != null && partition != null,
                         "Missing FM index container metadata.");
-                FMIndexFile.ContainerFooter containerFooter = containerLoader.validate(input);
-                FMIndexFile.Footer footer =
-                        FMIndexFile.readFooter(input, partition, file.fileSize());
-                Preconditions.checkState(
-                        footer.featureFlags == containerFooter.featureFlags,
-                        "FM index partition and container feature flags do not match.");
-                FMIndexFile.Directory directory =
-                        FMIndexFile.readDirectory(input, footer, file.fileSize());
-                current = new Metadata(footer, directory);
+                FileReadCache cache = readContext.cache.metadata();
+                // Validate the manifest against the actual container even on a partition hit.
+                FMIndexFile.ContainerFooter containerFooter =
+                        containerLoader.validate(input, cache);
+                current =
+                        cache.getOrLoad(
+                                new FileReadCache.Key<>(
+                                        file.filePath(),
+                                        file.fileSize(),
+                                        Metadata.class,
+                                        partition.startOffset,
+                                        partition.endOffset - partition.startOffset,
+                                        0),
+                                () -> readMetadata(input, containerFooter),
+                                Metadata::retainedSizeInBytes);
                 metadata = current;
             }
         }
         return current;
     }
 
-    private SeekableInputStream inputStream() throws IOException {
+    private Metadata readMetadata(
+            SeekableInputStream input, FMIndexFile.ContainerFooter containerFooter)
+            throws IOException {
+        FMIndexFile.Footer footer = FMIndexFile.readFooter(input, partition, file.fileSize());
+        Preconditions.checkState(
+                footer.featureFlags == containerFooter.featureFlags,
+                "FM index partition and container feature flags do not match.");
+        return new Metadata(footer, FMIndexFile.readDirectory(input, footer, file.fileSize()));
+    }
+
+    private SeekableInputStream inputStream() {
         Preconditions.checkState(fileReader != null && file != null, "Missing FM index file.");
-        return fileReader.getInputStream(file);
+        return new LazySeekableInputStream(() -> fileReader.getInputStream(file));
     }
 
     @Nullable
@@ -740,6 +773,35 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             this.footer = footer;
             this.directory = directory;
         }
+
+        private long retainedSizeInBytes() {
+            // The decoded directory holds primitive arrays and an object per block descriptor.
+            long size =
+                    512L
+                            + 4L
+                                    * (directory.byteToSymbol.length
+                                            + directory.cumulativeCounts.length
+                                            + directory.waveletStarts.length);
+            for (FMIndexFile.QuadVectorMeta vector : directory.wavelets) {
+                size += 160L + 144L * vector.blocks.size();
+            }
+            return size
+                    + 80L
+                            * (directory.sampledRows.blocks.size()
+                                    + directory.sampleValues.blocks.size()
+                                    + directory.nullRows.blocks.size()
+                                    + directory.rowBoundaries.blocks.size());
+        }
+    }
+
+    private static final class Container {
+        private final FMIndexFile.ContainerFooter footer;
+        private final FMIndexFile.IndexMeta directory;
+
+        private Container(SeekableInputStream input, long fileSize) throws IOException {
+            this.footer = FMIndexFile.readContainerFooter(input, fileSize);
+            this.directory = FMIndexFile.readContainerDirectory(input, footer, fileSize);
+        }
     }
 
     static final class ContainerMetadataLoader {
@@ -752,20 +814,22 @@ final class FMGlobalIndexReader implements ContainsRefiningGlobalIndexReader {
             this.expected = expected;
         }
 
-        synchronized FMIndexFile.ContainerFooter validate(SeekableInputStream input)
-                throws IOException {
+        synchronized FMIndexFile.ContainerFooter validate(
+                SeekableInputStream input, FileReadCache cache) throws IOException {
             if (footer != null) {
                 return footer;
             }
-            FMIndexFile.ContainerFooter current =
-                    FMIndexFile.readContainerFooter(input, file.fileSize());
-            FMIndexFile.IndexMeta actual =
-                    FMIndexFile.readContainerDirectory(input, current, file.fileSize());
+            Container container =
+                    cache.getOrLoad(
+                            new FileReadCache.Key<>(
+                                    file.filePath(), file.fileSize(), Container.class),
+                            () -> new Container(input, file.fileSize()),
+                            value -> 192L + 48L * value.directory.partitions.size());
             Preconditions.checkState(
-                    expected.sameLayout(actual),
+                    expected.sameLayout(container.directory),
                     "FM index manifest metadata does not match the container directory.");
-            footer = current;
-            return current;
+            footer = container.footer;
+            return footer;
         }
     }
 

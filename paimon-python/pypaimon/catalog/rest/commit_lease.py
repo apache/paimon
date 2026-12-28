@@ -25,6 +25,10 @@ from pypaimon.api.rest_exception import (AlreadyExistsException, BadRequestExcep
 
 logger = logging.getLogger(__name__)
 
+# The cleanup release runs on a helper thread. Leave it enough time to be
+# scheduled and sent after the acquire deadline has already passed.
+_CLEANUP_RELEASE_BUDGET_SECONDS = 0.1
+
 
 class RESTCommitLease:
     """One publication attempt. Measure validity from request start, including network time."""
@@ -118,8 +122,9 @@ class RESTCommitLease:
                 self.api.release_commit_lock(self.identifier, self.table_uuid, self.commit_user)
             else:
                 # Allow one short best-effort cleanup after a lost acquire response.
-                self.api.release_commit_lock(self.identifier, self.table_uuid, self.commit_user,
-                                             deadline=max(deadline, time.monotonic() + 0.01))
+                self.api.release_commit_lock(
+                    self.identifier, self.table_uuid, self.commit_user,
+                    deadline=max(deadline, time.monotonic() + _CLEANUP_RELEASE_BUDGET_SECONDS))
         except Exception:
             # A release failure must not turn a published snapshot into a retry.
             logger.warning("Failed to release REST commit lease for %s", self.identifier, exc_info=True)

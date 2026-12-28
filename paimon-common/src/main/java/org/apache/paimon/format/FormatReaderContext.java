@@ -20,6 +20,7 @@ package org.apache.paimon.format;
 
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.utils.RoaringBitmap32;
@@ -38,7 +39,7 @@ public class FormatReaderContext implements FormatReaderFactory.Context {
     private final long fileSize;
     @Nullable private final RoaringBitmap32 selection;
     @Nullable private final ReadBatchSizer readBatchSizer;
-    @Nullable private final FileMetadataCache metadataCache;
+    @Nullable private final FileReadCache metadataCache;
     private Set<String> fallbackFields = Collections.emptySet();
 
     public FormatReaderContext(
@@ -56,7 +57,7 @@ public class FormatReaderContext implements FormatReaderFactory.Context {
             long fileSize,
             @Nullable RoaringBitmap32 selection,
             @Nullable ReadBatchSizer readBatchSizer,
-            @Nullable FileMetadataCache metadataCache) {
+            @Nullable FileReadCache metadataCache) {
         this.fileIO = fileIO;
         this.file = file;
         this.fileSize = fileSize;
@@ -104,7 +105,7 @@ public class FormatReaderContext implements FormatReaderFactory.Context {
 
     @Nullable
     @Override
-    public FileMetadataCache metadataCache() {
+    public FileReadCache metadataCache() {
         return metadataCache;
     }
 }

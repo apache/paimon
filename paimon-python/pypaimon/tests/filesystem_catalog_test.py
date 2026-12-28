@@ -117,6 +117,27 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertTrue(isinstance(table.fields[2].type, AtomicType))
         self.assertEqual(table.fields[2].type.type, "STRING")
 
+    def test_rename_table_reports_failed_move(self):
+        catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        other = CatalogFactory.create({"warehouse": self.warehouse})
+        catalog.create_database("db", False)
+        schema = Schema(fields=[DataField(0, "value", AtomicType("INT"))])
+        catalog.create_table("db.source", schema, False)
+        rename = catalog.file_io.rename
+
+        def rename_after_other_client(src, dst):
+            # Both clients can pass the existence checks before either moves the table.
+            other.rename_table("db.source", "db.winner")
+            return rename(src, dst)
+
+        with patch.object(catalog.file_io, "rename", side_effect=rename_after_other_client):
+            with self.assertRaisesRegex(RuntimeError, r"db\.source.*db\.target"):
+                catalog.rename_table("db.source", "db.target")
+
+        self.assertEqual(["winner"], catalog.list_tables("db"))
+        catalog.rename_table("db.winner", "db.target")
+        self.assertEqual(["target"], other.list_tables("db"))
+
     def test_s3_filesystem_catalog_with_paimon_options(self):
         with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({

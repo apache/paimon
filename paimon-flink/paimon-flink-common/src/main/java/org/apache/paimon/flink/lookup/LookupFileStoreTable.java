@@ -127,10 +127,10 @@ public class LookupFileStoreTable extends DelegatedFileStoreTable {
         return new LookupFileStoreTable(wrapped.copyWithLatestSchema(), lookupScanMode);
     }
 
+    /** Opens the lookup table on the requested branch with the same lookup scan mode. */
     @Override
     public FileStoreTable switchToBranch(String branchName) {
-        wrapped.switchToBranch(branchName);
-        return this;
+        return new LookupFileStoreTable(wrapped.switchToBranch(branchName), lookupScanMode);
     }
 
     @VisibleForTesting

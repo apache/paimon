@@ -18,6 +18,7 @@
 
 package org.apache.paimon.format.parquet;
 
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 
 import org.apache.parquet.io.DelegatingSeekableInputStream;
@@ -34,8 +35,10 @@ public class ParquetInputStream extends DelegatingSeekableInputStream {
         this.in = in;
     }
 
-    public SeekableInputStream in() {
-        return in;
+    public SeekableInputStream in() throws IOException {
+        return in instanceof LazySeekableInputStream
+                ? ((LazySeekableInputStream) in).delegate()
+                : in;
     }
 
     @Override

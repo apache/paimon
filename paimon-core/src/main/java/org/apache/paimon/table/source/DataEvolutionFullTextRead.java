@@ -107,16 +107,22 @@ public class DataEvolutionFullTextRead implements FullTextRead {
 
     @Override
     public GlobalIndexResult read(List<FullTextSearchSplit> splits) {
-        return read(splits, null);
+        return read(splits, null, table);
     }
 
     @Override
     public GlobalIndexResult read(FullTextScan.Plan plan) {
-        return read(plan.splits(), plan.snapshot());
+        FileStoreTable readTable =
+                plan instanceof DataEvolutionFullTextScan.PlanImpl
+                        ? ((DataEvolutionFullTextScan.PlanImpl) plan).readTable
+                        : table;
+        return read(plan.splits(), plan.snapshot(), readTable);
     }
 
     private GlobalIndexResult read(
-            List<FullTextSearchSplit> splits, @Nullable Snapshot planSnapshot) {
+            List<FullTextSearchSplit> splits,
+            @Nullable Snapshot planSnapshot,
+            FileStoreTable readTable) {
         if (splits.isEmpty()) {
             return GlobalIndexResult.createEmpty();
         }
@@ -144,7 +150,8 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         GlobalIndexFileReader indexFileReader = m -> table.fileIO().newInputStream(m.filePath());
         RoaringNavigableMap64 liveRows =
                 GlobalIndexLiveRowFilter.liveRows(table, planSnapshot, partitionFilter, null);
-        RoaringNavigableMap64 matchedRows = matchedRows(indexSplits, planSnapshot, liveRows);
+        RoaringNavigableMap64 matchedRows =
+                matchedRows(indexSplits, planSnapshot, liveRows, readTable);
         ScoredGlobalIndexResult result =
                 evalQuery(
                         splitsByColumn,
@@ -156,7 +163,7 @@ public class DataEvolutionFullTextRead implements FullTextRead {
         if (!rawRowRanges.isEmpty()) {
             result =
                     new RawFullTextReadImpl(
-                                    table,
+                                    readTable,
                                     planSnapshot,
                                     partitionFilter,
                                     filter,
@@ -193,7 +200,8 @@ public class DataEvolutionFullTextRead implements FullTextRead {
     private RoaringNavigableMap64 matchedRows(
             List<IndexFullTextSearchSplit> indexSplits,
             @Nullable Snapshot planSnapshot,
-            @Nullable RoaringNavigableMap64 liveRows) {
+            @Nullable RoaringNavigableMap64 liveRows,
+            FileStoreTable readTable) {
         if (filter == null || indexSplits.isEmpty()) {
             return null;
         }
@@ -240,13 +248,10 @@ public class DataEvolutionFullTextRead implements FullTextRead {
                         RoaringNavigableMap64.and(
                                 evaluation.get().result().results(), decidedByIndex);
                 if (!FilteredRowIdReader.isExact(
-                                table.rowType(), filter, evaluation.get(), scalarIndexFiles)
+                                table.rowType(), filter, evaluation.get(), scalarIndexFiles, schema)
                         && !fromIndex.isEmpty()) {
                     if (FilteredRowIdReader.shouldRefine(table, filter)) {
-                        fromIndex =
-                                new FilteredRowIdReader(
-                                                table, planSnapshot, partitionFilter, filter)
-                                        .matchingRowIds(fromIndex);
+                        fromIndex = filterRows(readTable, planSnapshot, fromIndex);
                     } else {
                         FilteredRowIdReader.warnCandidatesExcluded(LOG, table, filter);
                         fromIndex = new RoaringNavigableMap64();
@@ -264,11 +269,24 @@ public class DataEvolutionFullTextRead implements FullTextRead {
             }
         }
         if (!unindexed.isEmpty()) {
-            matched.or(
-                    new FilteredRowIdReader(table, planSnapshot, partitionFilter, filter)
-                            .matchingRowIds(unindexed));
+            matched.or(filterRows(readTable, planSnapshot, unindexed));
         }
         return matched;
+    }
+
+    private RoaringNavigableMap64 filterRows(
+            FileStoreTable readTable, @Nullable Snapshot snapshot, RoaringNavigableMap64 rows) {
+        FilteredRowIdReader reader =
+                new FilteredRowIdReader(readTable, snapshot, partitionFilter, filter);
+        // Use the same pinned branches as raw text reads for scalar refinement.
+        TableScan.Plan plan =
+                RawFullTextReadImpl.planRowRanges(
+                        readTable,
+                        snapshot,
+                        partitionFilter,
+                        reader.readType(),
+                        Range.sortAndMergeOverlap(rows.toRangeList(), true));
+        return reader.matchingRowIds(rows, plan.splits());
     }
 
     private Optional<GlobalIndexEvaluator.Evaluation> evaluateWithIndexes(

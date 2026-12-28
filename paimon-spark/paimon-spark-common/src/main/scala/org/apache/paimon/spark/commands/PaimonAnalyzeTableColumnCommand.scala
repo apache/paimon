@@ -82,7 +82,7 @@ case class PaimonAnalyzeTableColumnCommand(
 
     val stats = new Statistics(
       currentSnapshot.id(),
-      currentSnapshot.schemaId(),
+      tableSchema.id(),
       mergedRecordCount,
       mergedRecordSize,
       colStatsMap)

@@ -18,6 +18,7 @@
 """Bucket task execution with the local PK reader's global ranking semantics."""
 
 from pypaimon.execution.python.read.search.distributed_search import closing_task_results
+from pypaimon.execution.python.read.search.distributed_vector_search import _load_distributed_index_metrics
 from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
 from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead, _top_k
 from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
@@ -31,6 +32,9 @@ class DistributedPrimaryKeyVectorRead(PrimaryKeyVectorRead):
         super().__init__(reader._table, reader._limit, reader._vector_column, reader._query_vector,
                          reader._filter, reader._partition_filter, reader._options)
         self._executor = executor
+
+    def _load_raw_search_metrics(self, splits):
+        _load_distributed_index_metrics(self, splits)
 
     def _context(self, plan):
         # Workers consume only the supplied bucket metadata, never a fresh scan.
@@ -48,7 +52,7 @@ class DistributedPrimaryKeyVectorRead(PrimaryKeyVectorRead):
         def candidates():
             with closing_task_results(self._executor.map(work)) as tasks:
                 for _, (metric, positions) in tasks:
-                    # Even an empty shard must participate in metric validation.
+                    # A searched shard can have a metric even when it returned no hits.
                     if metric is not None:
                         self._set_index_metric(metric)
                     yield from positions
@@ -99,6 +103,9 @@ class DistributedBatchPrimaryKeyVectorRead(BatchPrimaryKeyVectorRead):
         super().__init__(reader._table, reader._limit, reader._vector_column, reader._query_vectors,
                          reader._filter, reader._partition_filter, reader._options)
         self._executor = executor
+
+    def _load_raw_search_metrics(self, splits):
+        _load_distributed_index_metrics(self, splits)
 
     def _search_indexed_candidates(self, plan, indexed_limit):
         return self._search_buckets(plan, _search_batch_index_bucket, indexed_limit, indexed=True)

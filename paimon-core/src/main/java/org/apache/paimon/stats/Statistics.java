@@ -56,7 +56,7 @@ public class Statistics {
 
     // ID of the snapshot this statistics collected from
     private static final String FIELD_SNAPSHOT_ID = "snapshotId";
-    // Schema ID of the snapshot this statistics collected from
+    // ID of the table schema used to collect column statistics
     private static final String FIELD_SCHEMA_ID = "schemaId";
     private static final String FIELD_MERGED_RECORD_COUNT = "mergedRecordCount";
     private static final String FIELD_MERGED_RECORD_SIZE = "mergedRecordSize";

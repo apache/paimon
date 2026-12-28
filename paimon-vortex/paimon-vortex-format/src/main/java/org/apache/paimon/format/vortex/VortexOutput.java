@@ -77,7 +77,8 @@ final class VortexOutput {
         return writable;
     }
 
-    VortexWriter open(Session session, Schema arrowSchema, BufferAllocator allocator)
+    VortexWriter open(
+            Session session, Schema arrowSchema, BufferAllocator allocator, boolean compact)
             throws IOException {
         if (nativeLocation != null) {
             return VortexWriter.create(
@@ -85,8 +86,9 @@ final class VortexOutput {
                     nativeLocation.getLeft(),
                     arrowSchema,
                     allocator,
-                    nativeLocation.getRight());
+                    nativeLocation.getRight(),
+                    compact);
         }
-        return VortexWriter.create(session, writable, arrowSchema, allocator);
+        return VortexWriter.create(session, writable, arrowSchema, allocator, compact);
     }
 }

@@ -47,8 +47,11 @@ def _predicate_to_native(predicate: Predicate) -> dict:
     return result
 
 
-def _native_read_builder(table):
-    return native_table._native_table(table).new_read_builder()
+def _native_read_builder(table, scan_options=None):
+    native = native_table._native_table(table)
+    if scan_options:
+        return native.new_read_builder(scan_options)
+    return native.new_read_builder()
 
 
 def _configure_native_read_builder(builder, predicate, limit, projection,

@@ -30,6 +30,7 @@ import org.apache.paimon.globalindex.CentroidIndexMeta;
 import org.apache.paimon.globalindex.CentroidShardFilterReader;
 import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
+import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
@@ -362,13 +363,15 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             return splitRows;
         }
 
+        DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
         Optional<DataEvolutionGlobalIndexScanner> optionalScanner =
                 DataEvolutionGlobalIndexScanner.createForScalarFilters(
                         table,
                         planSnapshot,
                         partitionFilter,
                         scalarIndexFiles,
-                        scalarPrefilterMode);
+                        scalarPrefilterMode,
+                        schema);
         if (!optionalScanner.isPresent()) {
             return null;
         }
@@ -381,7 +384,7 @@ public abstract class AbstractDataEvolutionVectorRead implements Serializable {
             }
             RoaringNavigableMap64 matched = evaluation.get().result().results();
             if (FilteredRowIdReader.isExact(
-                    table.rowType(), filter, evaluation.get(), scalarIndexFiles)) {
+                    table.rowType(), filter, evaluation.get(), scalarIndexFiles, schema)) {
                 return matched;
             }
             if (!FilteredRowIdReader.shouldRefine(table, filter)) {

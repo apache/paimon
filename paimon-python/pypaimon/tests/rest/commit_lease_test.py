@@ -28,7 +28,8 @@ from pypaimon.api.resource_paths import ResourcePaths
 from pypaimon.api.rest_api import RESTApi
 from pypaimon.api.rest_exception import (AlreadyExistsException, BadRequestException, ForbiddenException,
                                          NoSuchResourceException, NotAuthorizedException)
-from pypaimon.catalog.rest.commit_lease import RESTCommitLease
+from pypaimon.catalog.rest.commit_lease import (
+    RESTCommitLease, _CLEANUP_RELEASE_BUDGET_SECONDS)
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
@@ -283,7 +284,8 @@ def test_grant_after_commit_timeout_is_released(table):
             publish(table.copy({'commit.timeout': '1 s'}), catalog)
     assert catalog.commit_snapshot.call_count == 1
     catalog.rest_api.release_commit_lock.assert_called_once()
-    assert catalog.rest_api.release_commit_lock.call_args[1]['deadline'] == pytest.approx(102.01)
+    assert catalog.rest_api.release_commit_lock.call_args[1]['deadline'] == pytest.approx(
+        102.0 + _CLEANUP_RELEASE_BUDGET_SECONDS)
 
 
 def test_close_does_not_wait_for_stalled_renewal():
@@ -423,7 +425,6 @@ def test_renewal_rejects_string_false():
 
 @pytest.mark.parametrize('slow', ['acquire', 'stream', 'release', 'sign-acquire', 'sign-release'])
 def test_lease_rpc_respects_commit_timeout(table, slow):
-    import time
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from pypaimon.api.client import HttpClient
 
@@ -431,6 +432,10 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
     releasing = threading.Event()
     returned = threading.Event()
     resume = threading.Event()
+    acquire_done = threading.Event()
+    stream_done = threading.Event()
+    release_done = threading.Event()
+    signer_done = threading.Event()
 
     signers = []
 
@@ -439,6 +444,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
         if slow == 'sign-' + operation:
             signers.append(threading.current_thread())
             resume.wait(1.5)
+            signer_done.set()
         return {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -448,6 +454,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
                 if self.path.endswith('/release'):
                     releasing.set()
                     resume.wait(1.5)
+                    release_done.set()
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -455,6 +462,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
                 requested.set()
                 if slow == 'acquire':
                     resume.wait(1.5)
+                    acquire_done.set()
                 self.send_response(200)
                 self.end_headers()
                 if slow == 'stream':
@@ -463,8 +471,9 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
                     for _ in range(25):
                         self.wfile.write(b' ')
                         self.wfile.flush()
-                        if returned.wait(0.03):
+                        if returned.wait(0.1):
                             return
+                    stream_done.set()
                 if slow != 'acquire':
                     self.wfile.write(json.dumps({
                         'acquired': True, 'commitUser': body['commitUser'], 'leaseMillis': 60000,
@@ -485,8 +494,7 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
         catalog = Mock(rest_api=api)
         catalog.commit_snapshot.side_effect = [False, True]
         try:
-            target = table.copy({'commit.timeout': '100 ms'})
-            start = time.monotonic()
+            target = table.copy({'commit.timeout': '1 s'})
             if slow in ('release', 'sign-release'):
                 callback = Mock()
                 publish(target, catalog, callback)
@@ -494,8 +502,17 @@ def test_lease_rpc_respects_commit_timeout(table, slow):
             else:
                 with pytest.raises(TimeoutError, match='Timed out acquiring'):
                     publish(target, catalog)
+            # Before releasing the slow path, it must not have completed: the
+            # client returned without waiting for the whole RPC.
+            if slow == 'acquire':
+                assert not acquire_done.is_set()
+            elif slow == 'stream':
+                assert not stream_done.is_set()
+            elif slow == 'release':
+                assert not release_done.is_set()
+            if slow.startswith('sign-'):
+                assert not signer_done.is_set()
             returned.set()
-            assert time.monotonic() - start < 0.6
             if slow.startswith('sign-'):
                 assert len(signers) == 1
                 resume.set()

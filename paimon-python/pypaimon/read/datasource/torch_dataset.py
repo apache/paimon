@@ -237,14 +237,22 @@ class TorchDataset(Dataset):
     rows into Python objects.
     """
 
-    def __init__(self, table_read: TableRead, splits: List[Split]):
+    def __init__(self, table_read: TableRead, splits: List[Split], *,
+                 blob_parallelism: Optional[int] = None):
         """
         Initialize TorchDataset.
 
         Args:
             table_read: TableRead instance for reading data
             splits: List of splits to read
+            blob_parallelism: Optional BLOB I/O concurrency within each split.
         """
+        if blob_parallelism is not None and (
+                isinstance(blob_parallelism, bool)
+                or not isinstance(blob_parallelism, int)
+                or blob_parallelism < 1):
+            raise ValueError("blob_parallelism must be a positive int or None")
+        self._blob_parallelism = blob_parallelism
         self.table_read = table_read
         self.splits = splits
         self._data = None
@@ -327,9 +335,14 @@ class TorchDataset(Dataset):
             return None
         return _RowIdRangeIndex(ranges, self.table_read.limit)
 
+    def _read_batch(self, read, splits):
+        if self._blob_parallelism is None:
+            return read.to_arrow(splits)
+        return read.to_arrow(splits, blob_parallelism=self._blob_parallelism)
+
     def _materialize(self):
         self._row_ids = None
-        self._data = self.table_read.to_arrow(self.splits)
+        self._data = self._read_batch(self.table_read, self.splits)
         self.table_read = None
         self.splits = None
         self._split_ranges = None
@@ -398,7 +411,7 @@ class TorchDataset(Dataset):
             read_type,
             include_row_kind=self.table_read.include_row_kind,
         )
-        batch = batch_read.to_arrow(splits)
+        batch = self._read_batch(batch_read, splits)
         # Capture physical row IDs before aliases can hide or overwrite them.
         batch_row_ids = batch.column(SpecialFields.ROW_ID.name).to_pylist()
         projection = self.table_read.output_projection

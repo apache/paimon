@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Set
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.schema.data_types import AtomicType, DataField
+from pypaimon.schema.data_types import DataField
 
 _UNSAFE_ARROW_FILTER_METHODS = frozenset([
     'startsWith',
@@ -29,8 +29,6 @@ _UNSAFE_ARROW_FILTER_METHODS = frozenset([
     'notLike',
     'isNaN',
 ]) | ARRAY_METHODS
-
-_FLOATING_POINT_TYPES = frozenset(['FLOAT', 'DOUBLE'])
 
 # Large boolean trees can overflow or crash native Dataset scanners even when
 # balanced. Keep complex predicates on Paimon's exact row-filter path instead.
@@ -55,6 +53,8 @@ def extract_partition_spec_from_predicate(
 
 
 def trim_and_transform_predicate(input_predicate: Predicate, all_fields: List[str], trimmed_keys: List[str]):
+    if not trimmed_keys:
+        return None
     new_predicate = trim_predicate_by_fields(input_predicate, trimmed_keys)
     part_to_index = {element: idx for idx, element in enumerate(trimmed_keys)}
     mapping: Dict[int, int] = {
@@ -65,7 +65,7 @@ def trim_and_transform_predicate(input_predicate: Predicate, all_fields: List[st
 
 
 def trim_predicate_by_fields(input_predicate: Predicate, trimmed_keys: List[str]):
-    if not input_predicate or not trimmed_keys:
+    if not input_predicate or trimmed_keys is None:
         return None
 
     predicates: list[Predicate] = _split_and(input_predicate)
@@ -110,7 +110,9 @@ def rewrite_predicate_indices(
         if predicate.method in ('and', 'or'):
             children = []
             siblings.append(predicate.new_literals(children))
-            pending.extend((child, children) for child in reversed(predicate.literals or []))
+            pending.extend((child, children) for child in reversed(predicate._compound_children()))
+        elif predicate.constant_value() is not None:
+            siblings.append(predicate)
         elif predicate.field is not None and predicate.field in name_to_pos:
             siblings.append(predicate.new_index(name_to_pos[predicate.field]))
         else:
@@ -123,8 +125,8 @@ def rewrite_predicate_indices(
 
 
 def _change_index(input_predicate: Predicate, mapping: Dict[int, int]):
-    if not input_predicate:
-        return None
+    if input_predicate is None or input_predicate.constant_value() is not None:
+        return input_predicate
 
     if input_predicate.method == 'and' or input_predicate.method == 'or':
         predicates: list[Predicate] = input_predicate.literals
@@ -286,37 +288,3 @@ def exclude_predicate_with_fields(predicate: Optional[Predicate], fields: Set[st
     if _get_all_fields(predicate) & fields:
         return None
     return predicate
-
-
-def vortex_pushdown_loses_rows(predicate: Optional[Predicate], fields: List[DataField]) -> bool:
-    """Whether a Vortex scan with this predicate can drop rows that Paimon matches.
-
-    Vortex compares floating point values by their bits in a total order, and
-    PyArrow compares them as IEEE values. The two agree on every value except
-    the signed zeros, which Vortex tells apart, and NaN, which Vortex orders
-    above every number. A filter that only returns extra rows is repaired by
-    the row filter after the scan, but a row that Vortex drops is gone. So a
-    floating point leaf with a zero or NaN literal must not be pushed down.
-    """
-    if predicate is None:
-        return False
-
-    floating_fields = {
-        field.name for field in fields
-        if isinstance(field.type, AtomicType) and field.type.type in _FLOATING_POINT_TYPES
-    }
-    if not floating_fields:
-        return False
-
-    pending = [predicate]
-    while pending:
-        current = pending.pop()
-        if current.method == 'and' or current.method == 'or':
-            pending.extend(current.literals or [])
-            continue
-        if current.field not in floating_fields:
-            continue
-        for literal in current.literals or []:
-            if isinstance(literal, float) and (literal == 0.0 or literal != literal):
-                return True
-    return False

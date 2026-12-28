@@ -21,19 +21,19 @@ package org.apache.paimon.format.parquet;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.format.FileMetadataCache;
 import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.parquet.writer.RowDataParquetBuilder;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
-import org.apache.paimon.utils.IOFunction;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringBitmap32;
 
@@ -131,22 +131,10 @@ public class ParquetCandidateRowRangesTest {
 
     @Test
     public void testFooterIsReadOnceWithCache() throws Exception {
-        int[] loads = new int[1];
-        FileMetadataCache cache =
-                new FileMetadataCache() {
-                    @Override
-                    public <T> T getOrLoad(Path path, IOFunction<Path, T> loader)
-                            throws IOException {
-                        return super.getOrLoad(
-                                path,
-                                p -> {
-                                    loads[0]++;
-                                    return loader.apply(p);
-                                });
-                    }
-                };
-
+        FileReadCache cache = new FileReadCache(8 << 20);
         List<Range> ranges = candidateRowRanges(builder().lessThan(0, 1000), cache);
+        long footerBytes = cache.retainedBytes();
+        assertThat(footerBytes).isPositive();
         ParquetReaderFactory reader = new ParquetReaderFactory(new Options(), ROW_TYPE, 500, null);
         int rows = 0;
         try (RecordReader<InternalRow> recordReader =
@@ -160,27 +148,64 @@ public class ParquetCandidateRowRangesTest {
             }
         }
 
-        assertThat(loads[0]).isEqualTo(1);
+        assertThat(cache.retainedBytes()).isEqualTo(footerBytes);
         assertThat((long) rows).isGreaterThanOrEqualTo(covered(ranges));
         assertThat(rows).isLessThan(ROWS / 10);
+    }
+
+    @Test
+    public void testSmallFooterUsesMinimumWeight() throws IOException {
+        path = new Path(folder.getPath(), "small.parquet");
+        ParquetWriterFactory factory =
+                new ParquetWriterFactory(new RowDataParquetBuilder(ROW_TYPE, new Options()));
+        FormatWriter writer = factory.create(fileIO.newOutputStream(path, false), "snappy");
+        writer.addElement(GenericRow.of(0, BinaryString.fromString("one"), 0L));
+        writer.close();
+
+        FileReadCache cache = new FileReadCache(8 << 20);
+        candidateRowRanges(builder().greaterThan(0, ROWS), cache);
+        assertThat(cache.retainedBytes()).isEqualTo((8L << 10) + FileReadCache.Key.overhead(path));
+    }
+
+    @Test
+    public void testMetadataOnlyCacheHitDoesNotOpenFile() throws IOException {
+        FileReadCache cache = new FileReadCache(8 << 20);
+        Predicate filter = builder().greaterThan(0, ROWS);
+        assertThat(candidateRowRanges(filter, cache)).isEmpty();
+        LocalFileIO noOpen =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path file) {
+                        throw new AssertionError("Unexpected open of " + file);
+                    }
+                };
+        FormatReaderContext cached =
+                new FormatReaderContext(noOpen, path, fileIO.getFileSize(path), null, null, cache);
+        ParquetReaderFactory factory =
+                new ParquetReaderFactory(
+                        new Options(), ROW_TYPE, 500, Collections.singletonList(filter));
+        assertThat(factory.candidateRowRanges(cached)).isEmpty();
+        try (RecordReader<InternalRow> reader = factory.createReader(cached)) {
+            assertThat(reader.readBatch()).isNull();
+        }
     }
 
     private static PredicateBuilder builder() {
         return new PredicateBuilder(ROW_TYPE);
     }
 
-    private List<Range> candidateRowRanges(Predicate predicate, FileMetadataCache cache)
+    private List<Range> candidateRowRanges(Predicate predicate, FileReadCache cache)
             throws IOException {
         return new ParquetReaderFactory(
                         new Options(), ROW_TYPE, 500, Collections.singletonList(predicate))
                 .candidateRowRanges(context(cache));
     }
 
-    private FormatReaderContext context(FileMetadataCache cache) throws IOException {
+    private FormatReaderContext context(FileReadCache cache) throws IOException {
         return context(cache, null);
     }
 
-    private FormatReaderContext context(FileMetadataCache cache, RoaringBitmap32 selection)
+    private FormatReaderContext context(FileReadCache cache, RoaringBitmap32 selection)
             throws IOException {
         return new FormatReaderContext(
                 fileIO, path, fileIO.getFileSize(path), selection, null, cache);

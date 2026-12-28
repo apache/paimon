@@ -89,6 +89,35 @@ class GlobalIndexEvaluatorTest {
     }
 
     @Test
+    void testShortInFallsBackToIndividualComparisons() {
+        GlobalIndexReader reader =
+                new StubGlobalIndexReader(null) {
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitEqual(
+                            FieldRef field, Object literal) {
+                        return CompletableFuture.completedFuture(
+                                Optional.of(resultOf((int) literal)));
+                    }
+
+                    @Override
+                    public CompletableFuture<Optional<GlobalIndexResult>> visitNotEqual(
+                            FieldRef field, Object literal) {
+                        return CompletableFuture.completedFuture(
+                                Optional.of(resultOf(0, 3 - (int) literal)));
+                    }
+                };
+        PredicateBuilder builder = new PredicateBuilder(rowType());
+        try (GlobalIndexEvaluator evaluator =
+                new GlobalIndexEvaluator(rowType(), ignored -> Collections.singletonList(reader))) {
+            List<Object> keys = Arrays.asList(1, 2);
+            assertBitmapContainsExactly(
+                    evaluator.evaluate(builder.in(0, keys)).get().results(), 1L, 2L);
+            assertBitmapContainsExactly(
+                    evaluator.evaluate(builder.notIn(0, keys)).get().results(), 0L);
+        }
+    }
+
+    @Test
     void testRangeFallbackAndOrBoundary() {
         AtomicInteger rangeCalls = new AtomicInteger();
         GlobalIndexReader reader =

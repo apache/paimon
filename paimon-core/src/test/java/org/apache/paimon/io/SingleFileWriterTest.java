@@ -40,6 +40,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -186,6 +187,40 @@ public class SingleFileWriterTest {
                 .isExactlyInstanceOf(RuntimeException.class)
                 .hasMessage("cannot flush");
 
+        assertThat(TraceableFileIO.openOutputStreams(path::equals)).isEmpty();
+        assertThat(trackedFileIO.exists(path)).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testAbortWhenInterruptedClosesAsyncStream(boolean writePartialData)
+            throws Exception {
+        TraceableFileIO trackedFileIO = new TraceableFileIO();
+        TestSingleFileWriter writer =
+                new TestSingleFileWriter(
+                        trackedFileIO,
+                        (out, compression) -> {
+                            if (writePartialData) {
+                                out.write(new byte[] {1, 2, 3});
+                            }
+                            return new NoOpFormatWriter();
+                        },
+                        path,
+                        true);
+
+        try {
+            Thread.currentThread().interrupt();
+            writer.abort();
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!TraceableFileIO.openOutputStreams(path::equals).isEmpty()
+                && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
         assertThat(TraceableFileIO.openOutputStreams(path::equals)).isEmpty();
         assertThat(trackedFileIO.exists(path)).isFalse();
     }

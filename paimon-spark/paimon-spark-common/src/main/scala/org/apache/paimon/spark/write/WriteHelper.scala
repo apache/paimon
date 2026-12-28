@@ -107,12 +107,14 @@ trait WriteHelper extends Logging {
     val partitions = messages.map(_.partition()).distinct
     val currentTime = System.currentTimeMillis()
     try {
+      val times = new java.util.HashMap[String, java.lang.Long]()
       partitions.foreach {
         partition =>
           val partitionPath = PartitionPathUtils.generatePartitionPath(
             partitionComputer.generatePartValues(partition))
-          hmsReporter.report(partitionPath, currentTime)
+          times.put(partitionPath, currentTime)
       }
+      hmsReporter.report(times)
     } catch {
       case e: Throwable =>
         logWarning("Failed to report to hms", e)

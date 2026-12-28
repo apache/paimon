@@ -31,8 +31,21 @@ and `bucket=-1`. Geometry values use 2D OGC WKB; data files use Parquet.
 Each source row contributes its XY bounding box and relative row ID. Index files
 contain packed trees built from Hilbert-ordered envelopes. Each output file has one root.
 A spatial lookup traverses each tree depth-first and skips non-intersecting
-subtrees. It reads uncached pages one at a time and verifies each page's checksum
-when loading it. Readers created by the same indexer share a byte-bounded page cache.
+subtrees. On streams supporting positional reads, the reader can fetch up to 64
+consecutive leaf pages in one read. A batch stays within a 512 KiB window aligned
+to the start of the file and respects the stream's batch size. With the local
+cache enabled, a batch also stays within one cache block as configured by
+`local-cache.block-size`. A page crossing either boundary is read on its own.
+Batches stop at gaps and pages already cached or being read. Direct local file
+streams keep single-page reads. Each page retains its own checksum.
+
+Readers in one catalog share verified blocks across scans. File footers and
+branch pages use `cache.global-index-metadata.max-size` (32 MiB by default).
+Leaf pages and row-ID bitmaps use `cache.global-index-content.max-size`
+(128 MiB by default). Set either catalog option to zero to disable retention
+in that cache. Readers without a catalog share the default caches of their
+indexer. Concurrent lookups can share a pending leaf read even when the page
+is too large to cache. The on-disk index format is unchanged.
 
 ## Build and Query
 
@@ -180,8 +193,6 @@ keys for [build overrides](./manage-indexes#shared-options).
 | --- | --- | --- |
 | `rtree-index.records-per-file` | Value of `sorted-index.records-per-file` | Maximum number of source rows per shard for Flink and Spark R-tree builds. |
 | `rtree-index.block-size` | `64 KiB` | Target size in bytes for a leaf or branch page. The minimum is 92 bytes. |
-| `rtree-index.cache-size` | `128 MiB` | Block cache budget shared by readers created by the same indexer. |
-| `rtree-index.high-priority-pool-ratio` | `0.1` | Fraction of the block cache reserved for footers and branch pages. |
 
 Set `rtree-index.records-per-file` to override the shared
 `sorted-index.records-per-file` target for R-tree builds. The shared target
@@ -189,10 +200,9 @@ defaults to 25,000,000 source rows. Null and empty geometries count toward the
 shard size. Each shard with source rows writes one index file.
 
 A reader filters index files using their manifest metadata before submitting work
-to the global-index executor. It opens each selected file on first use, reads
-the footer at open, and loads pages and row-ID blocks on demand through the
-shared block cache. Closing a reader releases its opened files and their
-cached blocks. Empty `IS NULL` and `IS NOT NULL` results can be answered
+to the global-index executor. It checks the footer against the manifest
+and opens the file only on a cache miss. Closing a reader releases its
+opened files and leaves shared blocks available to later scans. Empty `IS NULL` and `IS NOT NULL` results can be answered
 from the manifest counts.
 
 ## File Format, Version 1

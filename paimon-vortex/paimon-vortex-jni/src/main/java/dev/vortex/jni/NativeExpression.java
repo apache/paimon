@@ -49,6 +49,8 @@ public final class NativeExpression {
 
     public static native long binary(byte opCode, long leftPtr, long rightPtr);
 
+    public static native long compare(byte opCode, byte floatOrder, long leftPtr, long rightPtr);
+
     public static native long spatial(byte function, long[] operandPtrs);
 
     public static native long not(long exprPtr);
@@ -63,7 +65,9 @@ public final class NativeExpression {
     public static native long between(
             long valuePtr, long lowerPtr, long upperPtr, boolean lowerStrict, boolean upperStrict);
 
-    public static native long listContains(long listPtr, long needlePtr, boolean sqlNullSemantics);
+    public static native long listContains(long listPtr, long needlePtr, byte floatOrder);
+
+    public static native long inList(long valuePtr, long listPtr, byte floatOrder);
 
     public static native long literalBool(boolean value, boolean isNull);
 
@@ -106,6 +110,8 @@ public final class NativeExpression {
     public static native long literalUuid(byte[] bigEndianBytes, boolean isNull);
 
     public static native long literalGeometry(byte[] wkb);
+
+    public static native long literalGeometryWithCrs(byte[] wkb, String crs);
 
     public static native long literalNull(byte dTypeTag);
 

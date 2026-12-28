@@ -16,6 +16,7 @@
 # under the License.
 
 from datetime import date, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 from pypaimon.utils.numeric_utils import java_floating_string
@@ -68,17 +69,20 @@ def _escape_partition_component(value: str) -> str:
 
 def canonical_data_file_path(table, partition, bucket, file_name):
     """Locate a file in Java's escaped partition directory."""
-    bucket_path = table.path_factory().bucket_path(
+    factory = table.path_factory()
+    bucket_path = factory.bucket_path(
         tuple(partition), bucket, canonical_partition=True)
     path = f"{bucket_path.rstrip('/')}/{file_name}"
-    root = resolve_path(table.path_factory().data_file_path(), '.').rstrip('/')
-    if (root.startswith('file:') and path.startswith(root + '/')
-            and '%' in path[len(root) + 1:]):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
-
-        # File I/O wrappers eventually decode %2F in file URIs. Rust stores
-        # the literal escaped component, so use its physical local path.
-        return str(LocalFileIO()._to_file(root) / path[len(root) + 1:])
+    data_root = factory.data_file_path()
+    root = resolve_path(data_root, '.').rstrip('/')
+    if not root.startswith('file:') or not path.startswith(root + '/'):
+        return path
+    relative_path = path[len(root) + 1:]
+    if any(char in relative_path for char in '%?#'):
+        # Resolve the original URI through the table's FileIO to honor FUSE mounts.
+        # Append the literal suffix afterwards so URI parsing cannot decode %2F
+        # or truncate a file name at '?' or '#'.
+        return str(Path(table.file_io.to_filesystem_path(data_root)) / relative_path)
     return path
 
 

@@ -457,6 +457,21 @@ def test_large_projected_predicate_indices_are_rebound_without_mutation(table):
     assert leaf.index == 0
 
 
+@pytest.mark.parametrize("value", [False, True])
+def test_row_filter_with_constant_leaves(table, value):
+    builder = table.new_read_builder()
+    pb = builder.new_predicate_builder()
+    builder.with_projection(["id"])
+    constant = pb.always_true() if value else pb.always_false()
+    expected = table._build_arrow_table().column("id").to_pylist() if value else []
+    assert _read(builder.with_filter(constant)).column("id").to_pylist() == expected
+    predicate = Predicate("and", None, None, [constant, pb.contains("name", "parquet")])
+    assert _read(builder.with_filter(predicate)).column("id").to_pylist() == ([2, 4, 7, 9] if value else [])
+
+    predicate = Predicate("or", None, None, [constant] * 257)
+    assert _read(builder.with_filter(predicate)).column("id").to_pylist() == expected
+
+
 @pytest.mark.parametrize("empty_splits", [False, True])
 def test_large_filter_on_empty_input_keeps_projected_schema(table, empty_splits):
     builder = table.new_read_builder()

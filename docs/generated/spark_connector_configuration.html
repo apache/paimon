@@ -39,10 +39,34 @@ under the License.
             <td>How many requests MSCK REPAIR TABLE and ANALYZE TABLE use at once to measure Format Table partitions, so that a large table does not burst them at storage.</td>
         </tr>
         <tr>
+            <td><h5>join.deduplicate-semi-keys.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to group repeated build keys before a null-safe semi join over append tables.</td>
+        </tr>
+        <tr>
+            <td><h5>join.in-subquery.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to use a semi join inside a positive IN subquery that projects only the left key of an inner join on append tables.</td>
+        </tr>
+        <tr>
+            <td><h5>join.prune-empty.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to prune an inner join when planning a filtered append scan proves that it has no input splits. This can require extra metadata reads.</td>
+        </tr>
+        <tr>
             <td><h5>legacy-timestamp-mapping.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
             <td>If true, map Paimon TIMESTAMP to Spark TIMESTAMP instead of TIMESTAMP_NTZ.</td>
+        </tr>
+        <tr>
+            <td><h5>rank.filter-candidates.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to discard rows that cannot qualify for a bounded rank before shuffling an append table. Spark still computes the final rank.</td>
         </tr>
         <tr>
             <td><h5>read.allow.fullScan</h5></td>

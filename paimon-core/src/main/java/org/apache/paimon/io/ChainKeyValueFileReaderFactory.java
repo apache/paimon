@@ -25,6 +25,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.ExposeDeletionKeyValueReader;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
@@ -62,7 +63,8 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
             DeletionVector.Factory dvFactory,
             ChainReadContext chainReadContext,
             CoreOptions coreOptions,
-            @Nullable ReadBatchSizer readBatchSizer) {
+            @Nullable ReadBatchSizer readBatchSizer,
+            @Nullable FileReadCache fileFormatMetadataCache) {
         super(
                 fileIO,
                 schemaManager,
@@ -74,7 +76,8 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
                 partition,
                 dvFactory,
                 coreOptions,
-                readBatchSizer);
+                readBatchSizer,
+                fileFormatMetadataCache);
         this.chainReadContext = chainReadContext;
         CoreOptions options = new CoreOptions(schema.options());
         this.currentBranch = options.branch();
@@ -165,7 +168,8 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
                     dvFactory,
                     chainReadContext,
                     wrapped.options,
-                    wrapped.readBatchSizer);
+                    wrapped.readBatchSizer,
+                    wrapped.fileFormatMetadataCache);
         }
     }
 }

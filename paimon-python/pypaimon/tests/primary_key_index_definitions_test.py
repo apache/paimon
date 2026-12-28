@@ -328,10 +328,13 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             reader.read_plan(plan)
 
     def test_pk_vector_raw_fallback_uses_vector_search_mode(self):
-        from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan
+        from pypaimon.table.source.search_types import PrimaryKeyVectorScanPlan, PrimaryKeyVectorSearchSplit
 
         field = DataField(1, "embedding", AtomicType("VECTOR(1)"))
-        plan = PrimaryKeyVectorScanPlan(1, [])
+        data_file = SimpleNamespace(file_name="data.parquet", row_count=1)
+        source = DataSplit([data_file], GenericRow([], []), 0)
+        split = PrimaryKeyVectorSearchSplit(source, (), (data_file.file_name,), {})
+        plan = PrimaryKeyVectorScanPlan(1, [split])
         for mode, expected_calls in (
                 (GlobalIndexSearchMode.FAST, 0),
                 (GlobalIndexSearchMode.FULL, 1),
@@ -342,6 +345,8 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
             reader = PrimaryKeyVectorRead(table, 1, field, [0.0])
             with self.subTest(mode=mode), mock.patch.object(
                     reader, "_raw_candidates", return_value=[]) as raw_candidates:
+                reader.read_plan(PrimaryKeyVectorScanPlan(1, []))
+                raw_candidates.assert_not_called()
                 reader.read_plan(plan)
                 self.assertEqual(expected_calls, raw_candidates.call_count)
 

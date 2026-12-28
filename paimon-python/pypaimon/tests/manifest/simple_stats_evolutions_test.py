@@ -18,6 +18,7 @@
 import unittest
 
 from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField, AtomicType
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -56,6 +57,12 @@ class SimpleStatsEvolutionsTest(unittest.TestCase):
         disjunction = Predicate('or', None, None, [narrowed, unchanged])
         self.assertIsNone(evolutions.filter_unsafe_filter(0, disjunction))
         self.assertIs(evolutions.filter_unsafe_filter(1, narrowed), narrowed)
+
+        # Constants are safe even when another leaf references a narrowed column.
+        false = PredicateBuilder.always_false()
+        self.assertEqual(evolutions.filter_unsafe_filter(0, false), false)
+        mixed = Predicate('and', None, None, [narrowed, false])
+        self.assertEqual(evolutions.filter_unsafe_filter(0, mixed), false)
 
     def test_integer_widening_only_keeps_representable_literals(self):
         source = self._make_fields([(0, 'v', 'TINYINT')])

@@ -183,6 +183,24 @@ abstract class AnalyzeTableTestBase extends PaimonSparkTestBase with AdaptiveSpa
       .hasMessageContaining("Analyze table partition is not supported")
   }
 
+  test("Paimon analyze: collect statistics for a newly added column") {
+    spark.sql("CREATE TABLE T (id INT) USING PAIMON")
+    spark.sql("INSERT INTO T VALUES (1), (2)")
+    val dataSnapshot = loadTable("T").snapshotManager().latestSnapshot()
+
+    spark.sql("ALTER TABLE T ADD COLUMNS (label INT)")
+    spark.sql("ANALYZE TABLE T COMPUTE STATISTICS FOR COLUMNS label")
+
+    val table = loadTable("T")
+    val stats = table.statistics().get()
+    Assertions.assertEquals(dataSnapshot.id(), stats.snapshotId())
+    Assertions.assertEquals(table.schema().id(), stats.schemaId())
+    val labelStats = stats.colStats().get("label")
+    Assertions.assertEquals(2L, labelStats.nullCount().getAsLong)
+    Assertions.assertFalse(labelStats.min().isPresent)
+    Assertions.assertFalse(labelStats.max().isPresent)
+  }
+
   test("Paimon analyze: analyze all supported cols") {
     spark.sql(
       s"""

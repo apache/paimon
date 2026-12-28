@@ -80,10 +80,7 @@ class ColumnUpdateError(RuntimeError):
 
 
 def _validate_update(table):
-    selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS + [
-        CoreOptions.SCAN_FILE_CREATION_TIME_MILLIS.key(),
-        CoreOptions.SCAN_CREATION_TIME_MILLIS.key(),
-    ]
+    selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
     if (hasattr(table, "_read_snapshot")
             or any(table.table_schema.options.get(key) is not None for key in selectors)
             or table.table_schema.options.get("scan.mode", "default")

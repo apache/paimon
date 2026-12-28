@@ -56,6 +56,42 @@ class BinPackingSplitsTest extends PaimonSparkTestBase {
     }
   }
 
+  test("column pruning keeps the requested parallelism and charges each file open in full") {
+    val splits = Array[Split](newDataSplit("narrow", Seq.fill(16)(100L), rawConvertible = true))
+    val options = CoreOptions.fromMap(
+      Map("source.split.target-size" -> "1000 B", "source.split.open-file-cost" -> "10 B").asJava)
+    withSparkSQLConf("spark.sql.files.minPartitionNum" -> "4") {
+      // (100 * 0.25 + 10) * 16 / 4 = 140 bytes per task, four files per task.
+      val parts = BinPackingSplits(options, 0.25).pack(splits)
+      assert(parts.size == 4)
+      assert(parts.forall(p => p.splits.map(_.asInstanceOf[DataSplit].dataFiles().size()).sum == 4))
+      assert(BinPackingSplits(options).pack(splits).size == 4)
+    }
+    withSparkSQLConf("spark.sql.files.minPartitionNum" -> "1") {
+      assert(BinPackingSplits(options, 0.25).pack(splits).size == 1)
+      assert(BinPackingSplits(options).pack(splits).size == 2)
+    }
+  }
+
+  test("column pruning does not discount deletion files or divide bucketed splits") {
+    val splits = Array.tabulate(4) {
+      i => newDataSplit(s"pruned-$i", Seq(40L, 40L), deletionFileLength = Some(5L))
+    }
+    val options = CoreOptions.fromMap(
+      Map(
+        "deletion-vectors.enabled" -> "true",
+        "source.split.target-size" -> "1000 B",
+        "source.split.open-file-cost" -> "5 B").asJava)
+    withSparkSQLConf("spark.sql.files.minPartitionNum" -> "2") {
+      // Each whole split weighs 2 * (40 * 0.25 + 5 + 5) = 40 bytes.
+      val parts = BinPackingSplits(options, 0.25).packByBucket(splits)
+      assert(parts.map(_.splits.size) == Seq(2, 2))
+      parts.flatMap(_.splits).zip(splits).foreach {
+        case (actual, original) => Assertions.assertSame(original, actual)
+      }
+    }
+  }
+
   test("Paimon: reshuffle one split") {
     val split = newDataSplitFromFiles(
       Seq(newDataFile("f1.parquet", 750000, 30000, 29999)),

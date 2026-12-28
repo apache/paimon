@@ -124,30 +124,32 @@ public class KeyValueFileStore extends AbstractFileStore<KeyValue> {
 
     public RawFileSplitRead newBatchRawFileRead() {
         return new RawFileSplitRead(
-                fileIO,
-                schemaManager,
-                schema,
-                valueType,
-                dataSchema ->
-                        KeyValue.createKeyValueFields(
-                                keyValueFieldsExtractor.keyFields(dataSchema),
-                                keyValueFieldsExtractor.valueFields(dataSchema)),
-                FileFormatDiscover.of(options),
-                pathFactory(),
-                options);
+                        fileIO,
+                        schemaManager,
+                        schema,
+                        valueType,
+                        dataSchema ->
+                                KeyValue.createKeyValueFields(
+                                        keyValueFieldsExtractor.keyFields(dataSchema),
+                                        keyValueFieldsExtractor.valueFields(dataSchema)),
+                        FileFormatDiscover.of(options),
+                        pathFactory(),
+                        options)
+                .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 
     public KeyValueFileReaderFactory.Builder newReaderFactoryBuilder() {
         return KeyValueFileReaderFactory.builder(
-                fileIO,
-                schemaManager,
-                schema,
-                keyType,
-                valueType,
-                FileFormatDiscover.of(options),
-                pathFactory(),
-                keyValueFieldsExtractor,
-                options);
+                        fileIO,
+                        schemaManager,
+                        schema,
+                        keyType,
+                        valueType,
+                        FileFormatDiscover.of(options),
+                        pathFactory(),
+                        keyValueFieldsExtractor,
+                        options)
+                .withFileFormatMetadataCache(fileFormatMetadataCache);
     }
 
     @Override

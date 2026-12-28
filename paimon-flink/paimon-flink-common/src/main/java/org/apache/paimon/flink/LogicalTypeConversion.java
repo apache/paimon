@@ -21,7 +21,6 @@ package org.apache.paimon.flink;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.types.BlobType;
 import org.apache.paimon.types.DataType;
-import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.StringUtils;
@@ -119,7 +118,7 @@ public class LogicalTypeConversion {
 
         try {
             int dim = Integer.parseInt(vectorDim.trim());
-            return DataTypes.VECTOR(dim, toDataType(elementType));
+            return new VectorType(logicalType.isNullable(), dim, toDataType(elementType));
         } catch (NumberFormatException e) {
             throw new IllegalArgumentException(
                     String.format("Expected an integer for '%s', but got: %s.", dimKey, vectorDim));

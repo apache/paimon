@@ -19,10 +19,12 @@
 package org.apache.paimon.globalindex.btree;
 
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.LazySeekableInputStream;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
@@ -31,8 +33,6 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
-import org.apache.paimon.io.cache.CacheManager;
-import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.FieldRef;
 import org.apache.paimon.types.DataField;
@@ -114,7 +114,7 @@ public class BTreeSharedCacheTest {
 
     @Test
     public void testLaterScansAreServedFromSharedCache() throws Exception {
-        CacheManager sharedCache = new CacheManager(MemorySize.VALUE_8_MB, 0.1);
+        GlobalIndexCache sharedCache = new GlobalIndexCache(1 << 20, 8 << 20);
         assertThat(scanEqual(500, sharedCache)).isEqualTo(1);
         assertThat(opened).hasValue(1);
 
@@ -124,27 +124,53 @@ public class BTreeSharedCacheTest {
     }
 
     @Test
-    public void testScansWithoutSharedCacheReloadTheFile() throws Exception {
-        assertThat(scanEqual(500, null)).isEqualTo(1);
-        assertThat(scanEqual(500, null)).isEqualTo(1);
-        assertThat(opened).hasValue(2);
+    public void testIndependentBudgets() throws Exception {
+        for (boolean metadata : new boolean[] {false, true}) {
+            GlobalIndexCache cache =
+                    new GlobalIndexCache(metadata ? 1 << 20 : 0, metadata ? 0 : 1 << 20);
+            opened.set(0);
+            assertThat(scanEqual(500, cache)).isOne();
+            assertThat(scanEqual(500, cache)).isOne();
+            assertThat(opened).hasValue(2);
+            assertThat(cache.metadata().retainedBytes() > 0).isEqualTo(metadata);
+            assertThat(cache.content().retainedBytes() > 0).isEqualTo(!metadata);
+        }
     }
 
     @Test
-    public void testPrivateCacheIsInvalidatedOnClose() throws Exception {
-        CacheManager cacheManager = new CacheManager(MemorySize.VALUE_8_MB, 0);
-        lookup(cacheManager, false);
-        lookup(cacheManager, false);
+    public void testStandaloneCacheIsScopedToOneIndexer() throws Exception {
+        BTreeGlobalIndexer indexer =
+                new BTreeGlobalIndexer(Collections.singletonList(FIELD), new Options());
+        assertThat(scanEqual(indexer, 500, null)).isOne();
+        assertThat(scanEqual(indexer, 500, null)).isOne();
+        assertThat(opened).hasValue(1);
+
+        assertThat(scanEqual(500, null)).isOne();
         assertThat(opened).hasValue(2);
+
+        // A fresh indexer on recovery must still detect a missing file.
+        java.nio.file.Files.delete(java.nio.file.Paths.get(meta.filePath().toUri()));
+        assertThatThrownBy(() -> scanEqual(500, null)).hasRootCauseInstanceOf(IOException.class);
+    }
+
+    @Test
+    public void testDisabledCatalogCacheBypassesWarmLocalCache() throws Exception {
+        BTreeGlobalIndexer indexer =
+                new BTreeGlobalIndexer(Collections.singletonList(FIELD), new Options());
+        assertThat(scanEqual(indexer, 500, null)).isOne();
+        GlobalIndexCache disabled = new GlobalIndexCache(0, 0);
+        assertThat(scanEqual(indexer, 500, disabled)).isOne();
+        assertThat(scanEqual(indexer, 500, disabled)).isOne();
+        assertThat(opened).hasValue(3);
     }
 
     @Test
     public void testSharedCacheIsKeptOnCloseAndInputIsOpenedLazily() throws Exception {
-        CacheManager cacheManager = new CacheManager(MemorySize.VALUE_8_MB, 0);
-        lookup(cacheManager, true);
+        GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
+        lookup(cache);
         assertThat(opened).hasValue(1);
 
-        lookup(cacheManager, true);
+        lookup(cache);
         assertThat(opened).hasValue(1);
     }
 
@@ -223,22 +249,28 @@ public class BTreeSharedCacheTest {
         String[] errors = {"bad magic number", "Unsupported BTree index version", "index block"};
         for (int i = 0; i < corruptions.length; i++) {
             // a fresh cache per case, otherwise the valid footer of the previous case is a hit
-            CacheManager cacheManager = new CacheManager(MemorySize.VALUE_8_MB, 0);
+            GlobalIndexCache cache = new GlobalIndexCache(1 << 20, 8 << 20);
             byte[] corrupt = original.clone();
             java.util.Arrays.fill(
                     corrupt, corruptions[i][0], corruptions[i][0] + corruptions[i][1], (byte) 0x7e);
             java.nio.file.Files.write(file, corrupt);
-            assertThatThrownBy(() -> lookup(cacheManager, true)).hasStackTraceContaining(errors[i]);
+            assertThatThrownBy(() -> lookup(cache)).hasStackTraceContaining(errors[i]);
 
             // once the file is readable again, the shared cache must not replay the bad footer
             java.nio.file.Files.write(file, original);
-            lookup(cacheManager, true);
+            lookup(cache);
         }
     }
 
-    private long scanEqual(int key, @Nullable CacheManager sharedCache) throws Exception {
+    private long scanEqual(int key, @Nullable GlobalIndexCache sharedCache) throws Exception {
         BTreeGlobalIndexer indexer =
                 new BTreeGlobalIndexer(Collections.singletonList(FIELD), new Options());
+        return scanEqual(indexer, key, sharedCache);
+    }
+
+    private long scanEqual(
+            BTreeGlobalIndexer indexer, int key, @Nullable GlobalIndexCache sharedCache)
+            throws Exception {
         try (GlobalIndexReader reader =
                 indexer.createReader(
                         fileReader,
@@ -254,10 +286,9 @@ public class BTreeSharedCacheTest {
         }
     }
 
-    private void lookup(CacheManager cacheManager, boolean sharedCache) throws Exception {
+    private void lookup(GlobalIndexCache cache) throws Exception {
         try (BTreeIndexReader reader =
-                new BTreeIndexReader(
-                        keySerializer, fileReader, meta, cacheManager, sharedCache, null)) {
+                new BTreeIndexReader(keySerializer, fileReader, meta, cache, null)) {
             assertThat(reader.visitEqual(500).get().results().contains(500L)).isTrue();
         }
     }

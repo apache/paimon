@@ -68,6 +68,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Test read write for Vortex file format. */
@@ -123,8 +124,31 @@ public class VortexReaderWriterTest {
     }
 
     @Test
-    public void testScanWithZeroLimitAndOpenEndedRange(@TempDir java.nio.file.Path tempDir)
-            throws Exception {
+    public void testPartitionOwnership(@TempDir java.nio.file.Path tempDir) throws Exception {
+        Path path = writeScanFile(tempDir);
+        try (RootAllocator allocator = new RootAllocator();
+                DataSource source =
+                        DataSource.open(
+                                VortexSessions.shared(), path.toString(), Collections.emptyMap());
+                Scan scan = source.scan(ImmutableScanOptions.builder().build());
+                Partition partition = scan.next()) {
+            scan.close();
+            source.close();
+            assertThrows(IllegalStateException.class, scan::hasNext);
+            assertThrows(IllegalStateException.class, source::rowCount);
+
+            // A returned partition outlives the scan. Only the stream owns it after transfer.
+            try (ArrowBatchStream stream = partition.scanArrow(allocator)) {
+                partition.close();
+                assertThrows(IllegalStateException.class, () -> partition.scanArrow(allocator));
+                try (ArrowBatch batch = stream.next()) {
+                    assertEquals(3, batch.rowCount());
+                }
+            }
+        }
+    }
+
+    private static Path writeScanFile(java.nio.file.Path tempDir) throws Exception {
         RowType rowType = RowType.of(DataTypes.INT());
         VortexFileFormat format =
                 new VortexFileFormatFactory()
@@ -137,7 +161,13 @@ public class VortexReaderWriterTest {
             writer.addElement(GenericRow.of(2));
             writer.addElement(GenericRow.of(3));
         }
+        return path;
+    }
 
+    @Test
+    public void testScanWithZeroLimitAndOpenEndedRange(@TempDir java.nio.file.Path tempDir)
+            throws Exception {
+        Path path = writeScanFile(tempDir);
         try (RootAllocator allocator = new RootAllocator();
                 DataSource source =
                         DataSource.open(

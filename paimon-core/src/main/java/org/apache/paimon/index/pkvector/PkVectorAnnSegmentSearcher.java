@@ -31,7 +31,9 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceFile;
 import org.apache.paimon.index.pk.PrimaryKeyIndexSourceMeta;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.BatchVectorRangeSearch;
 import org.apache.paimon.predicate.BatchVectorSearch;
+import org.apache.paimon.predicate.VectorDistanceRange;
 import org.apache.paimon.predicate.VectorSearch;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.IOUtils;
@@ -40,6 +42,7 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -180,33 +183,7 @@ public class PkVectorAnnSegmentSearcher {
         if (segment.rowCount() == 0) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
-        GlobalIndexer indexer =
-                GlobalIndexer.create(
-                        segment.indexType(), Collections.singletonList(vectorField), indexOptions);
-        checkArgument(
-                indexer instanceof VectorGlobalIndexer,
-                "Index algorithm %s does not implement VectorGlobalIndexer.",
-                segment.indexType());
-        String readerMetric =
-                VectorSearchMetric.normalize(((VectorGlobalIndexer) indexer).metric());
-        checkArgument(
-                metric.equals(readerMetric),
-                "ANN segment metric %s does not match index reader metric %s.",
-                metric,
-                readerMetric);
-
-        GlobalIndexIOMeta ioMeta =
-                new GlobalIndexIOMeta(
-                        annSegmentFile.path(segment),
-                        segment.fileSize(),
-                        globalIndexMeta.indexMeta());
-        GlobalIndexReader reader =
-                indexer.createReader(
-                        meta -> fileIO.newInputStream(meta.filePath()),
-                        Collections.singletonList(ioMeta),
-                        segment.rowCount(),
-                        null,
-                        executor);
+        GlobalIndexReader reader = openReader(segment, globalIndexMeta);
         try {
             VectorSearch search = new VectorSearch(query, limit, vectorField.name(), searchOptions);
             RoaringNavigableMap64 liveRows =
@@ -279,33 +256,7 @@ public class PkVectorAnnSegmentSearcher {
             }
             return CompletableFuture.completedFuture(Collections.unmodifiableList(results));
         }
-        GlobalIndexer indexer =
-                GlobalIndexer.create(
-                        segment.indexType(), Collections.singletonList(vectorField), indexOptions);
-        checkArgument(
-                indexer instanceof VectorGlobalIndexer,
-                "Index algorithm %s does not implement VectorGlobalIndexer.",
-                segment.indexType());
-        String readerMetric =
-                VectorSearchMetric.normalize(((VectorGlobalIndexer) indexer).metric());
-        checkArgument(
-                metric.equals(readerMetric),
-                "ANN segment metric %s does not match index reader metric %s.",
-                metric,
-                readerMetric);
-
-        GlobalIndexIOMeta ioMeta =
-                new GlobalIndexIOMeta(
-                        annSegmentFile.path(segment),
-                        segment.fileSize(),
-                        globalIndexMeta.indexMeta());
-        GlobalIndexReader reader =
-                indexer.createReader(
-                        meta -> fileIO.newInputStream(meta.filePath()),
-                        Collections.singletonList(ioMeta),
-                        segment.rowCount(),
-                        null,
-                        executor);
+        GlobalIndexReader reader = openReader(segment, globalIndexMeta);
         try {
             BatchVectorSearch search =
                     new BatchVectorSearch(queries, limit, vectorField.name(), searchOptions);
@@ -347,6 +298,112 @@ public class PkVectorAnnSegmentSearcher {
             IOUtils.closeQuietly(reader);
             throw t;
         }
+    }
+
+    private GlobalIndexReader openReader(IndexFileMeta segment, GlobalIndexMeta globalIndexMeta) {
+        GlobalIndexer indexer =
+                GlobalIndexer.create(
+                        segment.indexType(), Collections.singletonList(vectorField), indexOptions);
+        checkArgument(
+                indexer instanceof VectorGlobalIndexer,
+                "Index algorithm %s does not implement VectorGlobalIndexer.",
+                segment.indexType());
+        String readerMetric =
+                VectorSearchMetric.normalize(((VectorGlobalIndexer) indexer).metric());
+        checkArgument(
+                metric.equals(readerMetric),
+                "ANN segment metric %s does not match index reader metric %s.",
+                metric,
+                readerMetric);
+
+        GlobalIndexIOMeta ioMeta =
+                new GlobalIndexIOMeta(
+                        annSegmentFile.path(segment),
+                        segment.fileSize(),
+                        globalIndexMeta.indexMeta());
+        return indexer.createReader(
+                meta -> fileIO.newInputStream(meta.filePath()),
+                Collections.singletonList(ioMeta),
+                segment.rowCount(),
+                null,
+                executor);
+    }
+
+    void searchRange(
+            IndexFileMeta segment,
+            PrimaryKeyIndexSourceMeta sourceMeta,
+            float[][] queries,
+            VectorDistanceRange range,
+            Map<String, DeletionVector> deletionVectors,
+            Set<String> activeSourceFiles,
+            Map<String, List<Range>> rowRangesByFile,
+            Map<String, String> searchOptions,
+            PrimaryKeyVectorBucketSearch.RangeConsumer consumer)
+            throws IOException {
+        if (segment.rowCount() == 0) {
+            return;
+        }
+        List<PrimaryKeyIndexSourceFile> sources = sourceMeta.sourceFiles();
+        RoaringNavigableMap64 live =
+                liveRowPositions(sources, activeSourceFiles, deletionVectors, rowRangesByFile);
+        if (live != null && live.isEmpty()) {
+            return;
+        }
+        // A range may match every ordinal. Locate its file without walking the whole level
+        // for every hit, including when earlier sources have been pruned.
+        long[] ends = new long[sources.size()];
+        long count = 0;
+        for (int i = 0; i < sources.size(); i++) {
+            count = Math.addExact(count, sources.get(i).rowCount());
+            ends[i] = count;
+        }
+        try (GlobalIndexReader reader = openReader(segment, segment.globalIndexMeta())) {
+            boolean supported =
+                    reader.visitBatchVectorRangeSearchWithDistances(
+                            new BatchVectorRangeSearch(queries, range, searchOptions, live),
+                            metric,
+                            (query, ordinals, distances) -> {
+                                List<PkVectorSearchResult> hits = new ArrayList<>(ordinals.length);
+                                for (int i = 0; i < ordinals.length; i++) {
+                                    long ordinal = ordinals[i];
+                                    checkArgument(
+                                            ordinal >= 0
+                                                    && ordinal < ends[ends.length - 1]
+                                                    && (live == null || live.contains(ordinal)),
+                                            "ANN segment %s returned an invalid row position %s.",
+                                            segment.fileName(),
+                                            ordinal);
+                                    int file = sourceIndex(ends, ordinal);
+                                    long start = file == 0 ? 0 : ends[file - 1];
+                                    hits.add(
+                                            new PkVectorSearchResult(
+                                                    sources.get(file).fileName(),
+                                                    ordinal - start,
+                                                    distances[i]));
+                                }
+                                consumer.accept(query, hits);
+                            });
+            if (!supported) {
+                throw new UnsupportedOperationException(
+                        "Vector index "
+                                + segment.indexType()
+                                + " does not support distance range search.");
+            }
+        }
+    }
+
+    private static int sourceIndex(long[] ends, long ordinal) {
+        int low = 0;
+        int high = ends.length - 1;
+        while (low < high) {
+            int middle = (low + high) >>> 1;
+            if (ends[middle] <= ordinal) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low;
     }
 
     private List<PkVectorSearchResult> mapResults(

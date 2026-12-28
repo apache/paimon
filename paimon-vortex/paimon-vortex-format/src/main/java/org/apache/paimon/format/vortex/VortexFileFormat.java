@@ -19,6 +19,7 @@
 package org.apache.paimon.format.vortex;
 
 import org.apache.paimon.arrow.vector.ArrowFormatCWriter;
+import org.apache.paimon.arrow.vector.ArrowFormatWriter;
 import org.apache.paimon.format.FileFormat;
 import org.apache.paimon.format.FileFormatFactory;
 import org.apache.paimon.format.FormatReaderFactory;
@@ -54,6 +55,8 @@ import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.types.VariantType;
 import org.apache.paimon.types.VectorType;
 
+import dev.vortex.arrow.ArrowAllocation;
+
 import javax.annotation.Nullable;
 
 import java.util.List;
@@ -71,6 +74,13 @@ public class VortexFileFormat extends FileFormat {
                                     + "in the background. The pool is shared by the whole JVM "
                                     + "and only grows. With 0 threads, only the thread that "
                                     + "reads or writes a file drives the native work for it.");
+
+    public static final ConfigOption<Boolean> COMPACT_ENCODINGS =
+            ConfigOptions.key("vortex.compact-encodings")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Use compact Vortex encodings to reduce file size at the cost of read throughput.");
 
     /**
      * The newest edition that Paimon 2.0 and 2.1 can read. These versions read Vortex with Vortex
@@ -121,16 +131,22 @@ public class VortexFileFormat extends FileFormat {
 
     @Override
     public FormatWriterFactory createWriterFactory(RowType type) {
+        // A cancelled native task can release exported buffers after abort returns. Borrow the
+        // process allocator so those callbacks can still release their references.
+        int batchRows = Math.max(formatContext.writeBatchSize(), MIN_WRITE_BATCH_ROWS);
+        long batchMemory = formatContext.writeBatchMemory().getBytes();
         return new VortexWriterFactory(
                 () ->
                         new ArrowFormatCWriter(
-                                type,
-                                Math.max(formatContext.writeBatchSize(), MIN_WRITE_BATCH_ROWS),
-                                true,
-                                formatContext.writeBatchMemory().getBytes(),
-                                null),
+                                ArrowFormatWriter.forBorrowedAllocator(
+                                        type,
+                                        batchRows,
+                                        true,
+                                        ArrowAllocation.rootAllocator(),
+                                        batchMemory)),
                 workerThreads(),
-                formatContext.options().get(WRITE_EDITION));
+                formatContext.options().get(WRITE_EDITION),
+                formatContext.options().get(COMPACT_ENCODINGS));
     }
 
     @Override

@@ -193,6 +193,48 @@ class SnapshotManagerTest(unittest.TestCase):
             manager.try_get_earliest_snapshot()
 
 
+class SnapshotManagerEarlierThanTest(unittest.TestCase):
+    """Java TimeTravelUtil.earlierThanTimeMills semantics for batch reads."""
+
+    def _manager(self, snapshots):
+        file_io = Mock()
+        file_io.exists.return_value = True
+        file_io.read_file_utf8.return_value = "1"
+        manager = _build_manager(file_io)
+        latest_id = max(snapshots)
+        manager.get_latest_snapshot = lambda: snapshots[latest_id]
+        manager.get_snapshot_by_id = lambda sid: snapshots.get(sid)
+        return manager
+
+    def test_returns_latest_snapshot_strictly_before_timestamp(self):
+        manager = self._manager({
+            2: _create_mock_snapshot_with_time(2, 2000),
+            3: _create_mock_snapshot_with_time(3, 3000),
+        })
+
+        self.assertEqual(manager.earlier_than_time_mills(2500), 2)
+        self.assertEqual(manager.earlier_than_time_mills(3000), 2)
+        self.assertEqual(manager.earlier_than_time_mills(4000), 3)
+
+    def test_equal_earliest_timestamp_starts_at_that_snapshot(self):
+        manager = self._manager({
+            2: _create_mock_snapshot_with_time(2, 2000),
+            3: _create_mock_snapshot_with_time(3, 3000),
+        })
+
+        # id + 1 must point back at the earliest snapshot itself.
+        self.assertEqual(manager.earlier_than_time_mills(2000), 1)
+
+    def test_returns_none_when_every_snapshot_is_newer(self):
+        manager = self._manager({
+            2: _create_mock_snapshot_with_time(2, 2000),
+            3: _create_mock_snapshot_with_time(3, 3000),
+        })
+
+        self.assertIsNone(manager.earlier_than_time_mills(1999))
+        self.assertIsNone(manager.earlier_than_time_mills(0))
+
+
 def _file_info(path):
     info = Mock()
     info.path = path

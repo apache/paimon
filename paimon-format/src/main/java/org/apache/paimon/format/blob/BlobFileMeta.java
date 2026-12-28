@@ -41,6 +41,10 @@ public class BlobFileMeta {
 
     public BlobFileMeta(SeekableInputStream in, long fileSize, @Nullable RoaringBitmap32 selection)
             throws IOException {
+        this(readIndex(in, fileSize), selection);
+    }
+
+    static Index readIndex(SeekableInputStream in, long fileSize) throws IOException {
         if (fileSize < FILE_FOOTER_LENGTH) {
             throw new IOException(
                     String.format(
@@ -106,6 +110,27 @@ public class BlobFileMeta {
                             offset, indexStart));
         }
 
+        return new Index(blobLengths, blobOffsets);
+    }
+
+    /** Full file index. The row selection and BLOB payloads are never cached. */
+    static final class Index {
+        private final long[] lengths;
+        private final long[] offsets;
+
+        private Index(long[] lengths, long[] offsets) {
+            this.lengths = lengths;
+            this.offsets = offsets;
+        }
+
+        long retainedSizeInBytes() {
+            return 64L + 2L * Long.BYTES * lengths.length;
+        }
+    }
+
+    BlobFileMeta(Index index, @Nullable RoaringBitmap32 selection) throws IOException {
+        long[] blobLengths = index.lengths;
+        long[] blobOffsets = index.offsets;
         int[] returnedPositions = null;
         if (selection != null) {
             long selectionCardinality = selection.getCardinality();

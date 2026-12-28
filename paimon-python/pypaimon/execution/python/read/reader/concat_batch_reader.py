@@ -16,7 +16,8 @@
 # under the License.
 
 import collections
-from typing import Callable, Dict, List, Optional, Tuple
+from itertools import islice
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import pyarrow as pa
 from pyarrow import RecordBatch
@@ -246,7 +247,11 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
 
     def __init__(self, suppliers: Dict[FieldBunch, Callable[[], RecordBatchReader]],
                  ranges: List[Tuple[int, List[Optional[Tuple[FieldBunch, int]]]]],
-                 schema: pa.Schema, batch_size: int):
+                 schema: pa.Schema, batch_size: int,
+                 system_columns: Optional[Dict[str, Iterator[int]]] = None,
+                 partition_values: Optional[Dict[str, pa.Scalar]] = None):
+        self._partition_values = partition_values or {}
+        self._system_columns = system_columns or {}
         self._suppliers = suppliers
         self._ranges = iter(ranges)
         self._schema = schema
@@ -282,7 +287,11 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
         fields = list(self._schema)
         arrays = []
         for i, column in enumerate(self._columns):
-            if column is None:
+            if fields[i].name in self._system_columns:
+                arrays.append(pa.array(islice(self._system_columns[fields[i].name], count), type=fields[i].type))
+            elif fields[i].name in self._partition_values:
+                arrays.append(pa.repeat(self._partition_values[fields[i].name], count))
+            elif column is None:
                 arrays.append(pa.nulls(count, type=fields[i].type))
             else:
                 source, position = column
@@ -299,6 +308,8 @@ class DataEvolutionRangeMergeReader(RecordBatchReader):
             elif count < batch.num_rows:
                 self._buffers[source] = batch.slice(count)
         self._remaining -= count
+        if not fields:
+            return zero_column_batch(count, self._schema.metadata)
         return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields, metadata=self._schema.metadata))
 
     def close(self) -> None:

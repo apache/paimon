@@ -22,7 +22,6 @@ from itertools import chain
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.read.search.primary_key_vector_read import (
     PrimaryKeyVectorRead, _active_file_names, _deleted_positions,
@@ -76,11 +75,10 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         if indexed_limit > 2147483647:
             raise ValueError("Vector search limit overflow: limit=%d" % self._limit)
         indexed = self._search_indexed_candidates(plan, indexed_limit)
-        if self._configured_refine_factor(index_type) > 0:
+        if self._configured_refine_factor(index_type) > 0 and any(indexed):
             indexed = self._rerank_indexed_batch(plan, indexed, index_type)
-        exact = ([[] for _ in self._query_vectors]
-                 if self._table.options.vector_index_search_mode() == GlobalIndexSearchMode.FAST
-                 else self._search_exact_candidates(plan))
+        exact = (self._search_exact_candidates(plan) if self._prepare_exact_search(plan)
+                 else [[] for _ in self._query_vectors])
         sources = [split.data_split for split in plan.splits()]
         return [PrimaryKeyScoredResult(plan.snapshot_id, sources, _top_k(chain(ann, raw), self._limit))
                 for ann, raw in zip(indexed, exact)]
@@ -102,6 +100,8 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
                 source = PrimaryKeyIndexSourceMeta.from_index_file(payload)
                 include = _include_row_ids(
                     split, source.source_files, deleted, active_files=active_files)
+                if include is not None and include.is_empty():
+                    continue
                 count = sum(file.row_count for file in source.source_files)
                 reader, offset = self._open_offset_reader([payload], 0, count - 1)
                 try:

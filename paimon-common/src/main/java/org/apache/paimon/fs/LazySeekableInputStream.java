@@ -16,10 +16,8 @@
  * limitations under the License.
  */
 
-package org.apache.paimon.globalindex.btree;
+package org.apache.paimon.fs;
 
-import org.apache.paimon.fs.SeekableInputStream;
-import org.apache.paimon.fs.VectoredReadable;
 import org.apache.paimon.utils.IOUtils;
 
 import java.io.IOException;
@@ -31,10 +29,10 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>Positional reads are thread-safe. Sequential reads are not, like other input streams.
  */
-class LazySeekableInputStream extends SeekableInputStream implements VectoredReadable {
+public class LazySeekableInputStream extends SeekableInputStream implements VectoredReadable {
 
     /** Opens the underlying stream. */
-    interface Opener {
+    public interface Opener {
         SeekableInputStream open() throws IOException;
     }
 
@@ -44,11 +42,12 @@ class LazySeekableInputStream extends SeekableInputStream implements VectoredRea
     private final Object openLock = new Object();
     private volatile boolean closed;
 
-    LazySeekableInputStream(Opener opener) {
+    public LazySeekableInputStream(Opener opener) {
         this.opener = opener;
     }
 
-    private SeekableInputStream delegate() throws IOException {
+    /** Opens the stream if necessary to access native capabilities such as vectored reads. */
+    public SeekableInputStream delegate() throws IOException {
         SeekableInputStream in = delegate.get();
         if (in != null) {
             checkNotClosed();

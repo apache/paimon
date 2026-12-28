@@ -27,6 +27,8 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.PositionOutputStream;
 
+import dev.vortex.api.Session;
+
 import java.io.IOException;
 import java.util.function.Supplier;
 
@@ -41,12 +43,22 @@ public class VortexWriterFactory implements FormatWriterFactory, SupportsDirectW
     private final Supplier<ArrowFormatCWriter> cWriterSupplier;
     private final int workerThreads;
     private final String edition;
+    private final boolean compact;
 
     public VortexWriterFactory(
             Supplier<ArrowFormatCWriter> cWriterSupplier, int workerThreads, String edition) {
+        this(cWriterSupplier, workerThreads, edition, false);
+    }
+
+    public VortexWriterFactory(
+            Supplier<ArrowFormatCWriter> cWriterSupplier,
+            int workerThreads,
+            String edition,
+            boolean compact) {
         this.cWriterSupplier = cWriterSupplier;
         this.workerThreads = workerThreads;
         this.edition = edition;
+        this.compact = compact;
     }
 
     @VisibleForTesting
@@ -58,18 +70,16 @@ public class VortexWriterFactory implements FormatWriterFactory, SupportsDirectW
     public FormatWriter create(PositionOutputStream positionOutputStream, String compression)
             throws IOException {
         VortexSessions.ensureWorkerThreads(workerThreads);
+        Session session = VortexSessions.forWriting(edition);
         return new VortexRecordsWriter(
-                cWriterSupplier.get(),
-                VortexOutput.of(positionOutputStream),
-                VortexSessions.forWriting(edition));
+                cWriterSupplier, VortexOutput.of(positionOutputStream), session, compact);
     }
 
     @Override
     public FormatWriter create(FileIO fileIO, Path path, String compression) throws IOException {
         VortexSessions.ensureWorkerThreads(workerThreads);
+        Session session = VortexSessions.forWriting(edition);
         return new VortexRecordsWriter(
-                cWriterSupplier.get(),
-                VortexOutput.of(fileIO, path),
-                VortexSessions.forWriting(edition));
+                cWriterSupplier, VortexOutput.of(fileIO, path), session, compact);
     }
 }

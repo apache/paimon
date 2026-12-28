@@ -37,6 +37,7 @@ from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.read.split import DataSplit
 from pypaimon.execution.python.read.split_read import (
+    DataEvolutionSplitRead,
     RawFileSplitRead,
     _row_ranges_by_file,
     _split_local_row_ranges_by_file,
@@ -110,6 +111,11 @@ def _file(name, first_row_id, row_count, max_sequence_number):
 
 
 class DataEvolutionDeletionVectorTest(unittest.TestCase):
+    def test_dedicated_group_ignores_other_groups_deletion_vector(self):
+        reader = object.__new__(DataEvolutionSplitRead)
+        reader.deletion_file_readers = {"normal.parquet": BitmapDeletionVector}
+        self.assertIsNone(reader._read_deletion_vector([_file("image.blob", 0, 2, 1)]))
+
     def test_retrieve_anchor_file_uses_oldest_normal_file(self):
         files = [
             _file("field-2.blob", 0, 5, 1),

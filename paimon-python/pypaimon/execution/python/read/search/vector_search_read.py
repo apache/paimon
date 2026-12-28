@@ -531,22 +531,30 @@ class AbstractVectorSearchReadImpl:
 
     def _search_index_splits(self, splits, query, search_limit, snapshot, batch=False):
         pre_filters = self._pre_filters(splits, snapshot)
+        # None means the whole split matches. Keep the original indices in plan order.
+        if pre_filters:
+            active_indices = [
+                i for i, include in enumerate(pre_filters)
+                if include is None or not include.is_empty()
+            ]
+        else:
+            active_indices = range(len(splits))
+
         # Native readers finish their search before returning a completed Future.
         # Schedule the entire open/search/close operation, not just Future.result().
         metric_lock = Lock()
         evaluate = self._eval_batch if batch else self._eval
 
-        def search(i):
-            include = pre_filters[i] if pre_filters else None
-            if include is not None and include.is_empty():
-                return [None] * len(query) if batch else None
+        def search(position):
+            i = active_indices[position]
             split = splits[i]
+            include = pre_filters[i] if pre_filters else None
             return evaluate(
                 split.row_range_start, split.row_range_end, split.vector_index_files,
                 query, search_limit, include, metric_lock,
             ).result()
 
-        yield from self._map_index_splits(len(splits), search)
+        yield from self._map_index_splits(len(active_indices), search)
 
     def _map_index_splits(self, split_count, operation):
         option = CoreOptions.GLOBAL_INDEX_THREAD_NUM

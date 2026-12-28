@@ -34,7 +34,7 @@ import pyarrow
 from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
 
-from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units
+from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units, _unwrap_encoded_scalar
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import (
     AtomicType, DataField, PyarrowFieldParser)
@@ -46,22 +46,11 @@ if TYPE_CHECKING:  # pragma: no cover - type-only import
 
 _PREDICATE_NOT_SUPPORTED = "This predicate is not supported on system tables"
 _STRING_PREDICATES = ("startsWith", "endsWith", "contains", "like", "notLike")
-_ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
-if hasattr(pyarrow, "RunEndEncodedScalar"):
-    _ENCODED_SCALAR_TYPES += (pyarrow.RunEndEncodedScalar,)
 
 # Value comparisons (equal / greater-than / is-in / ...) have no PyArrow
 # compute kernel for nested columns such as ``$files.write_cols`` or
 # ``$table_indexes.dv_ranges``; only null checks work there.
 _COMPARISON_NEEDS_SCALAR = ("isNull", "isNotNull")
-
-
-def _unwrap_encoded_scalar(value):
-    # as_py() can turn a valid encoded timestamp into pandas.NaT.
-    # Custom extension scalar classes can give their storage a different meaning.
-    while type(value) in _ENCODED_SCALAR_TYPES and value.is_valid:
-        value = value.value
-    return value
 
 
 class SystemTableRead:
@@ -166,6 +155,9 @@ class SystemTableRead:
     def _filter_rows(
         self, arrow_table: pyarrow.Table, predicate: Predicate, fields: List[DataField]
     ) -> pyarrow.Table:
+        # Predicates without field references have the same result for every row.
+        if not fields:
+            return arrow_table if self._test_row(predicate, (), {}) else arrow_table.slice(0, 0)
         # Keep timestamps as scalars until their comparison is reached.
         columns = []
         for field in fields:
@@ -194,6 +186,10 @@ class SystemTableRead:
         return matched
 
     def _test_leaf(self, predicate: Predicate, row: tuple, literal_cache: dict) -> bool:
+        constant = predicate.constant_value()
+        if constant is not None:
+            return constant
+
         value = row[predicate.index]
         if predicate.method == "like":
             # SQL '_' matches a newline too, as in Java's Like predicate.

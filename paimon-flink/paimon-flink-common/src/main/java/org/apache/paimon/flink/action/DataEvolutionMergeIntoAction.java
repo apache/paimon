@@ -389,14 +389,6 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                 wholeCols.put(topCol, entry.getValue());
             } else {
                 // nested sub-field update
-                if (!nestedFieldEnabled) {
-                    throw new UnsupportedOperationException(
-                            "Updating a nested sub-field ('"
-                                    + entry.getKey()
-                                    + "') requires '"
-                                    + CoreOptions.DATA_EVOLUTION_NESTED_FIELD_ENABLED.key()
-                                    + "=true'.");
-                }
                 if (path.size() > 2) {
                     throw new UnsupportedOperationException(
                             "Sub-field-level data evolution only supports one level of nesting, "
@@ -409,6 +401,13 @@ public class DataEvolutionMergeIntoAction extends TableActionBase {
                             "Conflicting updates for column '" + topCol + "' in SET clause.");
                 }
                 String subName = path.get(1);
+                DataType topType = table.rowType().getField(topCol).type();
+                if (!(topType instanceof RowType) || !((RowType) topType).containsField(subName)) {
+                    throw new RuntimeException(
+                            String.format(
+                                    "Invalid column reference '%s' of table '%s' at matched-upsert action.",
+                                    entry.getKey(), identifier.getFullName()));
+                }
                 LinkedHashMap<String, String> subs =
                         nestedCols.computeIfAbsent(topCol, k -> new LinkedHashMap<>());
                 if (subs.containsKey(subName)) {

@@ -52,6 +52,38 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "If true, map Paimon TIMESTAMP to Spark TIMESTAMP instead of TIMESTAMP_NTZ.");
 
+    public static final ConfigOption<Boolean> OPTIMIZE_IN_SUBQUERY_ENABLED =
+            key("join.in-subquery.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to use a semi join inside a positive IN subquery that projects only the "
+                                    + "left key of an inner join on append tables.");
+
+    public static final ConfigOption<Boolean> DEDUPLICATE_SEMI_JOIN_KEYS_ENABLED =
+            key("join.deduplicate-semi-keys.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to group repeated build keys before a null-safe semi join over append "
+                                    + "tables.");
+
+    public static final ConfigOption<Boolean> PRUNE_EMPTY_JOINS_ENABLED =
+            key("join.prune-empty.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to prune an inner join when planning a filtered append scan proves that it "
+                                    + "has no input splits. This can require extra metadata reads.");
+
+    public static final ConfigOption<Boolean> FILTER_RANK_CANDIDATES_ENABLED =
+            key("rank.filter-candidates.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to discard rows that cannot qualify for a bounded rank before shuffling an "
+                                    + "append table. Spark still computes the final rank.");
+
     public static final ConfigOption<Integer> VECTOR_SEARCH_LATERAL_JOIN_PARALLELISM =
             key("vector-search.lateral-join.parallelism")
                     .intType()
