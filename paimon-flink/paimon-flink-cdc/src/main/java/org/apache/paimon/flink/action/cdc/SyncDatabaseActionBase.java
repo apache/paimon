@@ -219,7 +219,14 @@ public abstract class SyncDatabaseActionBase extends SynchronizationActionBase {
     @Nullable
     private ComputedColumnResolver computedColumnResolver() {
         return supportsDeferredComputedColumns()
-                ? new ComputedColumnResolver(computedColumnArgs, metadataConverters, caseSensitive)
+                ? new ComputedColumnResolver(
+                        computedColumnArgs,
+                        metadataConverters,
+                        caseSensitive,
+                        // The tables discarded by the action must not be resolved, their records
+                        // are dropped by the sink and their fields may not match.
+                        new ComputedColumnResolver.SourceTableFilter(
+                                includingDbs, excludingDbs, includingTables, excludingTables))
                 : null;
     }
 

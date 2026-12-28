@@ -154,7 +154,8 @@ public abstract class AbstractRecordParser
             Map<String, String> metadataValues) {
         if (computedColumnResolver != null) {
             computedColumns =
-                    computedColumnResolver.resolve(getTableName(), schemaBuilder.dataFields());
+                    computedColumnResolver.resolve(
+                            getDatabaseName(), getTableName(), schemaBuilder.dataFields());
         }
         Set<String> base64EncodedFields =
                 computedColumns.isEmpty()

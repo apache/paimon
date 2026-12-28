@@ -135,6 +135,66 @@ class KafkaComputedColumnOnSourceFieldTest {
                 .hasMessageContaining("BIGINT");
     }
 
+    @Test
+    void testExcludedTableIsNotResolved() {
+        AbstractRecordParser parser =
+                createParser(
+                        "canal-json",
+                        Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"),
+                        new ComputedColumnResolver.SourceTableFilter(".*", null, "orders", null));
+
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"customers\","
+                                + "\"data\":[{\"id\":1}]}"),
+                new ListCollector<>(records));
+
+        // The record of a table which the action discards must not fail the job.
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).cdcSchema().fields())
+                .extracting(DataField::name)
+                .containsExactly("id");
+
+        records.clear();
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                                + "\"data\":[{\"create_time\":\"2024-12-30 10:00:00.000\"}]}"),
+                new ListCollector<>(records));
+        assertThat(records.get(0).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("dt", "2024-12-30");
+    }
+
+    @Test
+    void testMultiplexedDatabasesResolveIndependently() {
+        AbstractRecordParser parser =
+                createParser(
+                        "canal-json",
+                        Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"));
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop_a\",\"table\":\"orders\","
+                                + "\"data\":[{\"create_time\":\"2024-12-30 10:00:00.000\"}]}"),
+                new ListCollector<>(records));
+        assertThat(records.get(0).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("dt", "2024-12-30");
+
+        // The same table name of another database must resolve its own fields.
+        assertThatThrownBy(
+                        () ->
+                                parser.flatMap(
+                                        recordFromJson(
+                                                "{\"type\":\"INSERT\",\"database\":\"shop_b\","
+                                                        + "\"table\":\"orders\","
+                                                        + "\"data\":[{\"id\":1}]}"),
+                                        new ListCollector<>(records)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("table 'shop_b.orders'");
+    }
+
     private static CdcSourceRecord recordFromJson(String value) {
         JsonNode json = JsonSerdeUtil.fromJson(value, JsonNode.class);
         return new CdcSourceRecord("test-topic", null, json);
@@ -142,6 +202,13 @@ class KafkaComputedColumnOnSourceFieldTest {
 
     private static AbstractRecordParser createParser(
             String format, List<String> computedColumnArgs) {
+        return createParser(format, computedColumnArgs, null);
+    }
+
+    private static AbstractRecordParser createParser(
+            String format,
+            List<String> computedColumnArgs,
+            ComputedColumnResolver.SourceTableFilter sourceTableFilter) {
         AbstractRecordParser parser;
         TypeMapping mapping = TypeMapping.defaultMapping();
         switch (format) {
@@ -158,7 +225,8 @@ class KafkaComputedColumnOnSourceFieldTest {
                 throw new IllegalArgumentException(format);
         }
         return parser.withComputedColumnResolver(
-                new ComputedColumnResolver(computedColumnArgs, new CdcMetadataConverter[0], true));
+                new ComputedColumnResolver(
+                        computedColumnArgs, new CdcMetadataConverter[0], true, sourceTableFilter));
     }
 
     private static CdcSourceRecord record(String format) {

@@ -278,12 +278,13 @@ A computed column can reference a field of the synchronized table itself:
 ```
 
 The fields of a table are not known until its first record arrives, so the expression is resolved
-per table with the field types carried by that record. A `--computed_column` definition applies to
-every synchronized table: when the record that discovers a table lacks the referenced field, and
-the field is neither a metadata column nor an earlier computed column, the job fails and reports
-the table name and its available fields. Records arriving later may omit the field, in which case
-the computed value is null. Use `--including_tables` to restrict the definition to tables that
-have the field.
+per source database and table with the field types carried by that record. A `--computed_column`
+definition applies to every synchronized table: when the record that discovers a table lacks the
+referenced field, and the field is neither a metadata column nor an earlier computed column, the job
+fails and reports the table name and its available fields. Records arriving later may omit the
+field, in which case the computed value is null. Use `--including_dbs` and `--including_tables` to
+restrict the definition to tables that have the field; a table which is not synchronized is never
+resolved, so it cannot fail the job.
 
 If such a column is also a partition key, a row which omits the referenced field gets a null
 partition value.

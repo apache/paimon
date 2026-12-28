@@ -50,7 +50,9 @@ class ComputedColumnResolverTest {
 
         List<ComputedColumn> columns =
                 resolver.resolve(
-                        "orders", fields(new DataField(0, "create_time", DataTypes.STRING())));
+                        null,
+                        "orders",
+                        fields(new DataField(0, "create_time", DataTypes.STRING())));
 
         assertThat(columns).extracting(ComputedColumn::columnName).containsExactly("dt", "yr");
         Map<String, String> row = new HashMap<>();
@@ -70,13 +72,13 @@ class ComputedColumnResolverTest {
                         true);
         List<DataField> stringFields = fields(new DataField(0, "num", DataTypes.STRING()));
 
-        List<ComputedColumn> columns = resolver.resolve("orders", stringFields);
-        assertThat(resolver.resolve("orders", stringFields)).isSameAs(columns);
+        List<ComputedColumn> columns = resolver.resolve(null, "orders", stringFields);
+        assertThat(resolver.resolve(null, "orders", stringFields)).isSameAs(columns);
         assertThat(columns.get(0).columnType()).isEqualTo(DataTypes.STRING());
 
         // A schema evolution changes the type the expression is built from.
         List<ComputedColumn> evolved =
-                resolver.resolve("orders", fields(new DataField(0, "num", DataTypes.INT())));
+                resolver.resolve(null, "orders", fields(new DataField(0, "num", DataTypes.INT())));
         assertThat(evolved).isNotSameAs(columns);
         assertThat(evolved.get(0).columnType()).isEqualTo(DataTypes.INT());
         assertThat(evolved.get(0).eval("12345")).isEqualTo("12344");
@@ -93,7 +95,9 @@ class ComputedColumnResolverTest {
         assertThatThrownBy(
                         () ->
                                 resolver.resolve(
-                                        "orders", fields(new DataField(0, "id", DataTypes.INT()))))
+                                        null,
+                                        "orders",
+                                        fields(new DataField(0, "id", DataTypes.INT()))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Computed column 'dt'")
                 .hasMessageContaining("table 'orders'")
@@ -110,11 +114,13 @@ class ComputedColumnResolverTest {
                         true);
         List<ComputedColumn> columns =
                 resolver.resolve(
-                        "orders", fields(new DataField(0, "create_time", DataTypes.STRING())));
+                        null,
+                        "orders",
+                        fields(new DataField(0, "create_time", DataTypes.STRING())));
 
         // A record which omits the referenced field keeps the types resolved earlier.
         List<ComputedColumn> later =
-                resolver.resolve("orders", fields(new DataField(0, "id", DataTypes.INT())));
+                resolver.resolve(null, "orders", fields(new DataField(0, "id", DataTypes.INT())));
         assertThat(later).isSameAs(columns);
         assertThat(columns.get(0).evalFromRecord(Collections.singletonMap("id", "1"))).isNull();
     }
@@ -126,13 +132,72 @@ class ComputedColumnResolverTest {
                         Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"),
                         new CdcMetadataConverter[0],
                         true);
-        resolver.resolve("orders", fields(new DataField(0, "create_time", DataTypes.STRING())));
+        resolver.resolve(
+                null, "orders", fields(new DataField(0, "create_time", DataTypes.STRING())));
 
         ComputedColumnResolver copy = roundTrip(resolver);
         List<ComputedColumn> columns =
-                copy.resolve("orders", fields(new DataField(0, "create_time", DataTypes.STRING())));
+                copy.resolve(
+                        null,
+                        "orders",
+                        fields(new DataField(0, "create_time", DataTypes.STRING())));
 
         assertThat(columns.get(0).eval("2024-12-30 10:00:00.000")).isEqualTo("2024-12-30");
+    }
+
+    @Test
+    void testTableDiscardedByTheActionIsNotResolved() {
+        ComputedColumnResolver resolver =
+                new ComputedColumnResolver(
+                        Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"),
+                        new CdcMetadataConverter[0],
+                        true,
+                        new ComputedColumnResolver.SourceTableFilter(".*", null, "orders", null));
+
+        // A record of a table which is not synchronized must not fail the job.
+        assertThat(
+                        resolver.resolve(
+                                "shop",
+                                "customers",
+                                fields(new DataField(0, "id", DataTypes.INT()))))
+                .isEmpty();
+
+        assertThatThrownBy(
+                        () ->
+                                resolver.resolve(
+                                        "shop",
+                                        "orders",
+                                        fields(new DataField(0, "id", DataTypes.INT()))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt'")
+                .hasMessageContaining("table 'shop.orders'");
+    }
+
+    @Test
+    void testSameTableNameOfDifferentDatabasesIsResolvedIndependently() {
+        ComputedColumnResolver resolver =
+                new ComputedColumnResolver(
+                        Collections.singletonList("dt=date_format(create_time,yyyy-MM-dd)"),
+                        new CdcMetadataConverter[0],
+                        true);
+        List<DataField> fieldsWithReference =
+                fields(new DataField(0, "create_time", DataTypes.STRING()));
+
+        assertThat(
+                        resolver.resolve("shop_a", "orders", fieldsWithReference)
+                                .get(0)
+                                .eval("2024-12-30 10:00:00.000"))
+                .isEqualTo("2024-12-30");
+
+        // The fields of another database's table with the same name must not reuse the cache.
+        assertThatThrownBy(
+                        () ->
+                                resolver.resolve(
+                                        "shop_b",
+                                        "orders",
+                                        fields(new DataField(0, "id", DataTypes.INT()))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("table 'shop_b.orders'");
     }
 
     private static List<DataField> fields(DataField... fields) {
