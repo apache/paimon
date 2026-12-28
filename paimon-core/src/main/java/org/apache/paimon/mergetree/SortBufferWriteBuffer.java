@@ -61,6 +61,7 @@ public class SortBufferWriteBuffer implements WriteBuffer {
 
     private final RowType keyType;
     private final RowType valueType;
+    @Nullable private final FieldsComparator userDefinedSeqComparator;
     private final KeyValueSerializer serializer;
     private final SortBuffer buffer;
 
@@ -76,6 +77,7 @@ public class SortBufferWriteBuffer implements WriteBuffer {
             IOManager ioManager) {
         this.keyType = keyType;
         this.valueType = valueType;
+        this.userDefinedSeqComparator = userDefinedSeqComparator;
         this.serializer = new KeyValueSerializer(keyType, valueType);
 
         // key fields
@@ -177,8 +179,9 @@ public class SortBufferWriteBuffer implements WriteBuffer {
         MergeIterator mergeIterator =
                 new MergeIterator(
                         rawConsumer, buffer.sortedIterator(), keyComparator, mergeFunction);
-        while (mergeIterator.hasNext()) {
-            mergedConsumer.accept(mergeIterator.next());
+        KeyValue result;
+        while ((result = mergeIterator.next()) != null) {
+            mergedConsumer.accept(result);
         }
     }
 
@@ -186,37 +189,84 @@ public class SortBufferWriteBuffer implements WriteBuffer {
     public RecordReader<KeyValue> createReader(
             Comparator<InternalRow> keyComparator, MergeFunction<KeyValue> mergeFunction)
             throws IOException {
+        return createReader(keyComparator, mergeFunction, null);
+    }
+
+    /**
+     * Merges the buffer with sorted, unreduced groups from the real bucket. For equal user
+     * sequences, the real records precede the buffered records.
+     */
+    public RecordReader<KeyValue> createReader(
+            Comparator<InternalRow> keyComparator,
+            MergeFunction<KeyValue> mergeFunction,
+            @Nullable RecordReader<List<KeyValue>> realGroups)
+            throws IOException {
         MergeIterator mergeIterator =
                 new MergeIterator(null, buffer.sortedIterator(), keyComparator, mergeFunction);
         return new RecordReader<KeyValue>() {
 
-            private boolean read;
+            private boolean drainingBuffer;
             private boolean closed;
 
             @Nullable
             @Override
-            public RecordIterator<KeyValue> readBatch() {
-                if (read) {
+            public RecordIterator<KeyValue> readBatch() throws IOException {
+                if (drainingBuffer) {
                     return null;
                 }
-                read = true;
+                RecordIterator<List<KeyValue>> batch =
+                        realGroups == null ? null : realGroups.readBatch();
+                drainingBuffer = batch == null;
                 return new RecordIterator<KeyValue>() {
+                    @Nullable private List<KeyValue> group;
+
                     @Nullable
                     @Override
                     public KeyValue next() throws IOException {
-                        return mergeIterator.hasNext() ? mergeIterator.next() : null;
+                        if (batch == null) {
+                            return mergeIterator.next();
+                        }
+                        while (true) {
+                            if (group == null) {
+                                group = batch.next();
+                                if (group == null) {
+                                    // Wait for the next batch before draining the buffer.
+                                    return null;
+                                }
+                            }
+                            KeyValue result;
+                            if (mergeIterator.before(group.get(0).key())) {
+                                result = mergeIterator.mergeBufferedKey();
+                            } else {
+                                result = mergeIterator.mergeRealGroup(group);
+                                group = null;
+                            }
+                            if (result != null) {
+                                return result;
+                            }
+                        }
                     }
 
                     @Override
-                    public void releaseBatch() {}
+                    public void releaseBatch() {
+                        if (batch != null) {
+                            batch.releaseBatch();
+                        }
+                    }
                 };
             }
 
             @Override
-            public void close() {
+            public void close() throws IOException {
                 if (!closed) {
                     closed = true;
-                    clear();
+                    try {
+                        if (realGroups != null) {
+                            realGroups.close();
+                        }
+                    } finally {
+                        clear();
+                    }
                 }
             }
         };
@@ -246,9 +296,6 @@ public class SortBufferWriteBuffer implements WriteBuffer {
         private KeyValueSerializer current;
         private BinaryRow currentRow;
 
-        private KeyValue result;
-        private boolean advanced;
-
         private MergeIterator(
                 @Nullable KvConsumer rawConsumer,
                 MutableObjectIterator<BinaryRow> kvIter,
@@ -267,65 +314,71 @@ public class SortBufferWriteBuffer implements WriteBuffer {
             this.current = new KeyValueSerializer(keyType, valueType);
             this.currentRow = new BinaryRow(totalFieldCount);
             readOnce();
-            this.advanced = false;
         }
 
-        public boolean hasNext() throws IOException {
-            advanceIfNeeded();
-            return previousRow != null;
-        }
-
-        public KeyValue next() throws IOException {
-            advanceIfNeeded();
-            if (previousRow == null) {
-                return null;
+        @Nullable
+        private KeyValue next() throws IOException {
+            while (currentRow != null) {
+                KeyValue result = mergeBufferedKey();
+                if (result != null) {
+                    return result;
+                }
             }
-            advanced = false;
-            return result;
+            return null;
         }
 
-        private void advanceIfNeeded() throws IOException {
-            if (advanced) {
-                return;
-            }
-            advanced = true;
+        private boolean before(InternalRow key) {
+            return currentRow != null
+                    && keyComparator.compare(current.getReusedKv().key(), key) < 0;
+        }
 
+        private KeyValue mergeBufferedKey() throws IOException {
+            mergeFunctionWrapper.reset();
             do {
-                swapSerializers();
-                if (previousRow == null) {
-                    return;
-                }
-                mergeFunctionWrapper.reset();
-                mergeFunctionWrapper.add(
-                        requireCopy ? previous.getCopiedKv() : previous.getReusedKv());
-
-                while (readOnce()) {
-                    if (keyComparator.compare(
+                addBuffered();
+            } while (currentRow != null
+                    && keyComparator.compare(
                                     previous.getReusedKv().key(), current.getReusedKv().key())
-                            != 0) {
-                        break;
-                    }
-                    mergeFunctionWrapper.add(
-                            requireCopy ? current.getCopiedKv() : current.getReusedKv());
-                    swapSerializers();
-                }
-                result = mergeFunctionWrapper.getResult();
-            } while (result == null);
+                            == 0);
+            return mergeFunctionWrapper.getResult();
         }
 
-        private boolean readOnce() throws IOException {
-            try {
-                currentRow = kvIter.next(currentRow);
-            } catch (IOException e) {
-                throw new RuntimeException(e);
+        private KeyValue mergeRealGroup(List<KeyValue> group) throws IOException {
+            mergeFunctionWrapper.reset();
+            InternalRow key = group.get(0).key();
+            int index = 0;
+            while (currentRow != null
+                    && keyComparator.compare(current.getReusedKv().key(), key) == 0) {
+                while (index < group.size()
+                        && (userDefinedSeqComparator == null
+                                || userDefinedSeqComparator.compare(
+                                                group.get(index).value(),
+                                                current.getReusedKv().value())
+                                        <= 0)) {
+                    mergeFunctionWrapper.add(group.get(index++));
+                }
+                addBuffered();
             }
+            while (index < group.size()) {
+                mergeFunctionWrapper.add(group.get(index++));
+            }
+            return mergeFunctionWrapper.getResult();
+        }
+
+        private void addBuffered() throws IOException {
+            swapSerializers();
+            mergeFunctionWrapper.add(requireCopy ? previous.getCopiedKv() : previous.getReusedKv());
+            readOnce();
+        }
+
+        private void readOnce() throws IOException {
+            currentRow = kvIter.next(currentRow);
             if (currentRow != null) {
                 current.fromRow(currentRow);
                 if (rawConsumer != null) {
                     rawConsumer.accept(current.getReusedKv());
                 }
             }
-            return currentRow != null;
         }
 
         private void swapSerializers() {

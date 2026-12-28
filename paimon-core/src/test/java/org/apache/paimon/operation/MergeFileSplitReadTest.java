@@ -64,6 +64,8 @@ import org.apache.paimon.utils.IteratorRecordReader;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import javax.annotation.Nullable;
 
@@ -332,14 +334,46 @@ public class MergeFileSplitReadTest {
         }
     }
 
-    @Test
-    public void testPostponeMergeReaderPreservesKeyedNestedUpdateDelete() throws Exception {
+    private TestFileStore nestedUpdateStore(RowType valueType, Map<String, String> options)
+            throws Exception {
         RowType keyType =
                 RowType.of(
                         new DataField(
                                 SpecialFields.KEY_FIELD_ID_START,
                                 SpecialFields.KEY_FIELD_PREFIX + "k",
                                 new IntType(false)));
+        options.put(CoreOptions.MERGE_ENGINE.key(), "aggregation");
+        options.put("fields.items.aggregate-function", "nested_update");
+        options.put("fields.items.nested-key", "item_id");
+        MergeFunctionFactory<KeyValue> mfFactory =
+                AggregateMergeFunction.factory(
+                        Options.fromMap(options), valueType, Collections.singletonList("k"));
+        return createStore(
+                RowType.of(),
+                keyType,
+                valueType,
+                PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR,
+                mfFactory,
+                options);
+    }
+
+    private DataSplit realSplit(TestFileStore store) throws Exception {
+        long snapshotId = store.snapshotManager().latestSnapshotId();
+        List<DataFileMeta> realFiles =
+                store.newScan().withSnapshot(snapshotId).plan().files().stream()
+                        .map(ManifestEntry::file)
+                        .collect(Collectors.toList());
+        return DataSplit.builder()
+                .withSnapshot(snapshotId)
+                .withPartition(BinaryRow.EMPTY_ROW)
+                .withBucket(0)
+                .withDataFiles(realFiles)
+                .withBucketPath("not used")
+                .build();
+    }
+
+    @Test
+    public void testPostponeMergeReaderPreservesKeyedNestedUpdateDelete() throws Exception {
         RowType itemType =
                 RowType.of(
                         new DataField(2, "item_id", new IntType()),
@@ -348,22 +382,7 @@ public class MergeFileSplitReadTest {
                 RowType.of(
                         new DataField(0, "k", new IntType(false)),
                         new DataField(1, "items", new ArrayType(itemType)));
-
-        Map<String, String> options = new HashMap<>();
-        options.put(CoreOptions.MERGE_ENGINE.key(), "aggregation");
-        options.put("fields.items.aggregate-function", "nested_update");
-        options.put("fields.items.nested-key", "item_id");
-        MergeFunctionFactory<KeyValue> mfFactory =
-                AggregateMergeFunction.factory(
-                        Options.fromMap(options), valueType, Collections.singletonList("k"));
-        TestFileStore store =
-                createStore(
-                        RowType.of(),
-                        keyType,
-                        valueType,
-                        PrimaryKeyTableUtils.PrimaryKeyFieldsExtractor.EXTRACTOR,
-                        mfFactory,
-                        options);
+        TestFileStore store = nestedUpdateStore(valueType, new HashMap<>());
 
         List<KeyValue> realRecords =
                 Arrays.asList(
@@ -387,20 +406,6 @@ public class MergeFileSplitReadTest {
                                 false,
                                 GenericRow.of(10, BinaryString.fromString("base"))));
         store.commitData(realRecords, ignored -> BinaryRow.EMPTY_ROW, ignored -> 0);
-
-        long snapshotId = store.snapshotManager().latestSnapshotId();
-        List<DataFileMeta> realFiles =
-                store.newScan().withSnapshot(snapshotId).plan().files().stream()
-                        .map(ManifestEntry::file)
-                        .collect(Collectors.toList());
-        DataSplit realSplit =
-                DataSplit.builder()
-                        .withSnapshot(snapshotId)
-                        .withPartition(BinaryRow.EMPTY_ROW)
-                        .withBucket(0)
-                        .withDataFiles(realFiles)
-                        .withBucketPath("not used")
-                        .build();
 
         // Postpone input reduces (-D [10], +I [20]) for key 1 before merging with real bucket [10],
         // reduces (+I [40], -U [10]) for key 2 before merging with real bucket [10, 30], and
@@ -450,7 +455,7 @@ public class MergeFileSplitReadTest {
                         store.newRead()
                                 .withReadType(projectedValueType)
                                 .createPostponeMergeReader(
-                                        realSplit,
+                                        realSplit(store),
                                         new IteratorRecordReader<>(postponeRecords.iterator())))) {
             Map<Integer, List<String>> actual = new HashMap<>();
             while (reader.hasNext()) {
@@ -476,6 +481,81 @@ public class MergeFileSplitReadTest {
         GenericArray array = new GenericArray(items);
         InternalRow value = projected ? GenericRow.of(array) : GenericRow.of(key, array);
         return new KeyValue().replace(GenericRow.of(key), sequenceNumber, kind, value);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"parquet, ascending, loser-tree, 1, 3", "avro, descending, min-heap, 3, 1"})
+    void testPostponeMergeReaderInterleavedNestedDelete(
+            String format, String order, String engine, int first, int last) throws Exception {
+        RowType itemType =
+                RowType.of(
+                        new DataField(2, "item_id", new IntType()),
+                        new DataField(3, "v", new IntType()));
+        RowType valueType =
+                RowType.of(
+                        new DataField(0, "k", new IntType(false)),
+                        new DataField(1, "items", new ArrayType(itemType)),
+                        new DataField(4, "seq", new IntType()));
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SEQUENCE_FIELD.key(), "seq");
+        options.put(CoreOptions.SEQUENCE_FIELD_SORT_ORDER.key(), order);
+        options.put(CoreOptions.SORT_ENGINE.key(), engine);
+        options.put(CoreOptions.FILE_FORMAT.key(), format);
+        TestFileStore store = nestedUpdateStore(valueType, options);
+
+        KeyValue delete = sequencedItem(1, RowKind.DELETE, 10, first);
+        KeyValue reinsert = sequencedItem(1, RowKind.INSERT, 10, 2);
+        KeyValue other = sequencedItem(1, RowKind.INSERT, 20, last);
+        KeyValue before = sequencedItem(0, RowKind.INSERT, 30, 2);
+        KeyValue realOnly = sequencedItem(2, RowKind.INSERT, 40, 2);
+        KeyValue after = sequencedItem(3, RowKind.INSERT, 50, 2);
+        List<String> expected =
+                readSequencedItems(store, null, reinsert, realOnly, delete, other, before, after);
+        assertThat(expected)
+                .containsExactly("0:30:2", "1:10:2", "1:20:" + last, "2:40:2", "3:50:2");
+
+        store.commitData(Arrays.asList(reinsert, realOnly), k -> BinaryRow.EMPTY_ROW, k -> 0);
+        assertThat(readSequencedItems(store, realSplit(store), delete, other, before, after))
+                .isEqualTo(expected);
+
+        // A postponed delete can also fall between two real runs. On ties it follows the real row.
+        store.commitData(Collections.singletonList(other), k -> BinaryRow.EMPTY_ROW, k -> 0);
+        DataSplit split = realSplit(store);
+        assertThat(split.dataFiles()).hasSizeGreaterThan(1);
+        assertThat(readSequencedItems(store, split, sequencedItem(1, RowKind.DELETE, 10, 2)))
+                .containsExactly("1:20:" + last, "2:40:2");
+    }
+
+    private static KeyValue sequencedItem(int key, RowKind kind, int item, int seq) {
+        GenericArray items = new GenericArray(new Object[] {GenericRow.of(item, seq)});
+        return new KeyValue().replace(GenericRow.of(key), kind, GenericRow.of(key, items, seq));
+    }
+
+    private static List<String> readSequencedItems(
+            TestFileStore store, @Nullable DataSplit split, KeyValue... postponed)
+            throws Exception {
+        MergeFileSplitRead read = store.newRead();
+        read.withReadType(read.actualReadType().project("k", "items"));
+        try (RecordReaderIterator<KeyValue> reader =
+                new RecordReaderIterator<>(
+                        read.createPostponeMergeReader(
+                                split,
+                                new IteratorRecordReader<>(Arrays.asList(postponed).iterator())))) {
+            List<String> result = new ArrayList<>();
+            while (reader.hasNext()) {
+                InternalRow row = reader.next().value();
+                assertThat(row.getFieldCount()).isEqualTo(2);
+                InternalArray items = row.getArray(1);
+                List<String> nested = new ArrayList<>();
+                for (int i = 0; i < items.size(); i++) {
+                    InternalRow item = items.getRow(i, 2);
+                    nested.add(row.getInt(0) + ":" + item.getInt(0) + ":" + item.getInt(1));
+                }
+                Collections.sort(nested);
+                result.addAll(nested);
+            }
+            return result;
+        }
     }
 
     @Test
@@ -783,7 +863,7 @@ public class MergeFileSplitReadTest {
                         null);
         TableSchema tableSchema = schemaManager.createTable(schema);
         return new TestFileStore.Builder(
-                        "avro",
+                        options.getOrDefault(CoreOptions.FILE_FORMAT.key(), "avro"),
                         tempDir.toString(),
                         numBuckets,
                         partitionType,
