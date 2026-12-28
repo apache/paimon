@@ -597,6 +597,38 @@ class CopyIntoTestBase extends PaimonSparkTestBase {
     }
   }
 
+  test("COPY INTO: complex default value after the string literal mode changes") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      withSparkSQLConf("spark.sql.parser.escapedStringLiterals" -> "false") {
+        sql("""CREATE TABLE t (
+              |  id INT,
+              |  a ARRAY<STRING> DEFAULT ARRAY('end\\', 'it\'s "x"', 'a\nb', NULL),
+              |  s STRUCT<x: STRING, y: INT> DEFAULT STRUCT('end\\', 1),
+              |  m MAP<STRING, ARRAY<STRING>> DEFAULT MAP('k\\', ARRAY('v\\', NULL)))
+              |""".stripMargin)
+        sql("INSERT INTO t (id) VALUES (1)")
+      }
+      withSparkSQLConf("spark.sql.parser.escapedStringLiterals" -> "true") {
+        withCsvDir {
+          dir =>
+            createCsvFile(dir, "data.csv", "2\n")
+            sql(s"""COPY INTO $dbName0.t (id)
+                   |FROM '${dir.getAbsolutePath}'
+                   |FILE_FORMAT = (TYPE = CSV)
+                   |""".stripMargin)
+        }
+      }
+      val values = Seq(
+        Seq("end\\", "it's \"x\"", "a\nb", null),
+        Row("end\\", 1),
+        Map("k\\" -> Seq("v\\", null)))
+      checkAnswer(
+        sql("SELECT * FROM t ORDER BY id"),
+        Seq(Row(1 +: values: _*), Row(2 +: values: _*)))
+    }
+  }
+
   test("COPY INTO: too many CSV columns fails") {
     spark.sql(s"DROP TABLE IF EXISTS $dbName0.copy_toomany")
     spark.sql(s"CREATE TABLE $dbName0.copy_toomany (id INT, name STRING)")

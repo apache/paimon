@@ -220,6 +220,30 @@ class DefaultValueTest extends PaimonSparkTestBase {
     }
   }
 
+  test("Default Value: complex defaults do not depend on the string literal mode") {
+    withTable("t", "t2") {
+      sql("""CREATE TABLE t (
+            |  id INT,
+            |  a ARRAY<STRING> DEFAULT ARRAY('end\\', 'it\'s "x"', NULL))
+            |""".stripMargin)
+      withSparkSQLConf("spark.sql.parser.escapedStringLiterals" -> "true") {
+        sql("INSERT INTO t (id) VALUES (1)")
+        sql("INSERT INTO t VALUES (2, DEFAULT)")
+        sql("""MERGE INTO t USING (SELECT 3 AS id) s ON t.id = s.id
+              |WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)
+              |""".stripMargin)
+        val ddl = sql("SHOW CREATE TABLE t").head().getString(0)
+        val columns = ddl.substring(ddl.indexOf("a ARRAY<STRING>"), ddl.indexOf(")\nUSING"))
+        sql(s"CREATE TABLE t2 (id INT, $columns)")
+        sql("INSERT INTO t2 (id) VALUES (4)")
+      }
+      val expected = Seq("end\\", "it's \"x\"", null)
+      checkAnswer(
+        sql("SELECT * FROM t UNION ALL SELECT * FROM t2 ORDER BY id"),
+        (1 to 4).map(Row(_, expected)))
+    }
+  }
+
   test("Default Value: complex defaults stored by earlier versions keep their meaning") {
     withTable("t", "t2") {
       sql("CREATE TABLE t (id INT, a ARRAY<STRING>)")

@@ -167,12 +167,12 @@ private[execution] class CopyIntoDataFrameBuilder(
 
   /** Resolve the default value expression for a column not populated from source data. */
   private def resolveDefaultColumn(field: DataField, colName: String): Column = {
-    val defaultVal = DefaultValueConverter.toSparkDefaultValue(field.defaultValue())
+    val defaultVal = field.defaultValue()
     if (defaultVal != null) {
       val sparkType =
         org.apache.paimon.spark.SparkTypeUtils.fromPaimonType(field.`type`())
       try {
-        val parsed = spark.sessionState.sqlParser.parseExpression(defaultVal)
+        val parsed = DefaultValueConverter.toSparkExpression(defaultVal)
         SparkShimLoader.shim.classicApi.column(parsed).cast(sparkType).as(colName)
       } catch {
         case e: Exception =>

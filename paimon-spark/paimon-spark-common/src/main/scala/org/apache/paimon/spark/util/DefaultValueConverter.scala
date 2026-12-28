@@ -20,13 +20,16 @@ package org.apache.paimon.spark.util
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.UnresolvedFunction
-import org.apache.spark.sql.catalyst.expressions.{Alias, CreateNamedStruct, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, CreateNamedStruct, Expression, Literal}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 
+import scala.collection.mutable
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /**
@@ -64,9 +67,36 @@ object DefaultValueConverter {
    * value even if it takes double quotes for identifiers. Text that [[toPaimonDefaultValue]] does
    * not produce, such as SQL text stored by earlier versions, is returned unchanged.
    */
-  def toSparkDefaultValue(stored: String): String = {
+  def toSparkDefaultValue(stored: String): String =
+    replaceStrings(stored)(toSqlString).getOrElse(stored)
+
+  /**
+   * Parses a stored default for Spark. The strings of a stored complex literal become typed
+   * literals without passing through the parser, whose reading of them depends on the session.
+   */
+  def toSparkExpression(stored: String): Expression = {
+    val parser = SparkSession.active.sessionState.sqlParser
+    val strings = mutable.Map.empty[String, UTF8String]
+    val withPlaceholders = replaceStrings(stored) {
+      value =>
+        val placeholder = s"string_${strings.size}"
+        strings.put(placeholder, UTF8String.fromString(value))
+        s"'$placeholder'"
+    }
+    withPlaceholders
+      // the string of a typed literal such as DATE "2024-01-01" cannot be replaced
+      .flatMap(sql => Try(parser.parseExpression(sql)).toOption)
+      .map(_.transform {
+        case l @ Literal(s: UTF8String, _) if strings.contains(s.toString) =>
+          l.copy(value = strings(s.toString))
+      })
+      .getOrElse(parser.parseExpression(stored))
+  }
+
+  /** Replaces the strings of a stored complex literal, or returns None for any other text. */
+  private def replaceStrings(stored: String)(replace: String => String): Option[String] = {
     if (stored == null || !StoredComplexPrefix.pattern.matcher(stored).find()) {
-      return stored
+      return None
     }
     val result = new StringBuilder(stored.length)
     var i = 0
@@ -79,20 +109,17 @@ object DefaultValueConverter {
             end < 0 || Character.isLetterOrDigit(stored.charAt(i - 1)) ||
             stored.startsWith("\"", end + 1)
           ) {
-            return stored
+            return None
           }
-          toSqlString(unescape(stored.substring(i + 1, end))) match {
-            case Some(string) => result.append(string)
-            case None => return stored
-          }
+          result.append(replace(unescape(stored.substring(i + 1, end))))
           i = end + 1
-        case '\'' | '`' | '\\' => return stored
+        case '\'' | '`' | '\\' => return None
         case c =>
           result.append(c)
           i += 1
       }
     }
-    result.toString
+    Some(result.toString)
   }
 
   private val StoredComplexPrefix = "^(ARRAY|MAP|STRUCT)\\(".r
@@ -119,6 +146,9 @@ object DefaultValueConverter {
   private def toStoredLiteral(expression: Expression, sql: String): Option[String] =
     expression match {
       case l: Literal => Some(toStoredLiteral(l, sql))
+      // written by toSqlString
+      case Cast(Literal(bytes: Array[Byte], BinaryType), StringType, _, _) =>
+        Some(quote(new String(bytes, StandardCharsets.UTF_8), '"'))
       case ComplexValue(name, children) =>
         val elements = children.map(toStoredLiteral(_, sql))
         if (elements.forall(_.isDefined)) Some(elements.flatten.mkString(s"$name(", ", ", ")"))
@@ -158,25 +188,17 @@ object DefaultValueConverter {
     -1
   }
 
-  private def toSqlString(value: String): Option[String] = {
+  private def toSqlString(value: String): String = {
     if (!SQLConf.get.escapedStringLiterals) {
-      Some(quote(value, '\''))
+      quote(value, '\'')
+    } else if (!value.contains("'") && !value.endsWith("\\")) {
+      // backslashes are part of the value in this mode
+      s"'$value'"
     } else {
-      // backslashes are part of the value in this mode, so it can only be written as it is
-      Seq('\'', '"').find(q => closesOnlyAtEnd(value, q)).map(q => s"$q$value$q")
+      // no string literal can hold every value in this mode
+      val hex = value.getBytes(StandardCharsets.UTF_8).map(b => f"${b & 0xff}%02X").mkString
+      s"CAST(X'$hex' AS STRING)"
     }
-  }
-
-  private def closesOnlyAtEnd(value: String, quote: Char): Boolean = {
-    var i = 0
-    while (i < value.length) {
-      val c = value.charAt(i)
-      if (c == quote) {
-        return false
-      }
-      i += (if (c == '\\') 2 else 1)
-    }
-    i == value.length
   }
 
   private def quote(value: String, quote: Char): String = {
