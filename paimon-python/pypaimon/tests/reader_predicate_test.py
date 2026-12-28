@@ -26,6 +26,7 @@ import pytest
 
 from pypaimon import CatalogFactory
 from pypaimon import Schema
+from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.read import push_down_utils
 from pypaimon.read.split import Split
@@ -439,6 +440,92 @@ def test_timestamp_literal_with_full_nanoseconds(tmp_path, monkeypatch, method, 
     splits = read.new_scan().plan().splits()
     assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
     assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
+
+
+def _read_timestamp_filter(table, method, literals, row_filter):
+    read = table.new_read_builder()
+    pb = read.new_predicate_builder()
+    predicate = Predicate(method, 1, 'ts', literals)
+    if row_filter:
+        # LIKE cannot be pushed down, so the reader evaluates this row by row.
+        predicate = pb.and_predicates([predicate, pb.like('name', 'k%p')])
+    read.with_filter(predicate).with_projection(['id'])
+    splits = read.new_scan().plan().splits()
+    ids = read.new_read().to_arrow(splits).column('id').to_pylist()
+    assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == ids
+    return ids
+
+
+@pytest.mark.parametrize('row_filter', [False, True])
+@pytest.mark.parametrize('unit', ['s', 'ms', 'us', 'ns'])
+def test_timestamp_ltz_literal_in_other_timezone(tmp_path, monkeypatch, unit, row_filter):
+    from datetime import datetime, timedelta, timezone
+
+    import pandas as pd
+    from dateutil.tz import gettz
+
+    start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    second = timedelta(seconds=1)
+    data = pa.Table.from_pydict({
+        'id': [1, 2, 3, 4], 'ts': [start, start + second, start + 2 * second, None], 'name': ['keep'] * 4,
+    }, schema=pa.schema([('id', pa.int64()), ('ts', pa.timestamp(unit, tz='UTC')), ('name', pa.string())]))
+    table = _write_timestamp_table(tmp_path, monkeypatch, data, native=False)
+    # London has no offset in January, but its name still differs from UTC.
+    for tz in (timezone.utc, timezone(timedelta(hours=8)), gettz('America/New_York'), gettz('Europe/London')):
+        for convert in (lambda value: value, pd.Timestamp):
+            low = convert(start.astimezone(tz))
+            middle = convert((start + second).astimezone(tz))
+            between_rows = convert((start + second / 2).astimezone(tz))
+            for method, literals, expected in [
+                ('equal', [middle], [2]), ('equal', [between_rows], []), ('equal', [None], []),
+                ('notEqual', [middle], [1, 3]), ('notEqual', [between_rows], [1, 2, 3]),
+                ('lessThan', [middle], [1]), ('lessThan', [between_rows], [1]),
+                ('lessOrEqual', [middle], [1, 2]), ('greaterThan', [middle], [3]),
+                ('greaterOrEqual', [middle], [2, 3]), ('greaterOrEqual', [between_rows], [2, 3]),
+                ('in', [middle, between_rows, None], [2]), ('in', [between_rows], []),
+                ('notIn', [middle, between_rows], [1, 3]), ('notIn', [middle, None], []),
+                ('between', [low, middle], [1, 2]), ('between', [between_rows, middle], [2]),
+                ('between', [low, None], []), ('notBetween', [low, middle], [3]),
+            ]:
+                assert _read_timestamp_filter(table, method, literals, row_filter) == expected, (tz, method, literals)
+
+
+@pytest.mark.parametrize('unit,literal_ns', [('ns', 1001), ('ms', 10 ** 6 + 1)])
+def test_timestamp_ltz_nanosecond_literal_in_other_timezone(tmp_path, monkeypatch, unit, literal_ns):
+    import pandas as pd
+
+    data = pa.Table.from_pydict({
+        'id': [1, 2, 3], 'ts': pa.array([0, 1, 1002], type=pa.timestamp(unit, tz='UTC')), 'name': ['keep'] * 3,
+    })
+    table = _write_timestamp_table(tmp_path, monkeypatch, data, native=False)
+    literal = pd.Timestamp(literal_ns, unit='ns', tz='UTC').tz_convert('Asia/Shanghai')
+    for row_filter in (False, True):
+        assert _read_timestamp_filter(table, 'lessThan', [literal], row_filter) == [1, 2]
+
+
+@pytest.mark.parametrize('method,expected', [('equal', [2]), ('greaterOrEqual', [2, 3]), ('in', [2])])
+def test_timestamp_ltz_literal_with_finer_file_unit(method, expected):
+    import pyarrow.dataset as ds
+    from datetime import datetime, timedelta, timezone
+
+    # ORC files store a microsecond column in nanoseconds.
+    column = pa.schema([('id', pa.int64()), ('ts', pa.timestamp('us', tz='UTC'))])
+    file = pa.table({'id': [1, 2, 3], 'ts': pa.array([0, 1000, 2000], type=pa.timestamp('ns', tz='UTC'))})
+    literal = datetime(1970, 1, 1, 8, microsecond=1, tzinfo=timezone(timedelta(hours=8)))
+    expression = Predicate(method, 1, 'ts', [literal]).to_arrow(column)
+    assert ds.dataset(file).to_table(filter=expression).column('id').to_pylist() == expected
+
+
+@pytest.mark.parametrize('column_tz', [None, 'UTC'])
+def test_timestamp_filter_rejects_mixed_timezone_awareness(column_tz):
+    import pyarrow.dataset as ds
+    from datetime import datetime, timedelta, timezone
+
+    data = pa.table({'ts': pa.array([0], type=pa.timestamp('ms', tz=column_tz))})
+    literal = datetime(1970, 1, 1, tzinfo=None if column_tz else timezone(timedelta(hours=8)))
+    expression = Predicate('equal', 0, 'ts', [literal]).to_arrow(data.schema)
+    with pytest.raises((pa.ArrowInvalid, NotImplementedError)):
+        ds.dataset(data).to_table(filter=expression)
 
 
 @pytest.mark.execution_defaults

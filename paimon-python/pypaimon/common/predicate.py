@@ -411,6 +411,13 @@ class Predicate:
                     units_type = pyarrow.decimal128(19, 0)
                     return decimal_arrow_expression(
                         field.cast(pyarrow.int64()).cast(units_type), units_type, self.method, ticks)
+                if (field_type.tz is not None and not isinstance(literals, TimestampLiterals)
+                        and all(value is None or (isinstance(value, datetime) and value.utcoffset() is not None)
+                                for value in literals)):
+                    # Arrow cannot compare timestamps that differ in both unit and timezone,
+                    # and a file may store a different unit from the column.
+                    return self._temporal_arrow_expression(
+                        field, pyarrow.timestamp('us', tz=field_type.tz), literals)
             if (
                 pyarrow.types.is_decimal(field_type)
                 and literals
