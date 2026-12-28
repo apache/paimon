@@ -214,7 +214,8 @@ class FileStoreTable(Table):
             snapshot_id: ID of the snapshot to tag. If None, uses the latest snapshot.
             ignore_if_exists: If True, don't raise error if tag already exists
             time_retained: Optional retention (e.g. ``"1d"``); when set, the tag
-                carries a create-time and TTL.
+                carries a create-time and TTL. If None, uses the table option
+                ``tag.default-time-retained``.
 
         Raises:
             ValueError: If no snapshot exists or tag already exists (when ignore_if_exists=False)
@@ -228,6 +229,10 @@ class FileStoreTable(Table):
             snapshot = self.latest_snapshot()
             if snapshot is None:
                 raise ValueError("No snapshot exists in this table.")
+
+        if time_retained is None:
+            # Like Java, a tag created without a retention uses the table default.
+            time_retained = self.options.tag_default_time_retained()
 
         tag_mgr = self.tag_manager()
         tag_mgr.create_tag(snapshot, tag_name, ignore_if_exists, time_retained)
