@@ -467,6 +467,19 @@ def test_index_lookup_does_not_read_frame_rows(group, monkeypatch):
         assert pa.concat_tables(list(blocks)).equals(expected.take(positions))
 
 
+@pytest.mark.execution_defaults
+def test_episode_read_uses_only_native_frame_execution(group, monkeypatch):
+    from pypaimon_rust import data
+    _, options, _, _, _, dataset_id = group
+    scan = connect(options=options).scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=["camera"])
+    monkeypatch.setattr(EpisodeVideoIndex, "create", Mock(side_effect=AssertionError("Python BTree lookup")))
+    monkeypatch.setattr(DataEvolutionSplitRead, "video_indexes", Mock(side_effect=AssertionError("Python split read")))
+    spans = Mock(wraps=data.video_spans)
+    monkeypatch.setattr(data, "video_spans", spans)
+    assert scan.to_arrow().num_rows == 2
+    spans.assert_called()
+
+
 def test_partial_frame_key_updates_use_current_episode_membership(group):
     _, opts, frames, _, _, dataset_id = group
     conn = connect(options=opts)
