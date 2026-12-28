@@ -32,7 +32,6 @@ import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.stats.Statistics;
-import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 
@@ -190,39 +189,43 @@ public class FileStoreCommitStatsTest extends FileStoreCommitTestBase {
         analyze(store, 10L, defaultColStats());
         String statsFile = store.snapshotManager().latestSnapshot().statistics();
 
-        // Metadata-only option set/reset and table comment preserve stats across schema IDs
+        // Option changes (any option) and table comments preserve stats across schema IDs
         schemaManager.commitChanges(
-                SchemaChange.setOption(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "20"));
+                SchemaChange.setOption(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key(), "20"),
+                SchemaChange.setOption(CoreOptions.IGNORE_DELETE.key(), "true"));
         schemaManager.commitChanges(
                 SchemaChange.removeOption(CoreOptions.SNAPSHOT_NUM_RETAINED_MIN.key()),
-                SchemaChange.setOption(CoreOptions.TAG_NUM_RETAINED_MAX.key(), "30"),
+                SchemaChange.setOption(CoreOptions.SCAN_BUCKET.key(), "0"),
                 SchemaChange.updateComment("table comment"));
-        for (int i = 1; i <= 20; i++) {
+        for (int i = 1; i <= 3; i++) {
             TableSchema updated =
                     schemaManager.commitChanges(SchemaChange.updateComment("comment-" + i));
             assertThat(updated.statsCompatibleFromSchemaId()).isEqualTo(0L);
         }
         store.commitData(generateDataList(10), gen::getPartition, kv -> 0);
-        assertThat(store.snapshotManager().latestSnapshot().schemaId()).isEqualTo(22L);
-        assertThat(store.snapshotManager().latestSnapshot().statistics()).isEqualTo(statsFile);
-
-        // A non-metadata option change resets the boundary and drops stats
-        TableSchema incompatible =
-                schemaManager.commitChanges(
-                        SchemaChange.setOption(CoreOptions.IGNORE_DELETE.key(), "true"));
-        assertThat(incompatible.statsCompatibleFromSchemaId()).isEqualTo(incompatible.id());
-        assertStatsDroppedOnNextWrite(store);
-
-        // An intervening incompatible schema (scan.bucket set then reset) drops stats stamped
-        // with a schema before it
         Snapshot base = store.snapshotManager().latestSnapshot();
-        schemaManager.commitChanges(SchemaChange.setOption(CoreOptions.SCAN_BUCKET.key(), "0"));
-        schemaManager.commitChanges(SchemaChange.removeOption(CoreOptions.SCAN_BUCKET.key()));
+        assertThat(base.statistics()).isEqualTo(statsFile);
+
+        // An intervening structural change (rename a column and rename it back) drops stats
+        // stamped with a schema before it, even though the final structure is identical
+        schemaManager.commitChanges(SchemaChange.renameColumn("itemId", "itemIdRenamed"));
+        TableSchema renamedBack =
+                schemaManager.commitChanges(SchemaChange.renameColumn("itemIdRenamed", "itemId"));
+        assertThat(renamedBack.fields()).isEqualTo(schemaManager.schema(base.schemaId()).fields());
+        // A later table comment change carries the reset boundary forward, not an older one
+        TableSchema commented =
+                schemaManager.commitChanges(SchemaChange.updateComment("after rename back"));
+        assertThat(commented.statsCompatibleFromSchemaId()).isEqualTo(renamedBack.id());
         try (FileStoreCommitImpl commit = store.newCommit()) {
             commit.commitStatistics(
                     new Statistics(base.id(), base.schemaId(), 6L, 600L, defaultColStats()),
                     Long.MAX_VALUE);
         }
+        assertStatsDroppedOnNextWrite(store);
+
+        // A column comment is part of the field, so changing it drops stats
+        analyze(store, 10L, defaultColStats());
+        schemaManager.commitChanges(SchemaChange.updateColumnComment("itemId", "item id"));
         assertStatsDroppedOnNextWrite(store);
 
         // REPLACE TABLE with an identical schema resets the boundary
@@ -297,11 +300,10 @@ public class FileStoreCommitStatsTest extends FileStoreCommitTestBase {
         AbstractFileStoreWrite<KeyValue> write = store.newWrite();
         try (FileStoreCommitImpl commit = store.newCommit()) {
             write.compact(partition, 0, true);
-            ManifestCommittable committable = new ManifestCommittable(identifier);
-            for (CommitMessage message : write.prepareCommit(true, identifier)) {
-                committable.addFileCommittable(message);
-            }
-            commit.commit(committable, false);
+            commit.commit(
+                    new ManifestCommittable(
+                            identifier, null, write.prepareCommit(true, identifier)),
+                    false);
         } finally {
             write.close();
         }

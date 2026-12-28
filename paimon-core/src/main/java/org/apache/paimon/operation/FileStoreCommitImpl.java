@@ -1673,7 +1673,6 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 Optional<Statistics> previousStatistic = statsFileHandler.readStats(latestSnapshot);
                 if (previousStatistic.isPresent()) {
                     long statsSchemaId = previousStatistic.get().schemaId();
-                    // stats survive metadata-only schema changes, see StatisticsSchemaCompatibility
                     if (statsSchemaId < latestSchema.statsCompatibleFromSchemaId()
                             || statsSchemaId > latestSchemaId) {
                         LOG.warn("Schema changed, stats will not be inherited");

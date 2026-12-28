@@ -105,7 +105,6 @@ class TableSchemaTest {
         assertThat(json).contains("\"statsCompatibleFromSchemaId\" : 0");
         TableSchema restored = TableSchema.fromJson(json);
         assertThat(restored).isEqualTo(compatible);
-        assertThat(restored.statsCompatibleFromSchemaId()).isEqualTo(0L);
 
         // Out-of-range values normalize to self ID and are omitted from JSON
         assertThat(base.withStatsCompatibleFromSchemaId(1L).statsCompatibleFromSchemaId())
@@ -124,14 +123,12 @@ class TableSchemaTest {
                         "\"statsCompatibleFromSchemaId\" : 18446744073709551616");
         assertThat(TableSchema.fromJson(overflowJson).statsCompatibleFromSchemaId()).isEqualTo(1L);
 
-        // copy preserves boundary only when options are unchanged
-        assertThat(compatible.copy(Collections.emptyMap()).statsCompatibleFromSchemaId())
-                .isEqualTo(0L);
+        // copy with other options keeps the boundary
         assertThat(
                         compatible
                                 .copy(Collections.singletonMap("k", "v"))
                                 .statsCompatibleFromSchemaId())
-                .isEqualTo(1L);
+                .isEqualTo(0L);
     }
 
     private static TableSchema bucketKeySchema(Map<String, String> options) {

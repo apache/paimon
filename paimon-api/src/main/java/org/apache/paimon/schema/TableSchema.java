@@ -425,7 +425,7 @@ public class TableSchema implements Serializable {
                 newOptions,
                 comment,
                 timeMillis,
-                Objects.equals(options, newOptions) ? statsCompatibleFromSchemaId : null);
+                statsCompatibleFromSchemaId);
     }
 
     @Override
