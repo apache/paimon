@@ -21,15 +21,15 @@ import time
 from datetime import datetime, timezone
 from typing import Dict
 
-from pypaimon.api.auth.base import AuthProvider
-from pypaimon.api.auth.dlf_signer import (
+from pypaimon.execution.python.rest.auth.base import AuthProvider
+from pypaimon.execution.python.rest.auth.dlf_signer import (
     DLFDefaultSigner,
     DLFOpenApiSigner,
     DLFOpenApiV4Signer,
     DLFRequestSigner,
 )
-from pypaimon.api.token_loader import DLFToken, DLFTokenLoader
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.token_loader import DLFToken, DLFTokenLoader
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 
 
 class DLFAuthProvider(AuthProvider):

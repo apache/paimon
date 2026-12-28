@@ -17,8 +17,8 @@
 
 from typing import Dict
 
-from pypaimon.api.auth.base import AuthProvider
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.auth.base import AuthProvider
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 
 
 class BearTokenAuthProvider(AuthProvider):

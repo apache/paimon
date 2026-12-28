@@ -16,8 +16,8 @@
 # under the License.
 from typing import Optional
 
-from pypaimon.api.api_response import ErrorResponse, PagedList
-from pypaimon.api.rest_exception import AlreadyExistsException
+from pypaimon.execution.python.rest.api_response import ErrorResponse, PagedList
+from pypaimon.execution.python.rest.rest_exception import AlreadyExistsException
 from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.list_policies_request import ListPoliciesRequest
 from pypaimon.management.permission_resource import PermissionResource

@@ -183,7 +183,7 @@ def test_explicit_partition_filter_does_not_replace_partition_values_in_bucket_p
 @pytest.mark.parametrize('masked', ['pt', 'value'])
 def test_bucket_specialization_excludes_masked_inputs_and_keeps_safe_conjuncts(rest_catalog, masked):
     import json
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
     catalog, server = rest_catalog
     schema = pa.schema([('pt', pa.string()), ('id', pa.int32()), ('value', pa.string())])

@@ -19,24 +19,17 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, Generic, List, Optional
 
-from pypaimon.api.api_request import RESTRequest
+from pypaimon.execution.python.rest.api_request import RESTRequest
+from pypaimon.catalog.metadata import (GetSemanticViewResponse, GetTagResponse, PagedList,  # noqa: F401
+                                       Partition, SemanticViewDefinition)
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import T, json_field, optional_json_field
 from pypaimon.common.options import Options
 from pypaimon.management.data_policy import DataPolicy
-from pypaimon.management.java_string import is_blank
 from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.schema.data_types import DataField
 from pypaimon.schema.schema import Schema
-from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-
-
-@dataclass
-class PagedList(Generic[T]):
-    elements: List[T]
-    next_page_token: Optional[str] = None
 
 
 class RESTResponse(ABC):
@@ -142,21 +135,6 @@ class ListDatabasesResponse(PagedResponse[str]):
 
 
 @dataclass
-class Partition(PartitionStatistics):
-    """Partition data model matching Java org.apache.paimon.partition.Partition."""
-
-    FIELD_DONE = "done"
-    FIELD_OPTIONS = "options"
-
-    done: bool = json_field(FIELD_DONE, default=False)
-    created_at: Optional[int] = json_field("createdAt", default=None)
-    created_by: Optional[str] = json_field("createdBy", default=None)
-    updated_at: Optional[int] = json_field("updatedAt", default=None)
-    updated_by: Optional[str] = json_field("updatedBy", default=None)
-    options: Optional[Dict[str, str]] = json_field(FIELD_OPTIONS, default=None)
-
-
-@dataclass
 class ListPartitionsResponse(PagedResponse['Partition']):
     """Response for listing partitions."""
     FIELD_PARTITIONS = "partitions"
@@ -194,23 +172,6 @@ class ListTablesResponse(PagedResponse[str]):
 
     def get_next_page_token(self) -> Optional[str]:
         return self.next_page_token
-
-
-@dataclass
-class GetTagResponse(RESTResponse):
-    """Response for getting a tag.
-
-    Mirrors Java ``GetTagResponse`` (paimon-api/.../rest/responses/GetTagResponse.java).
-    """
-    FIELD_TAG_NAME = "tagName"
-    FIELD_SNAPSHOT = "snapshot"
-    FIELD_TAG_CREATE_TIME = "tagCreateTime"
-    FIELD_TAG_TIME_RETAINED = "tagTimeRetained"
-
-    tag_name: Optional[str] = json_field(FIELD_TAG_NAME, default=None)
-    snapshot: Optional[Snapshot] = json_field(FIELD_SNAPSHOT, default=None)
-    tag_create_time: Optional[int] = json_field(FIELD_TAG_CREATE_TIME, default=None)
-    tag_time_retained: Optional[str] = json_field(FIELD_TAG_TIME_RETAINED, default=None)
 
 
 @dataclass
@@ -637,32 +598,6 @@ class ListFunctionsGloballyResponse(PagedResponse[Identifier]):
             result["functions"] = None
         result["nextPageToken"] = self.next_page_token
         return result
-
-
-@dataclass
-class SemanticViewDefinition:
-    format: str
-    content: str
-
-    def __post_init__(self):
-        if not isinstance(self.format, str) or is_blank(self.format):
-            raise ValueError("Semantic view format must not be blank")
-        if not isinstance(self.content, str) or is_blank(self.content):
-            raise ValueError("Semantic view content must not be blank")
-        if len(self.content.encode('utf-8')) > 1024 * 1024:
-            raise ValueError("Semantic view content must not exceed 1 MiB in UTF-8")
-
-
-@dataclass
-class GetSemanticViewResponse(RESTResponse):
-    name: str
-    definition: SemanticViewDefinition
-
-    def __post_init__(self):
-        if not isinstance(self.name, str) or is_blank(self.name):
-            raise ValueError("Semantic view name must not be blank")
-        if self.definition is None:
-            raise ValueError("Semantic view definition must not be null")
 
 
 @dataclass

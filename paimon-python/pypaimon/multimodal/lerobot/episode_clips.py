@@ -17,14 +17,11 @@
 
 """Coalesce LeRobot rows into compact physical video ranges within a read split."""
 
-import numpy as np
 import pyarrow as pa
 
 from pypaimon.multimodal.video_clip import VideoClipDescriptor, VideoClipError
-from pypaimon.table.special_fields import SpecialFields
 
 _CONTROL = ["dataset_id", "episode_index", "frame_index"]
-_ROW_ID = SpecialFields.ROW_ID.name
 _CLIP = pa.struct([("first_frame", pa.binary()), ("frame_count", pa.int64())])
 
 
@@ -67,51 +64,3 @@ def append_video_columns(metadata, spans, names, columns):
     for name, view in zip(names, views):
         output = output.append_column(name, pa.array(view, type=_CLIP))
     return output
-
-
-def _spans(batch, names, indexes):
-    """Yield (episode, logical start, length, first descriptor per view) for a batch."""
-    if not batch.num_rows:
-        return
-    cols = ["episode_index", "frame_index"] + ([_ROW_ID] if indexes else [])
-    if any(batch.column(name).null_count for name in cols):
-        raise VideoClipError("missing_frame_key")
-    positions = [batch.column(name).to_numpy() for name in cols]
-    episode, frame = positions[:2]
-    order = np.lexsort((frame, episode))
-    episode, frame = episode[order], frame[order]
-    boundaries = (np.diff(episode) != 0) | (np.diff(frame) != 1)
-    if indexes:
-        row_ids = positions[2][order]
-        boundaries |= np.diff(row_ids) != 1
-    else:
-        videos = [batch.column(name) for name in names]
-
-    start = 0
-    for end in np.append(np.flatnonzero(boundaries) + 1, len(order)):
-        count = int(end) - start
-        if indexes:
-            first = int(row_ids[start])
-            clips = [VideoClipDescriptor.merge(
-                VideoClipDescriptor(head, size) for head, size in index.frame_ranges(first, first + count))
-                for index in indexes]
-        else:
-            rows = order[start:end]
-            clips = [VideoClipDescriptor.from_frames(column[int(i)] for i in rows) for column in videos]
-        yield int(episode[start]), int(frame[start]), count, [clip.first_frame.serialize() for clip in clips]
-        start = int(end)
-
-
-def read_episode_spans(table, splits, predicate, names):
-    """Read only control columns on indexed video splits, otherwise stream frame descriptors."""
-    control = _control_columns(table)
-    normal = table.new_read_builder().with_filter(predicate).with_projection(control + list(names)).new_read()
-    indexed = None
-    for split in splits:
-        indexes = table._read_builder_type.video_indexes(table, split, names)
-        if indexes and indexed is None:
-            indexed = table.new_read_builder().with_filter(predicate).with_projection(control + [_ROW_ID]).new_read()
-        reader = indexed if indexes else normal
-        with reader._to_managed_arrow_batch_reader([split], parallelism=1) as batches:
-            for batch in batches:
-                yield from _spans(batch, names, indexes)

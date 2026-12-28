@@ -20,8 +20,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from pypaimon.api.api_response import GetSemanticViewResponse, SemanticViewDefinition
-from pypaimon.api.rest_exception import (
+from pypaimon.execution.python.rest.api_response import GetSemanticViewResponse, SemanticViewDefinition
+from pypaimon.execution.python.rest.rest_exception import (
     AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException, NotAuthorizedException,
     NotImplementedException, RESTException, ServiceFailureException,
 )

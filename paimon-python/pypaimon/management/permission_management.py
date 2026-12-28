@@ -16,7 +16,7 @@
 # under the License.
 from abc import ABC, abstractmethod
 
-from pypaimon.api.api_response import PagedList
+from pypaimon.catalog.metadata import PagedList
 from pypaimon.management.list_permissions_request import \
     ListPermissionsRequest
 from pypaimon.management.permission_assignment import PermissionAssignment

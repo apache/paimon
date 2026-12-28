@@ -774,7 +774,7 @@ class FileSystemCatalogTest(unittest.TestCase):
                                  {p.spec['dt'] for p in partitions if p.record_count != 2})
 
     def test_list_partitions_preserves_colliding_specs(self):
-        from pypaimon.api.rest_exception import NotImplementedException
+        from pypaimon.execution.python.rest.rest_exception import NotImplementedException
         from pypaimon.catalog.rest.rest_catalog import RESTCatalog
         from pypaimon.common.options.core_options import CoreOptions
 

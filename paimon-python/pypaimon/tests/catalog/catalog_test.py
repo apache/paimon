@@ -73,7 +73,8 @@ def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalo
     schema = pa.schema([('id', pa.int64()), ('r', pa.struct([('n', pa.int32())]))])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema), False)
     original = catalog.get_table('default.t').table_schema
-    with patch('pypaimon.api.rest_api.RESTApi.alter_table', side_effect=AssertionError('unexpected Python ALTER')):
+    with patch('pypaimon.execution.python.rest.rest_api.RESTApi.alter_table',
+               side_effect=AssertionError('unexpected Python ALTER')):
         catalog.alter_table('default.t', [
             SchemaChange.update_column_default_value(['id'], '42'),
             SchemaChange.update_column_comment('id', 'identifier'),
@@ -110,7 +111,7 @@ def test_rest_commit_without_table_uuid_stays_native(request):
     _write(table, [{'id': 1}])
     latest = table.snapshot_manager().get_latest_snapshot()
     following = replace(latest, id=latest.id + 1, uuid='next-snapshot')
-    with patch('pypaimon.api.rest_api.RESTApi.commit_snapshot',
+    with patch('pypaimon.execution.python.rest.rest_api.RESTApi.commit_snapshot',
                side_effect=AssertionError('unexpected Python commit')):
         assert not cat.commit_snapshot(table.identifier, None, 'wrong-base', following, [])
         assert cat.commit_snapshot(table.identifier, None, latest.uuid, following, [])
@@ -347,7 +348,7 @@ def test_serialized_table_keeps_its_schema_and_rebuilds_local_resources(catalog)
 
 
 def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noqa: F811
-    from pypaimon.api.api_response import SemanticViewDefinition
+    from pypaimon.catalog.metadata import SemanticViewDefinition
     from pypaimon.catalog.model import ModelField, ProviderModelDefinition
     from pypaimon.common.identifier import Identifier
     from pypaimon.function.function_change import FunctionChange

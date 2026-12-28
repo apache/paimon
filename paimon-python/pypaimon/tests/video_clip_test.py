@@ -31,8 +31,8 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-from pypaimon.catalog.rest.rest_token import RESTToken
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.execution.python.rest.rest_token import RESTToken
+from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.options import Options
 from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.filesystem.oss_blob_presigner import presign_video
@@ -878,7 +878,7 @@ def test_cleanup_refreshes_expired_rest_credentials(oss_clip, monkeypatch, resol
     new = RESTToken({}, (now + 4 * 3600) * 1000)
     rest = RESTTokenFileIO(None, clip.table_root)
     rest.token = old
-    monkeypatch.setattr("pypaimon.catalog.rest.rest_token_file_io.time.time", lambda: now)
+    monkeypatch.setattr("pypaimon.execution.python.rest.rest_token_file_io.time.time", lambda: now)
     monkeypatch.setattr(rest, "_build_cache_key", lambda: "clip-test")
     monkeypatch.setattr(rest, "_get_cached_token", lambda key: new)
     refreshed = MagicMock()

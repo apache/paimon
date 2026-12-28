@@ -56,7 +56,7 @@ modules = [
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
     'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
-    'pypaimon.catalog.filesystem_catalog_loader', 'pypaimon.catalog.rest.rest_catalog_loader',
+    'pypaimon.catalog.filesystem_catalog_loader', 'pypaimon.catalog.metadata',
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
     'pypaimon.table.source.deletion_file', 'pypaimon.index.deletion_vector_meta',
     'pypaimon.index.index_file_meta',

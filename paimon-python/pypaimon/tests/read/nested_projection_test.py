@@ -391,7 +391,7 @@ def test_whole_map_and_selected_key_share_the_reader(tmp_path, mode):
 
 
 def _masked_table(rest_catalog, mode, target):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog

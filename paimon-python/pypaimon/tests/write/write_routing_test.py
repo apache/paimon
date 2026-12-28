@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_commit import create_native_write_table
@@ -107,7 +107,7 @@ def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
-    from pypaimon.catalog.rest.rest_token import RESTToken
+    from pypaimon.execution.python.rest.rest_token import RESTToken
     from pypaimon.execution.native.table import _catalog_options, _native_table
 
     uploads = {}

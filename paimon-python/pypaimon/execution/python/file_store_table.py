@@ -58,9 +58,9 @@ class PythonReadBuilder(ReadBuilder):
         return _FrameLocator(table, snapshot, splits)
 
     @staticmethod
-    def video_indexes(table, split, names):
-        from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
-        return DataEvolutionSplitRead.video_indexes(table, split, names)
+    def episode_reader():
+        from pypaimon.execution.python.read.episode_reader import EpisodeReader
+        return EpisodeReader
 
     @staticmethod
     def reader_type(read):
@@ -73,7 +73,7 @@ class PythonReadBuilder(ReadBuilder):
         from dataclasses import replace
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
-        from pypaimon.read.auth_support import table_query_auth
+        from pypaimon.execution.python.read.auth_support import table_query_auth
         from pypaimon.read.scan_request import scan_partition_predicate
         validate_scan_options(scan.table)
         scan._query_auth_fn = table_query_auth(scan.table)
@@ -104,6 +104,9 @@ class FileStoreTable(Table):
         from pypaimon.table.row.blob import Blob
         reader = self.file_io.uri_reader_factory.create(descriptor.uri)
         return Blob.from_descriptor(reader, descriptor).new_input_stream()
+
+    def _read_blob_ranges(self, ranges, parallelism):
+        return self.file_io.read_ranges_coalesced_views(ranges, parallelism)
 
     def _read_blob_descriptors(self, descriptors, parallelism):
         from pypaimon.execution.python.read.blob_batch import read_descriptors
@@ -422,12 +425,12 @@ class FileStoreTable(Table):
 
         env = table.catalog_environment
         if env.rest_table_response is not None:
-            from pypaimon.api.api_response import ErrorResponse
+            from pypaimon.execution.python.rest.api_response import ErrorResponse
             from pypaimon.catalog.catalog_exception import TableNotExistException
 
             loader = env.catalog_loader
             if loader is None:
-                from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+                from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
                 loader = RESTCatalogLoader(env.catalog_context())
             try:
                 schema = loader.load().load_table_metadata(table.identifier).schema

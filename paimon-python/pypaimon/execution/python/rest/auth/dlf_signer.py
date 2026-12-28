@@ -27,9 +27,9 @@ from datetime import datetime, timezone
 from typing import Dict, NamedTuple, Optional
 from urllib.parse import quote, unquote, unquote_plus
 
-from pypaimon.api.auth.dlf_openapi_actions import resolve_action
-from pypaimon.api.token_loader import DLFToken
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.auth.dlf_openapi_actions import resolve_action
+from pypaimon.execution.python.rest.token_loader import DLFToken
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 
 
 class DLFRequestSigner(ABC):

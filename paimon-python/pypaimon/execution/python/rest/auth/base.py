@@ -18,7 +18,7 @@
 from abc import ABC, abstractmethod
 from typing import Dict
 
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 
 
 class AuthProvider(ABC):

@@ -37,7 +37,7 @@ from pypaimon.catalog.catalog_exception import (
     TableNotExistException
 )
 from pypaimon.catalog.database import Database
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
 from pypaimon.common.options.config import CatalogOptions, JdbcCatalogOptions

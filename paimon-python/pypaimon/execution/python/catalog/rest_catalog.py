@@ -19,22 +19,18 @@ from contextlib import closing
 from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from pypaimon.api.api_response import (
-    ErrorResponse,
-    GetSemanticViewResponse,
-    GetTableResponse,
-    GetTagResponse,
-    PagedList,
-    Partition,
-    SemanticViewDefinition,
+from pypaimon.execution.python.rest.api_response import (
+    ErrorResponse, GetSemanticViewResponse, GetTableResponse, GetTagResponse, PagedList, Partition,
+    SemanticViewDefinition
 )
-from pypaimon.api.model import CreateModelRequest
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import (NoSuchResourceException, AlreadyExistsException,
-                                         ForbiddenException, BadRequestException,
-                                         ServiceFailureException, NotImplementedException)
-from pypaimon.api.rest_permission_management import RESTPermissionManagement
-from pypaimon.api.rest_policy_management import RESTPolicyManagement
+from pypaimon.execution.python.rest.model import CreateModelRequest
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import (
+    NoSuchResourceException, AlreadyExistsException, ForbiddenException, BadRequestException,
+    ServiceFailureException, NotImplementedException
+)
+from pypaimon.execution.python.rest.rest_permission_management import RESTPermissionManagement
+from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
@@ -55,9 +51,9 @@ from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_da
 from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.model import Model, ModelDefinition
-from pypaimon.catalog.rest.property_change import PropertyChange
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
-from pypaimon.catalog.rest.table_metadata import TableMetadata
+from pypaimon.catalog.property_change import PropertyChange
+from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -98,7 +94,7 @@ class RESTCatalog(Catalog):
         self.fuse_enabled = self.context.options.get(FuseOptions.FUSE_ENABLED, False)
         self._fuse_resolver = None
         if self.fuse_enabled:
-            from pypaimon.catalog.rest.fuse_support import FusePathResolver
+            from pypaimon.filesystem.fuse_support import FusePathResolver
             self._fuse_resolver = FusePathResolver(self.context.options, self.rest_api)
 
     def catalog_loader(self):
@@ -108,7 +104,7 @@ class RESTCatalog(Catalog):
         Returns:
             A RESTCatalogLoader instance configured with this catalog's context
         """
-        from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+        from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
         return RESTCatalogLoader(self.context)
 
     def permission_management(self) -> PermissionManagement:

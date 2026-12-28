@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from pypaimon.api.api_response import PagedList
+from pypaimon.catalog.metadata import PagedList
 from pypaimon.management.list_permissions_request import \
     ListPermissionsRequest
 from pypaimon.management.permission_assignment import PermissionAssignment

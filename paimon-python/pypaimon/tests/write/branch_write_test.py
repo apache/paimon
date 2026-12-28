@@ -441,7 +441,7 @@ def test_branch_lifecycle_preserves_histories(tmp_path, rest_client, rest):
 
 @pytest.mark.parametrize('name', ['main', '', ' ', '123'])
 def test_rest_branch_invalid_names_preserve_main(tmp_path, rest_client, name):
-    from pypaimon.api.rest_exception import BadRequestException
+    from pypaimon.execution.python.rest.rest_exception import BadRequestException
     from pypaimon.catalog.catalog_exception import IllegalArgumentError
 
     catalog, main = _table(tmp_path, rest_client, True)

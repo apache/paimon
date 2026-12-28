@@ -167,7 +167,7 @@ def _resolved_schema_json(table, *, for_write=False) -> str:
 
 def _validate_native_fuse_binding(table):
     """Find the catalog table whose construction reproduces the bound FileIO."""
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
+    from pypaimon.filesystem.fuse_support import FusePathResolver
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO

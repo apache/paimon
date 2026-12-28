@@ -29,8 +29,8 @@ from unittest import mock
 
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
-from pypaimon.filesystem import pvfs as pvfs_module
-from pypaimon.filesystem.pvfs import (
+from pypaimon.execution.python.rest import pvfs as pvfs_module
+from pypaimon.execution.python.rest.pvfs import (
     PaimonRealStorage,
     PaimonVirtualFileSystem,
     PVFSTableIdentifier,

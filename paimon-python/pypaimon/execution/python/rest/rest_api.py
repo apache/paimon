@@ -19,49 +19,29 @@ import logging
 from typing import Callable, Dict, List, Optional, Union
 
 
-from pypaimon.api.api_request import (AlterDatabaseRequest, AlterFunctionRequest,
-                                      AlterTableRequest, CommitLockRequest,
-                                      CommitTableRequest,
-                                      CreateBranchRequest, CreateDatabaseRequest,
-                                      CreateFunctionRequest, CreatePartitionsRequest,
-                                      CreateTableRequest, CreateTagRequest,
-                                      DropPolicyRequest, ForwardBranchRequest,
-                                      GrantPermissionRequest, PolicyRequest,
-                                      RenameTableRequest,
-                                      RevokePermissionRequest,
-                                      RollbackTableRequest)
-from pypaimon.api.api_response import (CommitLockResponse,
-                                       CommitTableResponse, ConfigResponse,
-                                       ErrorResponse,
-                                       GetDatabaseResponse, GetFunctionResponse,
-                                       GetSemanticViewResponse,
-                                       GetTableResponse,
-                                       GetTableTokenResponse, GetTagResponse,
-                                       ListBranchesResponse,
-                                       ListDatabasesResponse,
-                                       ListFunctionDetailsResponse,
-                                       ListFunctionsGloballyResponse,
-                                       ListFunctionsResponse,
-                                       ListPermissionsResponse,
-                                       ListPoliciesResponse,
-                                       ListSemanticViewsResponse,
-                                       CreatePartitionsResponse,
-                                       ListPartitionsResponse,
-                                       ListTablesResponse, ListTagsResponse,
-                                       PagedList,
-                                       PagedResponse, GetTableSnapshotResponse,
-                                       Partition,
-                                       AuthTableQueryRequest,
-                                       AuthTableQueryResponse,
-                                       SemanticViewDefinition)
-from pypaimon.api.auth import AuthProviderFactory, RESTAuthFunction
-from pypaimon.api.client import HttpClient
-from pypaimon.api.model import CreateModelRequest, GetModelResponse, ListModelsResponse
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.rest_exception import NoSuchResourceException, RESTException
-from pypaimon.api.rest_util import RESTUtil
-from pypaimon.api.semantic_view import UpsertSemanticViewRequest
-from pypaimon.api.typedef import T
+from pypaimon.execution.python.rest.api_request import (
+    AlterDatabaseRequest, AlterFunctionRequest, AlterTableRequest, CommitLockRequest, CommitTableRequest,
+    CreateBranchRequest, CreateDatabaseRequest, CreateFunctionRequest, CreatePartitionsRequest,
+    CreateTableRequest, CreateTagRequest, DropPolicyRequest, ForwardBranchRequest, GrantPermissionRequest,
+    PolicyRequest, RenameTableRequest, RevokePermissionRequest, RollbackTableRequest
+)
+from pypaimon.execution.python.rest.api_response import (
+    CommitLockResponse, CommitTableResponse, ConfigResponse, ErrorResponse, GetDatabaseResponse,
+    GetFunctionResponse, GetSemanticViewResponse, GetTableResponse, GetTableTokenResponse, GetTagResponse,
+    ListBranchesResponse, ListDatabasesResponse, ListFunctionDetailsResponse, ListFunctionsGloballyResponse,
+    ListFunctionsResponse, ListPermissionsResponse, ListPoliciesResponse, ListSemanticViewsResponse,
+    CreatePartitionsResponse, ListPartitionsResponse, ListTablesResponse, ListTagsResponse, PagedList,
+    PagedResponse, GetTableSnapshotResponse, Partition, AuthTableQueryRequest, AuthTableQueryResponse,
+    SemanticViewDefinition
+)
+from pypaimon.execution.python.rest.auth import AuthProviderFactory, RESTAuthFunction
+from pypaimon.execution.python.rest.client import HttpClient
+from pypaimon.execution.python.rest.model import CreateModelRequest, GetModelResponse, ListModelsResponse
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.rest_exception import NoSuchResourceException, RESTException
+from pypaimon.execution.python.rest.rest_util import RESTUtil
+from pypaimon.execution.python.rest.semantic_view import UpsertSemanticViewRequest
+from pypaimon.execution.python.rest.typedef import T
 from pypaimon.common import user_agent
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
@@ -717,7 +697,7 @@ class RESTApi:
         return PagedList(functions, response.get_next_page_token())
 
     def get_function(self, identifier: Identifier) -> GetFunctionResponse:
-        from pypaimon.api.rest_exception import NoSuchResourceException
+        from pypaimon.execution.python.rest.rest_exception import NoSuchResourceException
         if not self.is_valid_function_name(identifier.get_object_name()):
             raise NoSuchResourceException(
                 "FUNCTION",

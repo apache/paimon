@@ -20,9 +20,9 @@ import tempfile
 import unittest
 import uuid
 
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
-from pypaimon.api.rest_api import RESTApi
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.rest_api import RESTApi
 from pypaimon.catalog.catalog_exception import IllegalArgumentError
 from pypaimon.catalog.catalog_exception import (
     FunctionNotExistException,

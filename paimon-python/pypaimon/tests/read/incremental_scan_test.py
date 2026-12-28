@@ -829,8 +829,26 @@ def test_incremental_scan_mode_skips_compact_and_overwrite(history):
     assert sorted((row['k'], row['v']) for row in rows) == [(1, 'intermediate'), (3, 'third'), (5, 'fifth')]
 
 
+@pytest.mark.python_only
 @pytest.mark.parametrize('mode', ['default', 'incremental'])
 def test_incremental_to_auto_tag_is_explicitly_unsupported(catalog, mode):
     table = _table(catalog, 'auto_tag')
     with pytest.raises(NotImplementedError, match='incremental-to-auto-tag'):
         _read_incremental_options(table, {'scan.mode': mode, 'incremental-to-auto-tag': '2026-10-27'})
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('primary', [True, False])
+def test_incremental_to_auto_tag_uses_previous_period(catalog, primary):
+    options = {'bucket': '1'} if primary else {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
+    table = _table(catalog, 'tag_diff', primary_key=primary, options=options)
+    for idx, value in enumerate(['before', 'after', 'latest'], 1):
+        _write(table, 1000 * idx, [{'k': 1 if primary else idx, 'v': value}])
+    table.create_tag('2026-10-23', 1)
+    table.create_tag('2026-10-27', 2)
+    for tag in ['2026-10-23', '2026-10-26']:
+        _, rows = _read_incremental_options(table, {'incremental-to-auto-tag': tag})
+        assert rows == []
+    plan, rows = _read_incremental_options(table, {'incremental-to-auto-tag': '2026-10-27'})
+    assert plan.snapshot_id == 2
+    assert [row['v'] for row in rows] == ['after']

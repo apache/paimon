@@ -22,7 +22,7 @@ from unittest import mock
 
 import pytest
 
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.filesystem.caching_file_io import CachingFileIO

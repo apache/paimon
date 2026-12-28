@@ -17,16 +17,16 @@
 
 """Authentication module for pypaimon REST catalog."""
 
-from pypaimon.api.auth.base import AuthProvider, RESTAuthFunction
-from pypaimon.api.auth.bearer import BearTokenAuthProvider
-from pypaimon.api.auth.dlf_provider import DLFAuthProvider
-from pypaimon.api.auth.dlf_signer import (
+from pypaimon.execution.python.rest.auth.base import AuthProvider, RESTAuthFunction
+from pypaimon.execution.python.rest.auth.bearer import BearTokenAuthProvider
+from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
+from pypaimon.execution.python.rest.auth.dlf_signer import (
     DLFDefaultSigner,
     DLFOpenApiSigner,
     DLFOpenApiV4Signer,
     DLFRequestSigner,
 )
-from pypaimon.api.auth.factory import AuthProviderFactory, DLFAuthProviderFactory
+from pypaimon.execution.python.rest.auth.factory import AuthProviderFactory, DLFAuthProviderFactory
 
 __all__ = [
     "AuthProvider",

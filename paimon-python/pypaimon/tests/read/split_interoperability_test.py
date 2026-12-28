@@ -1312,7 +1312,7 @@ class PlanIntegrationTest(unittest.TestCase):
         scan = builder.new_scan().with_global_index_result(
             GlobalIndexResult.from_range(Range(1, 1)))
 
-        self.assertIsInstance(NativeTableScan.prepare(scan), NativeTableScan)
+        self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
         with patch(
                 'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                 side_effect=AssertionError("fallback")):

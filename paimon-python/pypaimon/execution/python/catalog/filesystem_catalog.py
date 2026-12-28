@@ -17,7 +17,8 @@
 
 from typing import Dict, List, Optional, Union
 
-from pypaimon.catalog.catalog import Catalog, _responses
+from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
@@ -320,7 +321,7 @@ class FileSystemCatalog(Catalog):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
-    ) -> '_responses.PagedList[_responses.Partition]':
+    ) -> 'PagedList[Partition]':
         """Return all filesystem partitions in one page, as in Java AbstractCatalog."""
         if partition_name_pattern is not None:
             raise NotImplementedError("Filesystem catalog does not support partition name patterns.")
@@ -328,7 +329,7 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         return self._list_partitions(identifier)
 
-    def _list_partitions(self, identifier: Identifier) -> '_responses.PagedList[_responses.Partition]':
+    def _list_partitions(self, identifier: Identifier) -> 'PagedList[Partition]':
         from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
 
         return list_partitions_from_file_system(self.get_table(identifier))
@@ -385,7 +386,7 @@ class FileSystemCatalog(Catalog):
             self,
             identifier: Union[str, Identifier],
             tag_name: str,
-    ) -> '_responses.GetTagResponse':
+    ) -> 'GetTagResponse':
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
@@ -402,7 +403,6 @@ class FileSystemCatalog(Catalog):
         # zone-less Timestamp; both follow their respective Java conversions.
         # Both fields are None for tags created without a retention
         # (plain-snapshot tag files).
-        from pypaimon.api.api_response import GetTagResponse
         return GetTagResponse(
             tag_name=tag_name,
             snapshot=tag.trim_to_snapshot(),
@@ -422,7 +422,7 @@ class FileSystemCatalog(Catalog):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             tag_name_prefix: Optional[str] = None,
-    ) -> '_responses.PagedList':
+    ) -> 'PagedList':
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
@@ -442,7 +442,6 @@ class FileSystemCatalog(Catalog):
         else:
             page = tags
             next_token = None
-        from pypaimon.api.api_response import PagedList
         return PagedList(elements=page, next_page_token=next_token)
 
     def rename_tag(

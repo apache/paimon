@@ -357,7 +357,7 @@ class FileStoreCommit:
         if acquire_on_retry:
             if not self.table.options.rest_commit_lock_enabled():
                 raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
-            from pypaimon.catalog.rest.commit_lease import RESTCommitLease
+            from pypaimon.execution.python.rest.commit_lease import RESTCommitLease
             from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
             if not isinstance(self.snapshot_commit, CatalogSnapshotCommit):
                 raise ValueError("REST commit leases require a REST catalog.")

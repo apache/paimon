@@ -20,24 +20,24 @@ import os
 import threading
 import time
 import weakref
-from datetime import timedelta
 from typing import Optional, Union
 
 from cachetools import TTLCache
 
-from pypaimon.api.auth.bearer import BearTokenAuthProvider
-from pypaimon.api.auth.dlf_provider import DLFAuthProvider
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_util import RESTUtil
-from pypaimon.catalog.rest.rest_token import RESTToken
+from pypaimon.execution.python.rest.auth.bearer import BearTokenAuthProvider
+from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_util import RESTUtil
+from pypaimon.execution.python.rest.rest_token import RESTToken
 from pypaimon.common.file_io import FileIO
+from pypaimon.filesystem.token_file_io import TokenFileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, OssOptions
 from pypaimon.common.uri_reader import UriReaderFactory
 
 
-class RESTTokenFileIO(FileIO):
+class RESTTokenFileIO(TokenFileIO):
     """
     A FileIO to support getting token from REST Server.
     """
@@ -127,9 +127,6 @@ class RESTTokenFileIO(FileIO):
         cls._TOKEN_LOCKS = {}
         for file_io in list(cls._INSTANCES):
             file_io._token_lock = threading.Lock()
-
-    def file_io(self) -> FileIO:
-        return self._file_io_with_token()[0]
 
     def _file_io_with_token(self, minimum_validity_millis: int = 0):
         with self._token_lock:
@@ -223,9 +220,6 @@ class RESTTokenFileIO(FileIO):
     def new_input_stream(self, path: str):
         return self.file_io().new_input_stream(path)
 
-    def new_output_stream(self, path: str):
-        return self.file_io().new_output_stream(path)
-
     def get_file_status(self, path: str):
         return self.file_io().get_file_status(path)
 
@@ -234,73 +228,6 @@ class RESTTokenFileIO(FileIO):
 
     def exists(self, path: str) -> bool:
         return self.file_io().exists(path)
-
-    def delete(self, path: str, recursive: bool = False) -> bool:
-        return self.file_io().delete(path, recursive)
-
-    def mkdirs(self, path: str) -> bool:
-        return self.file_io().mkdirs(path)
-
-    def rename(self, src: str, dst: str) -> bool:
-        return self.file_io().rename(src, dst)
-
-    def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
-        return self.file_io().copy_file(source_path, target_path, overwrite)
-
-    def to_filesystem_path(self, path: str) -> str:
-        return self.file_io().to_filesystem_path(path)
-
-    def try_to_write_atomic(self, path: str, content: str) -> bool:
-        return self.file_io().try_to_write_atomic(path, content)
-
-    def _presign_video_clip(self, clip, validity, **options):
-        if clip.table_root != self.path:
-            raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
-        lifetime = int(validity.total_seconds() * 1000)
-        file_io, token = self._file_io_with_token(lifetime)
-        # A consumer can keep the clip open beyond the signing token's lifetime.
-        result = file_io._presign_video_clip(clip, validity, cleanup_file_io=self.file_io, **options)
-        if not self._has_remaining_lifetime(token, lifetime):
-            result[1]()
-            raise ValueError("REST credential lifetime cannot cover the requested video URL.")
-        return result
-
-    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
-        if table_root != self.path:
-            raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
-        if not isinstance(validity, timedelta):
-            raise TypeError("Blob presigned URL validity must be datetime.timedelta.")
-        if validity <= timedelta(0) or validity.microseconds != 0:
-            raise ValueError("Blob presigned URL validity must be positive whole seconds.")
-        validity_millis = int(validity.total_seconds() * 1000)
-        file_io, signing_token = self._file_io_with_token(validity_millis)
-        url = file_io.create_blob_presigned_url(
-            table_root, descriptor, validity)
-        if self._has_remaining_lifetime(signing_token, validity_millis):
-            return url
-
-        # The first call materialized the range. Refresh and sign the cached
-        # object again so the returned URL has the requested lifetime.
-        file_io, signing_token = self._file_io_with_token(validity_millis)
-        url = file_io.create_blob_presigned_url(
-            table_root, descriptor, validity)
-        if not self._has_remaining_lifetime(signing_token, validity_millis):
-            raise ValueError(
-                "Requested presigned URL validity exceeds the remaining "
-                "REST credential lifetime after refresh.")
-        return url
-
-    def write_parquet(self, path: str, data, compression: str = 'zstd',
-                      zstd_level: int = 1, **kwargs):
-        return self.file_io().write_parquet(path, data, compression, zstd_level, **kwargs)
-
-    def write_orc(self, path: str, data, compression: str = 'zstd',
-                  zstd_level: int = 1, **kwargs):
-        return self.file_io().write_orc(path, data, compression, zstd_level, **kwargs)
-
-    def write_avro(self, path: str, data, avro_schema=None,
-                   compression: str = 'zstd', zstd_level: int = 1, **kwargs):
-        return self.file_io().write_avro(path, data, avro_schema, compression, zstd_level, **kwargs)
 
     @property
     def uri_reader_factory(self):
@@ -330,7 +257,7 @@ class RESTTokenFileIO(FileIO):
         else:
             # Computing a cache key must not install a Python transport. The
             # catalog can still supply the token on a cache miss.
-            from pypaimon.api.auth import AuthProviderFactory
+            from pypaimon.execution.python.rest.auth import AuthProviderFactory
             if not hasattr(self, '_identity_provider'):
                 self._identity_provider = AuthProviderFactory.create_auth_provider(self.properties)
             auth_provider = self._identity_provider
@@ -397,13 +324,6 @@ class RESTTokenFileIO(FileIO):
         current_time = int(time.time() * 1000)
         return (token.expire_at_millis - current_time) < max(
             RESTApi.TOKEN_EXPIRATION_SAFE_TIME_MILLIS, minimum_validity_millis)
-
-    @staticmethod
-    def _has_remaining_lifetime(
-            token: Optional[RESTToken], minimum_validity_millis: int) -> bool:
-        return (token is None or
-                token.expire_at_millis - int(time.time() * 1000)
-                >= minimum_validity_millis)
 
     def _get_global_token_lock(self, identifier_str: str) -> threading.Lock:
         with self._TOKEN_LOCKS_LOCK:

@@ -24,7 +24,10 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional, Union
 from urllib.parse import urlsplit
 
-from pypaimon.catalog.catalog import Catalog, _responses
+from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.metadata import GetSemanticViewResponse, GetTagResponse, PagedList, Partition
+from pypaimon.management.permission_management import PermissionManagement
+from pypaimon.management.policy_management import PolicyManagement
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_loader import CatalogLoader
 from pypaimon.catalog.catalog_utils import (
@@ -32,7 +35,7 @@ from pypaimon.catalog.catalog_utils import (
     is_valid_function_name, load_table,
 )
 from pypaimon.catalog.database import Database
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -133,15 +136,11 @@ class RustCatalogLoader(CatalogLoader):
         # Read-only and writable OSS implementations need distinct clients.
         return self._handles.get_or_create(properties, create, variant=tuple(sorted(effective.items())))
 
-    def load_table_token(self, identifier):
-        response = self.native_catalog().load_table_token(identifier_pair(identifier))
-        return JSON.from_json(response, _responses.GetTableTokenResponse)
-
     def load(self):
         return RustCatalog(self)
 
 
-class RustCatalog(Catalog):
+class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
     """Common lifetime for the filesystem and REST bindings of PaimonCatalog."""
 
     def __init__(self, loader):
@@ -156,7 +155,7 @@ class RustCatalog(Catalog):
             self.data_token_enabled = self.catalog_options.get(CatalogOptions.DATA_TOKEN_ENABLED)
             self._fuse_resolver = None
             if self.catalog_options.get(FuseOptions.FUSE_ENABLED):
-                from pypaimon.catalog.rest.fuse_support import FusePathResolver
+                from pypaimon.filesystem.fuse_support import FusePathResolver
                 self._fuse_resolver = FusePathResolver(self.catalog_options, self)
         else:
             self.catalog_context = self.context
@@ -194,7 +193,7 @@ class RustCatalog(Catalog):
         return names if self._rest else sorted(names)
 
     def list_databases_paged(self, max_results=None, page_token=None, database_name_pattern=None):
-        return _responses.PagedList(*self._native.list_databases_paged(max_results, page_token, database_name_pattern))
+        return PagedList(*self._native.list_databases_paged(max_results, page_token, database_name_pattern))
 
     def get_database(self, name):
         return Database(name, self._native.get_database(name))
@@ -221,7 +220,7 @@ class RustCatalog(Catalog):
 
     def list_tables_paged(self, database_name, max_results=None, page_token=None,
                           table_name_pattern=None, table_type=None):
-        return _responses.PagedList(*self._native.list_tables_paged(
+        return PagedList(*self._native.list_tables_paged(
             database_name, max_results, page_token, table_name_pattern, table_type))
 
     def get_database_path(self, name) -> str:
@@ -259,7 +258,7 @@ class RustCatalog(Catalog):
             environment = CatalogEnvironment(
                 identifier, native.uuid(), None if standalone else self._loader,
                 supports_version_management=True, catalog_context=self.context)
-            file_io = self.file_io_from_options(path) if external else self.file_io_for_data(path, identifier)
+            file_io = self.file_io_from_options(path) if external else self._data_io(native, path, identifier)
         else:
             # Retain the warehouse URI for local paths, including the file: scheme.
             if (not relative_local_path(native_filesystem_path(self.warehouse))
@@ -274,22 +273,20 @@ class RustCatalog(Catalog):
             FileIO.get(table_path, self.context.options), self.context.options,
             self._cache_manager)
 
-    def file_io_for_data(self, table_path: str, identifier: Identifier):
-        from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+    def _data_io(self, native, path, identifier):
+        from pypaimon.execution.native.file_io import TableFileIO
+
+        def token_io():
+            return CachingFileIO.wrap_with_caching_if_needed(
+                TableFileIO(native, self.context.options), self.context.options, self._cache_manager)
+
         if self._fuse_resolver is not None:
-            file_io = self._fuse_resolver.get_file_io(
-                table_path, identifier, self.data_token_enabled,
-                rest_token_file_io_factory=lambda: RESTTokenFileIO(
-                    identifier, table_path, self.context.options, catalog_loader=self._loader),
-                default_file_io_factory=lambda: self.file_io_from_options(table_path),
-            )
-        elif self.data_token_enabled:
-            file_io = RESTTokenFileIO(
-                identifier, table_path, self.context.options, catalog_loader=self._loader)
-        else:
-            file_io = self.file_io_from_options(table_path)
-        return CachingFileIO.wrap_with_caching_if_needed(
-            file_io, self.context.options, self._cache_manager)
+            return self._fuse_resolver.get_file_io(
+                path, identifier, self.data_token_enabled, rest_token_file_io_factory=token_io,
+                default_file_io_factory=lambda: self.file_io_from_options(path))
+        if self.data_token_enabled:
+            return token_io()
+        return self.file_io_from_options(path)
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
         return TableSchema.from_json(self._native.get_table(identifier_pair(identifier)).schema_json())
@@ -345,7 +342,7 @@ class RustCatalog(Catalog):
             max_results = page_token = None
         rows, token = self._native.list_partitions_paged(
             identifier_pair(identifier), max_results, page_token, partition_name_pattern)
-        return _responses.PagedList(partition_rows(rows), token)
+        return PagedList([JSON.from_dict(row, Partition) for row in rows], token)
 
     def load_snapshot(self, identifier):
         if not self._rest:
@@ -382,10 +379,10 @@ class RustCatalog(Catalog):
 
     def get_tag(self, identifier, tag_name):
         response = self._native.get_tag(identifier_pair(identifier), tag_name)
-        return JSON.from_json(response.to_json(), _responses.GetTagResponse)
+        return JSON.from_json(response.to_json(), GetTagResponse)
 
     def list_tags_paged(self, identifier, max_results=None, page_token=None, tag_name_prefix=None):
-        return _responses.PagedList(*self._native.list_tags_paged(
+        return PagedList(*self._native.list_tags_paged(
             identifier_pair(identifier), max_results, page_token, tag_name_prefix))
 
     def rename_tag(self, identifier, tag_name, target_tag_name):
@@ -429,8 +426,7 @@ class RustCatalog(Catalog):
 
     def auth_table_query(self, identifier, select=None):
         payload = self._native.auth_table_query(identifier_pair(identifier), select)
-        response = JSON.from_json(payload, _responses.AuthTableQueryResponse)
-        return TableQueryAuthResult(response.filter, response.column_masking)
+        return TableQueryAuthResult(payload.get('filter'), payload.get('columnMasking'))
 
     def list_functions(self, database_name):
         return self._native.list_functions(database_name)
@@ -441,17 +437,21 @@ class RustCatalog(Catalog):
             from pypaimon.catalog.catalog_exception import FunctionNotExistException
             raise FunctionNotExistException(identifier)
         raw = self._native.get_function(identifier_pair(identifier))
-        return JSON.from_json(raw, _responses.GetFunctionResponse).to_function(identifier)
+        return _function(identifier, raw)
 
     def create_function(self, identifier, function, ignore_if_exists=False):
-        from pypaimon.api.api_request import CreateFunctionRequest
         identifier = _identifier(identifier)
         check_function_name(identifier.get_object_name())
-        request = CreateFunctionRequest(
-            name=function.name(), input_params=function.input_params(), return_params=function.return_params(),
-            deterministic=function.is_deterministic(), definitions=function.definitions(),
-            comment=function.comment(), options=function.options())
-        self._native.create_function(identifier_pair(identifier), JSON.to_json(request), ignore_if_exists)
+        self._native.create_function(identifier_pair(identifier), {
+            'name': function.name(),
+            'inputParams': _fields(function.input_params()),
+            'returnParams': _fields(function.return_params()),
+            'deterministic': function.is_deterministic(),
+            'definitions': {
+                name: definition.to_dict() for name, definition in (function.definitions() or {}).items()},
+            'comment': function.comment(),
+            'options': function.options(),
+        }, ignore_if_exists)
 
     def drop_function(self, identifier, ignore_if_not_exists=False):
         identifier = _identifier(identifier)
@@ -463,51 +463,48 @@ class RustCatalog(Catalog):
         identifier = _identifier(identifier)
         check_function_name(identifier.get_object_name())
         try:
-            self._native.alter_function(identifier_pair(identifier), json_array(changes))
+            self._native.alter_function(identifier_pair(identifier), [JSON.to_dict(c) for c in changes])
         except CatalogError as error:
             if not (ignore_if_not_exists and error.code == 404 and error.resource_type == 'FUNCTION'):
                 raise
 
     def list_functions_paged(self, database_name, max_results=None, page_token=None, function_name_pattern=None):
-        return _responses.PagedList(*self._native.list_functions_paged(
+        return PagedList(*self._native.list_functions_paged(
             database_name, max_results, page_token, function_name_pattern))
 
     def list_functions_paged_globally(self, database_name_pattern=None, function_name_pattern=None,
                                       max_results=None, page_token=None):
         raw, token = self._native.list_functions_paged_globally(
             database_name_pattern, function_name_pattern, max_results, page_token)
-        names = [Identifier.create(item['database'], item['object']) for item in json.loads(raw)]
-        return _responses.PagedList(names, token)
+        names = [Identifier.create(item['database'], item['object']) for item in raw]
+        return PagedList(names, token)
 
     def list_function_details_paged(self, database_name, max_results=None, page_token=None, function_name_pattern=None):
         raw, token = self._native.list_function_details_paged(
             database_name, max_results, page_token, function_name_pattern)
-        return _responses.PagedList([_responses.GetFunctionResponse.from_dict(item).to_function(
-            Identifier.create(database_name, item['name'])) for item in json.loads(raw)], token)
+        return PagedList([_function(Identifier.create(database_name, item['name']), item)
+                          for item in raw], token)
 
     def create_model(self, identifier, definition, comment=None, ignore_if_exists=False):
         from pypaimon_rust import CatalogError
-        from pypaimon.api.model import CreateModelRequest, GetModelResponse
+        from pypaimon.catalog.model import Model
         identifier = _identifier(identifier)
-        request = CreateModelRequest(name=identifier.get_object_name(), definition=definition, comment=comment)
+        model = Model(identifier=identifier, definition=definition, comment=comment)
         try:
-            raw = self._native.create_model(identifier_pair(identifier), JSON.to_json(request))
+            raw = self._native.create_model(identifier_pair(identifier), {
+                'name': model.name, 'definition': model.definition.to_wire(), 'comment': comment})
         except CatalogError as error:
             if ignore_if_exists and error.code == 409 and error.resource_type == 'MODEL':
                 return self.get_model(identifier)
             raise
-        return JSON.from_json(raw, GetModelResponse).to_model(identifier.get_database_name())
+        return _model(identifier.get_database_name(), raw)
 
     def get_model(self, identifier):
-        from pypaimon.api.model import GetModelResponse
         identifier = _identifier(identifier)
-        raw = self._native.get_model(identifier_pair(identifier))
-        return JSON.from_json(raw, GetModelResponse).to_model(identifier.get_database_name())
+        return _model(identifier.get_database_name(), self._native.get_model(identifier_pair(identifier)))
 
     def list_models(self, database_name):
-        from pypaimon.api.model import GetModelResponse
-        raw = self._native.list_models(database_name)
-        return [GetModelResponse.from_dict(item).to_model(database_name) for item in json.loads(raw)]
+        return [_model(database_name, item) for item in self._native.list_models(database_name)]
 
     def drop_model(self, identifier, ignore_if_not_exists=False):
         from pypaimon_rust import CatalogError
@@ -518,56 +515,79 @@ class RustCatalog(Catalog):
                 raise
 
     def upsert_semantic_view(self, identifier, definition):
-        from pypaimon.api.semantic_view import UpsertSemanticViewRequest
-        request = UpsertSemanticViewRequest(definition)
-        raw = self._native.upsert_semantic_view(identifier_pair(identifier), JSON.to_json(request.definition))
-        return JSON.from_json(raw, _responses.GetSemanticViewResponse)
+        raw = self._native.upsert_semantic_view(identifier_pair(identifier), JSON.to_dict(definition))
+        return JSON.from_dict(raw, GetSemanticViewResponse)
 
     def get_semantic_view(self, identifier):
-        raw = self._native.get_semantic_view(identifier_pair(identifier))
-        return JSON.from_json(raw, _responses.GetSemanticViewResponse)
+        return JSON.from_dict(self._native.get_semantic_view(identifier_pair(identifier)), GetSemanticViewResponse)
 
     def list_semantic_views_paged(self, database_name, max_results=None, page_token=None):
         if max_results is not None and (isinstance(max_results, bool) or not isinstance(max_results, int)):
             raise ValueError("max_results must be an integer between 1 and 1000")
-        return _responses.PagedList(*self._native.list_semantic_views_paged(database_name, max_results, page_token))
+        return PagedList(*self._native.list_semantic_views_paged(database_name, max_results, page_token))
 
     def delete_semantic_view(self, identifier):
         self._native.delete_semantic_view(identifier_pair(identifier))
 
     def permission_management(self):
-        from pypaimon.api.rest_permission_management import RESTPermissionManagement
-        return RESTPermissionManagement(self)
+        return self
 
     def policy_management(self):
-        from pypaimon.api.rest_policy_management import RESTPolicyManagement
-        return RESTPolicyManagement(self)
+        return self
 
     def list_permissions(self, request):
+        from pypaimon.management.permission_assignment import PermissionAssignment
         rows, token = self._native.list_permissions(
-            JSON.to_json(request.resource()), request.get_principal(),
+            JSON.to_dict(request.resource()), request.get_principal(),
             request.get_access(), request.get_max_results(), request.get_page_token())
-        return _responses.ListPermissionsResponse.from_dict({'permissions': json.loads(rows), 'nextPageToken': token})
+        return PagedList([PermissionAssignment.from_dict(row) for row in rows], token)
 
     def grant_permission(self, assignment):
-        return self._native.grant_permission(JSON.to_json(assignment))
+        return self._native.grant_permission(JSON.to_dict(assignment))
 
     def revoke_permission(self, resource, access, principal):
-        return self._native.revoke_permission(JSON.to_json(resource), access, principal)
+        return self._native.revoke_permission(JSON.to_dict(resource), access, principal)
 
     def list_policies(self, request):
+        from pypaimon.management.data_policy import DataPolicy
         kind = request.get_type()
         rows, token = self._native.list_policies(
-            JSON.to_json(request.get_resource()), kind.name if kind else None,
+            JSON.to_dict(request.get_resource()), kind.name if kind else None,
             request.get_principal(), request.get_column(), request.get_max_results(), request.get_page_token())
-        return _responses.ListPoliciesResponse.from_dict({'policies': json.loads(rows), 'nextPageToken': token})
+        return PagedList([DataPolicy.from_dict(row) for row in rows], token)
 
     def create_policy(self, policy):
-        return self._native.create_policy(JSON.to_json(policy))
+        return self._native.create_policy(JSON.to_dict(policy))
 
     def drop_policy(self, resource, policy_type, principal, column, ignore_if_not_exists):
-        return self._native.drop_policy(JSON.to_json(resource), policy_type.name,
+        return self._native.drop_policy(JSON.to_dict(resource), policy_type.name,
                                         principal, column, ignore_if_not_exists)
+
+
+def _fields(fields):
+    return None if fields is None else [field.to_dict() for field in fields]
+
+
+def _function(identifier, item):
+    from pypaimon.function.function import FunctionImpl
+    from pypaimon.function.function_definition import FunctionDefinition
+    from pypaimon.schema.data_types import DataField
+
+    def fields(values):
+        return None if values is None else [DataField.from_dict(value) for value in values]
+
+    return FunctionImpl(
+        identifier=identifier, input_params=fields(item.get('inputParams')),
+        return_params=fields(item.get('returnParams')), deterministic=item.get('deterministic', False),
+        definitions={name: FunctionDefinition.from_dict(value)
+                     for name, value in (item.get('definitions') or {}).items()},
+        comment=item.get('comment'), options=item.get('options') or {})
+
+
+def _model(database, item):
+    from pypaimon.catalog.model import Model, model_definition_from_dict
+    return Model(identifier=Identifier.create(database, item['name']), comment=item.get('comment'),
+                 definition=model_definition_from_dict(item['definition'], wire=True))
 
 
 def _option_value_to_string(value, key='') -> str:
@@ -617,7 +637,7 @@ def relative_local_path(path):
     return not os.path.isabs(path) and not urlsplit(path).scheme
 
 
-def native_file_io_supported(file_io):
+def native_file_io_supported(file_io, *, rest=False):
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import LocalFileIO
     from pypaimon.filesystem.oss_file_io import OssFileIO
@@ -632,8 +652,12 @@ def native_file_io_supported(file_io):
         if any(name in vars(file_io) for name in hooks):
             return False
         file_io = file_io._delegate
-    return (type(file_io) in (LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
-            and not any(name in vars(file_io) for name in hooks))
+    types = (LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
+    if rest:
+        from pypaimon.execution.native.file_io import TableFileIO
+        from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+        types += (FuseLocalFileIO, TableFileIO)
+    return type(file_io) in types and not any(name in vars(file_io) for name in hooks)
 
 
 def identifier_pair(identifier):
@@ -649,11 +673,6 @@ def schema_json(schema):
 
 def json_array(records):
     return '[' + ','.join(JSON.to_json(record) for record in records) + ']'
-
-
-def partition_rows(rows):
-    from pypaimon.api.api_response import Partition
-    return [JSON.from_json(json.dumps(row), Partition) for row in json.loads(rows)]
 
 
 def validate_tag_retention(retention):

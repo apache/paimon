@@ -29,7 +29,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col
@@ -276,7 +276,7 @@ def test_update_authorization_precedes_io(rest_catalog, entrypoint, policy):
     with ExitStack() as stack:
         authorize = stack.enter_context(_restricted(server, table, policy))
         if isinstance(table, RustTable):
-            stack.enter_context(patch('pypaimon.read.auth_support.authorize',
+            stack.enter_context(patch('pypaimon.execution.python.read.auth_support.authorize',
                                       side_effect=AssertionError('Python authorization ran')))
         snapshot = stack.enter_context(patch.object(table, 'snapshot_manager',
                                                     side_effect=AssertionError('Unauthorized snapshot read')))

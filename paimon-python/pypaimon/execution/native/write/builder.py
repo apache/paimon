@@ -28,10 +28,13 @@ class NativeBatchWriteBuilder(BatchWriteBuilder):
 
 def prepare_native(operation, factory, *args, **kwargs):
     try:
-        return require_native(factory(*args, **kwargs), operation)
+        result = factory(*args, **kwargs)
     except Exception as error:
         propagate_fork_safety_error(error)
+        if isinstance(error, NotImplementedError) and 'native.enabled=false' not in str(error):
+            unsupported_native(str(error))
         raise
+    return require_native(result, operation)
 
 
 def new_writer(table, commit_user, static_partition=None, stream=False, *,
@@ -194,24 +197,15 @@ def check_update_access(table):
     table._native_table()._authorize_update()
 
 
-def _index_messages(operation, prepare, request, partition_filter, **kwargs):
-    try:
-        messages = prepare(request, partition_filter, **kwargs)
-    except NotImplementedError as error:
-        unsupported_native(str(error))
-    return require_native(messages, 'global index {} for {}'.format(operation, request._index_type))
-
-
 def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
     from pypaimon.execution.native.write.native_index_build import build_native_global_index
-    return _index_messages(
-        'build', build_native_global_index, request, partition_filter,
-        execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
+    return prepare_native('index build', build_native_global_index, request, partition_filter,
+                          execution=execution, concurrency=concurrency, ray_remote_args=ray_remote_args)
 
 
 def build_global_index_drop(request, partition_filter):
     from pypaimon.execution.native.write.native_index_drop import build_native_global_index_drop
-    return _index_messages('drop', build_native_global_index_drop, request, partition_filter)
+    return prepare_native("index drop", build_native_global_index_drop, request, partition_filter)
 
 
 def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier):

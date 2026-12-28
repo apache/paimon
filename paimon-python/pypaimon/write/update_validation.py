@@ -24,16 +24,6 @@ from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.write.row_utils import require_columns
 
 
-def _authorize_update(table):
-    """Require the same whole-table grant as plan_all for fast paths."""
-    from pypaimon.catalog.catalog_exception import TableNoPermissionException
-    from pypaimon.read.auth_support import authorize, table_query_auth
-
-    query_auth = table_query_auth(table)
-    if authorize(table, query_auth, None) is not None:
-        raise TableNoPermissionException(table.identifier)
-
-
 def predicate_fields(predicate: Predicate) -> set:
     if predicate.field is not None:
         return {predicate.field}

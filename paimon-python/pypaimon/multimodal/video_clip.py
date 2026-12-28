@@ -194,7 +194,7 @@ class VideoClip:
             raise ValueError("VideoClip is closed.")
         from pypaimon.multimodal._video_decoder import iter_clip_frames
 
-        reader = iter_clip_frames(self.file_io, self.first_frame, self.frame_count, indices)
+        reader = iter_clip_frames(self.file_io, self.first_frame, self.frame_count, indices, self._table)
         self._readers.add(reader)
         return reader
 

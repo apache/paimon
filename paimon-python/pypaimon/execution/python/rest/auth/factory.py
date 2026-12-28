@@ -17,10 +17,10 @@
 
 from typing import Optional
 
-from pypaimon.api.auth.base import AuthProvider
-from pypaimon.api.auth.bearer import BearTokenAuthProvider
-from pypaimon.api.auth.dlf_provider import DLFAuthProvider
-from pypaimon.api.token_loader import DLFToken, DLFTokenLoaderFactory
+from pypaimon.execution.python.rest.auth.base import AuthProvider
+from pypaimon.execution.python.rest.auth.bearer import BearTokenAuthProvider
+from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
+from pypaimon.execution.python.rest.token_loader import DLFToken, DLFTokenLoaderFactory
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 

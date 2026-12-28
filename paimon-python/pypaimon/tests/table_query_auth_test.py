@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 from pypaimon import Schema
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.catalog.table_query_auth import (
     TableQueryAuthResult,
