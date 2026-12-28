@@ -91,7 +91,8 @@ class PlanIntegrationTest(unittest.TestCase):
         scan = rb.new_scan()
         plan = scan.plan()
         if not native:
-            self.assertFalse(scan._execution._is_native)
+            from pypaimon.execution.native.read.plan import NativeTableScan
+            self.assertFalse(isinstance(scan._execution, NativeTableScan))
         rows = rb.new_read().to_arrow(plan.splits()).to_pylist()
         return plan.snapshot_id, sorted(rows, key=lambda r: r['k'])
 

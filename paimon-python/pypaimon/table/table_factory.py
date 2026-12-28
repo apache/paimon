@@ -64,9 +64,3 @@ def _rust_table_class():
 def is_rust_table(table: Table) -> bool:
     """Only a built-in RustTable owns a native execution context."""
     return type(table) is _rust_table_class()
-
-
-def as_rust_table(source):
-    """Keep subclass overrides when calling a table's own storage methods."""
-    cls = _rust_table_class()
-    return source if cls is not None and isinstance(source, cls) else None

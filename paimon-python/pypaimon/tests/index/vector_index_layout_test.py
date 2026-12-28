@@ -29,7 +29,7 @@ import pytest
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
 from pypaimon.table.source.search_types import VectorSearchScanPlan
 from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
 from pypaimon.tests.index import sorted_index_build_test as indexes

@@ -490,8 +490,9 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     more_updates = pa.Table.from_pydict({
         'id': [2, 6], 'age': [26, 60],
     }, schema=schema)
-    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', return_value=None), \
-            patch('pypaimon.execution.native.write.native_update.create_native_update', return_value=None):
+    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', side_effect=NotImplementedError), \
+            patch('pypaimon.execution.native.write.native_update.create_native_update',
+                  side_effect=NotImplementedError):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot.id

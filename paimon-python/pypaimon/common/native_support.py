@@ -23,13 +23,6 @@ def unsupported_native(operation):
         "or opening the table with Table.from_path().".format(operation))
 
 
-def require_native(result, operation):
-    """Only None denotes an unsupported capability. Empty results are valid."""
-    if result is None:
-        unsupported_native(operation)
-    return result
-
-
 def is_native_catalog_error(error, code, *resources):
     """Match a specific SDK failure without importing Rust on the Python path."""
     import sys

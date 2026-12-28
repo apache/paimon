@@ -231,7 +231,6 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         self.assertEqual(list(range(7)), self._read_ids(table))
 
     def test_video_writer_rolls_between_payload_groups(self):
-        self.catalog = self._python_catalog()
         first = os.path.join(self.tempdir, 'first.mp4')
         second = os.path.join(self.tempdir, 'second.mp4')
         with open(first, 'wb') as output:
@@ -322,7 +321,6 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         writer._write_bounded_batches.assert_not_called()
 
     def test_multiple_video_fields_roll_as_episode_aligned_groups(self):
-        self.catalog = self._python_catalog()
         paths = [
             os.path.join(self.tempdir, f'episode-{episode}-{camera}.mp4')
             for episode in range(2)

@@ -75,9 +75,8 @@ class BlobObject:
         return _descriptor_for_range(self.descriptor, self.range_header)
 
     def open(self) -> BinaryIO:
-        from pypaimon.table.table_factory import as_rust_table
         descriptor = self.to_descriptor()
-        if as_rust_table(self._table) is not None:
+        if self._table is not None and self._table.file_io is self.file_io:
             return self._table._open_blob(descriptor)
         return _resolve_blob_ref(self.file_io, self.table_root, descriptor).new_input_stream()
 

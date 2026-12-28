@@ -33,7 +33,6 @@ def fetch_blob_bodies(
     Returned values preserve row and element order and are grouped per column.
     """
     from pypaimon.table.row.blob import BlobDescriptorSerde, BlobViewStruct
-    from pypaimon.table.table import Table
 
     descriptors = []
     targets = []
@@ -70,12 +69,12 @@ def fetch_blob_bodies(
                 append(rows, cell)
 
     if descriptors:
-        if isinstance(source, Table):
+        from pypaimon.common.file_io import FileIO
+        from pypaimon.table.table import Table
+        if isinstance(source, (Table, FileIO)):
             values = source._read_blob_descriptors(descriptors, parallelism)
         else:
-            # Standalone tasks can supply a FileIO without a table.
-            from pypaimon.execution.python.read.blob_batch import read_descriptors
-            values = read_descriptors(source, descriptors, parallelism)
+            values = FileIO._read_blob_descriptors(source, descriptors, parallelism)
         for (row, index, key), value in zip(targets, values):
             row[index] = value if key is ... else (key, value)
     return bodies

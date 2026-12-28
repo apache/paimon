@@ -69,18 +69,20 @@ class _ProcessLocalHandles:
     def __setstate__(self, state):
         self.__init__()
 
-    def get_or_create(self, key, create, *, variant=None):
+    def get_or_create(self, key, create, *, variant=None, options=()):
         # Do not acquire an inherited lock or serialize native clients to workers.
         pid = os.getpid()
         states = self._states
         state = states.get(pid)
         if state is None:
-            state = states.setdefault(pid, SimpleNamespace(lock=Lock(), key=None, handles={}))
+            state = states.setdefault(pid, SimpleNamespace(lock=Lock(), key=None, options=(), handles={}))
             self._states = {pid: state}
         with state.lock:
-            if state.key != key:
+            if state.key != key or state.options != options:
                 state.handles.clear()
                 state.key = key
+                # Capture mutable maps only when the binding changes.
+                state.options = tuple(values.copy() for values in options)
             if variant not in state.handles:
                 state.handles[variant] = create()
             return state.handles[variant]

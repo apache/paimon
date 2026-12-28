@@ -23,7 +23,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.metadata_reader import TableMetadataReader
@@ -100,17 +100,18 @@ class PythonReadBuilder(ReadBuilder):
 
 
 class FileStoreTable(Table):
+    def _blob_ref(self, descriptor, ref=None):
+        from pypaimon.multimodal.blob_store import _resolve_blob_ref
+        return ref if ref is not None else _resolve_blob_ref(self.file_io, self.table_path, descriptor)
+
     def _open_blob(self, descriptor):
-        from pypaimon.table.row.blob import Blob
-        reader = self.file_io.uri_reader_factory.create(descriptor.uri)
-        return Blob.from_descriptor(reader, descriptor).new_input_stream()
+        return self._blob_ref(descriptor).new_input_stream()
 
     def _read_blob_ranges(self, ranges, parallelism):
-        return self.file_io.read_ranges_coalesced_views(ranges, parallelism)
+        return self.file_io.read_ranges_coalesced(ranges, parallelism)
 
     def _read_blob_descriptors(self, descriptors, parallelism):
-        from pypaimon.execution.python.read.blob_batch import read_descriptors
-        return read_descriptors(self.file_io, descriptors, parallelism)
+        return self.file_io._read_blob_descriptors(descriptors, parallelism)
 
     def _require_file_store(self, operation):
         """File-store operations are available on this table."""
@@ -644,23 +645,13 @@ class FileStoreTableMetadata(TableMetadataReader):
             return ()
         return (entry.file for entry in entries)
 
-    def schema(self, schema_id: int) -> Optional[TableSchema]:
-        return self._table.schema_manager.get_schema(schema_id)
-
-    def latest_schema(self) -> Optional[TableSchema]:
-        return self._table.schema_manager.latest()
-
-    def list_schemas(self, limit: Optional[int] = None) -> List[TableSchema]:
-        return self._table.schema_manager.list_all(limit)
-
     def consumer_manager(self):
-        """Get the consumer manager for this table."""
         from pypaimon.consumer.consumer_manager import ConsumerManager
         return ConsumerManager(self._table.file_io, self._table.table_path, self._table.current_branch())
 
     def snapshot_manager(self):
         """Get the snapshot manager for this table."""
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         return SnapshotManager(
             self._table.file_io,
             self._table.table_path,

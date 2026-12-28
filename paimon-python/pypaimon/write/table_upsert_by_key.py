@@ -60,35 +60,18 @@ class TableUpsertByKey:
         Returns:
             List of CommitMessages to be committed.
         """
-        self._validate_inputs(data, upsert_keys, update_cols)
         return self._upsert(data, upsert_keys, update_cols)
 
     def upsert_rows(self, rows, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[CommitMessage]:
-        from pypaimon.write.row_utils import row_to_named_values
-        row_list = self._normalize_rows(rows)
-        if not row_list:
+        from pypaimon.table.row.internal_row import InternalRow
+        rows = [rows] if isinstance(rows, InternalRow) else list(rows)
+        if not rows:
             raise ValueError('rows must not be empty.')
         if update_cols == []:
             raise ValueError('column_names cannot be empty')
-        row_items = [(row, row_to_named_values(row, self.table.fields)) for row in row_list]
-        for _, values_by_name in row_items:
-            self._validate_row_inputs(values_by_name, upsert_keys, update_cols)
-        return self._upsert(row_items, upsert_keys, update_cols, rows=True)
+        return self._upsert(rows, upsert_keys, update_cols, rows=True)
 
     def _upsert(self, data, upsert_keys, update_cols, *, rows=False):
         if update_cols is not None and len(update_cols) == len(self.table.field_names):
             update_cols = None
         return self.table._write.upsert(self, data, upsert_keys, update_cols, rows).upsert()
-
-    @staticmethod
-    def _normalize_rows(rows):
-        from pypaimon.write.update_validation import _normalize_rows
-        return _normalize_rows(rows)
-
-    def _validate_inputs(self, data, upsert_keys, update_cols):
-        from pypaimon.write.update_validation import _validate_inputs
-        return _validate_inputs(self, data, upsert_keys, update_cols)
-
-    def _validate_row_inputs(self, values_by_name, upsert_keys, update_cols):
-        from pypaimon.write.update_validation import _validate_row_inputs
-        return _validate_row_inputs(self, values_by_name, upsert_keys, update_cols)

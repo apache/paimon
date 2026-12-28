@@ -90,7 +90,7 @@ from pypaimon import Schema
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, DataType, DataTypeParser, MapType,
                                         MultisetType, RowType, VectorType, current_highest_field_id)
 from pypaimon.schema.schema_change import Actions, SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 
 # Constants

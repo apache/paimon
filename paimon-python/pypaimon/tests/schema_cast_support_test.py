@@ -77,7 +77,7 @@ sys.meta_path.insert(0, RejectExecution())
 from pypaimon.schema.data_type_casts import can_execute_cast
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 
 manager = SchemaManager(None, '/unused-schema-capabilities')

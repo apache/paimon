@@ -75,7 +75,12 @@ def row_update(update, columns, commit_identifier):
     return PythonTableUpdate(update, commit_identifier)
 
 
-def predicate_update(request, predicate, assignments, commit_identifier, has_callable, has_array):
+def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
+    import pyarrow as pa
+    from pypaimon.execution.python.write.update_validation import _validate_predicate_update
+    has_callable = any(callable(value) for value in assignments.values())
+    has_array = any(isinstance(value, (pa.Array, pa.ChunkedArray)) for value in assignments.values())
+    _validate_predicate_update(request, assignments, read_columns, has_callable, has_array)
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
     return PythonTableUpdate(request, commit_identifier, predicate,
                              has_callable=has_callable, has_array=has_array)
@@ -116,6 +121,14 @@ def create_row_id_delete(table, precomputed):
 
 def upsert(request, data, upsert_keys, update_cols, rows):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
+    from pypaimon.execution.python.write.update_validation import _validate_inputs, _validate_row_inputs
+    if rows:
+        from pypaimon.write.row_utils import row_to_named_values
+        data = [(row, row_to_named_values(row, request.table.fields)) for row in data]
+        for _, values in data:
+            _validate_row_inputs(request, values, upsert_keys, update_cols)
+    else:
+        _validate_inputs(request, data, upsert_keys, update_cols)
     return PythonTableUpsert(request, data, upsert_keys, update_cols, rows=rows)
 
 

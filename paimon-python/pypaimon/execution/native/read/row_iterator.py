@@ -17,7 +17,7 @@
 
 """Adapt already filtered native batches to the existing InternalRow view."""
 
-from pypaimon.common.uri_reader import UriReader
+from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
 from pypaimon.read.reader.field_indices import (
     blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
 from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
@@ -25,8 +25,9 @@ from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.row_kind import RowKind
 
 
-class NativeUriReader(UriReader):
+class NativeUriReader(FileUriReader):
     def __init__(self, table):
+        super().__init__(table.file_io)
         self.table = table
 
     def new_input_stream(self, uri):
@@ -36,6 +37,18 @@ class NativeUriReader(UriReader):
 class _NativeBlobRef(BlobRef):
     def new_input_stream(self):
         return self.uri_reader.table._open_blob(self.to_descriptor())
+
+
+def native_blob_ref(table, descriptor, ref=None):
+    if ref is not None:
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+        reader = ref.uri_reader
+        if not (type(reader) is HttpUriReader or
+                (type(reader) is NativeUriReader and reader.file_io is table.file_io) or
+                (type(reader) is FileUriReader and
+                 (reader.file_io is table.file_io or type(reader.file_io) is LocalFileIO))):
+            raise NotImplementedError("Custom audio URI readers require native.enabled=false.")
+    return _NativeBlobRef(NativeUriReader(table), descriptor)
 
 
 def native_rows(batches, table, fields):

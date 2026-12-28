@@ -224,7 +224,7 @@ def _native_table(table, *, for_write=False):
         if _catalog_metastore(loader) not in ('filesystem', 'rest'):
             unsupported_native('this catalog or FileIO')
         # Catalog normalization and client lookup belong on the cache miss path.
-        storage = (loader, loader.metastore, loader.context().options.to_map().copy())
+        storage = (loader, loader.metastore)
 
     # Only noncanonical boolean spellings need a different schema for writing.
     schema = table.table_schema
@@ -263,11 +263,11 @@ def _native_table(table, *, for_write=False):
     if storage is None:
         native = load()
     else:
-        # Options may be edited in place. Capture them independently of the schema object.
         key = (storage, table.table_path, table.identifier.get_full_name(), table.file_io,
-               identifier.get_full_name(), environment.uuid, table._native, schema, schema.options.copy())
+               identifier.get_full_name(), environment.uuid, table._native, schema)
+        mutable = (schema.options,) if loader is None else (schema.options, loader.context().options.to_map())
         writable_oss = for_write and str(table.table_path).startswith('oss://')
-        native = table._native_handle.get_or_create(key, load, variant=(normalize, writable_oss))
+        native = table._native_handle.get_or_create(key, load, variant=(normalize, writable_oss), options=mutable)
     if table.current_branch() != 'main' and native.branch() != table.current_branch():
         raise RuntimeError("Native table did not resolve the requested branch")
     return native

@@ -33,7 +33,7 @@ from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.execution.native.write.native_commit import create_native_write_table
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
 from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 from pypaimon.table.file_store_table import FileStoreTable

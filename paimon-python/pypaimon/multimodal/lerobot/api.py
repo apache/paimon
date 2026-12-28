@@ -153,7 +153,8 @@ def _required_count(info, name, source):
 
 def _plan_target_table(connection, table_name, source_schema, options, video_fields):
     from pypaimon.multimodal.connection import _to_paimon_schema, _validate_multimodal_schema
-    from pypaimon.schema.schema_manager import _validate_blob_fields, _validate_options, _validate_row_tracking
+    from pypaimon.execution.python.schema_manager import (
+        _validate_blob_fields, _validate_options, _validate_row_tracking)
 
     identifier = connection._identifier(table_name)
     frames_name = _companion_identifier(identifier, "_frames")

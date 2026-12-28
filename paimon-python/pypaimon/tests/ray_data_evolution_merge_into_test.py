@@ -3131,7 +3131,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     def test_self_merge_missing_logical_snapshot_fails_closed(self):
         self._use_python_commit_hooks()
         from pypaimon.ray import data_evolution_merge_into as merge_module
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))

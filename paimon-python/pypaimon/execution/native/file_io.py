@@ -47,6 +47,25 @@ class RustFileIO(FileIO):
             return str(LocalFileIO._to_file(path))
         return path
 
+    def _open_video(self, descriptor, cache=None):
+        return self._io.open_blob(descriptor.serialize())
+
+    def _read_blob_descriptors(self, descriptors, parallelism):
+        return self._io.read_blobs(descriptors, parallelism=parallelism)
+
+    def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
+        return self.read_ranges_coalesced_views(ranges, parallelism)
+
+    def read_ranges_coalesced_views(self, ranges, parallelism, *, max_retained_amplification=None):
+        from pypaimon.table.row.blob import BlobDescriptor
+        descriptors = [BlobDescriptor(str(item[0]), *item[1:]).serialize()
+                       for item in ranges if item is not None and None not in item]
+        bodies = self._read_blob_descriptors(descriptors, parallelism)
+        if len(bodies) == len(ranges):
+            return bodies
+        values = iter(bodies)
+        return [next(values) if item is not None and None not in item else None for item in ranges]
+
     def new_input_stream(self, path):
         return self._io.new_input_stream(self.to_filesystem_path(path))
 

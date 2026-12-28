@@ -108,10 +108,12 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
             assert messages[0].bucket == 0
             assert not messages[0].is_empty()
             assert messages[0].written_files()
+            assert messages[0].new_files[0].row_count == 1
             transported = pickle.loads(pickle.dumps(messages))
             assert messages[0]._native is not None
             assert transported[0]._native is not None
             assert transported[0]._table is None
+            assert transported[0].new_files[0].row_count == 1
             assert native_commit.to_native_commit_messages(table, transported) == [transported[0]._native]
             target = _table(tmp_path / 'other')
             with pytest.raises(ValueError, match='different table'):
@@ -129,6 +131,8 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
     message = pickle.loads(pickle.dumps(messages[0]))
     assert message.partition == messages[0].partition
     message.new_files[0].file_path = '/wrong/path'
+    message = pickle.loads(pickle.dumps(message))
+    assert message.new_files[0].file_path == '/wrong/path'
     with pytest.raises(NotImplementedError, match='non-canonical'):
         native_commit.to_native_commit_messages(table, [message])
 
@@ -576,7 +580,8 @@ def test_callbacks_added_after_construction_use_native(
 def test_truncate_fails_when_native_publication_is_unavailable(tmp_path):
     table = _table(tmp_path)
     _seed(table)
-    with patch('pypaimon.execution.native.write.native_commit.create_native_commit', return_value=None) as create:
+    with patch('pypaimon.execution.native.write.native_commit.create_native_commit',
+               side_effect=NotImplementedError) as create:
         for method, args in [('truncate_partitions', ([{'pt': 'a'}],)), ('truncate_table', ())]:
             commit = table.new_batch_write_builder().new_commit()
             try:

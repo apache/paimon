@@ -132,12 +132,8 @@ class TableUpdate:
         literals or callables receiving one matched logical file group as an
         Arrow table.
         """
-        has_callable = any(callable(value) for value in assignments.values())
-        has_array = any(isinstance(value, (pa.Array, pa.ChunkedArray)) for value in assignments.values())
-        read_columns = tuple(read_columns or ())
-        self._validate_predicate_update(assignments, read_columns, has_callable, has_array)
         operation = self.table._write.predicate_update(
-            self, predicate, assignments, commit_identifier, has_callable, has_array)
+            self, predicate, assignments, commit_identifier, read_columns)
         return operation.update(assignments, read_columns)
 
     def _delete_by_predicate(self, predicate: Optional[Predicate], commit_identifier: int) -> List[CommitMessage]:
@@ -148,10 +144,6 @@ class TableUpdate:
         row_ids = normalize_row_ids(row_ids)
         operation = self.table._write.row_id_delete(self, commit_identifier)
         return operation.delete_by_row_id(row_ids)
-
-    def _validate_predicate_update(self, assignments, read_columns, has_callable, has_array):
-        from pypaimon.write.update_validation import _validate_predicate_update
-        return _validate_predicate_update(self, assignments, read_columns, has_callable, has_array)
 
 
 class BatchTableUpdate(TableUpdate):

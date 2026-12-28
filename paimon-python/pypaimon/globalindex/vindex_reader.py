@@ -19,7 +19,6 @@
 
 import threading
 
-from pypaimon.common.native_support import require_native
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _completed_future
@@ -68,7 +67,7 @@ class VindexVectorGlobalIndexReader(GlobalIndexReader):
             args = self._file_io, self._index_path, [self._io_meta], self._options
             if self._native:
                 from pypaimon.execution.native.read.vindex_reader import create_native_vindex_reader
-                reader = require_native(create_native_vindex_reader(*args), 'Vindex reader')
+                reader = create_native_vindex_reader(*args)
             else:
                 from pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader import (
                     PythonVindexVectorGlobalIndexReader,

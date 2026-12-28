@@ -337,8 +337,7 @@ class PaimonDatasetReader(ABC):
             if isinstance(table_options, CoreOptions)
             else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
         )
-        from pypaimon.table.table_factory import as_rust_table
-        video_source = as_rust_table(self._read_table) or SimpleNamespace(
+        video_source = self._read_table or SimpleNamespace(
             file_io=self._file_io, options=table_options)
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [

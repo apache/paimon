@@ -19,7 +19,7 @@
 
 import io
 import wave
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -68,39 +68,38 @@ def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path):
                       "c": [[("k", b"bc"), ("k", b"ef")], None, []]}
 
 
-def test_stream_completion_order_is_independent_of_column_order(images):
+def test_blob_column_order_and_duplicates(images):
     first = BlobDescriptor("memory:/first", 0, 1).serialize()
     second = BlobDescriptor("memory:/second", 0, 1).serialize()
     cells = {"a": [first, None], "b": [[second, b"raw"], []], "c": [[("k", first), ("k", second)], None]}
-    reader = MagicMock()
-    reader.__iter__.return_value = iter([([3, 1], [b"B", b"B"]), ([2, 0], [b"A", b"A"])])
     with patch.object(images.raw_table, "_native_table") as handle:
-        handle.return_value.stream_blobs.return_value = reader
+        handle.return_value.read_blobs.return_value = [b"A", b"B", b"A", b"B"]
         values = fetch_blob_bodies(images.raw_table, cells, list(cells), 2, ["c"], ["b"])
-        handle.return_value.stream_blobs.assert_called_once_with([first, second, first, second], parallelism=2)
+        handle.return_value.read_blobs.assert_called_once_with([first, second, first, second], parallelism=2)
     assert values == {"a": [b"A", None], "b": [[b"B", b"raw"], []], "c": [[("k", b"A"), ("k", b"B")], None]}
-    reader.close.assert_called_once_with()
 
 
 def test_blob_column_failure_is_not_retried(images):
     descriptor = BlobDescriptor("memory:/file", 0, 1).serialize()
     source = images.raw_table
     native = Mock()
-
-    def fail_after_one_batch():
-        yield [1], [b"second"]
-        raise OSError("failed batch")
-
-    reader = MagicMock()
-    reader.__iter__.return_value = fail_after_one_batch()
-    native.stream_blobs.return_value = reader
+    native.read_blobs.side_effect = OSError("failed batch")
     cells = {"x": [descriptor, None, descriptor]}
     with patch.object(source, "_native_table", return_value=native), patch.object(
             source.file_io, "read_ranges_coalesced", side_effect=AssertionError("Python retry")):
         with pytest.raises(OSError, match="failed batch"):
             fetch_blob_bodies(source, cells, ["x"], 3)
-    native.stream_blobs.assert_called_once_with([descriptor, descriptor], parallelism=3)
-    reader.close.assert_called_once_with()
+    native.read_blobs.assert_called_once_with([descriptor, descriptor], parallelism=3)
+
+
+def test_standalone_file_io_reads_blobs_in_order(images, tmp_path):
+    path = tmp_path / "ranges.bin"
+    path.write_bytes(b"abcdef")
+    descriptor = BlobDescriptor(path.as_uri(), 1, 3).serialize()
+    file_io = images.raw_table.file_io
+    with patch.object(file_io, "new_input_stream", side_effect=AssertionError("Python scheduling")):
+        assert fetch_blob_bodies(file_io, {"a": [descriptor, None, descriptor]}, ["a"], 2) == {
+            "a": [b"bcd", None, b"bcd"]}
 
 
 def test_blob_object_range_uses_table_stream(images):
@@ -129,8 +128,10 @@ def test_video_stream_and_indexed_ranges(images, tmp_path):
     collator = VideoFrameCollator(images, video_column="video", decoder_factory=lambda s: s, decode_fn=decode)
     try:
         with patch.object(images.raw_table.file_io, "new_input_stream", side_effect=AssertionError), \
-                patch.object(images.raw_table.file_io, "read_ranges_coalesced", side_effect=AssertionError):
+                patch.object(images.raw_table.file_io, "read_ranges_coalesced_views",
+                             wraps=images.raw_table.file_io.read_ranges_coalesced_views) as ranges:
             assert collator({"video": frame.serialize()})["frame"] == [b"lo", b"p", b"lo"]
+            ranges.assert_called_once()
     finally:
         collator.close()
 

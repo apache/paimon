@@ -17,7 +17,7 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from pypaimon.common.native_support import require_native, unsupported_native
+from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
@@ -104,8 +104,6 @@ def _from_native_plan(table, rust_plan) -> Plan:
 class NativeTableScan:
     """Adapt the public scan configuration to Core planning."""
 
-    _is_native = True
-
     def __init__(self, scan):
         self._scan = scan
 
@@ -122,10 +120,10 @@ class NativeTableScan:
 
     def plan(self):
         # Core requests and captures query authorization with its own plan.
-        return require_native(self._plan(), 'scan planning')
+        return self._plan()
 
     def plan_all(self):
-        return require_native(self._plan(all_files=True), 'whole-table planning')
+        return self._plan(all_files=True)
 
     def _file_scan(self, filters=None):
         # File and partition metadata share the same selectors, before projection and LIMIT.
@@ -158,8 +156,7 @@ class NativeTableScan:
         return self.plan() if method == 'scan' else self.scan_with_stats()
 
     def scan_files(self, scanner):
-        entries, snapshot_id = require_native(
-            self.plan_files(scanner.skip_level0, scanner.only_read_real_buckets), 'file planning')
+        entries, snapshot_id = self.plan_files(scanner.skip_level0, scanner.only_read_real_buckets)
         scanner._scanned_snapshot = None
         scanner._scanned_snapshot_id = snapshot_id
         return entries

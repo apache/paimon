@@ -26,7 +26,8 @@ from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.snapshot.snapshot_manager import SnapshotPaths
+from pypaimon.schema.schema_manager import SchemaPaths
 from pypaimon.table.metadata_reader import TableMetadataReader
 from pypaimon.tag.tag_manager import TagManager
 
@@ -34,11 +35,12 @@ from pypaimon.tag.tag_manager import TagManager
 def _snapshot(value):
     if value is None:
         return None
-    from copy import deepcopy
+    from copy import copy
+    from dataclasses import replace
     snapshot = JSON.from_json(value._to_json(), Snapshot)
-    # Public snapshots are mutable. Only reuse the original handle while the
-    # fields still describe the same snapshot, including after worker transport.
-    snapshot._source = (value, deepcopy(snapshot))
+    # Only the two maps are mutable. Keep an independent copy for the handle check.
+    original = replace(snapshot, properties=copy(snapshot.properties), log_offsets=copy(snapshot.log_offsets))
+    snapshot._source = (value, original)
     return snapshot
 
 
@@ -71,21 +73,40 @@ class RustTableMetadata(TableMetadataReader):
     def changelog_manager(self):
         return RustChangelogManager(self._table)
 
-    def schema(self, schema_id):
-        return _schema(self._table._native_table().get_schema(schema_id))
 
-    def latest_schema(self):
-        return _schema(self._table._native_table().latest_schema())
+class RustSchemaManager(SchemaPaths):
+    def __init__(self, table, branch=None):
+        super().__init__(table.file_io, table.table_path, branch or table.current_branch())
+        self._table = table
 
-    def list_schemas(self, limit=None):
-        table = self._table._native_table()
-        if limit is None:
-            return [_schema(schema) for schema in table.list_schemas()]
-        schemas = (table.get_schema(i) for i in table.list_schema_ids()[:max(0, limit)])
-        return [_schema(s) for s in schemas if s is not None]
+    def copy_with_branch(self, branch_name):
+        return RustSchemaManager(self._table, branch_name or 'main')
+
+    def get_schema(self, schema_id):
+        return _schema(self._table._native_table().get_schema(schema_id, branch=self.branch))
+
+    def latest(self):
+        return _schema(self._table._native_table().latest_schema(branch=self.branch))
+
+    def list_all(self, limit=None):
+        limit = None if limit is None else max(0, limit)
+        return [_schema(s) for s in self._table._native_table().list_schemas(branch=self.branch, limit=limit)]
+
+    def earliest_creation_time(self):
+        return self._table._native_table().earliest_creation_time(branch=self.branch)
+
+    def commit_changes(self, changes):
+        from pypaimon.common.identifier import Identifier
+        identifier = self._table.identifier
+        target = Identifier.create(identifier.get_database_name(), identifier.get_table_name(), self.branch)
+        loader = self._table.catalog_environment.catalog_loader
+        if loader is None:
+            raise ValueError("Schema changes require a catalog-backed table")
+        loader.load().alter_table(target, changes)
+        return self.latest()
 
 
-class RustSnapshotManager(SnapshotManager):
+class RustSnapshotManager(SnapshotPaths):
     def __init__(self, table, branch=None):
         super().__init__(table.file_io, table.table_path, branch or table.current_branch())
         self._table = table

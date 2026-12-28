@@ -245,34 +245,25 @@ class RustTable(Table):
 
     @cached_property
     def schema_manager(self):
-        from pypaimon.schema.schema_manager import SchemaManager
-        return SchemaManager(self.file_io, self.table_path, branch=self.current_branch())
+        from pypaimon.execution.native.metadata import RustSchemaManager
+        return RustSchemaManager(self)
 
     def _native_table(self):
         from pypaimon.execution.native.table import _native_table
         return _native_table(self)
 
+    def _blob_ref(self, descriptor, ref=None):
+        from pypaimon.execution.native.read.row_iterator import native_blob_ref
+        return native_blob_ref(self, descriptor, ref)
+
     def _open_blob(self, descriptor):
         return self._native_table().open_blob(descriptor.serialize())
 
     def _read_blob_descriptors(self, descriptors, parallelism):
-        from contextlib import closing
-        result = [None] * len(descriptors)
-        with closing(self._native_table().stream_blobs(descriptors, parallelism=parallelism)) as batches:
-            for indices, values in batches:
-                for index, value in zip(indices, values):
-                    result[index] = value
-        return result
+        return self._native_table().read_blobs(descriptors, parallelism=parallelism)
 
     def _read_blob_ranges(self, ranges, parallelism):
-        from pypaimon.table.row.blob import BlobDescriptor
-        positions = [i for i, r in enumerate(ranges) if r is not None and None not in r]
-        result = [None] * len(ranges)
-        if positions:
-            descriptors = [BlobDescriptor(*ranges[i]).serialize() for i in positions]
-            for i, value in zip(positions, self._read_blob_descriptors(descriptors, parallelism)):
-                result[i] = value
-        return result
+        return self.file_io.read_ranges_coalesced_views(ranges, parallelism)
 
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()

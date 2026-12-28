@@ -189,8 +189,8 @@ class NativeTableWrite:
     def roll_before_group_if_needed(self, row_count):
         if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count <= 0:
             raise ValueError('Group row count must be a positive integer.')
-        # Python's group boundary only affects packed video writers. Native
-        # selection excludes video, so ordinary Parquet/BLOB writes do not roll.
+        # Core detects payload changes across Arrow batches and rolls at the
+        # actual video boundary, independently of a caller's group estimates.
 
     def write_row(self, row):
         values = row_to_named_values(row, self.table.table_schema.fields)

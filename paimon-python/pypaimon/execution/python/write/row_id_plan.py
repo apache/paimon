@@ -112,6 +112,18 @@ class PythonRowIdPlan:
             identity = (GenericRowSerializer.to_bytes(split.partition), split.bucket)
             bucket_owners.append(owners.setdefault(identity, first))
         self._bucket_owners = np.asarray(bucket_owners, dtype=np.int64)
+        self.bucket_count = len(owners)
+
+    @property
+    def snapshot_id(self):
+        return self.plan.snapshot_id
+
+    def __len__(self):
+        return len(self.groups)
+
+    @property
+    def first_row_ids(self):
+        return self._starts.tolist()
 
     def _positions(self, row_ids):
         import numpy as np

@@ -139,19 +139,17 @@ def test_captured_plan_does_not_construct_python_index(table):
     _append(table, [1, 2])
     plan = table.new_read_builder().new_scan().plan_all()
     split = plan.splits()[0]
-    native_plan = Mock()
-    native_plan.groups.return_value = [(0, 1, split)]
-    table = table.copy_without_time_travel({})
-    with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan', return_value=native_plan), \
-            patch('pypaimon.execution.native.write.row_id_plan.python_groups',
-                  return_value=[(0, 1, split)]) as core_groups, \
+    with patch('pypaimon.execution.native.write.row_id_plan.python_groups',
+               side_effect=AssertionError('Unexpected split conversion')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_splits',
                   side_effect=AssertionError('Python index loaded')):
         captured = capture_row_id_plan(table, plan)
-        core_groups.assert_not_called()
-        assert captured.groups == [(0, 1, split)]
-        core_groups.assert_called_once_with(captured.table, native_plan)
-    assert captured.for_split(split).plan.splits() == [split]
+        restored = pickle.loads(pickle.dumps(captured))
+        assert len(restored) == restored.bucket_count == 1
+        assert restored.first_row_ids == [0]
+        assert restored.route(pa.array([0, 1])) == captured.route(pa.array([0, 1]))
+    selected, = captured.for_split(split).plan.splits()
+    assert [file.file_name for file in selected.files] == [file.file_name for file in split.files]
     assert pickle.loads(pickle.dumps(captured)).snapshot_id == plan.snapshot_id
 
 
@@ -163,7 +161,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     core = Mock()
     update = core.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
     wire = object()
-    with patch('pypaimon.execution.native.write.native_update._native_row_id_table', return_value=core), \
+    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=core), \
             patch('pypaimon.execution.native.write.row_id_plan.native_plan', return_value=wire):
         operation = create_native_update_by_row_id(table, 'user', (1 << 63) - 1, captured)
     update.with_plan.assert_called_once_with(wire)
