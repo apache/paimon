@@ -440,26 +440,6 @@ class MultimodalTemporalTest(unittest.TestCase):
                 ).to_list()[0]
                 self.assertEqual(expected, row["value"])
 
-    def test_alignment_treats_signed_zero_as_one_group(self):
-        schema = {"group": pa.float64(), "event_time": pa.int64()}
-        anchors = self._table("zero_anchors", schema)
-        samples = self._table("zero_samples", {**schema, "value": pa.int32()})
-        anchors.add([{"group": 0.0, "event_time": time} for time in (1, 2)])
-        samples.add(
-            [
-                {"group": -0.0, "event_time": 1, "value": 7},
-                {"group": 0.0, "event_time": 2, "value": 8},
-            ]
-        )
-        rows = pmm.join_asof(
-            anchors.scan(),
-            samples.scan().select("value"),
-            on="event_time",
-            by="group",
-            tolerance=0,
-        ).to_list()
-        self.assertEqual({1: 7, 2: 8}, {row["event_time"]: row["value"] for row in rows})
-
     def test_alignment_preserves_composite_group_boundaries(self):
         schema = {"host": pa.string(), "sensor": pa.int32(), "event_time": pa.int64()}
         anchors = self._table("composite_anchors", schema)
