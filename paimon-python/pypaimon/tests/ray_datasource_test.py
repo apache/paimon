@@ -164,6 +164,23 @@ def test_ray_limit_is_applied_inside_worker_reader(catalog_options):
     assert limits == [2]
 
 
+def test_read_task_aligns_map_after_take():
+    values = pa.array([[('key', 'value')], None], pa.map_(pa.large_string(), pa.large_string()))
+    data = pa.table({'m': values.take([0, 0, 1])})
+    schema = pa.schema([('m', pa.map_(pa.string(), pa.string()))])
+    provider = Mock()
+    provider.splits.return_value = [object()]
+    provider.arrow_schema.return_value = schema
+    read = Mock()
+    read.to_arrow_batch_reader.return_value = data.to_reader()
+    provider.reader_factory.return_value = lambda: read
+
+    task, = RayDatasource(provider).get_read_tasks(1)
+    block, = task.read_fn()
+    assert block.schema == schema
+    assert block.to_pylist() == data.to_pylist()
+
+
 @pytest.mark.parametrize("finish", ["exhausted", "cancelled", "failed", "empty"])
 @pytest.mark.parametrize("fail_close", [False, True])
 def test_worker_closes_batch_reader(catalog_options, finish, fail_close):

@@ -24,6 +24,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, RowType
+from pypaimon.utils.arrow_utils import cast_arrow
 
 
 def parquet_storage_schema(schema):
@@ -141,7 +142,7 @@ def cast_arrow_read_table(table, schema):
     # Arrow cast checks every struct child, including the unused slots of NULL
     # parents. Restore child declarations after validating only visible values.
     if table.column_names != schema.names:
-        return table.cast(schema)
+        return cast_arrow(table, schema)
     columns = []
     for i, (column, field) in enumerate(zip(table.columns, schema)):
         if not field.nullable and column.null_count:
@@ -150,13 +151,13 @@ def cast_arrow_read_table(table, schema):
             # Preserve Arrow's read semantics for casts that can produce NULLs,
             # e.g. an overflowing decimal inside an array after schema evolution.
             try:
-                column = column.cast(field.type)
+                column = cast_arrow(column, field.type)
             except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
                 if not pa.types.is_nested(column.type):
                     raise
                 column = normalize_arrow_write_nullability(table.select([i]), pa.schema([field])).column(0)
                 if column.type != field.type:
-                    column = column.cast(field.type)
+                    column = cast_arrow(column, field.type)
         columns.append(column)
     return pa.Table.from_arrays(columns, schema=schema)
 
@@ -286,11 +287,11 @@ def normalize_arrow_strings(data):
         if isinstance(data, pa.RecordBatch):
             # RecordBatch.cast is unavailable in Arrow 6/12. Casting through
             # Table produces one chunk per column, or no chunks for empty input.
-            table = pa.Table.from_batches([data]).cast(schema, safe=True)
+            table = cast_arrow(pa.Table.from_batches([data]), schema)
             arrays = [column.chunk(0) if column.num_chunks else pa.array([], type=field.type)
                       for column, field in zip(table.columns, schema)]
             return pa.RecordBatch.from_arrays(arrays, schema=schema)
-        return data.cast(schema, safe=True)
+        return cast_arrow(data, schema)
     except (ValueError, TypeError, NotImplementedError) as error:
         raise ValueError(
             "Cannot convert large_string input to string with PyArrow %s: %s"

@@ -23,6 +23,7 @@ from typing import Dict, Mapping, Optional, Sequence
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.multimodal.query import (
@@ -1192,7 +1193,7 @@ def _align_to_schema(
         if source_name in table.column_names:
             array = table[source_name]
             if array.type != field.type:
-                array = array.cast(field.type)
+                array = cast_arrow(array, field.type)
         else:
             array = pa.nulls(table.num_rows, type=field.type)
         arrays.append(array)
@@ -1256,7 +1257,7 @@ def _cast_merge_on_columns(source_table, target_schema, target_cols, source_cols
                 nullable=source_field.nullable,
                 metadata=source_field.metadata,
             ),
-            array.cast(target_type),
+            cast_arrow(array, target_type),
         )
     return result
 
