@@ -456,8 +456,9 @@ def test_deleted_indexed_and_raw_rows_are_excluded_before_top_k(rest_catalog, mo
 def test_invalid_limit_has_same_value_error(rest_catalog, limit):
     catalog, _ = rest_catalog
     table = _table(catalog, {})
+    builder = _builder(table, limit=limit)
     with pytest.raises(ValueError, match='Limit must be positive'):
-        _builder(table, limit=limit).execute_local()
+        builder.execute_local()
     assert indexes._ids(table) == list(range(8))
 
 
