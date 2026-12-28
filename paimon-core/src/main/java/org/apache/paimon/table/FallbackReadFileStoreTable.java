@@ -177,8 +177,15 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
 
     @Override
     public FileStoreTable copyWithLatestSchema() {
+        return copyWithLatestSchema(false);
+    }
+
+    @Override
+    public FileStoreTable copyWithLatestSchema(boolean refreshOptions) {
         return new FallbackReadFileStoreTable(
-                wrapped.copyWithLatestSchema(), other.copyWithLatestSchema(), wrappedFirst);
+                wrapped.copyWithLatestSchema(refreshOptions),
+                other.copyWithLatestSchema(refreshOptions),
+                wrappedFirst);
     }
 
     @Override

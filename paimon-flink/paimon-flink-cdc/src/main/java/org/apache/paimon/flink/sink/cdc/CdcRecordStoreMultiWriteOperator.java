@@ -60,6 +60,7 @@ import static org.apache.paimon.flink.sink.cdc.CdcRecordStoreWriteOperator.LOG_C
 import static org.apache.paimon.flink.sink.cdc.CdcRecordStoreWriteOperator.MAX_RETRY_NUM_TIMES;
 import static org.apache.paimon.flink.sink.cdc.CdcRecordStoreWriteOperator.RETRY_SLEEP_TIME;
 import static org.apache.paimon.flink.sink.cdc.CdcRecordStoreWriteOperator.SKIP_CORRUPT_RECORD;
+import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.refreshTableForPartialRetraction;
 import static org.apache.paimon.flink.sink.cdc.CdcRecordUtils.toGenericRow;
 
 /**
@@ -164,7 +165,8 @@ public class CdcRecordStoreMultiWriteOperator
         String tableName = record.tableName();
         Identifier tableId = Identifier.create(databaseName, tableName);
 
-        FileStoreTable table = getTable(tableId);
+        FileStoreTable cachedTable = getTable(tableId);
+        FileStoreTable table = refreshTableForPartialRetraction(record.record(), cachedTable);
 
         int retryCnt = table.coreOptions().toConfiguration().get(MAX_RETRY_NUM_TIMES);
         boolean skipCorruptRecord = table.coreOptions().toConfiguration().get(SKIP_CORRUPT_RECORD);
@@ -182,6 +184,10 @@ public class CdcRecordStoreMultiWriteOperator
                                         getMetricGroup()));
 
         ((StoreSinkWriteImpl) write).withCompactExecutor(compactExecutor);
+        if (table != cachedTable) {
+            write.replace(table);
+            tables.put(tableId, table);
+        }
 
         boolean logCorruptRecord = table.coreOptions().toConfiguration().get(LOG_CORRUPT_RECORD);
         Optional<GenericRow> optionalConverted =
@@ -189,7 +195,9 @@ public class CdcRecordStoreMultiWriteOperator
         if (!optionalConverted.isPresent()) {
             FileStoreTable latestTable = table;
             for (int retry = 0; retry < retryCnt; ++retry) {
-                latestTable = latestTable.copyWithLatestSchema();
+                latestTable =
+                        refreshTableForPartialRetraction(
+                                record.record(), latestTable.copyWithLatestSchema());
                 tables.put(tableId, latestTable);
                 optionalConverted =
                         toGenericRow(

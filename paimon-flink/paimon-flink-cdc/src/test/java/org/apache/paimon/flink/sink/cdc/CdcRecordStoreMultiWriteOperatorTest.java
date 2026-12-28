@@ -39,6 +39,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -64,6 +65,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -777,6 +779,88 @@ public class CdcRecordStoreMultiWriteOperatorTest {
                 .hasMessageContaining("only accepts records from database " + databaseName)
                 .hasMessageContaining("another_database");
         harness.close();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testRejectRetractionWithoutPartitionValue() throws Exception {
+        OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable> harness =
+                createTestHarness(catalogLoader);
+        harness.open();
+
+        Map<String, String> data = new HashMap<>();
+        data.put("pt", null);
+        data.put("k", "1");
+        data.put("v", null);
+        CdcMultiplexRecord record =
+                CdcMultiplexRecord.fromCdcRecord(
+                        databaseName,
+                        firstTable.getObjectName(),
+                        CdcRecord.withKnownFields(
+                                RowKind.DELETE, data, Collections.singleton("k")));
+
+        assertThatThrownBy(() -> harness.processElement(record, 1))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("partition key 'pt' is needed");
+        harness.close();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testRefreshesCachedTableOptionsBeforeRejectingPartialRetraction() throws Exception {
+        catalog.alterTable(
+                firstTable,
+                Arrays.asList(
+                        SchemaChange.setOption("sequence.field", "v"),
+                        SchemaChange.setOption("ignore-delete", "false")),
+                false);
+        try (OneInputStreamOperatorTestHarness<CdcMultiplexRecord, MultiTableCommittable> harness =
+                createTestHarness(catalogLoader)) {
+            harness.open();
+            Map<String, String> data = new HashMap<>();
+            data.put("pt", "0");
+            data.put("k", "1");
+            data.put("v", "10");
+            harness.processElement(
+                    CdcMultiplexRecord.fromCdcRecord(
+                            databaseName,
+                            firstTable.getObjectName(),
+                            new CdcRecord(RowKind.INSERT, data)),
+                    1);
+            harness.prepareSnapshotPreBarrier(1);
+            harness.getOutput().clear();
+            CdcRecordStoreMultiWriteOperator operator =
+                    (CdcRecordStoreMultiWriteOperator) harness.getOperator();
+            StoreSinkWriteImpl write = (StoreSinkWriteImpl) operator.writes().get(firstTable);
+            ExecutorService executor =
+                    ((AbstractFileStoreWrite<?>) write.getWrite().getWrite()).getCompactExecutor();
+
+            catalog.alterTable(
+                    firstTable,
+                    Collections.singletonList(SchemaChange.setOption("ignore-delete", "true")),
+                    false);
+            data.put("v", null);
+            CdcRecord delete =
+                    CdcRecord.withKnownFields(
+                            RowKind.DELETE, data, new HashSet<>(Arrays.asList("pt", "k")));
+            harness.processElement(
+                    CdcMultiplexRecord.fromCdcRecord(
+                            databaseName, firstTable.getObjectName(), delete),
+                    2);
+            assertThat(
+                            ((AbstractFileStoreWrite<?>) write.getWrite().getWrite())
+                                    .getCompactExecutor())
+                    .isSameAs(executor);
+            harness.prepareSnapshotPreBarrier(2);
+            assertThat(harness.extractOutputValues())
+                    .allSatisfy(
+                            committable ->
+                                    assertThat(
+                                                    ((CommitMessageImpl)
+                                                                    committable.commitMessage())
+                                                            .isEmpty())
+                                            .isTrue());
+        }
     }
 
     @Test

@@ -28,7 +28,10 @@ import org.apache.flink.cdc.connectors.mongodb.source.MongoDBSource;
 import org.apache.flink.cdc.connectors.mongodb.source.config.MongoDBSourceOptions;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+
+import static org.apache.paimon.flink.action.cdc.ComputedColumnUtils.buildComputedColumns;
 
 /**
  * An action class responsible for synchronizing MongoDB databases with a target system.
@@ -54,6 +57,13 @@ public class MongoDBSyncDatabaseAction extends SyncDatabaseActionBase {
     public MongoDBSyncDatabaseAction(
             String database, Map<String, String> catalogConfig, Map<String, String> mongodbConfig) {
         super(database, catalogConfig, mongodbConfig, SyncJobHandler.SourceType.MONGODB);
+    }
+
+    @Override
+    public MongoDBSyncDatabaseAction withComputedColumnArgs(List<String> computedColumnArgs) {
+        computedColumns =
+                buildComputedColumns(computedColumnArgs, Collections.emptyList(), caseSensitive);
+        return this;
     }
 
     @Override

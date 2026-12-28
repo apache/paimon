@@ -40,6 +40,7 @@ import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -76,6 +77,30 @@ public class CdcRecordSerializeITCase {
         assertThat(deserializeRecord.databaseName()).isEqualTo("default");
         assertThat(deserializeRecord.tableName()).isEqualTo("T");
         assertThat(deserializeRecord.cdcSchema()).isEqualTo(schema);
+    }
+
+    @Test
+    public void testPartialCdcRecordKryoSerialize() throws Exception {
+        KryoSerializer<RichCdcMultiplexRecord> kr =
+                createFlinkKryoSerializer(RichCdcMultiplexRecord.class);
+        CdcSchema.Builder schemaBuilder = CdcSchema.newBuilder();
+        schemaBuilder.column("id", new VarCharType());
+        schemaBuilder.column("pt", new VarCharType());
+        schemaBuilder.primaryKey("id");
+        Map<String, String> recordData = new HashMap<>();
+        recordData.put("id", "1");
+        recordData.put("pt", null);
+        CdcRecord cdcRecord =
+                CdcRecord.withKnownFields(RowKind.DELETE, recordData, Collections.singleton("id"));
+        RichCdcMultiplexRecord serializeRecord =
+                new RichCdcMultiplexRecord("default", "T", schemaBuilder.build(), cdcRecord);
+
+        TestOutputView outputView = new TestOutputView();
+        kr.serialize(serializeRecord, outputView);
+        CdcRecord deserialized =
+                kr.deserialize(outputView.getInputView()).toRichCdcRecord().toCdcRecord();
+        assertThat(deserialized).isEqualTo(cdcRecord);
+        assertThat(deserialized.knownFields()).containsExactly("id");
     }
 
     @Test

@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
+import static org.apache.paimon.utils.StringUtils.toLowerCaseIfNeed;
 
 /**
  * A Computed column's value is computed from input columns. Only expression with at most two inputs
@@ -52,6 +53,12 @@ public class ComputedColumn implements Serializable {
 
     public String columnName() {
         return columnName;
+    }
+
+    /** Whether this column replaces a source field with the given name. */
+    public boolean matchesColumnName(String field) {
+        return toLowerCaseIfNeed(columnName, caseSensitive)
+                .equals(toLowerCaseIfNeed(field, caseSensitive));
     }
 
     public DataType columnType() {
@@ -94,18 +101,31 @@ public class ComputedColumn implements Serializable {
             Map<String, String> rowData,
             Set<String> base64EncodedFields,
             Map<String, String> metadataValues) {
-        String field = referencedField(rowData);
+        String field = referencedField(rowData.keySet());
         if (field != null) {
             return eval(
                     decodeBase64IfNeeded(rowData.get(field), base64EncodedFields.contains(field)));
         }
 
-        field = referencedField(metadataValues);
+        field = referencedField(metadataValues.keySet());
         if (field != null) {
             checkMetadataReferenceAllowed();
             return eval(metadataValues.get(field));
         }
         return eval(null);
+    }
+
+    /**
+     * Whether this column is computed from the known fields alone: it is a constant, references a
+     * known field, or references none of the input fields and so reads NULL. A column such as
+     * {@code now()} is not.
+     */
+    public boolean isComputedFrom(Set<String> inputFields, Set<String> knownFields) {
+        if (fieldReference() == null) {
+            return expression instanceof Expression.CastExpression;
+        }
+        String field = referencedField(inputFields);
+        return field == null || knownFields.contains(field);
     }
 
     void disallowMetadataReferences() {
@@ -122,16 +142,16 @@ public class ComputedColumn implements Serializable {
     }
 
     @Nullable
-    private String referencedField(Map<String, String> values) {
+    private String referencedField(Set<String> fields) {
         String reference = fieldReference();
         if (reference == null) {
             return null;
         }
-        if (values.containsKey(reference)) {
+        if (fields.contains(reference)) {
             return reference;
         }
         if (!caseSensitive) {
-            for (String field : values.keySet()) {
+            for (String field : fields) {
                 if (reference.equalsIgnoreCase(field)) {
                     return field;
                 }

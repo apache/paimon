@@ -113,6 +113,10 @@ public class MongoDBActionUtils {
         Optional.ofNullable(mongodbConfig.get(MongoDBSourceOptions.POLL_AWAIT_TIME_MILLIS))
                 .ifPresent(sourceBuilder::pollAwaitTimeMillis);
 
+        // Reads the post-image of an update instead of looking it up after the fact.
+        sourceBuilder.scanFullChangelog(
+                mongodbConfig.get(MongoDBSourceOptions.FULL_DOCUMENT_PRE_POST_IMAGE));
+
         sourceBuilder
                 .hosts(mongodbConfig.get(MongoDBSourceOptions.HOSTS))
                 .databaseList(mongodbConfig.get(MongoDBSourceOptions.DATABASE))
