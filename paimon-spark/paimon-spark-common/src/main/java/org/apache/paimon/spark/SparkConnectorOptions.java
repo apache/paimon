@@ -86,6 +86,14 @@ public class SparkConnectorOptions {
                             "Whether to prune an inner join when planning a filtered append scan proves that it "
                                     + "has no input splits. This can require extra metadata reads.");
 
+    public static final ConfigOption<Boolean> AGGREGATE_BEFORE_LOOKUP_ENABLED =
+            key("aggregate.before-lookup.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Compute eligible subtotals before an inner lookup join on append tables. Requires "
+                                    + "non-ANSI mode and disabled CBO join reordering.");
+
     public static final ConfigOption<Boolean> FILTER_RANK_CANDIDATES_ENABLED =
             key("rank.filter-candidates.enabled")
                     .booleanType()
