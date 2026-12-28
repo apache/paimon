@@ -684,6 +684,16 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
     }
   }
 
+  test("Paimon pushDown: string match with a malformed UTF-8 literal") {
+    withTable("T") {
+      sql("CREATE TABLE T (s STRING) TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet')")
+      sql("INSERT INTO T SELECT CAST(X'61FE' AS STRING) FROM range(100)")
+
+      checkAnswer(sql("SELECT count(*) FROM T WHERE endswith(s, CAST(X'FE' AS STRING))"), Row(100))
+      checkAnswer(sql("SELECT count(*) FROM T WHERE contains(s, CAST(X'FE' AS STRING))"), Row(100))
+    }
+  }
+
   test("Paimon pushDown: TopN for append-only tables") {
     assume(gteqSpark3_3)
     spark.sql("""

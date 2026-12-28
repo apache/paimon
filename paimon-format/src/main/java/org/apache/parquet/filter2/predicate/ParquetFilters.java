@@ -87,6 +87,8 @@ public class ParquetFilters {
     /** Columns here are named, never indexed, so a nested field's index is left unset. */
     private static final int UNUSED_INDEX = -1;
 
+    private static final BinaryString REPLACEMENT_CHARACTER = BinaryString.fromString("\uFFFD");
+
     private ParquetFilters() {}
 
     public static FilterCompat.Filter convert(
@@ -307,6 +309,11 @@ public class ParquetFilters {
                     literal instanceof BinaryString
                             ? ((BinaryString) literal).copy()
                             : BinaryString.fromString((String) literal);
+            if (pattern.contains(REPLACEMENT_CHARACTER)) {
+                // U+FFFD is what a String round trip leaves of malformed UTF-8, so the literal may
+                // no longer hold the bytes the engine compares with
+                throw new UnsupportedOperationException();
+            }
             StringMatchPredicate predicate =
                     new StringMatchPredicate(function, fieldRef.type(), pattern);
             try {

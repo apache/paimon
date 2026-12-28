@@ -297,6 +297,9 @@ class ParquetFiltersTest {
         test(schema, builder.contains(0, new byte[] {1}), "", false);
         // a trailing escape is a malformed LIKE pattern, left to the engine
         test(schema, builder.like(1, BinaryString.fromString("abc\\")), "", false);
+        // U+FFFD may stand for malformed bytes an engine decoded through a String
+        test(schema, builder.endsWith(1, BinaryString.fromString("\uFFFD")), "", false);
+        test(schema, builder.contains(1, "a\uFFFDb"), "", false);
     }
 
     @Test
