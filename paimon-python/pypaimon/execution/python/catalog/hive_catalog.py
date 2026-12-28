@@ -166,8 +166,7 @@ class HiveCatalog(Catalog):
 
     def get_table(self, identifier: Union[str, Identifier]):
         identifier = self._identifier(identifier)
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
+        CoreOptions.validate_scan_branches(self.catalog_options)
         if identifier.is_system_table():
             from pypaimon.table.system import system_table_loader
             base_identifier = Identifier.create(

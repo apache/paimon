@@ -600,6 +600,19 @@ class CoreOptions:
         .with_description("The fallback branch for scanning.")
     )
 
+    SCAN_PRIMARY_BRANCH: ConfigOption[str] = (
+        ConfigOptions.key("scan.primary-branch")
+        .string_type()
+        .no_default_value()
+        .with_description("The branch whose partitions take precedence when scanning.")
+    )
+
+    @staticmethod
+    def validate_scan_branches(options: Options) -> None:
+        for option in (CoreOptions.SCAN_FALLBACK_BRANCH, CoreOptions.SCAN_PRIMARY_BRANCH):
+            if options.contains(option):
+                raise ValueError(f"Unsupported CoreOption {option}")
+
     INCREMENTAL_BETWEEN: ConfigOption[str] = (
         ConfigOptions.key("incremental-between")
         .string_type()

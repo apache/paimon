@@ -102,7 +102,8 @@ def _write(table, data):
         committer.close()
 
 
-def test_hive_catalog_rejects_fallback_branch(tmp_path):
+@pytest.mark.parametrize('option', ['scan.fallback-branch', 'scan.primary-branch'])
+def test_hive_catalog_rejects_branch_overlay(tmp_path, option):
     warehouse = str(tmp_path / 'warehouse')
     filesystem = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': 'false'})
     filesystem.create_database('db', False)
@@ -122,10 +123,24 @@ def test_hive_catalog_rejects_fallback_branch(tmp_path):
             rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
             assert rows.column('id').to_pylist() == [expected]
 
-        fallback = CatalogFactory.create({**options, 'scan.fallback-branch': 'fb'})
-        fallback._test_metastore = catalog._test_metastore
-        with pytest.raises(ValueError, match='Unsupported CoreOption.*scan.fallback-branch'):
-            fallback.get_table('db.t')
+        error = f'Unsupported CoreOption.*{option}'
+        for source in (catalog, filesystem):
+            table = source.get_table('db.t').copy({option: 'fb'})
+            with pytest.raises(ValueError, match=error):
+                table.new_read_builder()
+
+        main.schema_manager.commit_changes([SchemaChange.set_option(option, 'fb')])
+        for source in (catalog, filesystem):
+            table = source.get_table('db.t')
+            with pytest.raises(ValueError, match=error):
+                table.new_read_builder()
+            with pytest.raises(ValueError, match=error):
+                table.new_stream_read_builder()
+
+        configured = CatalogFactory.create({**options, option: 'fb'})
+        configured._test_metastore = catalog._test_metastore
+        with pytest.raises(ValueError, match=error):
+            configured.get_table('db.t')
 
 
 @pytest.mark.parametrize('properties_location', [False, True])

@@ -382,6 +382,7 @@ class FileStoreTable(Table):
     _read_builder_type = PythonReadBuilder
 
     def new_read_builder(self) -> 'ReadBuilder':
+        CoreOptions.validate_scan_branches(self.options.options)
         return self._read_builder_type(self)
 
     @property

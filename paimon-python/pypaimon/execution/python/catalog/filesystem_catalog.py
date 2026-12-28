@@ -156,8 +156,7 @@ class FileSystemCatalog(Catalog):
         return sorted(table_names)
 
     def _load_data_table(self, identifier: Identifier) -> Table:
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
+        CoreOptions.validate_scan_branches(self.catalog_options)
         table_path = self.get_table_path(identifier)
         table_schema = self.get_table_schema(identifier)
 
