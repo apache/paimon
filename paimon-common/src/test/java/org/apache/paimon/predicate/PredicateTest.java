@@ -18,9 +18,11 @@
 
 package org.apache.paimon.predicate;
 
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.format.SimpleColStats;
+import org.apache.paimon.statistics.TruncateSimpleColStatsCollector;
 import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DoubleType;
@@ -30,6 +32,8 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -465,8 +469,7 @@ public class PredicateTest {
             assertThat(negative.test(GenericRow.of((Object) null))).isFalse();
             assertThat(negative.negate()).contains(positive);
 
-            // Negative string predicates cannot use min/max statistics, but an all-null column
-            // still cannot contain a matching row.
+            // "world" matches all three negated predicates, but null never matches.
             assertThat(
                             test(
                                     negative,
@@ -479,6 +482,81 @@ public class PredicateTest {
             assertThat(test(negative, 1, new SimpleColStats[] {new SimpleColStats(null, null, 1L)}))
                     .isFalse();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"%east", "%-eas%"})
+    public void testEndsWithAndContainsStats(String pattern) {
+        PredicateBuilder builder = new PredicateBuilder(RowType.of(DataTypes.STRING()));
+        Predicate predicate = builder.like(0, fromString(pattern));
+
+        assertThat(test(predicate, 3, stringStats("app-east", "app-east", 1L))).isTrue();
+        assertThat(test(predicate, 3, stringStats("app-west", "app-west", 1L))).isFalse();
+        assertThat(test(predicate, 3, stringStats("", "", null))).isFalse();
+
+        // Neither bound matches, but "app-east" is in the range.
+        assertThat(test(predicate, 3, stringStats("app-a", "app-z", 0L))).isTrue();
+    }
+
+    @Test
+    public void testNotStartsWithStats() {
+        PredicateBuilder builder = new PredicateBuilder(RowType.of(DataTypes.STRING()));
+        Predicate predicate = builder.startsWith(0, fromString("K4")).negate().get();
+
+        assertThat(test(predicate, 3, stringStats("K4A42", "K4B43", 1L))).isFalse();
+        assertThat(test(predicate, 3, stringStats("K4", "K4", null))).isFalse();
+        assertThat(test(predicate, 3, stringStats("K3", "K4B43", 0L))).isTrue();
+        assertThat(test(predicate, 3, stringStats("K4A42", "K5", 0L))).isTrue();
+        assertThat(test(predicate, 3, stringStats("K3", "K5", 0L))).isTrue();
+
+        Predicate unicode = builder.startsWith(0, fromString("京")).negate().get();
+        assertThat(test(unicode, 3, stringStats("京东", "京都", 0L))).isFalse();
+    }
+
+    @Test
+    public void testStringPredicatesWithMissingStats() {
+        PredicateBuilder builder = new PredicateBuilder(RowType.of(DataTypes.STRING()));
+        // The largest Unicode code point cannot be incremented to form an upper bound.
+        BinaryString value =
+                fromString(new String(Character.toChars(Character.MAX_CODE_POINT)) + "x");
+        SimpleColStats truncated =
+                new TruncateSimpleColStatsCollector(1)
+                        .convert(new SimpleColStats(value, value, 1L));
+        for (Predicate predicate :
+                Arrays.asList(
+                        builder.endsWith(0, fromString("east")),
+                        builder.contains(0, fromString("-eas")),
+                        builder.startsWith(0, fromString("K4")).negate().get())) {
+            assertThat(test(predicate, 3, new SimpleColStats[] {SimpleColStats.NONE})).isTrue();
+            assertThat(test(predicate, 3, new SimpleColStats[] {truncated})).isTrue();
+            assertThat(test(predicate, 3, stringStats("K4", null, 1L))).isTrue();
+            assertThat(test(predicate, 3, stringStats(null, "K4", 1L))).isTrue();
+            assertThat(test(predicate, 3, stringStats(null, null, 3L))).isFalse();
+        }
+    }
+
+    @Test
+    public void testStringPredicatesWithTruncatedStats() {
+        PredicateBuilder builder = new PredicateBuilder(RowType.of(DataTypes.STRING()));
+        TruncateSimpleColStatsCollector truncate = new TruncateSimpleColStatsCollector(3);
+        SimpleColStats category =
+                new SimpleColStats(fromString("app-east"), fromString("app-east"), 1L);
+        SimpleColStats[] stats = {truncate.convert(category)};
+        assertThat(test(builder.endsWith(0, fromString("east")), 3, stats)).isTrue();
+        assertThat(test(builder.contains(0, fromString("-eas")), 3, stats)).isTrue();
+
+        Predicate predicate = builder.startsWith(0, fromString("K4")).negate().get();
+        SimpleColStats sku = new SimpleColStats(fromString("K4A42"), fromString("K4B43"), 1L);
+        // Truncating to three characters gives [K4A, K4C], but two gives [K4, K5].
+        assertThat(test(predicate, 3, new SimpleColStats[] {truncate.convert(sku)})).isFalse();
+        SimpleColStats wider = new TruncateSimpleColStatsCollector(2).convert(sku);
+        assertThat(test(predicate, 3, new SimpleColStats[] {wider})).isTrue();
+    }
+
+    private SimpleColStats[] stringStats(String min, String max, Long nullCount) {
+        return new SimpleColStats[] {
+            new SimpleColStats(fromString(min), fromString(max), nullCount)
+        };
     }
 
     @Test
