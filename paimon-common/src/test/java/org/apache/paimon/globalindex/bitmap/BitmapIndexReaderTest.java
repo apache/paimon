@@ -46,6 +46,7 @@ import java.util.Comparator;
 import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -123,6 +124,26 @@ public class BitmapIndexReaderTest {
                 }
                 assertRows(reader.visitEqual(BinaryString.fromString("a_below")).get());
                 assertRows(reader.visitEqual(BinaryString.fromString("z_above")).get());
+
+                assertRows(
+                        reader.visitStartsWith(BinaryString.fromString("k_0000")).get(),
+                        LongStream.rangeClosed(1, 5).toArray());
+                assertRows(
+                        reader.visitStartsWith(BinaryString.fromString("k_0199")).get(),
+                        LongStream.rangeClosed(996, 1000).toArray());
+                assertRows(
+                        reader.visitStartsWith(BinaryString.fromString("k_0399")).get(),
+                        LongStream.rangeClosed(1996, 2000).toArray());
+                assertRows(reader.visitStartsWith(BinaryString.fromString("k_01998")).get(), 1000L);
+                assertRows(reader.visitStartsWith(BinaryString.fromString("k_00001")).get());
+                assertRows(reader.visitStartsWith(BinaryString.fromString("a_below")).get());
+                assertRows(reader.visitStartsWith(BinaryString.fromString("z_above")).get());
+                assertRows(
+                        reader.visitStartsWith(BinaryString.fromString("k_02")).get(),
+                        LongStream.rangeClosed(1001, 1500).toArray());
+                assertRows(
+                        reader.visitStartsWith(BinaryString.fromString("")).get(),
+                        LongStream.rangeClosed(1, keyCount).toArray());
 
                 assertRows(
                         reader.visitIn(
