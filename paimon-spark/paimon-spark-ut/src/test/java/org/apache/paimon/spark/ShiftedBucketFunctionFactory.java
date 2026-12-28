@@ -24,6 +24,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.types.RowType;
 
 import java.util.Collections;
+import java.util.Optional;
 
 /** A schema-sensitive, non-default bucket function for Spark integration tests. */
 public class ShiftedBucketFunctionFactory implements BucketFunctionFactory {
@@ -34,10 +35,30 @@ public class ShiftedBucketFunctionFactory implements BucketFunctionFactory {
     }
 
     @Override
+    public Optional<String> bucketGroupingId(RowType bucketKeyType, Options tableOptions) {
+        return Optional.ofNullable(tableOptions.toMap().get("test.bucket-shift"));
+    }
+
+    @Override
     public BucketFunction create(RowType bucketKeyType, Options tableOptions) {
         if (!bucketKeyType.getFieldNames().equals(Collections.singletonList("id"))) {
             throw new IllegalArgumentException("Expected the schema's id bucket key");
         }
-        return (row, numBuckets) -> Math.floorMod(row.getInt(0) + 1, numBuckets);
+        int shift = Integer.parseInt(tableOptions.toMap().getOrDefault("test.bucket-shift", "1"));
+        return (row, numBuckets) -> Math.floorMod(row.getInt(0) + shift, numBuckets);
+    }
+
+    /** A different provider can use the same grouping ID for a different mapping. */
+    public static class Reverse extends ShiftedBucketFunctionFactory {
+        @Override
+        public String identifier() {
+            return "spark-test-reverse";
+        }
+
+        @Override
+        public BucketFunction create(RowType bucketKeyType, Options tableOptions) {
+            int shift = Integer.parseInt(tableOptions.toMap().get("test.bucket-shift"));
+            return (row, numBuckets) -> Math.floorMod(row.getInt(0) - shift, numBuckets);
+        }
     }
 }

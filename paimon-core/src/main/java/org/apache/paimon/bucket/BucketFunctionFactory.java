@@ -19,8 +19,11 @@
 package org.apache.paimon.bucket;
 
 import org.apache.paimon.factories.Factory;
+import org.apache.paimon.factories.FactoryUtil;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.RowType;
+
+import java.util.Optional;
 
 /**
  * Factory for a bucket function shared by table writers and predicate pruning.
@@ -42,4 +45,25 @@ public interface BucketFunctionFactory extends Factory {
      * @return a non-null bucket function
      */
     BucketFunction create(RowType bucketKeyType, Options tableOptions);
+
+    /**
+     * Identifies tables that can be grouped together by their physical buckets. By default a
+     * provider makes no cross-table guarantees.
+     *
+     * <p>For the same provider, grouping ID, key type and bucket count, equal keys must always map
+     * to the same bucket, including across tables. Account for any schema or option that affects
+     * this mapping. Return empty if this cannot be guaranteed. The ID can appear in query plans and
+     * must not contain secrets.
+     */
+    default Optional<String> bucketGroupingId(RowType bucketKeyType, Options tableOptions) {
+        return Optional.empty();
+    }
+
+    static BucketFunctionFactory discover(String provider) {
+        ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
+        if (classLoader == null) {
+            classLoader = BucketFunction.class.getClassLoader();
+        }
+        return FactoryUtil.discoverFactory(classLoader, BucketFunctionFactory.class, provider);
+    }
 }

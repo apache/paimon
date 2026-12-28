@@ -20,7 +20,6 @@ package org.apache.paimon.bucket;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.factories.FactoryUtil;
 import org.apache.paimon.types.RowType;
 
 import java.io.Serializable;
@@ -34,13 +33,8 @@ public interface BucketFunction extends Serializable {
     static BucketFunction create(CoreOptions options, RowType bucketKeyType) {
         Optional<String> provider = options.bucketFunctionProvider();
         if (provider.isPresent()) {
-            ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
-            if (classLoader == null) {
-                classLoader = BucketFunction.class.getClassLoader();
-            }
             BucketFunction function =
-                    FactoryUtil.discoverFactory(
-                                    classLoader, BucketFunctionFactory.class, provider.get())
+                    BucketFunctionFactory.discover(provider.get())
                             .create(bucketKeyType, options.toConfiguration());
             if (function == null) {
                 throw new IllegalArgumentException(

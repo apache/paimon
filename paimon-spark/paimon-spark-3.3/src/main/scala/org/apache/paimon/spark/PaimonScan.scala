@@ -21,6 +21,7 @@ package org.apache.paimon.spark
 import org.apache.paimon.CoreOptions.BucketFunctionType
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.predicate.{FullTextSearch, HybridSearch, Predicate, TopN, VectorSearch}
+import org.apache.paimon.spark.catalog.functions.CustomBucketTransform
 import org.apache.paimon.spark.read.{BinPackingSplits, VariantExtractionInfo}
 import org.apache.paimon.table.{BucketMode, FileStoreTable, InnerTable}
 import org.apache.paimon.table.source.{DataSplit, Split}
@@ -54,8 +55,8 @@ case class PaimonScan(
         val bucketSpec = fileStoreTable.bucketSpec()
         if (
           bucketSpec.getBucketMode != BucketMode.HASH_FIXED ||
-          coreOptions.bucketFunctionProvider().isPresent ||
-          coreOptions.bucketFunctionType() != BucketFunctionType.DEFAULT
+          (!coreOptions.bucketFunctionProvider().isPresent &&
+            coreOptions.bucketFunctionType() != BucketFunctionType.DEFAULT)
         ) {
           None
         } else if (bucketSpec.getBucketKeys.size() > 1) {
@@ -68,10 +69,12 @@ case class PaimonScan(
           extractBucketNumber() match {
             case Some(num) =>
               val bucketKey = bucketSpec.getBucketKeys.get(0)
-              if (requiredSchema.exists(f => conf.resolver(f.name, bucketKey))) {
-                Some(Expressions.bucket(num, bucketKey))
-              } else {
+              if (!requiredSchema.exists(f => conf.resolver(f.name, bucketKey))) {
                 None
+              } else if (coreOptions.bucketFunctionProvider().isPresent) {
+                CustomBucketTransform.create(fileStoreTable, num, bucketKey)
+              } else {
+                Some(Expressions.bucket(num, bucketKey))
               }
 
             case _ => None

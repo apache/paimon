@@ -27,6 +27,8 @@ import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning,
 import org.apache.spark.sql.execution.CommandResultExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.AppendDataExecV1
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
+import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec
 
 class CustomBucketFunctionTest extends PaimonSparkTestBase with AdaptiveSparkPlanHelper {
 
@@ -79,7 +81,7 @@ class CustomBucketFunctionTest extends PaimonSparkTestBase with AdaptiveSparkPla
     }
   }
 
-  test("custom provider scan does not advertise default bucket partitioning") {
+  test("custom provider without a grouping ID does not advertise bucket partitioning") {
     assume(gteqSpark3_3)
     withSparkSQLConf(
       "spark.paimon.write.use-v2-write" -> "false",
@@ -99,6 +101,75 @@ class CustomBucketFunctionTest extends PaimonSparkTestBase with AdaptiveSparkPla
         if (gteqSpark3_4) {
           assert(scan.outputOrdering().isEmpty)
         }
+      }
+    }
+  }
+
+  test("hash joins use only compatible custom bucket layouts") {
+    assume(gteqSpark3_3)
+    withSparkSQLConf(
+      "spark.sql.adaptive.enabled" -> "false",
+      "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+      "spark.paimon.scan.preserve-data-grouping" -> "true",
+      "spark.sql.sources.v2.bucketing.enabled" -> "true",
+      "spark.sql.sources.v2.bucketing.shuffle.enabled" -> "false"
+    ) {
+      withTable("lhs", "rhs", "shifted", "reverse", "rescaled", "builtin") {
+        def create(
+            name: String,
+            shift: Int,
+            buckets: Int,
+            primary: Boolean = false,
+            provider: String = "spark-test-shifted"): Unit = {
+          val key = if (primary) "'primary-key' = 'id'," else ""
+          val custom = if (shift == 0) {
+            ""
+          } else {
+            s"'bucket-function.provider'='$provider', 'test.bucket-shift'='$shift',"
+          }
+          sql(s"""CREATE TABLE $name (id INT, payload STRING) TBLPROPERTIES (
+                 |$key $custom 'bucket'='$buckets', 'bucket-key'='id')""".stripMargin)
+          // Both bucket counts and both shifts populate the same four physical bucket IDs.
+          sql(s"INSERT INTO $name VALUES (0, 'a'), (1, 'b'), (2, 'c'), (7, 'd')")
+        }
+
+        create("lhs", 1, 4, primary = true)
+        create("rhs", 1, 4)
+        create("shifted", 2, 4)
+        create("reverse", 1, 4, provider = "spark-test-reverse")
+        create("rescaled", 1, 8)
+        create("builtin", 0, 4)
+
+        def checkJoin(right: String, exchanges: Int): Unit = {
+          val df = sql(s"""SELECT /*+ SHUFFLE_HASH(r) */ l.id, r.payload
+                          |FROM lhs l JOIN $right r ON l.id = r.id""".stripMargin)
+          checkAnswer(df, Seq(Row(0, "a"), Row(1, "b"), Row(2, "c"), Row(7, "d")))
+          val plan = df.queryExecution.executedPlan
+          assert(collect(plan) { case join: ShuffledHashJoinExec => join }.size == 1, plan)
+          assert(collect(plan) { case e: ShuffleExchangeLike => e }.size == exchanges, plan)
+        }
+
+        checkJoin("rhs", 0)
+        checkJoin("shifted", 2)
+        checkJoin("reverse", 2)
+        checkJoin("rescaled", 2)
+        checkJoin("builtin", 2)
+        val scan = getPaimonScan("SELECT * FROM lhs")
+        assert(scan.outputPartitioning.isInstanceOf[KeyGroupedPartitioning])
+        if (gteqSpark3_4) {
+          assert(scan.outputOrdering().isEmpty)
+        }
+        withSparkSQLConf("spark.paimon.scan.preserve-data-grouping" -> "false") {
+          checkJoin("rhs", 2)
+        }
+        withSparkSQLConf("spark.sql.sources.v2.bucketing.shuffle.enabled" -> "true") {
+          assert(
+            getPaimonScan("SELECT * FROM lhs").outputPartitioning
+              .isInstanceOf[UnknownPartitioning])
+        }
+        // An ALTER does not rewrite the four-bucket files that the scan actually reads.
+        sql("ALTER TABLE rhs SET TBLPROPERTIES ('bucket' = '8')")
+        checkJoin("rhs", 0)
       }
     }
   }
