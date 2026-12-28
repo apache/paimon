@@ -85,10 +85,6 @@ class NativeRowIdPlan:
     def bucket_count(self):
         return self._native.bucket_count()
 
-    @property
-    def first_row_ids(self):
-        return self._native.first_row_ids()
-
     @cached_property
     def groups(self):
         return python_groups(self.table, self._native)
@@ -115,7 +111,11 @@ class NativeRowIdPlan:
     def select(self, row_ids):
         from pypaimon.execution.native.read.plan import _from_native_plan
         selected = _from_native_plan(self.table, self._native.select(row_ids))
-        return self.plan._with_splits(selected.splits())
+        if 'plan' in vars(self):
+            return self.plan._with_splits(selected.splits())
+        # Workers only need the selected splits and the captured planning counters.
+        from pypaimon.read.plan import Plan
+        return Plan([], snapshot_id=self.snapshot_id, _scan_stats=self._stats)._with_splits(selected.splits())
 
     def for_plan(self, plan, groups):
         return NativeRowIdPlan(self.table, plan, groups=groups)

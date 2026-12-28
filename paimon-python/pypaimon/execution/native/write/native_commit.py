@@ -17,7 +17,6 @@
 
 """Keep prepared commits in Rust until Python accesses their mutable fields."""
 
-from dataclasses import asdict
 
 from pypaimon.common.json_util import JSON
 from pypaimon.common.native_support import unsupported_native
@@ -101,7 +100,7 @@ def to_native_commit_messages(table, messages):
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
 
     def convert(message):
-        if isinstance(message, _PreparedMessage) and message._unchanged():
+        if isinstance(message, _PreparedMessage) and message._native is not None:
             # Java v14 does not carry the source table of a worker message.
             if message._table is None:
                 target = canonical_data_file_path(table, message.partition, message.bucket, "")
@@ -115,23 +114,12 @@ def to_native_commit_messages(table, messages):
     return [convert(message) for message in messages]
 
 
-def _message_fields(message):
-    from pypaimon.table.row.binary_row import BinaryRow
-
-    # BinaryRow has identity equality. Its serialized bytes carry the stats.
-    def fields(items):
-        return {name: value.data if isinstance(value, BinaryRow) else value for name, value in items}
-
-    return asdict(message, dict_factory=fields)
-
-
 class _PreparedMessage(CommitMessage):
     """Reuse the SDK message across inspection, transport and commit."""
 
     # dataclasses.replace reconstructs a message from its public fields.
     # Keep CommitMessage.__init__ for that path.
     _native = None
-    _original = None
 
     @classmethod
     def from_native(cls, table, message):
@@ -142,11 +130,8 @@ class _PreparedMessage(CommitMessage):
         prepared._native = message
         return prepared
 
-    def _unchanged(self):
-        return self._native is not None and (self._original is None or _message_fields(self) == self._original)
-
     def _materialize(self):
-        if self._native is None or self._original is not None:
+        if self._native is None:
             return
         from pypaimon.execution.native.file_metadata import data_file, index_file
         from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -178,10 +163,10 @@ class _PreparedMessage(CommitMessage):
             compact_changelog_files=files(compact.changelog_files()),
             compact_index_adds=indexes(0, compact.new_index_files()),
             compact_index_deletes=indexes(1, compact.deleted_index_files()))
-        # File and index metadata can be edited in place. Capture their fields
-        # only when a caller asks to see the mutable Python representation.
-        self._original = _message_fields(converted)
+        # Once mutable metadata escapes, the Python fields are authoritative.
+        # The native fast path only exposes immutable scalars and written_files().
         vars(self).update(vars(converted))
+        self._native = None
 
     def _path(self, name):
         if self._table is None:
@@ -189,7 +174,7 @@ class _PreparedMessage(CommitMessage):
         return canonical_data_file_path(self._table, self.partition, self.bucket, name)
 
     def __getattribute__(self, name):
-        if name in CommitMessage.__dataclass_fields__ and self._native is not None and self._original is None:
+        if name in CommitMessage.__dataclass_fields__ and self._native is not None:
             if name in ('bucket', 'total_buckets', 'check_from_snapshot'):
                 return getattr(self._native, name)()
             if name == 'partition':
@@ -205,7 +190,7 @@ class _PreparedMessage(CommitMessage):
         super().__setattr__(name, value)
 
     def __getstate__(self):
-        if not self._unchanged():
+        if self._native is None:
             return {name: getattr(self, name) for name in CommitMessage.__dataclass_fields__}
         # Transport only the Java v14 body and the layout needed for field access.
         # Neither the catalog nor its credentials belong in a commit message.
@@ -220,12 +205,12 @@ class _PreparedMessage(CommitMessage):
         vars(self).update(state)
 
     def is_empty(self):
-        if self._native is None or self._original is not None:
+        if self._native is None:
             return super().is_empty()
         return self._native.is_empty()
 
     def written_files(self):
-        if self._native is None or self._original is not None:
+        if self._native is None:
             return super().written_files()
         from pypaimon.table.sink import WrittenFile
         files = self._native.new_files_increment().new_files()

@@ -400,8 +400,7 @@ class AudioBlobReader:
             _, group = groups.setdefault(key, (ref, []))
             group.append((i, windows[i]))
 
-        read_ranges = (self._table._read_blob_ranges if self._table is not None
-                       else getattr(self._file_io, "read_ranges_coalesced", None))
+        read_ranges = getattr(self._file_io, "read_ranges_coalesced", None)
         if read_ranges and len(blobs) > 1:
             ranges, pending = [], []
             for key, (ref, group) in list(groups.items()):

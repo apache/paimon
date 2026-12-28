@@ -442,7 +442,7 @@ class _RawVideoRemuxSession:
 
         self._release_active()
 
-        with self._raw_table._open_blob(payload) as stream:
+        with self._raw_table.file_io._open_blob(payload, self._raw_table.table_path) as stream:
             head = stream.read(64)
             if not _is_raw_annexb_prefix(head):
                 return payload

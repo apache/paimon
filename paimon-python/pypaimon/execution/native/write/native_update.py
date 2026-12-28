@@ -255,27 +255,19 @@ class NativeTableUpsert:
         self.data = data
 
     def upsert(self):
-        if isinstance(self.data, pa.Table):
-            messages = self.writer.upsert_by_arrow_with_key(self.data, self.keys)
-        else:
-            rows = [row_to_named_values(row, self.table.fields) for row in self.data]
-            messages = self._upsert_rows(rows)
-        return from_native_commit_messages(self.table, messages)
-
-    def _upsert_rows(self, rows):
         from pypaimon.common.native_support import unsupported_native
         from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-        fields = [field.name for field in self.table.fields
-                  if is_blob_file_field(field) and field.name not in self.keys]
-        blobs = NativeBlobRows() if fields else None
-        if blobs:
-            self.writer.with_blob_uri_reader_factory(blobs)
-            for row in rows:
-                for name in fields:
-                    if name in row:
-                        row[name] = blobs.column(self.table, name, row[name])
+        data = self.data
+        blobs = None
+        if not isinstance(data, pa.Table):
+            data = [row_to_named_values(row, self.table.fields) for row in data]
+            fields = [f for f in self.table.fields if is_blob_file_field(f) and f.name not in self.keys]
+            if fields:
+                blobs = NativeBlobRows()
+                blobs.encode_rows(self.table, data, fields)
+                self.writer.with_blob_uri_reader_factory(blobs)
         try:
-            return self.writer.upsert_by_key(rows, self.keys)
+            return from_native_commit_messages(self.table, self.writer.upsert_by_key(data, self.keys))
         except NotImplementedError as error:
             unsupported_native(str(error))
         finally:

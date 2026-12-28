@@ -20,7 +20,7 @@
 
 def open_blob(table, descriptor):
     """Open a bounded stream using the storage of the selected table."""
-    return table._open_blob(descriptor)
+    return table.file_io._open_blob(descriptor, table.table_path)
 
 
 def fetch_blob_bodies(
@@ -70,11 +70,8 @@ def fetch_blob_bodies(
 
     if descriptors:
         from pypaimon.common.file_io import FileIO
-        from pypaimon.table.table import Table
-        if isinstance(source, (Table, FileIO)):
-            values = source._read_blob_descriptors(descriptors, parallelism)
-        else:
-            values = FileIO._read_blob_descriptors(source, descriptors, parallelism)
+        values = (source._read_blob_descriptors(descriptors, parallelism) if isinstance(source, FileIO)
+                  else FileIO._read_blob_descriptors(source, descriptors, parallelism))
         for (row, index, key), value in zip(targets, values):
             row[index] = value if key is ... else (key, value)
     return bodies

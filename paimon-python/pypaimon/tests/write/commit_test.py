@@ -108,12 +108,10 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
             assert messages[0].bucket == 0
             assert not messages[0].is_empty()
             assert messages[0].written_files()
-            assert messages[0].new_files[0].row_count == 1
             transported = pickle.loads(pickle.dumps(messages))
             assert messages[0]._native is not None
             assert transported[0]._native is not None
             assert transported[0]._table is None
-            assert transported[0].new_files[0].row_count == 1
             assert native_commit.to_native_commit_messages(table, transported) == [transported[0]._native]
             target = _table(tmp_path / 'other')
             with pytest.raises(ValueError, match='different table'):
@@ -130,6 +128,8 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
 
     message = pickle.loads(pickle.dumps(messages[0]))
     assert message.partition == messages[0].partition
+    assert message.new_files[0].row_count == 1
+    assert message._native is None
     message.new_files[0].file_path = '/wrong/path'
     message = pickle.loads(pickle.dumps(message))
     assert message.new_files[0].file_path == '/wrong/path'

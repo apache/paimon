@@ -121,10 +121,6 @@ class PythonRowIdPlan:
     def __len__(self):
         return len(self.groups)
 
-    @property
-    def first_row_ids(self):
-        return self._starts.tolist()
-
     def _positions(self, row_ids):
         import numpy as np
 

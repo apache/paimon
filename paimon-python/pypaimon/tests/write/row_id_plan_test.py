@@ -87,7 +87,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
         table=table, clauses=[], target_field_names=table.field_names,
         target_pa_schema=pa.schema([('id', pa.int32()), ('v', pa.int32())]),
         update_cols=['v'], resolve_target_projection=lambda *args, **kwargs: ['v'])
-    assert len(plan.file_groups) == 2
+    assert len(plan.row_id_plan) == 2
     expected = {start: {file.file_name for file in split.files}
                 for start, _, split in plan.row_id_plan.groups}
     assert max(len(names) for names in expected.values()) == 2
@@ -111,7 +111,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
         wait=lambda pending, **kwargs: (pending[:1], pending[1:]), get=lambda ref: ([], 0, []))
     with patch.dict(sys.modules, {'ray': scheduler}):
         assert distributed_self_merge_update_apply(plan, num_partitions=2) == ([], 0, [])
-    assert submitted == plan.row_id_plan.first_row_ids
+    assert submitted == list(expected)
 
 
 @pytest.mark.execution_defaults
@@ -146,7 +146,10 @@ def test_captured_plan_does_not_construct_python_index(table):
         captured = capture_row_id_plan(table, plan)
         restored = pickle.loads(pickle.dumps(captured))
         assert len(restored) == restored.bucket_count == 1
-        assert restored.first_row_ids == [0]
+        from pypaimon.execution.native.read.plan import _from_native_plan as _convert_plan
+        with patch('pypaimon.execution.native.read.plan._from_native_plan', wraps=_convert_plan) as convert:
+            assert len(restored.select(pa.array([0])).splits()) == 1
+            assert convert.call_count == 1
         assert restored.route(pa.array([0, 1])) == captured.route(pa.array([0, 1]))
     selected, = captured.for_split(split).plan.splits()
     assert [file.file_name for file in selected.files] == [file.file_name for file in split.files]

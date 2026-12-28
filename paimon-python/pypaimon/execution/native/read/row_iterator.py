@@ -26,17 +26,13 @@ from pypaimon.table.row.row_kind import RowKind
 
 
 class NativeUriReader(FileUriReader):
-    def __init__(self, table):
-        super().__init__(table.file_io)
-        self.table = table
-
     def new_input_stream(self, uri):
-        return self.table._open_blob(BlobDescriptor(uri, 0, -1))
+        return self.file_io._open_blob(BlobDescriptor(uri, 0, -1))
 
 
 class _NativeBlobRef(BlobRef):
     def new_input_stream(self):
-        return self.uri_reader.table._open_blob(self.to_descriptor())
+        return self.uri_reader.file_io._open_blob(self.to_descriptor())
 
 
 def native_blob_ref(table, descriptor, ref=None):
@@ -48,7 +44,7 @@ def native_blob_ref(table, descriptor, ref=None):
                 (type(reader) is FileUriReader and
                  (reader.file_io is table.file_io or type(reader.file_io) is LocalFileIO))):
             raise NotImplementedError("Custom audio URI readers require native.enabled=false.")
-    return _NativeBlobRef(NativeUriReader(table), descriptor)
+    return _NativeBlobRef(NativeUriReader(table.file_io), descriptor)
 
 
 def native_rows(batches, table, fields):
@@ -62,7 +58,7 @@ def native_rows(batches, table, fields):
     descriptor_ids = ({source[index].id for index in descriptor_field_indices_for_table(table, source)}
                       if descriptors else set())
 
-    reader = NativeUriReader(table)
+    reader = NativeUriReader(table.file_io)
 
     def decode_blob(raw, descriptor):
         if descriptor or (descriptors and BlobDescriptorSerde.is_descriptor(raw)):

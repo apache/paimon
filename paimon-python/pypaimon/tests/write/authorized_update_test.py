@@ -114,7 +114,7 @@ def _operate(update, operation, stream=False, assignment=None):
             return update.upsert_by_key([
                 GenericRow([row['id'], row['value'], row['name']], update.table.fields) for row in rows
             ], ['id'], **kwargs)
-        return update.upsert_by_arrow_with_key(pa.Table.from_pylist(rows, schema=_SCHEMA), ['id'], **kwargs)
+        return update.upsert_by_key(pa.Table.from_pylist(rows, schema=_SCHEMA), ['id'], **kwargs)
     if operation == 'row-delete':
         return update.delete_by_row_id([0, 0], **kwargs)
     if operation == 'predicate-delete':

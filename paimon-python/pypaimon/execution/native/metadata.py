@@ -82,28 +82,27 @@ class RustSchemaManager(SchemaPaths):
     def copy_with_branch(self, branch_name):
         return RustSchemaManager(self._table, branch_name or 'main')
 
+    def _manager(self):
+        manager = self._table._native_table().schema_manager()
+        return manager if self.branch == self._table.current_branch() else manager.copy_with_branch(self.branch)
+
     def get_schema(self, schema_id):
-        return _schema(self._table._native_table().get_schema(schema_id, branch=self.branch))
+        return _schema(self._manager().schema(schema_id))
 
     def latest(self):
-        return _schema(self._table._native_table().latest_schema(branch=self.branch))
+        return _schema(self._manager().latest())
 
     def list_all(self, limit=None):
-        limit = None if limit is None else max(0, limit)
-        return [_schema(s) for s in self._table._native_table().list_schemas(branch=self.branch, limit=limit)]
+        return [_schema(s) for s in self._manager().list_all(None if limit is None else max(0, limit))]
 
     def earliest_creation_time(self):
-        return self._table._native_table().earliest_creation_time(branch=self.branch)
+        return self._manager().earliest_creation_time()
 
     def commit_changes(self, changes):
-        from pypaimon.common.identifier import Identifier
-        identifier = self._table.identifier
-        target = Identifier.create(identifier.get_database_name(), identifier.get_table_name(), self.branch)
-        loader = self._table.catalog_environment.catalog_loader
-        if loader is None:
-            raise ValueError("Schema changes require a catalog-backed table")
-        loader.load().alter_table(target, changes)
-        return self.latest()
+        from pypaimon.execution.native.catalog.rust_catalog import json_array
+        if self._table.is_snapshot_pinned():
+            raise ValueError("Cannot change schema through a historical table")
+        return _schema(self._manager().commit_changes(json_array(changes)))
 
 
 class RustSnapshotManager(SnapshotPaths):

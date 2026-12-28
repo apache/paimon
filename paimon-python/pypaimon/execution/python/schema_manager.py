@@ -827,6 +827,12 @@ def _validate_sequence_field_option(value: Optional[str]) -> None:
         )
 
 
+def validate_table_schema(schema: Schema):
+    _validate_options(schema.options)
+    _validate_blob_fields(schema.fields, schema.options, schema.primary_keys, schema.partition_keys)
+    _validate_row_tracking(schema.options, schema.primary_keys)
+
+
 def _validate_options(options: dict, previous_options: Optional[dict] = None):
     from pypaimon.common.options.core_options import MergeEngine
 

@@ -104,15 +104,6 @@ class FileStoreTable(Table):
         from pypaimon.multimodal.blob_store import _resolve_blob_ref
         return ref if ref is not None else _resolve_blob_ref(self.file_io, self.table_path, descriptor)
 
-    def _open_blob(self, descriptor):
-        return self._blob_ref(descriptor).new_input_stream()
-
-    def _read_blob_ranges(self, ranges, parallelism):
-        return self.file_io.read_ranges_coalesced(ranges, parallelism)
-
-    def _read_blob_descriptors(self, descriptors, parallelism):
-        return self.file_io._read_blob_descriptors(descriptors, parallelism)
-
     def _require_file_store(self, operation):
         """File-store operations are available on this table."""
 

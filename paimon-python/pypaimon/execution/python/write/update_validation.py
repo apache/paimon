@@ -52,9 +52,9 @@ def _validate_predicate_update(
 def _validate_inputs(self, data: pa.Table, upsert_keys: List[str], update_cols: Optional[List[str]]):
     """Validate inputs before processing."""
     if not self.table.options.data_evolution_enabled():
-        raise ValueError("upsert_by_arrow_with_key requires 'data-evolution.enabled' = 'true'.")
+        raise ValueError("upsert_by_key requires 'data-evolution.enabled' = 'true'.")
     if not self.table.options.row_tracking_enabled():
-        raise ValueError("upsert_by_arrow_with_key requires 'row-tracking.enabled' = 'true'.")
+        raise ValueError("upsert_by_key requires 'row-tracking.enabled' = 'true'.")
     if not upsert_keys:
         raise ValueError('upsert_keys must not be empty.')
     for key in upsert_keys:

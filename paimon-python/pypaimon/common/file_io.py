@@ -269,6 +269,10 @@ class FileIO(ABC):
             lane_limit,
         )
 
+    def _open_blob(self, descriptor, table_root=None):
+        from pypaimon.multimodal.blob_store import _resolve_blob_ref
+        return _resolve_blob_ref(self, table_root, descriptor).new_input_stream()
+
     def _open_video(self, descriptor, cache=None):
         from pypaimon.execution.python.video import open_video
         return open_video(self, descriptor, cache)

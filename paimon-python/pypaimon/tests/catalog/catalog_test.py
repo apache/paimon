@@ -497,6 +497,27 @@ def test_optional_table_lookup_propagates_other_catalog_errors(status, resource)
     assert caught.value is error
 
 
+def test_schema_manager_commits_to_the_current_catalog(catalog):
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    changes = [SchemaChange.set_option('test.key', 'value')]
+    assert table.schema_manager.commit_changes(changes).options['test.key'] == 'value'
+    assert catalog.get_table('default.t').table_schema.options['test.key'] == 'value'
+
+
+def test_path_table_schema_changes_reject_historical_reads(tmp_path):
+    from pypaimon.table.table import Table
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('default', True)
+    _create(catalog)
+    table = Table.from_path(catalog.get_table('default.t').table_path, {'native.enabled': 'true'})
+    changes = [SchemaChange.set_option('test.key', 'value')]
+    assert table.schema_manager.commit_changes(changes).id == 1
+    with pytest.raises(ValueError, match='historical'):
+        table.copy_with_snapshot(None).schema_manager.commit_changes(changes)
+    assert table.schema_manager.latest().id == 1
+
+
 def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
     from pypaimon_rust import CatalogError
     from pypaimon.execution.python.schema_manager import SchemaManager

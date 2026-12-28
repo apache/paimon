@@ -203,7 +203,7 @@ def _export_batches(reader, names, schema, read_table, blob_columns, map_blobs,
                 # payloads that resemble legacy references remain unchanged.
                 data[column] = [_export_descriptor(value, column) for value in data[column]]
             bodies = fetch_blob_bodies(
-                read_table, data, blob_columns, parallelism, map_blobs, array_blobs)
+                read_table.file_io, data, blob_columns, parallelism, map_blobs, array_blobs)
         arrays = []
         for index, field in enumerate(schema):
             if field.name in bodies:

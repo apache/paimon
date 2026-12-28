@@ -19,7 +19,6 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from copy import copy
-from functools import cached_property
 
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
@@ -243,7 +242,7 @@ class RustTable(Table):
         return cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
                    table_type=native.table_type(), native=native)
 
-    @cached_property
+    @property
     def schema_manager(self):
         from pypaimon.execution.native.metadata import RustSchemaManager
         return RustSchemaManager(self)
@@ -255,15 +254,6 @@ class RustTable(Table):
     def _blob_ref(self, descriptor, ref=None):
         from pypaimon.execution.native.read.row_iterator import native_blob_ref
         return native_blob_ref(self, descriptor, ref)
-
-    def _open_blob(self, descriptor):
-        return self._native_table().open_blob(descriptor.serialize())
-
-    def _read_blob_descriptors(self, descriptors, parallelism):
-        return self._native_table().read_blobs(descriptors, parallelism=parallelism)
-
-    def _read_blob_ranges(self, ranges, parallelism):
-        return self.file_io.read_ranges_coalesced_views(ranges, parallelism)
 
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()

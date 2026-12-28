@@ -112,7 +112,7 @@ def create_row_id_delete(table, precomputed):
     return prepare_native(create_native_row_id_delete, table, precomputed)
 
 
-def upsert(request, data, upsert_keys, update_cols, rows):
+def upsert(request, data, upsert_keys, update_cols):
     from pypaimon.execution.native.write.native_update import create_native_upsert
     return prepare_native(create_native_upsert, request.table, request.commit_user, data, upsert_keys, update_cols)
 

@@ -264,6 +264,10 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
         return TableSchema.from_json(self._native.get_table(native_identifier(identifier)).schema_json())
 
+    def _validate_table_schema(self, schema: Schema) -> None:
+        from pypaimon_rust import SchemaManager
+        SchemaManager.validate_schema(schema_json(schema))
+
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         if schema is None:
             raise ValueError("Schema cannot be None")
