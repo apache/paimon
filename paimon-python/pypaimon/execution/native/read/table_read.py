@@ -28,7 +28,7 @@ from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
 
 
-def native_read(read, splits, *, schema=None, parallelism=1, ordered=False, blob_parallelism=None):
+def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
     """Apply the public read configuration once and stream from Rust."""
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
@@ -37,19 +37,19 @@ def native_read(read, splits, *, schema=None, parallelism=1, ordered=False, blob
         builder = builder.with_blob_parallelism(blob_parallelism)
     reader = builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
     batches = reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
-    return project_reader(batches, read, schema, splits)
+    return project_reader(batches, read)
 
 
-def project_reader(reader, read, schema, splits=None):
+def project_reader(reader, read):
     if read.output_projection is None:
         if not read.include_row_kind or read._row_kind_column == 'rowkind':
             return reader
-        paths = [[field.name] for field in read.read_type]
+        columns = [field.name for field in read.read_type]
     else:
-        paths = [path for _, path in read.output_projection.columns]
+        columns = read.output_projection.columns
     if read.include_row_kind:
-        paths.insert(0, ['rowkind'])
-    return reader.project(paths, read._arrow_schema(splits) if schema is None else schema)
+        columns = [(read._row_kind_column, 'rowkind'), *columns]
+    return reader.project(columns)
 
 
 class NativeTableRead:
@@ -100,7 +100,7 @@ class NativeTableRead:
         # bounded concurrency, the row quota and cancellation of every stream.
         try:
             batches = native_read(
-                read, rust_splits, schema=schema, parallelism=parallelism,
+                read, rust_splits, parallelism=parallelism,
                 ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)

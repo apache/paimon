@@ -122,7 +122,7 @@ def test_read_keeps_primary_file_with_row_sidecar():
     assert native.call_args[0][1] == [split._native_split]
 
 
-def _read_projected(read, split, batch, paths):
+def _read_projected(read, split, batch, columns):
     from pypaimon.execution.native.read import table_read as native
 
     builder = Mock()
@@ -131,7 +131,7 @@ def _read_projected(read, split, batch, paths):
     with patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
             patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder) as configure:
         result = read.to_arrow([split])
-    stream.project.assert_called_once_with(paths, result.schema)
+    stream.project.assert_called_once_with(columns)
     assert configure.call_args.kwargs['read_type'] == read.read_type
     assert configure.call_args.kwargs['include_row_kind'] == read.include_row_kind
     return result
@@ -166,7 +166,8 @@ def test_read_returns_named_variant_expression_columns():
         pa.array([1.25, 2.5, None], type=pa.float32()),
         pa.array([None, None, None], type=pa.float32())
     ], names=['identifier', 'ratio', 'missing'])
-    result = _read_projected(read, split, batch, [['id'], ['payload', '0'], ['payload', '1']])
+    result = _read_projected(read, split, batch, [
+        ('identifier', ['id']), ('ratio', ['payload', '0']), ('missing', ['payload', '1'])])
 
     assert result.column_names == ['identifier', 'ratio', 'missing']
     assert result.schema.field('ratio').type == pa.float32()
@@ -224,7 +225,7 @@ def test_read_consumes_retained_rust_splits_and_transports_limit():
 
     assert result.to_pydict() == {'id': [1, 2]}
     native.assert_called_once_with(
-        read, [first._native_split, second._native_split], schema=result.schema, blob_parallelism=None,
+        read, [first._native_split, second._native_split], blob_parallelism=None,
         parallelism=1,
         ordered=True,
     )
@@ -270,7 +271,8 @@ def test_read_flattens_nested_rows_and_map_keys_with_parent_nulls():
         pa.array([7, None, None], type=pa.int32()),
         pa.array([10, None, None], type=pa.int32()),
     ], names=['payload_score', 'attrs_selected'])
-    result = _read_projected(read, split, batch, [['payload', 'details', 'score'], ['attrs', 'selected']])
+    result = _read_projected(read, split, batch, [
+        ('payload_score', ['payload', 'details', 'score']), ('attrs_selected', ['attrs', 'selected'])])
 
     assert result.to_pydict() == {
         'payload_score': [7, None, None],
@@ -287,7 +289,7 @@ def test_read_preserves_physical_row_kinds():
         pa.array(['+I', '-U', '+U', '-D']),
         pa.array([1, 2, 3, 4], type=pa.int32()),
     ], names=['_row_kind', 'id'])
-    result = _read_projected(read, split, batch, [['rowkind'], ['id']])
+    result = _read_projected(read, split, batch, [('_row_kind', 'rowkind'), 'id'])
 
     assert result.schema.names == ['_row_kind', 'id']
     assert result.column('_row_kind').to_pylist() == ['+I', '-U', '+U', '-D']
@@ -321,7 +323,7 @@ def test_read_bridges_python_planned_split():
     assert result[0].column('id').to_pylist() == [1]
     bridge.assert_called_once_with(split, ranges_use_row_ids=False)
     native.assert_called_once_with(
-        read, [converted], schema=schema, blob_parallelism=1,
+        read, [converted], blob_parallelism=1,
         parallelism=1,
         ordered=False,
     )
