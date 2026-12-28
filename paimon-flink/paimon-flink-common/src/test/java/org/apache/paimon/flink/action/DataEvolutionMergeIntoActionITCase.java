@@ -1645,6 +1645,7 @@ public class DataEvolutionMergeIntoActionITCase extends ActionITCaseBase {
                         + "WITH ('bucket' = '-1', 'row-tracking.enabled' = 'true', "
                         + "'data-evolution.enabled' = 'true', 'deletion-vectors.enabled' = 'true', "
                         + "'sink.parallelism' = '1')");
+        // Write one anchor file so the assertions can distinguish partial-column files.
         FileStoreTable target = getFileStoreTable("dv_target");
         BatchWriteBuilder writeBuilder = target.newBatchWriteBuilder();
         try (BatchTableWrite write = writeBuilder.newWrite();
