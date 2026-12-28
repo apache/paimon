@@ -326,7 +326,7 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertFalse(
             os.path.exists(os.path.join(self.warehouse, "test_db.db", "renamed_table")))
 
-    def test_rename_table_keeps_directory_when_commit_outcome_is_ambiguous(self):
+    def test_rename_table_keeps_directory_when_commit_ack_is_lost(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
         catalog = CatalogFactory.create(self.options)
         catalog.create_database("test_db", False)
@@ -335,20 +335,100 @@ class JdbcCatalogTest(unittest.TestCase):
         target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
 
         @contextmanager
-        def ambiguous_transaction():
+        def lost_ack_transaction():
             yield
-            # The transaction really committed, but the caller sees an error.
+            # The commit succeeded, a real rollback returns normally, but the caller sees an error.
             catalog.connection.connection.commit()
-            raise RuntimeError("ambiguous commit")
+            catalog.connection.connection.rollback()
+            raise RuntimeError("lost commit acknowledgement")
 
-        with patch.object(catalog.connection, "transaction", ambiguous_transaction):
-            with self.assertRaisesRegex(RuntimeError, "ambiguous commit"):
-                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+        with patch.object(catalog.connection, "transaction", lost_ack_transaction):
+            catalog.rename_table("test_db.test_table", "test_db.renamed_table")
 
         self.assertEqual(catalog.list_tables("test_db"), ["renamed_table"])
         self.assertTrue(os.path.exists(target_path))
         self.assertFalse(os.path.exists(source_path))
         self.assertIsNotNone(catalog.get_table("test_db.renamed_table"))
+
+    def test_rename_table_restores_directory_when_commit_fails_before_commit(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+        source_path = os.path.join(self.warehouse, "test_db.db", "test_table")
+        target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
+
+        @contextmanager
+        def failed_transaction():
+            try:
+                yield
+                raise RuntimeError("commit failed")
+            except Exception:
+                catalog.connection.connection.rollback()
+                raise
+
+        with patch.object(catalog.connection, "transaction", failed_transaction):
+            with self.assertRaisesRegex(RuntimeError, "commit failed"):
+                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
+        self.assertTrue(os.path.exists(source_path))
+        self.assertFalse(os.path.exists(target_path))
+        self.assertIsNotNone(catalog.get_table("test_db.test_table"))
+
+    def test_rename_table_does_not_move_directory_on_unknown_commit_state(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+        source_path = os.path.join(self.warehouse, "test_db.db", "test_table")
+        target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
+
+        @contextmanager
+        def failed_transaction():
+            try:
+                yield
+                raise RuntimeError("commit failed")
+            except Exception:
+                catalog.connection.connection.rollback()
+                raise
+
+        with patch.object(catalog.connection, "transaction", failed_transaction), \
+                patch.object(catalog, "_rename_commit_state", lambda source, target: "unknown"):
+            with self.assertRaisesRegex(RuntimeError, "commit failed"):
+                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
+        self.assertTrue(os.path.exists(target_path))
+        self.assertFalse(os.path.exists(source_path))
+
+    def test_rename_table_detects_destination_created_during_move(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+        source_path = os.path.join(self.warehouse, "test_db.db", "test_table")
+        target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
+
+        original_rename = catalog.file_io.rename
+        raced = [False]
+
+        def rename_into_existing_target(src, dst):
+            if not raced[0]:
+                raced[0] = True
+                os.makedirs(dst, exist_ok=True)
+                with open(os.path.join(dst, "marker"), "w") as f:
+                    f.write("preexisting")
+            return original_rename(src, dst)
+
+        with patch.object(catalog.file_io, "rename", side_effect=rename_into_existing_target):
+            with self.assertRaisesRegex(RuntimeError, "destination already exists"):
+                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertTrue(os.path.exists(os.path.join(target_path, "marker")))
+        self.assertTrue(os.path.exists(source_path))
+        self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
+        self.assertIsNotNone(catalog.get_table("test_db.test_table"))
 
     def test_drop_database_requires_cascade_for_non_empty_database(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]

@@ -128,6 +128,24 @@ public class JdbcUtils {
                     + " = ? AND "
                     + TABLE_NAME
                     + " = ? ";
+    static final String RENAME_STATE_SQL =
+            "SELECT "
+                    + TABLE_DATABASE
+                    + ", "
+                    + TABLE_NAME
+                    + " FROM "
+                    + CATALOG_TABLE_NAME
+                    + " WHERE "
+                    + CATALOG_KEY
+                    + " = ? AND (("
+                    + TABLE_DATABASE
+                    + " = ? AND "
+                    + TABLE_NAME
+                    + " = ?) OR ("
+                    + TABLE_DATABASE
+                    + " = ? AND "
+                    + TABLE_NAME
+                    + " = ?))";
     static final String DROP_TABLE_SQL =
             "DELETE FROM "
                     + CATALOG_TABLE_NAME
@@ -615,6 +633,67 @@ public class JdbcUtils {
             return true;
         }
         return false;
+    }
+
+    /** Outcome of resolving a rename against the committed catalog state. */
+    public enum RenameCommitState {
+        /** Only the target table exists: the rename transaction is committed. */
+        COMMITTED,
+        /** Only the source table exists: the rename transaction is not committed. */
+        NOT_COMMITTED,
+        /** Both or neither table exists, or the state could not be determined. */
+        UNKNOWN
+    }
+
+    /**
+     * Resolve whether a rename from {@code fromTable} to {@code toTable} is visible in the
+     * committed catalog state. Both names are read in one query so a concurrent rename cannot
+     * produce a torn read between two lookups.
+     */
+    public static RenameCommitState queryRenameState(
+            JdbcClientPool connections, String storeKey, Identifier fromTable, Identifier toTable) {
+        try {
+            return connections.run(
+                    conn -> {
+                        boolean sourceExists = false;
+                        boolean targetExists = false;
+                        try (PreparedStatement statement =
+                                conn.prepareStatement(RENAME_STATE_SQL)) {
+                            statement.setString(1, storeKey);
+                            statement.setString(2, fromTable.getDatabaseName());
+                            statement.setString(3, fromTable.getObjectName());
+                            statement.setString(4, toTable.getDatabaseName());
+                            statement.setString(5, toTable.getObjectName());
+                            try (ResultSet rs = statement.executeQuery()) {
+                                while (rs.next()) {
+                                    String db = rs.getString(1);
+                                    String table = rs.getString(2);
+                                    if (db.equals(fromTable.getDatabaseName())
+                                            && table.equals(fromTable.getObjectName())) {
+                                        sourceExists = true;
+                                    }
+                                    if (db.equals(toTable.getDatabaseName())
+                                            && table.equals(toTable.getObjectName())) {
+                                        targetExists = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (targetExists && !sourceExists) {
+                            return RenameCommitState.COMMITTED;
+                        }
+                        if (sourceExists && !targetExists) {
+                            return RenameCommitState.NOT_COMMITTED;
+                        }
+                        return RenameCommitState.UNKNOWN;
+                    });
+        } catch (SQLException e) {
+            throw new RuntimeException(
+                    String.format("Failed to query rename state: %s", RENAME_STATE_SQL), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted in rename state query", e);
+        }
     }
 
     public static boolean tableExists(

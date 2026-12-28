@@ -49,22 +49,34 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableList;
 import org.apache.paimon.shade.guava30.com.google.common.collect.Lists;
 import org.apache.paimon.shade.guava30.com.google.common.collect.Maps;
 
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.ObjectOutputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.Driver;
+import java.sql.DriverManager;
+import java.sql.DriverPropertyInfo;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -72,11 +84,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
 /** Tests for {@link JdbcCatalog}. */
@@ -1195,20 +1210,257 @@ public class JdbcCatalogTest extends CatalogTestBase {
     @Test
     public void testRenameCompensationPolicy() {
         // committed: never compensate
-        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, true, false, null)).isFalse();
-        // known rollback: compensate
-        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, false, true, null)).isTrue();
-        // commit never attempted: compensate
-        assertThat(JdbcCatalog.shouldCompensateDirectory(true, false, false, false, null)).isTrue();
-        // ambiguous commit reconciled as not committed: compensate
-        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, false, false, false)).isTrue();
-        // ambiguous commit reconciled as committed: do not compensate
-        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, false, false, true)).isFalse();
-        // unreconciled ambiguous commit: do not compensate
-        assertThat(JdbcCatalog.shouldCompensateDirectory(true, true, false, false, null)).isFalse();
-        // directory was not moved: never compensate
-        assertThat(JdbcCatalog.shouldCompensateDirectory(false, false, false, false, null))
+        assertThat(
+                        JdbcCatalog.shouldCompensateDirectory(
+                                true, true, true, JdbcUtils.RenameCommitState.COMMITTED))
                 .isFalse();
+        // commit threw, reconciled as committed: never compensate
+        assertThat(
+                        JdbcCatalog.shouldCompensateDirectory(
+                                true, true, false, JdbcUtils.RenameCommitState.COMMITTED))
+                .isFalse();
+        // commit threw, reconciled as not committed: compensate
+        assertThat(
+                        JdbcCatalog.shouldCompensateDirectory(
+                                true, true, false, JdbcUtils.RenameCommitState.NOT_COMMITTED))
+                .isTrue();
+        // commit threw, state unknown: fail closed, no compensation
+        assertThat(
+                        JdbcCatalog.shouldCompensateDirectory(
+                                true, true, false, JdbcUtils.RenameCommitState.UNKNOWN))
+                .isFalse();
+        // commit never attempted: compensate
+        assertThat(
+                        JdbcCatalog.shouldCompensateDirectory(
+                                true, false, false, JdbcUtils.RenameCommitState.NOT_COMMITTED))
+                .isTrue();
+        // directory was not moved: never compensate
+        assertThat(
+                        JdbcCatalog.shouldCompensateDirectory(
+                                false, false, false, JdbcUtils.RenameCommitState.NOT_COMMITTED))
+                .isFalse();
+    }
+
+    private static String sharedMemoryUri() {
+        return "jdbc:sqlite:file:"
+                + UUID.randomUUID().toString().replace("-", "")
+                + "?mode=memory&cache=shared";
+    }
+
+    private static String faultyUri() {
+        return "jdbc:faulty:sqlite:file:"
+                + UUID.randomUUID().toString().replace("-", "")
+                + "?mode=memory&cache=shared";
+    }
+
+    @Test
+    public void testRenameTableKeepsDirectoryWhenCommitAckIsLostAfterCommit() throws Exception {
+        String database = "rename_lost_ack_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        JdbcCatalog faultyCatalog = initCatalogWithoutLock(faultyUri());
+        faultyCatalog.createDatabase(database, false);
+        faultyCatalog.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        CommitFaultDriver.reset();
+        CommitFaultDriver.failAfterCommit();
+        try {
+            faultyCatalog.renameTable(source, target, false);
+        } finally {
+            CommitFaultDriver.passThrough();
+        }
+
+        assertThat(CommitFaultDriver.rollbackCalls()).isGreaterThan(0);
+        assertThat(faultyCatalog.listTables(database)).containsExactly("target_table");
+        assertDoesNotThrow(() -> faultyCatalog.getTable(target));
+        assertThatThrownBy(() -> faultyCatalog.getTable(source))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThat(fileIO.exists(faultyCatalog.getTableLocation(target))).isTrue();
+        assertThat(fileIO.exists(faultyCatalog.getTableLocation(source))).isFalse();
+    }
+
+    @Test
+    public void testRenameTableRestoresDirectoryWhenCommitFailsBeforeCommit() throws Exception {
+        String database = "rename_commit_fail_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        JdbcCatalog faultyCatalog = initCatalogWithoutLock(faultyUri());
+        faultyCatalog.createDatabase(database, false);
+        faultyCatalog.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        CommitFaultDriver.reset();
+        CommitFaultDriver.failBeforeCommit();
+        try {
+            assertThatThrownBy(() -> faultyCatalog.renameTable(source, target, false))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessageContaining("Failed to rename table");
+        } finally {
+            CommitFaultDriver.passThrough();
+        }
+
+        assertThat(faultyCatalog.listTables(database)).containsExactly("source_table");
+        assertDoesNotThrow(() -> faultyCatalog.getTable(source));
+        assertThatThrownBy(() -> faultyCatalog.getTable(target))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThat(fileIO.exists(faultyCatalog.getTableLocation(source))).isTrue();
+        assertThat(fileIO.exists(faultyCatalog.getTableLocation(target))).isFalse();
+    }
+
+    @Test
+    public void testRenameTableDetectsDestinationCreatedDuringMove() throws Exception {
+        String database = "rename_dest_during_move_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        String uri = sharedMemoryUri();
+        Map<String, String> props = Maps.newHashMap();
+        props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+        JdbcCatalog base = initCatalog(props, uri);
+        base.createDatabase(database, false);
+        base.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        Path sourcePath = base.getTableLocation(source);
+        Path targetPath = base.getTableLocation(target);
+        AtomicBoolean raced = new AtomicBoolean();
+        FileIO racingFileIO =
+                new TraceableFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        if (raced.compareAndSet(false, true)) {
+                            // The destination appears after the catalog's pre-check.
+                            mkdirs(dst);
+                            newOutputStream(new Path(dst, "marker"), false).close();
+                        }
+                        return super.rename(src, dst);
+                    }
+                };
+        JdbcCatalog catalog = initCatalog(props, uri, racingFileIO);
+
+        Throwable thrown = catchThrowable(() -> catalog.renameTable(source, target, false));
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class);
+        assertThat(rootMessage(thrown)).contains("destination already exists");
+        assertThat(fileIO.exists(new Path(targetPath, "marker"))).isTrue();
+        assertThat(fileIO.exists(sourcePath)).isTrue();
+        assertThat(fileIO.exists(new Path(sourcePath, "schema"))).isTrue();
+        assertThat(base.listTables(database)).containsExactly("source_table");
+        assertDoesNotThrow(() -> base.getTable(source));
+    }
+
+    @Test
+    public void testRenameTableDoesNotMergeIntoRecreatedSourceOnCompensation() throws Exception {
+        String database = "rename_source_recreated_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        String uri = sharedMemoryUri();
+        Map<String, String> props = Maps.newHashMap();
+        props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+        props.put(CatalogOptions.SYNC_ALL_PROPERTIES.key(), "true");
+        JdbcCatalog base = initCatalog(props, uri);
+        base.createDatabase(database, false);
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .build();
+        base.createTable(source, schema, false);
+        base.getConnections()
+                .run(
+                        conn -> {
+                            try (Statement statement = conn.createStatement()) {
+                                statement.execute(
+                                        "CREATE TRIGGER reject_properties BEFORE UPDATE ON "
+                                                + "paimon_table_properties BEGIN SELECT "
+                                                + "RAISE(ABORT, 'test refusal'); END");
+                            }
+                            return null;
+                        });
+
+        Path sourcePath = base.getTableLocation(source);
+        Path targetPath = base.getTableLocation(target);
+        AtomicBoolean moved = new AtomicBoolean();
+        AtomicInteger sourceExistsAfterMove = new AtomicInteger();
+        FileIO racingFileIO =
+                new TraceableFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        boolean result = super.rename(src, dst);
+                        if (result) {
+                            moved.set(true);
+                        }
+                        return result;
+                    }
+
+                    @Override
+                    public boolean exists(Path f) throws IOException {
+                        if (moved.get()
+                                && f.equals(sourcePath)
+                                && sourceExistsAfterMove.incrementAndGet() == 2) {
+                            // Recreate the source after move verification, before compensation.
+                            mkdirs(sourcePath);
+                            newOutputStream(new Path(sourcePath, "marker"), false).close();
+                            return true;
+                        }
+                        return super.exists(f);
+                    }
+                };
+        JdbcCatalog catalog = initCatalog(props, uri, racingFileIO);
+
+        Throwable thrown = catchThrowable(() -> catalog.renameTable(source, target, false));
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class);
+        assertThat(allSuppressed(thrown))
+                .anySatisfy(
+                        suppressed ->
+                                assertThat(suppressed.getMessage())
+                                        .contains("source path already exists"));
+        assertThat(fileIO.exists(new Path(sourcePath, "marker"))).isTrue();
+        assertThat(fileIO.exists(new Path(targetPath, "schema"))).isTrue();
+        assertThat(fileIO.exists(new Path(sourcePath, sourcePath.getName()))).isFalse();
+    }
+
+    @Test
+    public void testQueryRenameState() throws Exception {
+        JdbcCatalog stateCatalog = initCatalogWithoutLock();
+        String database = "rename_state_db";
+        stateCatalog.createDatabase(database, false);
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        stateCatalog.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        assertThat(
+                        JdbcUtils.queryRenameState(
+                                stateCatalog.getConnections(),
+                                stateCatalog.getCatalogKey(),
+                                source,
+                                target))
+                .isEqualTo(JdbcUtils.RenameCommitState.NOT_COMMITTED);
+
+        stateCatalog.renameTable(source, target, false);
+        assertThat(
+                        JdbcUtils.queryRenameState(
+                                stateCatalog.getConnections(),
+                                stateCatalog.getCatalogKey(),
+                                source,
+                                target))
+                .isEqualTo(JdbcUtils.RenameCommitState.COMMITTED);
+
+        stateCatalog.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+        assertThat(
+                        JdbcUtils.queryRenameState(
+                                stateCatalog.getConnections(),
+                                stateCatalog.getCatalogKey(),
+                                source,
+                                target))
+                .isEqualTo(JdbcUtils.RenameCommitState.UNKNOWN);
+
+        assertThat(
+                        JdbcUtils.queryRenameState(
+                                stateCatalog.getConnections(),
+                                stateCatalog.getCatalogKey(),
+                                Identifier.create(database, "missing_source"),
+                                Identifier.create(database, "missing_target")))
+                .isEqualTo(JdbcUtils.RenameCommitState.UNKNOWN);
     }
 
     @Test
@@ -1828,5 +2080,149 @@ public class JdbcCatalogTest extends CatalogTestBase {
 
         assertThat(table.snapshotManager().latestSnapshotId()).isEqualTo(1L);
         assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(1L);
+    }
+
+    private static String rootMessage(Throwable throwable) {
+        Throwable current = throwable;
+        while (current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current.getMessage();
+    }
+
+    private static List<Throwable> allSuppressed(Throwable throwable) {
+        List<Throwable> result = new ArrayList<>();
+        for (Throwable current = throwable; current != null; current = current.getCause()) {
+            result.addAll(Arrays.asList(current.getSuppressed()));
+        }
+        return result;
+    }
+
+    private static CommitFaultDriver commitFaultDriver;
+
+    @BeforeAll
+    static void registerCommitFaultDriver() throws SQLException {
+        commitFaultDriver = new CommitFaultDriver();
+        DriverManager.registerDriver(commitFaultDriver);
+    }
+
+    @AfterAll
+    static void deregisterCommitFaultDriver() throws SQLException {
+        if (commitFaultDriver != null) {
+            DriverManager.deregisterDriver(commitFaultDriver);
+            commitFaultDriver = null;
+        }
+    }
+
+    /**
+     * Delegates {@code jdbc:faulty:<url>} to {@code jdbc:<url>} and can inject commit failures
+     * while keeping a real rollback.
+     */
+    private static class CommitFaultDriver implements Driver {
+
+        private static final String PREFIX = "jdbc:faulty:";
+        private static final String MODE_PASSTHROUGH = "passthrough";
+        private static final String MODE_COMMIT_THEN_FAIL = "commit_then_fail";
+        private static final String MODE_FAIL_BEFORE_COMMIT = "fail_before_commit";
+
+        private static final AtomicReference<String> COMMIT_MODE =
+                new AtomicReference<>(MODE_PASSTHROUGH);
+        private static final AtomicInteger ROLLBACK_CALLS = new AtomicInteger();
+
+        static void reset() {
+            COMMIT_MODE.set(MODE_PASSTHROUGH);
+            ROLLBACK_CALLS.set(0);
+        }
+
+        static void failAfterCommit() {
+            COMMIT_MODE.set(MODE_COMMIT_THEN_FAIL);
+        }
+
+        static void failBeforeCommit() {
+            COMMIT_MODE.set(MODE_FAIL_BEFORE_COMMIT);
+        }
+
+        static void passThrough() {
+            COMMIT_MODE.set(MODE_PASSTHROUGH);
+        }
+
+        static int rollbackCalls() {
+            return ROLLBACK_CALLS.get();
+        }
+
+        @Override
+        public Connection connect(String url, Properties info) throws SQLException {
+            if (!acceptsURL(url)) {
+                return null;
+            }
+            Connection delegate =
+                    DriverManager.getConnection("jdbc:" + url.substring(PREFIX.length()), info);
+            return (Connection)
+                    Proxy.newProxyInstance(
+                            CommitFaultDriver.class.getClassLoader(),
+                            new Class<?>[] {Connection.class},
+                            (proxy, method, args) -> invoke(delegate, method, args));
+        }
+
+        private static Object invoke(Connection delegate, Method method, Object[] args)
+                throws Throwable {
+            String name = method.getName();
+            if ("commit".equals(name)) {
+                String mode = COMMIT_MODE.get();
+                if (MODE_FAIL_BEFORE_COMMIT.equals(mode)) {
+                    COMMIT_MODE.set(MODE_PASSTHROUGH);
+                    throw new SQLException("injected commit failure before commit");
+                }
+                Object result = invokeDelegate(delegate, method, args);
+                if (MODE_COMMIT_THEN_FAIL.equals(mode)) {
+                    COMMIT_MODE.set(MODE_PASSTHROUGH);
+                    throw new SQLException("injected lost commit acknowledgement");
+                }
+                return result;
+            }
+            if ("rollback".equals(name)) {
+                ROLLBACK_CALLS.incrementAndGet();
+            }
+            return invokeDelegate(delegate, method, args);
+        }
+
+        private static Object invokeDelegate(Connection delegate, Method method, Object[] args)
+                throws Throwable {
+            try {
+                return method.invoke(delegate, args);
+            } catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        }
+
+        @Override
+        public boolean acceptsURL(String url) {
+            return url != null && url.startsWith(PREFIX);
+        }
+
+        @Override
+        public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
+            return new DriverPropertyInfo[0];
+        }
+
+        @Override
+        public int getMajorVersion() {
+            return 1;
+        }
+
+        @Override
+        public int getMinorVersion() {
+            return 0;
+        }
+
+        @Override
+        public boolean jdbcCompliant() {
+            return false;
+        }
+
+        @Override
+        public Logger getParentLogger() throws SQLFeatureNotSupportedException {
+            throw new SQLFeatureNotSupportedException();
+        }
     }
 }
