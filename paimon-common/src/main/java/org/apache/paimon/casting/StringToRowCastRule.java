@@ -37,11 +37,13 @@ class StringToRowCastRule extends AbstractCastRule<BinaryString, InternalRow> {
     static final StringToRowCastRule INSTANCE = new StringToRowCastRule();
 
     // Pattern for bracket format: {field1, field2, field3}
-    private static final Pattern BRACKET_ROW_PATTERN = Pattern.compile("^\\s*\\{(.*)\\}\\s*$");
+    private static final Pattern BRACKET_ROW_PATTERN =
+            Pattern.compile("^\\s*\\{(.*)\\}\\s*$", Pattern.DOTALL);
 
     // Pattern for SQL function format: STRUCT(field1, field2, field3)
     private static final Pattern FUNCTION_ROW_PATTERN =
-            Pattern.compile("^\\s*STRUCT\\s*\\((.*)\\)\\s*$", Pattern.CASE_INSENSITIVE);
+            Pattern.compile(
+                    "^\\s*STRUCT\\s*\\((.*)\\)\\s*$", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     private StringToRowCastRule() {
         super(
@@ -83,6 +85,9 @@ class StringToRowCastRule extends AbstractCastRule<BinaryString, InternalRow> {
             int fieldCount) {
         try {
             String str = value.toString().trim();
+            if ("NULL".equalsIgnoreCase(str)) {
+                return null;
+            }
             if ("{}".equals(str) || "STRUCT()".equalsIgnoreCase(str)) {
                 return createNullRow(fieldCount);
             }
