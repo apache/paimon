@@ -266,7 +266,7 @@ class RESTTokenFileIO(FileIO):
             raise ValueError("REST credential lifetime cannot cover the requested blob URL.")
         return blob
 
-    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+    def create_blob_presigned_url(self, table_root, descriptor, validity, *, endpoint=None) -> str:
         if table_root != self.path:
             raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
         if not isinstance(validity, timedelta):
@@ -274,22 +274,17 @@ class RESTTokenFileIO(FileIO):
         if validity <= timedelta(0) or validity.microseconds != 0:
             raise ValueError("Blob presigned URL validity must be positive whole seconds.")
         validity_millis = int(validity.total_seconds() * 1000)
-        file_io, signing_token = self._file_io_with_token(validity_millis)
-        url = file_io.create_blob_presigned_url(
-            table_root, descriptor, validity)
-        if self._has_remaining_lifetime(signing_token, validity_millis):
-            return url
-
-        # The first call materialized the range. Refresh and sign the cached
-        # object again so the returned URL has the requested lifetime.
-        file_io, signing_token = self._file_io_with_token(validity_millis)
-        url = file_io.create_blob_presigned_url(
-            table_root, descriptor, validity)
-        if not self._has_remaining_lifetime(signing_token, validity_millis):
-            raise ValueError(
-                "Requested presigned URL validity exceeds the remaining "
-                "REST credential lifetime after refresh.")
-        return url
+        # A long copy can consume the token lifetime. Refresh and sign the
+        # cached object once more using the same download endpoint.
+        for _ in range(2):
+            file_io, signing_token = self._file_io_with_token(validity_millis)
+            url = file_io.create_blob_presigned_url(
+                table_root, descriptor, validity, endpoint=endpoint)
+            if self._has_remaining_lifetime(signing_token, validity_millis):
+                return url
+        raise ValueError(
+            "Requested presigned URL validity exceeds the remaining "
+            "REST credential lifetime after refresh.")
 
     def write_parquet(self, path: str, data, compression: str = 'zstd',
                       zstd_level: int = 1, **kwargs):

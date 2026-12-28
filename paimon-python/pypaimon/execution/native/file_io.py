@@ -74,8 +74,9 @@ class RustFileIO(FileIO):
     def copy_file(self, source_path, target_path, overwrite=False):
         self._io.copy_file(self.to_filesystem_path(source_path), self.to_filesystem_path(target_path), overwrite)
 
-    def create_blob_presigned_url(self, table_root, descriptor, validity):
-        return self._io.create_blob_presigned_url(str(table_root), descriptor.serialize(), validity)
+    def create_blob_presigned_url(self, table_root, descriptor, validity, *, endpoint=None):
+        return self._io.create_blob_presigned_url(
+            str(table_root), descriptor.serialize(), validity, endpoint=endpoint)
 
     def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
         return self._io.create_temporary_presigned_blob(

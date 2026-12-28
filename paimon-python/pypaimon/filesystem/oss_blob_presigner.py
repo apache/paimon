@@ -42,11 +42,12 @@ _MAX_MULTIPART_UPLOAD_PARTS = 10_000
 
 def create_presigned_url(
         bucket, table_root, descriptor, validity, sse_headers=None,
-        has_security_token=False) -> str:
+        has_security_token=False, *, endpoint=None) -> str:
     """Create a presigned URL with the same object layout as Java Paimon."""
-    endpoint = urlsplit(bucket.endpoint)
-    if endpoint.scheme.lower() != "https" or not endpoint.hostname:
+    configured = urlsplit(bucket.endpoint)
+    if configured.scheme.lower() != "https" or not configured.hostname:
         raise ValueError("OSS BLOB presigning requires an HTTPS endpoint.")
+    signer = _signing_bucket(bucket, endpoint)
     validity_seconds = _validity_seconds(validity, has_security_token)
     source_key = _source_key(table_root, descriptor)
     sse_headers = dict(sse_headers or {})
@@ -73,7 +74,7 @@ def create_presigned_url(
                     "Materialized blob object metadata does not match "
                     "descriptor.")
 
-        return _signed_get(bucket, target_key, validity_seconds)
+        return _signed_get(signer, target_key, validity_seconds)
     except (OSError, ValueError):
         raise
     except Exception as error:
@@ -219,6 +220,20 @@ def _materialize(bucket, source_key, target_key, byte_range, headers, *,
         raise
 
 
+def _signing_bucket(bucket, endpoint):
+    """Use the requested host only for signing, keeping all I/O on the table endpoint."""
+    if endpoint is None:
+        return bucket
+
+    import oss2
+
+    match = re.fullmatch(r"(?:https://)?([a-zA-Z0-9.-]+)/*", endpoint)
+    if not match:
+        raise ValueError("OSS presigning requires an HTTPS endpoint.")
+    return oss2.Bucket(bucket.auth, "https://" + match.group(1), bucket.bucket_name,
+                       session=bucket.session, region=bucket.region)
+
+
 def _signed_get(bucket, key, seconds):
     url = bucket.sign_url("GET", key, seconds, slash_safe=True)
     _validate_presigned_url(bucket, url, key)
@@ -299,13 +314,7 @@ def create_temporary_presigned_blob(file_io, table_root, descriptor, validity, *
     try:
         src = file_io._create_oss_bucket(session, source_bucket)
         dest = src if bucket_name == source_bucket else file_io._create_oss_bucket(session, bucket_name)
-        signer = dest
-        if endpoint is not None:
-            match = re.fullmatch(r"(?:https://)?([a-zA-Z0-9.-]+)/*", endpoint)
-            if not match:
-                raise ValueError("OSS presigning requires an HTTPS endpoint.")
-            signer = oss2.Bucket(dest.auth, "https://" + match.group(1), bucket_name,
-                                 session=session, region=dest.region)
+        signer = _signing_bucket(dest, endpoint)
         head = src.head_object(source_key)
         _validate_range(descriptor, head.content_length)
         etag = head.headers.get("ETag")

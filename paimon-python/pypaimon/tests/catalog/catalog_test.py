@@ -319,6 +319,9 @@ def test_table_file_io_presigning_checks_the_blob_location(catalog):
     file_io = catalog.get_table('default.t').file_io
     descriptor = BlobDescriptor('oss://bucket/other/source', 10, 20)
     with pytest.raises(ValueError, match='under table root'):
+        file_io.create_blob_presigned_url(
+            'oss://bucket/table', descriptor, timedelta(minutes=5), endpoint='download.example.com')
+    with pytest.raises(ValueError, match='under table root'):
         file_io.create_temporary_presigned_blob(
             'oss://bucket/table', descriptor, timedelta(minutes=5),
             header=b'prefix', content_type='application/example', endpoint='download.example.com')

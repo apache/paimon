@@ -457,7 +457,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
                 file_io.create_blob_presigned_url(root, descriptor, validity),
                 "https://signed-url")
             delegate.create_blob_presigned_url.assert_called_once_with(
-                root, descriptor, validity)
+                root, descriptor, validity, endpoint=None)
 
     def test_blob_presigned_url_rejects_other_table_before_resolving_io(self):
         file_io = RESTTokenFileIO(
@@ -520,7 +520,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
                 self.assertEqual("https://first-url", file_io.create_blob_presigned_url(
                     root, descriptor, validity))
                 self.assertEqual(1, presign.call_count)
-                presign.assert_called_with(root, descriptor, validity)
+                presign.assert_called_with(root, descriptor, validity, endpoint=None)
             self.assertEqual(int(should_refresh), refresh_token.call_count)
             if should_refresh:
                 cache_token.assert_called_once_with(file_io._build_cache_key(), new_token)
@@ -541,7 +541,8 @@ class RESTTokenFileIOTest(unittest.TestCase):
         def refresh():
             file_io.token = new_token
 
-        def presign(*_):
+        def presign(*_, endpoint):
+            self.assertEqual(endpoint, "download.example.com")
             if now[0] == 1700000000:
                 now[0] += 2 * 3600
                 return "https://first-url"
@@ -557,7 +558,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
             get_io.return_value.create_blob_presigned_url.side_effect = presign
             self.assertEqual(
                 "https://refreshed-url",
-                file_io.create_blob_presigned_url(root, descriptor, validity))
+                file_io.create_blob_presigned_url(root, descriptor, validity, endpoint="download.example.com"))
             self.assertEqual(
                 2, get_io.return_value.create_blob_presigned_url.call_count)
             refresh_token.assert_called_once_with()

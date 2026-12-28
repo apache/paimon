@@ -85,9 +85,9 @@ def test_blob_api_delegates_to_file_io():
     file_io.create_blob_presigned_url.return_value = "https://example"
 
     assert blob.to_presigned_url(
-        file_io, "oss://bucket/table", validity) == "https://example"
+        file_io, "oss://bucket/table", validity, endpoint="download.example.com") == "https://example"
     file_io.create_blob_presigned_url.assert_called_once_with(
-        "oss://bucket/table", descriptor, validity)
+        "oss://bucket/table", descriptor, validity, endpoint="download.example.com")
 
 
 def test_inline_blob_cannot_create_presigned_url():
@@ -124,6 +124,7 @@ def test_oss_file_io_uses_descriptor_bucket_and_closes_session(token):
         descriptor,
         validity,
         sse_headers={'x-oss-server-side-encryption': 'AES256'},
+        endpoint=None,
         has_security_token=bool(token),
     )
     session.session.close.assert_called_once_with()
@@ -145,6 +146,40 @@ def test_cache_hit_only_creates_fresh_url():
     bucket.sign_url.assert_called_once_with(
         'GET', _TARGET_KEY, 300, slash_safe=True)
     bucket.init_multipart_upload.assert_not_called()
+
+
+def test_download_endpoint_keeps_the_cached_blob_and_storage_endpoint():
+    bucket = _bucket("https://oss-cn-hangzhou-internal.aliyuncs.com")
+    bucket.auth = oss2.AuthV4("example", "example")
+    bucket.region = "cn-hangzhou"
+    bucket.head_object.return_value = _metadata()
+    descriptor = _descriptor()
+    validity = timedelta(minutes=5)
+    file_io = OssFileIO.__new__(OssFileIO)
+    file_io.properties = Options({})
+    file_io._create_oss_bucket = mock.MagicMock(return_value=bucket)
+    resolving = ResolvingFileIO(Options({}))
+    caching = CachingFileIO(resolving, None)
+    with mock.patch.object(resolving, "_get_fileio", return_value=file_io):
+        for endpoint, host in [
+            ("https://oss-cn-hangzhou.aliyuncs.com", "oss-cn-hangzhou.aliyuncs.com"),
+            ("download.example.com", "download.example.com"),
+            (None, "oss-cn-hangzhou-internal.aliyuncs.com"),
+        ]:
+            url = caching.create_blob_presigned_url(
+                "oss://bucket/table", descriptor, validity, endpoint=endpoint)
+            assert url.startswith("https://bucket.{}/{}?".format(host, _TARGET_KEY))
+    assert bucket.head_object.call_args_list == [mock.call(_TARGET_KEY)] * 3
+    bucket.init_multipart_upload.assert_not_called()
+    bucket.sign_url.assert_called_once_with("GET", _TARGET_KEY, 300, slash_safe=True)
+
+
+def test_invalid_download_endpoint_rejected_before_materialization():
+    bucket = _bucket()
+    with pytest.raises(ValueError, match="HTTPS endpoint"):
+        create_presigned_url(bucket, "oss://bucket/table", _descriptor(), timedelta(minutes=5),
+                             endpoint="http://download.example.com")
+    bucket.head_object.assert_not_called()
 
 
 def test_materializes_descriptor_range_and_reuses_java_object_key():

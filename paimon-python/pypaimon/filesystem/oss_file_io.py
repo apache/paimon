@@ -75,7 +75,7 @@ class OssFileIO(PyArrowFileIO):
         finally:
             session.session.close()
 
-    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+    def create_blob_presigned_url(self, table_root, descriptor, validity, *, endpoint=None) -> str:
         try:
             import oss2
         except ImportError as error:
@@ -96,6 +96,7 @@ class OssFileIO(PyArrowFileIO):
                 descriptor,
                 validity,
                 sse_headers=self._sse_headers(),
+                endpoint=endpoint,
                 has_security_token=bool(
                     self.properties.get(OssOptions.OSS_SECURITY_TOKEN)),
             )

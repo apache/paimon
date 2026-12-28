@@ -603,12 +603,13 @@ class FileIO(ABC):
                 target_file = f"{target_directory.rstrip('/')}/{file_name}" if target_directory else file_name
                 self.copy_file(source_file, target_file, overwrite)
 
-    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+    def create_blob_presigned_url(self, table_root, descriptor, validity, *, endpoint=None) -> str:
         """Create a temporary URL for a descriptor-backed BLOB.
 
         File systems which support presigning override this method. ``table_root``
         identifies the table which owns ``descriptor`` and ``validity`` is a
         :class:`datetime.timedelta` containing positive whole seconds.
+        The optional endpoint overrides only the signed GET address.
         """
         raise NotImplementedError(
             "{} does not support creating blob presigned URLs.".format(

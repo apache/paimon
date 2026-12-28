@@ -1769,10 +1769,12 @@ class MultimodalTableTest(unittest.TestCase):
                           return_value="https://signed-url") as presign:
             validity = timedelta(minutes=30)
             self.assertEqual("https://signed-url", cat.to_presigned_url(validity))
-            presign.assert_called_once_with(cat.table_root, cat.descriptor, validity)
+            presign.assert_called_once_with(cat.table_root, cat.descriptor, validity, endpoint=None)
             presign.reset_mock()
             ranged = store.get_object("images/cat.jpg", range="bytes=1-4")
-            self.assertEqual("https://signed-url", ranged.to_presigned_url(validity))
+            self.assertEqual("https://signed-url", ranged.to_presigned_url(
+                validity, endpoint="download.example.com"))
+            self.assertEqual({"endpoint": "download.example.com"}, presign.call_args[1])
             root, descriptor, expiry = presign.call_args[0]
             self.assertEqual(cat.table_root, root)
             self.assertEqual(cat.descriptor.uri, descriptor.uri)

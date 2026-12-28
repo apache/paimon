@@ -85,15 +85,17 @@ class BlobObject:
         with self.open() as stream:
             return stream.read()
 
-    def to_presigned_url(self, validity: timedelta) -> str:
+    def to_presigned_url(self, validity: timedelta, *, endpoint: Optional[str] = None) -> str:
         """Create a temporary URL for this object, honoring its selected byte range.
 
         Requires a table-bound object and a FileIO that supports presigning.
+        Set endpoint to a same-region OSS hostname or HTTPS endpoint to override
+        the download address for this call.
         """
         if self.table_root is None:
             raise ValueError("BlobObject must be bound to a table root for presigning.")
         return self.file_io.create_blob_presigned_url(
-            self.table_root, self.to_descriptor(), validity)
+            self.table_root, self.to_descriptor(), validity, endpoint=endpoint)
 
 
 def _resolve_blob_ref(file_io, table_root, descriptor):
