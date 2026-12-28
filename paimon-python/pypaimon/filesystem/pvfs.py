@@ -176,6 +176,17 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
     def fsid(self):
         return PROTOCOL_NAME
 
+    def glob(self, path, *args, **kwargs):
+        return super().glob(path, *args, _pvfs_glob=True, **kwargs)
+
+    def find(self, path, *args, **kwargs):
+        for_glob = kwargs.pop('_pvfs_glob', False)
+        entries = super().find(path, *args, **kwargs)
+        if for_glob:
+            # fsspec matches a protocol-stripped pattern against the keys of the detailed listing.
+            return {self._strip_protocol(name): info for name, info in entries.items()}
+        return entries
+
     def sign(self, path, expiration=None, **kwargs):
         """We do not support to create a signed URL representing the given path in pvfs."""
         raise Exception(
