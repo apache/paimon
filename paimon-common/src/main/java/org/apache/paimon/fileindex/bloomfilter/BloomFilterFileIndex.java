@@ -138,12 +138,16 @@ public class BloomFilterFileIndex implements FileIndexer {
         private final FastHash hashFunction;
 
         public Reader(DataType type, byte[] serializedBytes) {
+            checkArgument(
+                    serializedBytes.length >= Integer.BYTES,
+                    "Invalid bloom-filter file index payload length: %s",
+                    serializedBytes.length);
             // big endian
             int numHashFunctions =
-                    ((serializedBytes[0] << 24)
-                            + (serializedBytes[1] << 16)
-                            + (serializedBytes[2] << 8)
-                            + serializedBytes[3]);
+                    ((serializedBytes[0] & 0xFF) << 24)
+                            | ((serializedBytes[1] & 0xFF) << 16)
+                            | ((serializedBytes[2] & 0xFF) << 8)
+                            | (serializedBytes[3] & 0xFF);
             BitSet bitSet = new BitSet(serializedBytes, 4);
             this.filter = new BloomFilter64(numHashFunctions, bitSet);
             this.hashFunction = FastHash.getHashFunction(type);
@@ -151,7 +155,7 @@ public class BloomFilterFileIndex implements FileIndexer {
 
         @Override
         public FileIndexResult visitEqual(FieldRef fieldRef, Object key) {
-            return key == null || filter.testHash(hashFunction.hash(key)) ? REMAIN : SKIP;
+            return key != null && filter.testHash(hashFunction.hash(key)) ? REMAIN : SKIP;
         }
     }
 }
