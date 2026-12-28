@@ -115,6 +115,24 @@ public abstract class PluginFileIO implements FileIO, HadoopOptionsProvider {
     }
 
     @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        wrap(
+                () -> {
+                    fileIO(path).overwriteFileUtf8(path, content);
+                    return null;
+                });
+    }
+
+    @Override
+    public void overwriteHintFile(Path path, String content) throws IOException {
+        wrap(
+                () -> {
+                    fileIO(path).overwriteHintFile(path, content);
+                    return null;
+                });
+    }
+
+    @Override
     public boolean tryToWriteAtomic(Path path, String content) throws IOException {
         return wrap(() -> fileIO(path).tryToWriteAtomic(path, content));
     }
