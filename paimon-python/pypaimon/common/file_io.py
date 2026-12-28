@@ -616,7 +616,7 @@ class FileIO(ABC):
 
     def create_temporary_presigned_blob(self, table_root, descriptor, validity, *,
                                         header=b"", content_type="application/octet-stream",
-                                        staging_prefix=None, internal=False):
+                                        staging_prefix=None):
         """Return a private copy with a GET URL. Call close() to remove the copy.
 
         The optional header precedes the descriptor range. For OSS it forms

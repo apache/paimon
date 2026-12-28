@@ -338,8 +338,8 @@ Each URL points to a private `_tmp_bloburl_*` object with content type
 `video/mp4`. By default, FileIO places it beside the source.
 Use `staging_prefix="oss://my-bucket/tmp/video/"` to choose another private
 same-region prefix. Credentials must allow source reads, target writes, reads
-and deletion. The signed HTTPS endpoint is public by default. Set
-`internal=True` when the consumer has OSS intranet access.
+and deletion. The signed URL uses the HTTPS endpoint configured in
+`fs.oss.endpoint`. Choose an endpoint reachable by the consumer.
 
 Context exit or `clip.close()` attempts to delete each temporary copy using
 current credentials. If multipart completion times out, the reader checks

@@ -248,18 +248,6 @@ def _temporary_destination(prefix, source_bucket, source_key):
     return dest.netloc, dest.path.strip("/") + "/"
 
 
-def _temporary_signer(bucket, internal):
-    """Use the consumer's endpoint while keeping the copy on the worker's endpoint."""
-    import oss2
-
-    region = bucket.region
-    if not region or not re.fullmatch(r"[a-z0-9-]+", region):
-        raise ValueError("Set a valid fs.oss.region to sign blob URLs.")
-    endpoint = "https://oss-{}{}.aliyuncs.com".format(region, "-internal" if internal else "")
-    return oss2.Bucket(bucket.auth, endpoint, bucket.bucket_name,
-                       session=bucket.session, region=region)
-
-
 def _delete_temporary_copy(get_file_io, bucket_name, key, *, version_id=None, upload_marker=None):
     import oss2
 
@@ -295,7 +283,7 @@ class PresignedBlob:
 
 def create_temporary_presigned_blob(file_io, table_root, descriptor, validity, *, has_security_token,
                                     header=b"", content_type=_BLOB_CONTENT_TYPE, staging_prefix=None,
-                                    internal=False, cleanup_file_io=None):
+                                    cleanup_file_io=None):
     """Give each reader its own temporary object so cleanup cannot invalidate other URLs."""
     import oss2
 
@@ -311,7 +299,6 @@ def create_temporary_presigned_blob(file_io, table_root, descriptor, validity, *
     try:
         src = file_io._create_oss_bucket(session, source_bucket)
         dest = src if bucket_name == source_bucket else file_io._create_oss_bucket(session, bucket_name)
-        signer = _temporary_signer(dest, internal)
         head = src.head_object(source_key)
         _validate_range(descriptor, head.content_length)
         etag = head.headers.get("ETag")
@@ -327,7 +314,7 @@ def create_temporary_presigned_blob(file_io, table_root, descriptor, validity, *
             result = dest.head_object(key)
             if result.content_length != len(header) + descriptor.length or result.content_type != content_type:
                 raise OSError("Temporary blob size or type mismatch.")
-            return PresignedBlob(_signed_get(signer, key, seconds), cleanup)
+            return PresignedBlob(_signed_get(dest, key, seconds), cleanup)
         except BaseException:
             cleanup()
             raise

@@ -59,6 +59,7 @@ jobs:
             c61d9e2e043101adef7911d63f3fdefadae6212d  # paimon-rust #1893
             cc4716a92332c60c3e8c161068b76d5bed8a876c  # paimon-rust #1893 FileIO and OSS presigning
             c70977c7632702914807a134dfdf97df4d54170f  # paimon-rust #1893 Temporary presigned blobs
+            dbf95b8f890e24d8cacde2c58cbe7d1dab2f03b7  # paimon-rust #1893 Use the FileIO endpoint
             c62d80c2d62b6996dc0493133ea6540be4c3e2d9  # paimon-rust #1894
             66f98cec14b36d93fc05eaf269d0c85c7ddb9e88  # paimon-rust #1895
             7e023f540c0aa2c4be0c0a81d67e115b9d7266a0  # paimon-rust #1896

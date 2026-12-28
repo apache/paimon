@@ -788,10 +788,14 @@ def test_copy_only_needs_metadata():
     assert sum(n for pos, n in logs if p.offset <= pos < p.offset + p.length) < 80
 
 
-@pytest.mark.parametrize("internal,version_id", [(False, None), (True, "version-1"), (False, "null")])
-def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
-    oss2 = pytest.importorskip("oss2")
-    bucket = MagicMock(bucket_name="bucket", region="cn-hangzhou")
+@pytest.mark.parametrize("endpoint,version_id", [
+    ("https://oss-cn-hangzhou.aliyuncs.com", None),
+    ("https://oss-cn-hangzhou-internal.aliyuncs.com", "version-1"),
+    ("https://oss.example.com", "null"),
+])
+def test_signed_endpoint_and_cleanup(endpoint, version_id):
+    pytest.importorskip("oss2")
+    bucket = MagicMock(bucket_name="bucket", endpoint=endpoint)
     bucket.head_object.side_effect = [
         SimpleNamespace(content_length=1024, headers={"ETag": '"v1"'}),
         SimpleNamespace(content_length=500, content_type="video/mp4"),
@@ -804,20 +808,15 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
     bucket.complete_multipart_upload.return_value = SimpleNamespace(versionid=version_id)
     file_io._create_oss_bucket.return_value = bucket
     descriptor = BlobDescriptor("oss://bucket/table/video", 57, 500)
-    suffix = "-internal" if internal else ""
-    endpoint = "https://oss-cn-hangzhou{}.aliyuncs.com".format(suffix)
-    signer = MagicMock(endpoint=endpoint, bucket_name="bucket")
-    signer.sign_url.side_effect = lambda method, key, ttl, **kw: (
+    bucket.sign_url.side_effect = lambda method, key, ttl, **kw: (
         endpoint.replace("https://", "https://bucket.") + "/" + key + "?signature=test")
-    factory = MagicMock(return_value=signer)
-    monkeypatch.setattr(oss2, "Bucket", factory)
     blob = create_temporary_presigned_blob(
         file_io, "oss://bucket/table", descriptor, timedelta(minutes=5),
-        content_type="video/mp4", internal=internal, has_security_token=True)
+        content_type="video/mp4", has_security_token=True)
     key = urlsplit(blob.url).path.lstrip("/")
     assert key.startswith("table/_tmp_bloburl_")
-    assert factory.call_args[0][1] == endpoint
-    signer.sign_url.assert_called_once_with("GET", key, 300, slash_safe=True)
+    assert urlsplit(blob.url).hostname == "bucket." + urlsplit(endpoint).hostname
+    bucket.sign_url.assert_called_once_with("GET", key, 300, slash_safe=True)
     marker = bucket.init_multipart_upload.call_args[1]["headers"]["x-oss-meta-paimon-blob-upload-id"]
     assert marker and marker not in key
     bucket.init_multipart_upload.assert_called_once_with(key, headers={
@@ -853,9 +852,8 @@ def oss_clip(monkeypatch):
     table = _clip_table("oss://bucket/table", file_io)
     clip = VideoClip(table, VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0), 48)
     monkeypatch.setattr(clip, "plan", lambda **kw: VideoCopyPlan(b"", 57, 500, 48, 320, 180))
-    signer = MagicMock(endpoint="https://oss-cn-hangzhou.aliyuncs.com", bucket_name="bucket")
-    signer.sign_url.side_effect = lambda method, key, *a, **kw: "https://bucket.oss-cn-hangzhou.aliyuncs.com/" + key
-    monkeypatch.setattr("pypaimon.filesystem.oss_blob_presigner._temporary_signer", lambda *args: signer)
+    bucket.endpoint = "https://oss-cn-hangzhou.aliyuncs.com"
+    bucket.sign_url.side_effect = lambda method, key, *a, **kw: "https://bucket.oss-cn-hangzhou.aliyuncs.com/" + key
     return clip, bucket
 
 
@@ -953,7 +951,7 @@ def test_generic_signed_urls_and_cleanup(monkeypatch):
         assert root == "oss://test/table"
         assert descriptor.uri == "oss://test/table/f.video"
         assert (descriptor.offset, descriptor.length) == (61, 40)
-        assert options == dict(header=b"header", content_type="video/mp4", staging_prefix=None, internal=False)
+        assert options == dict(header=b"header", content_type="video/mp4", staging_prefix=None)
         url = "https://mock/{}.mp4".format(len(live))
         live.append(url)
         return SimpleNamespace(url=url, close=lambda: live.remove(url))

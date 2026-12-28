@@ -321,7 +321,7 @@ def test_table_file_io_presigning_checks_the_blob_location(catalog):
     with pytest.raises(ValueError, match='under table root'):
         file_io.create_temporary_presigned_blob(
             'oss://bucket/table', descriptor, timedelta(minutes=5),
-            header=b'prefix', content_type='application/example', internal=True)
+            header=b'prefix', content_type='application/example')
 
 
 def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
