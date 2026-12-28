@@ -29,6 +29,7 @@ import org.apache.paimon.globalindex.KeySerializer;
 import org.apache.paimon.globalindex.ResultEntry;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileWriter;
+import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.types.DataField;
@@ -253,6 +254,97 @@ public class BitmapIndexReaderTest {
             comparisons.set(0);
             assertRows(reader.visitRange(510, 511, false, true).get(), 511L);
             assertThat(comparisons.get()).isLessThanOrEqualTo(keyCount + 3 + 1);
+        }
+    }
+
+    @Test
+    void testNullStringLiteralsAndInteriorBlockSkip() throws IOException {
+        DataField field = new DataField(1, "tag", new VarCharType(VarCharType.MAX_LENGTH));
+        ResultEntry strResult;
+        try (BitmapGlobalIndexWriter writer =
+                new BitmapGlobalIndexWriter(
+                        fileWriter, KeySerializer.create(field.type()), 256, null)) {
+            writer.write(BinaryString.fromString("alpha"), 0L);
+            writer.write(null, 1L);
+            strResult = writer.finish().get(0);
+        }
+        Path strPath = new Path(strResult.filePath());
+        GlobalIndexIOMeta strMeta =
+                new GlobalIndexIOMeta(
+                        strPath,
+                        fileIO.getFileSize(strPath),
+                        strResult.rowCount(),
+                        strResult.meta());
+        try (BitmapIndexReader reader =
+                new BitmapIndexReader(
+                        KeySerializer.create(field.type()), fileReader, strMeta, null)) {
+            assertRows(reader.visitStartsWith(null).get());
+            assertRows(reader.visitEndsWith(null).get());
+            assertRows(reader.visitContains(null).get());
+        }
+
+        int keyCount = 2_000;
+        ResultEntry intResult;
+        try (BitmapGlobalIndexWriter writer =
+                new BitmapGlobalIndexWriter(
+                        fileWriter, new KeySerializer.IntSerializer(), 256, null)) {
+            for (int i = 0; i < keyCount; i++) {
+                writer.write(i, i);
+            }
+            intResult = writer.finish().get(0);
+        }
+        Path intPath = new Path(intResult.filePath());
+        GlobalIndexIOMeta intMeta =
+                new GlobalIndexIOMeta(
+                        intPath,
+                        fileIO.getFileSize(intPath),
+                        intResult.rowCount(),
+                        intResult.meta());
+        AtomicInteger deserializations = new AtomicInteger();
+        KeySerializer countingSerializer =
+                new KeySerializer.IntSerializer() {
+                    @Override
+                    public Object deserialize(MemorySlice slice) {
+                        deserializations.incrementAndGet();
+                        return super.deserialize(slice);
+                    }
+                };
+        try (BitmapIndexReader reader =
+                new BitmapIndexReader(countingSerializer, fileReader, intMeta, null)) {
+            // Warm dictionary block index.
+            reader.visitBetween(0, keyCount - 1).get();
+            deserializations.set(0);
+
+            GlobalIndexResult between = reader.visitBetween(10, 1990).get();
+            int betweenDeser = deserializations.get();
+            assertThat(between.results().getLongCardinality()).isEqualTo(1981L);
+            assertThat(betweenDeser).isLessThan(150);
+
+            deserializations.set(0);
+            assertThat(
+                            reader.visitRange(10, 1990, false, false)
+                                    .get()
+                                    .results()
+                                    .getLongCardinality())
+                    .isEqualTo(1979L);
+            assertThat(reader.visitLessThan(1990).get().results().getLongCardinality())
+                    .isEqualTo(1990L);
+            assertThat(reader.visitLessOrEqual(1990).get().results().getLongCardinality())
+                    .isEqualTo(1991L);
+            assertThat(reader.visitGreaterThan(10).get().results().getLongCardinality())
+                    .isEqualTo(1989L);
+            assertThat(reader.visitGreaterOrEqual(10).get().results().getLongCardinality())
+                    .isEqualTo(1990L);
+            assertThat(
+                            reader.visitBetween(-100, keyCount + 100)
+                                    .get()
+                                    .results()
+                                    .getLongCardinality())
+                    .isEqualTo(keyCount);
+
+            // like() must still evaluate interior blocks element-by-element.
+            RoaringNavigableMap64 evens = reader.like(k -> ((Integer) k) % 2 == 0);
+            assertThat(evens.getLongCardinality()).isEqualTo(keyCount / 2);
         }
     }
 
