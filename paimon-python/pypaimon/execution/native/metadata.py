@@ -18,7 +18,7 @@
 
 """Expose the metadata managers of the current native table and branch."""
 
-from pypaimon.execution.native.catalog.rust_catalog import partition_rows, validate_tag_retention
+from pypaimon.execution.native.catalog.rust_catalog import validate_tag_retention
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.changelog.changelog_manager import ChangelogManager
 from pypaimon.common.json_util import JSON
@@ -40,10 +40,6 @@ def _schema(value):
 
 
 class RustTableMetadata(TableMetadataReader):
-    def list_partitions(self):
-        from pypaimon.execution.native.read.builder import _native_read_builder
-        return partition_rows(_native_read_builder(self._table).list_partitions_from_file_system())
-
     def bind_split_stats(self, splits, snapshot_id):
         """Bind retained stats by field ID without reading another manifest."""
         from pypaimon.execution.native.manifest import bind_stats

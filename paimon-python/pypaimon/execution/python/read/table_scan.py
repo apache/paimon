@@ -340,6 +340,10 @@ class PythonTableScan:
     def scan_with_stats(self, *, base=False):
         return self._run_file_scan('scan_with_stats', self._scan._authorize(), base=base)
 
+    def list_partition_entries(self):
+        from pypaimon.execution.python.manifest.partition_listing import partition_entries
+        return partition_entries(self._scan.table, self.scan_files(self._scan.file_scanner))
+
     def scan_files(self, scanner, *, base=False):
         if self._scan._authorize(all_columns=True) is not None:
             raise TableNoPermissionException(self._scan.table.identifier)

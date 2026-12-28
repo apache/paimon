@@ -125,19 +125,25 @@ class NativeTableScan:
     def plan_all(self):
         return require_native(self._plan(all_files=True), 'whole-table planning')
 
+    def _file_scan(self, filters=None):
+        # File and partition metadata share the same selectors, before projection and LIMIT.
+        request = self._scan._scan_request()
+        builder = native_builder._configure_native_read_builder(
+            native_builder._native_read_builder(self._scan.table),
+            request.predicate, None, None)
+        if request.partition_filter is not None:
+            builder = _with_partition_filter(builder, request.partition_key_predicate)
+        scan = builder.new_scan()
+        filters = filters or request.file_filters
+        return scan.with_file_filters(*filters) if filters is not None else scan
+
+    def list_partition_entries(self):
+        return self._file_scan().list_partition_entries()
+
     def plan_files(self, skip_level0, only_read_real_buckets):
         """Plan complete file metadata before query result transformations."""
-        # plan_files() skips the query-result transformations, but it must
-        # still honor scan selectors that change which files are visible.
         try:
-            request = self._scan._scan_request()
-            builder = native_builder._configure_native_read_builder(
-                native_builder._native_read_builder(self._scan.table),
-                request.predicate, None, None)
-            if request.partition_filter is not None:
-                builder = _with_partition_filter(builder, request.partition_key_predicate)
-            plan = builder.new_scan().with_file_filters(
-                skip_level0, only_read_real_buckets).plan_files()
+            plan = self._file_scan((skip_level0, only_read_real_buckets)).plan_files()
             from pypaimon.execution.native.read.file_scan import from_native_file_plan
             return from_native_file_plan(self._scan.table, plan)
         except Exception as error:

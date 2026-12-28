@@ -121,6 +121,9 @@ class TableScan(source.TableScan):
     def plan(self, *, _file_scanner_base=False) -> Plan:
         return self._planner().plan(base=_file_scanner_base)
 
+    def list_partition_entries(self):
+        return self._planner().list_partition_entries()
+
     def plan_all(self) -> Plan:
         """Plan splits including L0 and all matching data-evolution column files.
 

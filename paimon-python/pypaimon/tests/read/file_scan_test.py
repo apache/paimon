@@ -400,10 +400,10 @@ def test_rest_raw_file_authorization_matches_both_backends(rest_catalog, policy)
         if policy == 'denied':
             denied = server._mock_response(ErrorResponse('TABLE', 'files', 'permission denied', 403), 403)
             stack.enter_context(patch.object(server, '_table_query_auth_handle', return_value=denied))
-        selected = table
-        scanner = selected.new_read_builder().with_projection(['id']).new_scan().file_scanner
-        if policy == 'unrestricted':
-            assert len(scanner.plan_files()) == 1
-        else:
-            with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|403'):
-                scanner.plan_files()
+        scan = table.new_read_builder().with_projection(['id']).new_scan()
+        for read in (scan.file_scanner.plan_files, scan.list_partition_entries):
+            if policy == 'unrestricted':
+                assert len(read()) == 1
+            else:
+                with pytest.raises(Exception, match='[Pp]ermission|denied|unrestricted|403'):
+                    read()

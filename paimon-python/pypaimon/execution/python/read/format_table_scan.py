@@ -144,6 +144,54 @@ def _partition_matches(actual, expected, data_type, recheck, default_partition):
         return recheck
 
 
+def list_partition_entries(scan):
+    """Discover complete partition directories, including empty ones, without reading data files."""
+    from urllib.parse import unquote
+
+    from pypaimon.execution.python.manifest.partition_listing import PartitionEntry
+    from pypaimon.execution.python.read.format_table_read import _partition_key_types
+    from pypaimon.execution.python.write.partition_spec import _partition_spec_value
+    from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
+
+    table = scan.table
+    table._validate_read_options()
+    default = table.partition_default_name()
+    only_value = table.partition_path_only_value()
+    types = _partition_key_types(table)
+    fields = {field.name: field for field in table.fields}
+    paths = [(table.location(), {})]
+    for key in table.partition_keys:
+        children = []
+        for path, spec in paths:
+            try:
+                infos = table.file_io.list_status(path)
+            except FileNotFoundError:
+                continue
+            for info in infos:
+                if info.type != pafs.FileType.Directory:
+                    continue
+                name = info.path.rstrip('/').rsplit('/', 1)[-1]
+                if _is_reserved_dir_name(name) and not (only_value and name == default):
+                    continue
+                if not only_value and not name.startswith(key + '='):
+                    continue
+                value = unquote(name if only_value else name[len(key) + 1:])
+                if scan.partition_filter and key in scan.partition_filter and not _partition_matches(
+                        None if value == default else value, scan.partition_filter[key], types[key],
+                        scan.include_unknown_partitions, default):
+                    continue
+                children.append((info.path, {**spec, key: value}))
+        paths = children
+
+    entries = []
+    for _, spec in paths:
+        values = [None if value == default else _partition_spec_value(value, fields[key].type)
+                  for key, value in spec.items()]
+        row = GenericRow(values, [fields[key] for key in spec])
+        entries.append(PartitionEntry(bytes(GenericRowSerializer.to_bytes(row)), spec, -1, -1, -1, -1, -1))
+    return entries
+
+
 def plan(self) -> Plan:
     self.table._validate_read_options()
     default_partition = self.table.partition_default_name()
