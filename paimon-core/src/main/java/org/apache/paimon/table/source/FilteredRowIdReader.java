@@ -26,6 +26,7 @@ import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
 import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
+import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
 import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.index.GlobalIndexMeta;
@@ -54,6 +55,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
@@ -114,8 +116,8 @@ class FilteredRowIdReader {
             return exactOrMatches(scanner, rowType, filter, indexFiles, eligibleRows, schema);
         }
         Set<Integer> esFields = esIndexedFields(indexFiles, schema);
-        if (!esFields.isEmpty()
-                && !Collections.disjoint(esFields, collectFieldIds(rowType, filter))) {
+        if (usesEsIndex(
+                rowType, filter, esFields, sortedRangeFields(indexFiles, schema, esFields))) {
             return new RoaringNavigableMap64();
         }
         return RoaringNavigableMap64.and(
@@ -134,10 +136,10 @@ class FilteredRowIdReader {
             return new RoaringNavigableMap64();
         }
         Set<Integer> esFields = esIndexedFields(indexFiles, schema);
+        Set<Integer> sortedRangeFields = sortedRangeFields(indexFiles, schema, esFields);
         Function<Predicate, RoaringNavigableMap64> lookup =
                 term -> {
-                    if (!esFields.isEmpty()
-                            && !Collections.disjoint(esFields, collectFieldIds(rowType, term))) {
+                    if (usesEsIndex(rowType, term, esFields, sortedRangeFields)) {
                         return new RoaringNavigableMap64();
                     }
                     return scanner.scanWithCoverage(term, eligibleRows)
@@ -186,6 +188,52 @@ class FilteredRowIdReader {
             }
         }
         return esFields;
+    }
+
+    private static Set<Integer> sortedRangeFields(
+            Set<IndexFileMeta> indexFiles, DataEvolutionIndexSchema schema, Set<Integer> esFields) {
+        if (esFields.isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<Integer> fields = new HashSet<>();
+        for (IndexFileMeta file : indexFiles) {
+            if (isSortedRangeIndex(file.indexType())
+                    && esFields.contains(file.globalIndexMeta().indexFieldId())
+                    && file.globalIndexMeta().getIndexedFieldIds().size() == 1
+                    && schema.isCompatible(file)) {
+                fields.add(file.globalIndexMeta().indexFieldId());
+            }
+        }
+        return fields;
+    }
+
+    private static boolean usesEsIndex(
+            RowType rowType,
+            Predicate predicate,
+            Set<Integer> esFields,
+            Set<Integer> sortedRangeFields) {
+        if (esFields.isEmpty()) {
+            return false;
+        }
+        if (predicate instanceof CompoundPredicate) {
+            return DataEvolutionGlobalIndexScanner.normalizedChildren((CompoundPredicate) predicate)
+                    .stream()
+                    .anyMatch(child -> usesEsIndex(rowType, child, esFields, sortedRangeFields));
+        }
+        if (predicate instanceof LeafPredicate) {
+            LeafPredicate leaf = (LeafPredicate) predicate;
+            if (leaf.function() instanceof TextMatch) {
+                return false;
+            }
+            if (leaf.fieldRefOptional().isPresent()) {
+                DataField field = rowType.getField(leaf.fieldRefOptional().get().name());
+                return esFields.contains(field.id())
+                        && !(sortedRangeFields.contains(field.id())
+                                && DataEvolutionGlobalIndexScanner.isUnsupportedEsStringRange(
+                                        field, leaf));
+            }
+        }
+        return !Collections.disjoint(esFields, collectFieldIds(rowType, predicate));
     }
 
     private static void collectArrayPredicates(
@@ -471,8 +519,10 @@ class FilteredRowIdReader {
         }
         Range matchSpan = new Range(matches.toArray(1)[0], matches.last());
         List<Range> excluded = new ArrayList<>();
+        Map<Integer, List<Range>> exactRangeCoverage = new HashMap<>();
         for (Predicate evaluated : evaluation.evaluatedPredicates()) {
-            if (!collectExclusions(evaluated, rowType, filesByField, matchSpan, excluded)) {
+            if (!collectExclusions(
+                    evaluated, rowType, filesByField, exactRangeCoverage, matchSpan, excluded)) {
                 return null;
             }
         }
@@ -504,11 +554,13 @@ class FilteredRowIdReader {
             Predicate predicate,
             RowType rowType,
             Map<Integer, List<IndexFileMeta>> filesByField,
+            Map<Integer, List<Range>> exactRangeCoverage,
             Range matchSpan,
             List<Range> excluded) {
         if (predicate instanceof CompoundPredicate) {
             for (Predicate child : ((CompoundPredicate) predicate).children()) {
-                if (!collectExclusions(child, rowType, filesByField, matchSpan, excluded)) {
+                if (!collectExclusions(
+                        child, rowType, filesByField, exactRangeCoverage, matchSpan, excluded)) {
                     return false;
                 }
             }
@@ -537,28 +589,58 @@ class FilteredRowIdReader {
             if (exact.isEmpty()) {
                 return false;
             }
-            exact = Range.sortAndMergeOverlap(exact, true);
-            Range last = exact.get(exact.size() - 1);
-            // Skip a covered tail so Range.exclude never advances past Long.MAX_VALUE.
-            if (last.to >= matchSpan.to) {
-                if (last.from <= matchSpan.from) {
-                    return true;
-                }
-                matchSpan = new Range(matchSpan.from, last.from - 1);
-            }
-            excluded.addAll(matchSpan.exclude(exact));
+            excluded.addAll(excludeRanges(matchSpan, Range.sortAndMergeOverlap(exact, true)));
         } else {
             for (int id : collectFieldIds(rowType, leaf)) {
-                for (IndexFileMeta file : filesByField.getOrDefault(id, Collections.emptyList())) {
+                DataField field = rowType.getField(id);
+                List<IndexFileMeta> files = filesByField.getOrDefault(id, Collections.emptyList());
+                for (IndexFileMeta file : files) {
                     if (RTreeGlobalIndexerFactory.IDENTIFIER.equals(file.indexType())
                             && !RTreeGlobalIndexerFactory.canEvaluate(
-                                    Collections.singletonList(rowType.getField(id)), leaf)) {
+                                    Collections.singletonList(field), leaf)) {
                         excluded.add(file.globalIndexMeta().rowRange());
+                    } else if ("es-index".equals(file.indexType())
+                            && DataEvolutionGlobalIndexScanner.isUnsupportedEsStringRange(
+                                    field, leaf)) {
+                        List<Range> exact =
+                                exactRangeCoverage.computeIfAbsent(
+                                        id, ignored -> sortedIndexCoverage(files));
+                        excluded.addAll(excludeRanges(file.globalIndexMeta().rowRange(), exact));
                     }
                 }
             }
         }
         return true;
+    }
+
+    private static boolean isSortedRangeIndex(String type) {
+        return BTreeGlobalIndexerFactory.IDENTIFIER.equals(type)
+                || BitmapGlobalIndexerFactory.IDENTIFIER.equals(type);
+    }
+
+    private static List<Range> sortedIndexCoverage(List<IndexFileMeta> files) {
+        List<Range> ranges = new ArrayList<>();
+        for (IndexFileMeta file : files) {
+            if (isSortedRangeIndex(file.indexType())) {
+                ranges.add(file.globalIndexMeta().rowRange());
+            }
+        }
+        return Range.sortAndMergeOverlap(ranges, true);
+    }
+
+    private static List<Range> excludeRanges(Range range, List<Range> sortedMerged) {
+        if (sortedMerged.isEmpty()) {
+            return Collections.singletonList(range);
+        }
+        Range last = sortedMerged.get(sortedMerged.size() - 1);
+        // Skip a covered tail so Range.exclude never advances past Long.MAX_VALUE.
+        if (last.to >= range.to && last.from <= range.to) {
+            if (last.from <= range.from) {
+                return Collections.emptyList();
+            }
+            range = new Range(range.from, last.from - 1);
+        }
+        return range.exclude(sortedMerged);
     }
 
     private static boolean isExactStringMatch(String type, LeafFunction function) {

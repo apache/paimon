@@ -28,13 +28,16 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.CentroidIndexFile;
+import org.apache.paimon.globalindex.DataEvolutionGlobalIndexCoverage;
 import org.apache.paimon.globalindex.DataEvolutionGlobalIndexScanner;
 import org.apache.paimon.globalindex.DataEvolutionIndexSchema;
 import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.GlobalIndexEvaluator;
+import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexer;
+import org.apache.paimon.globalindex.GlobalIndexerFactory;
 import org.apache.paimon.globalindex.GlobalIndexerFactoryUtils;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.btree.BTreeGlobalIndexerFactory;
@@ -77,7 +80,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.paimon.globalindex.TextMatchTestUtils.RAW;
@@ -87,11 +92,15 @@ import static org.apache.paimon.globalindex.TextMatchTestUtils.textFile;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -1480,6 +1489,309 @@ public class VectorSearchRowFilterExactnessTest extends TableTestBase {
         assertThat(FilteredRowIdReader.exactResultRows(type, filter, evaluation, files, schema))
                 .containsExactly(end - 4, end - 2);
         assertThat(matches.contains(end)).isTrue();
+    }
+
+    @Test
+    void testEsStringRangesRequireRefinement() {
+        RowType type = RowType.of(DataTypes.STRING(), DataTypes.INT());
+        PredicateBuilder b = new PredicateBuilder(type);
+        BinaryString a = BinaryString.fromString("a");
+        BinaryString z = BinaryString.fromString("z");
+        Predicate between = b.between(0, a, z);
+        Set<IndexFileMeta> files =
+                new HashSet<>(
+                        Arrays.asList(
+                                scalarFile("es-index", 0, 0, 3), scalarFile("es-index", 1, 0, 3)));
+        DataEvolutionIndexSchema schema = mock(DataEvolutionIndexSchema.class);
+        when(schema.isCompatible(any())).thenReturn(true);
+        GlobalIndexEvaluator.Evaluation evaluation = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(evaluation.allPredicatesEvaluated()).thenReturn(true);
+        when(evaluation.result()).thenReturn(GlobalIndexResult.fromRange(new Range(0, 3)));
+        for (Predicate range :
+                Arrays.asList(
+                        b.greaterThan(0, a),
+                        b.greaterOrEqual(0, a),
+                        b.lessThan(0, z),
+                        b.lessOrEqual(0, z),
+                        between,
+                        between.negate().get())) {
+            when(evaluation.evaluatedPredicates()).thenReturn(Collections.singletonList(range));
+            assertThat(FilteredRowIdReader.isExact(type, range, evaluation, files, schema))
+                    .as("%s", range)
+                    .isFalse();
+            for (String index : Arrays.asList("btree", "bitmap")) {
+                Set<IndexFileMeta> covered = new HashSet<>(files);
+                covered.add(scalarFile(index, 0, 3));
+                assertThat(FilteredRowIdReader.isExact(type, range, evaluation, covered, schema))
+                        .as("%s with %s", range, index)
+                        .isTrue();
+            }
+        }
+        for (Predicate filter :
+                Arrays.asList(b.equal(0, a), b.greaterThan(1, 1), b.between(1, 1, 3))) {
+            when(evaluation.evaluatedPredicates()).thenReturn(Collections.singletonList(filter));
+            assertThat(FilteredRowIdReader.isExact(type, filter, evaluation, files, schema))
+                    .as("%s", filter)
+                    .isTrue();
+        }
+    }
+
+    @Test
+    void testEsStringRangeWithPartialBTreeCoverage() {
+        RowType type = RowType.of(DataTypes.STRING());
+        Predicate filter = new PredicateBuilder(type).greaterThan(0, BinaryString.fromString("a"));
+        DataEvolutionIndexSchema schema = mock(DataEvolutionIndexSchema.class);
+        when(schema.isCompatible(any())).thenReturn(true);
+        GlobalIndexEvaluator.Evaluation evaluation = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(evaluation.allPredicatesEvaluated()).thenReturn(true);
+        when(evaluation.evaluatedPredicates()).thenReturn(Collections.singletonList(filter));
+        for (long end : new long[] {3, Long.MAX_VALUE}) {
+            Set<IndexFileMeta> files = new HashSet<>();
+            files.add(scalarFile("es-index", 0, end));
+            files.add(scalarFile("btree", end - 1, end));
+            when(evaluation.result())
+                    .thenReturn(GlobalIndexResult.create(RoaringNavigableMap64.bitmapOf(end)));
+            assertThat(FilteredRowIdReader.isExact(type, filter, evaluation, files, schema))
+                    .isTrue();
+
+            when(evaluation.result())
+                    .thenReturn(GlobalIndexResult.create(RoaringNavigableMap64.bitmapOf(0L, end)));
+            assertThat(FilteredRowIdReader.isExact(type, filter, evaluation, files, schema))
+                    .isFalse();
+            assertThat(FilteredRowIdReader.exactResultRows(type, filter, evaluation, files, schema))
+                    .containsExactly(end);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"btree", "bitmap"})
+    void testEsStringRangeUsesSortedIndexBeforeRanking(String index) throws Exception {
+        // A string range must never open the ES file, even without a native text index.
+        FileStoreTable table = mixedIndexTable("full", false, "es-index", index, 0);
+        Predicate filter =
+                new PredicateBuilder(table.rowType())
+                        .greaterThan(1, BinaryString.fromString("lake"));
+        assertThat(search(table, filter, 4)).containsExactly(3L);
+    }
+
+    @Test
+    void testEsEqualityPlanningSkipsReaders() throws Exception {
+        FileStoreTable table = mixedIndexTable("full", false, "es-index", "btree", 4);
+        Predicate river =
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("river"));
+        try (MockedStatic<GlobalIndexerFactoryUtils> factories = mockEsIndex()) {
+            VectorScan.Plan plan =
+                    table.newVectorSearchBuilder()
+                            .withVectorColumn("vec")
+                            .withFilter(river)
+                            .newVectorScan()
+                            .scan();
+            assertThat(rawRanges(plan)).isEmpty();
+            factories.verify(never(), () -> GlobalIndexerFactoryUtils.load("es-index"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "full,btree,false", "full,bitmap,false", "detail,btree,false", "detail,bitmap,false",
+        "full,btree,true", "full,bitmap,true", "detail,btree,true", "detail,bitmap,true"
+    })
+    void testPartialSortedIndexBehindEs(String mode, String index, boolean refine)
+            throws Exception {
+        FileStoreTable table = mixedIndexTable(mode, refine, "es-index", index, 2);
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        BinaryString brook = BinaryString.fromString("brook");
+        BinaryString lake = BinaryString.fromString("lake");
+        Predicate lower = b.greaterOrEqual(1, brook);
+        Predicate upper = b.lessOrEqual(1, lake);
+        Predicate between = b.between(1, brook, lake);
+        try (MockedStatic<GlobalIndexerFactoryUtils> ignored = mockEsIndex()) {
+            assertPartialSearch(
+                    table, b.greaterThan(1, BinaryString.fromString("a")), 0L, 1L, 2L, 3L);
+            assertPartialSearch(table, between, 1L, 2L);
+            assertPartialSearch(table, between.negate().get(), 0L, 3L);
+            assertPartialSearch(
+                    table,
+                    new CompoundPredicate(And.INSTANCE, Arrays.asList(lower, upper)),
+                    1L,
+                    2L);
+            assertPartialSearch(
+                    table,
+                    new CompoundPredicate(And.INSTANCE, Arrays.asList(upper, lower)),
+                    1L,
+                    2L);
+            assertPartialSearch(
+                    table,
+                    PredicateBuilder.and(
+                            b.equal(1, brook), b.lessThan(1, BinaryString.fromString("river"))),
+                    1L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    void testPartialBTreeBehindFm(String mode) throws Exception {
+        FileStoreTable table = mixedIndexTable(mode, false, "fm", "btree", 2);
+        assertPartialSearch(
+                table,
+                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("brook")),
+                1L);
+    }
+
+    private static void assertPartialSearch(
+            FileStoreTable table, Predicate predicate, Long... expected) {
+        VectorSearchBuilder search =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("vec")
+                        .withVector(new float[] {0, 0})
+                        .withFilter(predicate);
+        assertThat(rawRanges(search.newVectorScan().scan()))
+                .as("%s", predicate)
+                .containsExactly(new Range(0, 1));
+        assertThat(search.withLimit(4).executeLocal().results())
+                .as("%s", predicate)
+                .containsExactly(expected);
+        assertThat(search.withLimit(1).executeLocal().results())
+                .as("%s", predicate)
+                .containsExactly(expected[0]);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2, 4})
+    void testEsOrKeepsOnlySortedRangeHits(int start) throws Exception {
+        FileStoreTable table = mixedIndexTable("full", false, "es-index", "btree", start);
+        PredicateBuilder b = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.or(
+                        b.greaterThan(1, BinaryString.fromString("lake")),
+                        b.contains(1, BinaryString.fromString("xxx")));
+        try (MockedStatic<GlobalIndexerFactoryUtils> ignored = mockEsIndex()) {
+            VectorScan.Plan plan =
+                    table.newVectorSearchBuilder()
+                            .withVectorColumn("vec")
+                            .withFilter(filter)
+                            .newVectorScan()
+                            .scan();
+            List<IndexFileMeta> files =
+                    ((IndexVectorSearchSplit) plan.splits().get(0)).scalarIndexFiles();
+            DataEvolutionIndexSchema schema = new DataEvolutionIndexSchema(table);
+            DataEvolutionGlobalIndexCoverage coverage =
+                    new DataEvolutionGlobalIndexCoverage(
+                            table,
+                            plan.snapshot(),
+                            null,
+                            files,
+                            CoreOptions.GlobalIndexSearchMode.FULL,
+                            schema);
+            // Full-text ranking should read only the gap in a partial sorted index. ES-only
+            // candidates stay subject to the refinement setting.
+            assertThat(
+                            DataEvolutionGlobalIndexScanner.unindexedTextRanges(
+                                    table, filter, files, null, coverage, schema))
+                    .isEqualTo(
+                            start == 2
+                                    ? Collections.singletonList(new Range(0, 1))
+                                    : Collections.emptyList());
+            assertThat(search(table, filter, 4))
+                    .containsExactlyElementsOf(
+                            start == 4 ? Collections.emptyList() : Collections.singletonList(3L));
+        }
+    }
+
+    private FileStoreTable mixedIndexTable(
+            String mode, boolean refine, String type, String sorted, int start) throws Exception {
+        FileStoreTable table =
+                createTable(
+                        "mixed_indexes",
+                        schemaBuilder(refine)
+                                .option(CoreOptions.GLOBAL_INDEX_SEARCH_MODE.key(), mode));
+        String[] names = {"a lake", "brook", "lake", "river"};
+        float[][] vectors = linearVectors(names.length);
+        write(table, names, vectors);
+        buildAndCommitVectorIndex(table, vectors);
+        if ("es-index".equals(type)) {
+            commitIndex(table, Collections.singletonList(scalarFile(type, 1, 0, 3)));
+        } else {
+            buildAndCommitNameIndex(table, names, new Range(0, 3), type);
+        }
+        if (start < names.length) {
+            buildAndCommitNameIndex(table, names, new Range(start, 3), sorted);
+        }
+        return table;
+    }
+
+    // Raw splits can still open ES alone. Its string ranges conservatively return all rows.
+    private static MockedStatic<GlobalIndexerFactoryUtils> mockEsIndex() {
+        GlobalIndexReader reader = mock(GlobalIndexReader.class, CALLS_REAL_METHODS);
+        CompletableFuture<Optional<GlobalIndexResult>> all =
+                CompletableFuture.completedFuture(
+                        Optional.of(GlobalIndexResult.fromRange(new Range(0, 3))));
+        when(reader.visitGreaterThan(any(), any())).thenReturn(all);
+        when(reader.visitLessThan(any(), any())).thenReturn(all);
+        when(reader.visitBetween(any(), any(), any())).thenReturn(all);
+        when(reader.visitNotBetween(any(), any(), any())).thenReturn(all);
+        when(reader.visitRange(any(), any(), any(), anyBoolean(), anyBoolean())).thenReturn(all);
+        when(reader.visitEqual(any(), any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.fromRange(new Range(1, 1)))));
+        when(reader.visitContains(any(), any()))
+                .thenReturn(
+                        CompletableFuture.completedFuture(
+                                Optional.of(GlobalIndexResult.createEmpty())));
+        GlobalIndexer indexer = mock(GlobalIndexer.class);
+        when(indexer.createReader(any(), any(), anyLong(), any(), any(), any())).thenReturn(reader);
+        GlobalIndexerFactory factory = mock(GlobalIndexerFactory.class);
+        when(factory.createForRead(any(), any())).thenReturn(indexer);
+        return mockStatic(
+                GlobalIndexerFactoryUtils.class,
+                call ->
+                        "load".equals(call.getMethod().getName())
+                                        && "es-index".equals(call.getArgument(0))
+                                ? factory
+                                : call.callRealMethod());
+    }
+
+    @Test
+    void testNativeTextMatchesOnEsField() {
+        RowType type = RowType.of(new DataField(0, "content", DataTypes.STRING()));
+        PredicateBuilder b = new PredicateBuilder(type);
+        Predicate brook = b.matchAny(0, "brook");
+        Predicate contains = b.contains(0, BinaryString.fromString("iver"));
+        Set<IndexFileMeta> files =
+                new HashSet<>(
+                        Arrays.asList(
+                                textFile("text", 0, 0, 3, SIMPLE),
+                                scalarFile("es-index", 0, 0, 3)));
+        DataEvolutionIndexSchema schema = mock(DataEvolutionIndexSchema.class);
+        when(schema.isCompatible(any())).thenReturn(true);
+        RoaringNavigableMap64 eligible = RoaringNavigableMap64.bitmapOf(0L, 1L, 2L, 3L);
+        DataEvolutionGlobalIndexScanner scanner = mock(DataEvolutionGlobalIndexScanner.class);
+        GlobalIndexEvaluator.Evaluation match = mock(GlobalIndexEvaluator.Evaluation.class);
+        when(match.allPredicatesEvaluated()).thenReturn(true);
+        when(match.result()).thenReturn(GlobalIndexResult.fromRange(new Range(1, 1)));
+        when(match.evaluatedPredicates()).thenReturn(Collections.singletonList(brook));
+        when(scanner.scanWithCoverage(brook, eligible)).thenReturn(Optional.of(match));
+        assertThat(
+                        FilteredRowIdReader.exactOrMatches(
+                                scanner,
+                                type,
+                                PredicateBuilder.or(brook, contains),
+                                files,
+                                eligible,
+                                schema))
+                .containsExactly(1L);
+        verify(scanner, never()).scanWithCoverage(contains, eligible);
+        assertThat(
+                        FilteredRowIdReader.exactMatches(
+                                scanner,
+                                type,
+                                PredicateBuilder.and(b.isNotNull(0), brook),
+                                match,
+                                files,
+                                eligible,
+                                schema))
+                .containsExactly(1L);
     }
 
     @Test

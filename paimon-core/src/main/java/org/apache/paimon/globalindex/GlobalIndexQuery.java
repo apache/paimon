@@ -28,6 +28,7 @@ import org.apache.paimon.globalindex.bitmap.BitmapGlobalIndexerFactory;
 import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexerFactory;
 import org.apache.paimon.globalindex.btree.BTreeIndexOptions;
 import org.apache.paimon.globalindex.btree.CompositeBTreePredicate;
+import org.apache.paimon.globalindex.fmindex.FMGlobalIndexerFactory;
 import org.apache.paimon.globalindex.rtree.RTreeGlobalIndexerFactory;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
@@ -37,15 +38,22 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.And;
 import org.apache.paimon.predicate.ArrayFieldTransform;
 import org.apache.paimon.predicate.BBoxIntersects;
+import org.apache.paimon.predicate.Between;
 import org.apache.paimon.predicate.CompoundPredicate;
+import org.apache.paimon.predicate.Contains;
 import org.apache.paimon.predicate.FieldRef;
+import org.apache.paimon.predicate.IsNotNull;
+import org.apache.paimon.predicate.IsNull;
+import org.apache.paimon.predicate.LeafFunction;
 import org.apache.paimon.predicate.LeafPredicate;
+import org.apache.paimon.predicate.NotBetween;
 import org.apache.paimon.predicate.Or;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
@@ -189,7 +197,7 @@ class GlobalIndexQuery {
         return Range.sortAndMergeOverlap(unindexed, true);
     }
 
-    /** Returns one coverage list per leaf on a full-text field, empty for an unsupported leaf. */
+    /** Inspect each leaf on fields whose indexes support different sets of predicates. */
     private static List<List<Range>> inspectTextFieldCoverage(
             FileStoreTable table,
             @Nullable Predicate filter,
@@ -198,21 +206,26 @@ class GlobalIndexQuery {
         if (filter == null) {
             return Collections.emptyList();
         }
-        Set<Integer> textFieldIds = Collections.emptySet();
+        Set<Integer> textFieldIds = new HashSet<>();
+        Set<Integer> selectiveFieldIds = new HashSet<>();
         for (IndexFileMeta file : scalarFiles) {
-            if (TextMatch.INDEX_TYPE.equals(file.indexType())
+            String type = file.indexType();
+            if ((TextMatch.INDEX_TYPE.equals(type)
+                            || "es-index".equals(type)
+                            || FMGlobalIndexerFactory.IDENTIFIER.equals(type))
                     && isScalarFilterIndex(file, schema)) {
-                if (textFieldIds.isEmpty()) {
-                    textFieldIds = new HashSet<>();
+                int fieldId = file.globalIndexMeta().indexFieldId();
+                selectiveFieldIds.add(fieldId);
+                if (TextMatch.INDEX_TYPE.equals(type)) {
+                    textFieldIds.add(fieldId);
                 }
-                textFieldIds.add(file.globalIndexMeta().indexFieldId());
             }
         }
-        if (textFieldIds.isEmpty()) {
+        if (selectiveFieldIds.isEmpty()) {
             return Collections.emptyList();
         }
 
-        // Field-level coverage can hide gaps in either the text or the scalar index.
+        // A file on the same field can hide gaps in the index selected for this predicate.
         RowType rowType = table.rowType();
         Map<Integer, List<IndexGroup>> groups =
                 indexGroups(
@@ -227,13 +240,20 @@ class GlobalIndexQuery {
         for (LeafPredicate leaf : leaves) {
             LeafPredicate lookup = GlobalIndexEvaluator.indexLookup(leaf);
             Optional<FieldRef> field = GlobalIndexEvaluator.indexField(lookup);
-            if (!field.isPresent()
-                    || !rowType.containsField(field.get().name())
-                    || !textFieldIds.contains(rowType.getField(field.get().name()).id())) {
+            if (!field.isPresent() || !rowType.containsField(field.get().name())) {
+                continue;
+            }
+            DataField column = rowType.getField(field.get().name());
+            if (!selectiveFieldIds.contains(column.id())) {
                 continue;
             }
             // Use the same metadata-only selection as the reader, including multi-file groups.
             GlobalIndexQuery query = createForIndexedField(lookup, field.get(), rowType, groups);
+            // Only full-text fields treat an unsupported leaf as unindexed coverage. For ES/FM
+            // without full-text, report partial coverage only and let candidate refinement decide.
+            if (query == null && !textFieldIds.contains(column.id())) {
+                continue;
+            }
             byLeaf.add(query == null ? Collections.emptyList() : query.coveredRanges());
         }
         return byLeaf;
@@ -399,10 +419,13 @@ class GlobalIndexQuery {
                     continue;
                 }
                 if (plan.boundColumns() == 1) {
+                    List<IndexGroup> scalarGroups =
+                            groups.get(group.field.id()).stream()
+                                    .filter(other -> supportsScalarGroup(other, covered))
+                                    .collect(Collectors.toList());
                     List<Range> scalarCoverage =
                             Range.sortAndMergeOverlap(
-                                    groups.get(group.field.id()).stream()
-                                            .filter(other -> supportsScalarGroup(other, covered))
+                                    scalarGroups.stream()
                                             .map(other -> other.range)
                                             .collect(Collectors.toList()),
                                     true);
@@ -415,6 +438,15 @@ class GlobalIndexQuery {
                     // A dedicated leading-field lookup avoids expanding the tuple suffix.
                     if (Range.and(compositeCoverage, scalarCoverage).equals(compositeCoverage)) {
                         continue;
+                    }
+                    // A leading-column predicate can also use dedicated shards outside the prefix.
+                    if (!Range.and(scalarCoverage, compositeCoverage).equals(scalarCoverage)) {
+                        for (IndexGroup scalar : scalarGroups) {
+                            List<Range> range = Collections.singletonList(scalar.range);
+                            if (!Range.and(range, compositeCoverage).equals(range)) {
+                                selectedGroups.add(scalar.selectFiles(covered));
+                            }
+                        }
                     }
                 }
                 CompositeCandidate candidate = new CompositeCandidate(group, plan, selectedGroups);
@@ -493,6 +525,11 @@ class GlobalIndexQuery {
     }
 
     private static boolean supportsScalarGroup(IndexGroup group, Predicate predicate) {
+        if (predicate instanceof CompoundPredicate) {
+            List<Predicate> children = ((CompoundPredicate) predicate).children();
+            return !children.isEmpty()
+                    && children.stream().allMatch(child -> supportsScalarGroup(group, child));
+        }
         boolean arrayFieldPredicate =
                 predicate instanceof LeafPredicate
                         && ((LeafPredicate) predicate).transform() instanceof ArrayFieldTransform;
@@ -506,8 +543,33 @@ class GlobalIndexQuery {
                         || MultiValueGlobalIndexerFactory.canEvaluateArrayField(
                                 (LeafPredicate) predicate, group.files))
                 && textMatch == TextMatch.INDEX_TYPE.equals(group.type)
+                && (!FMGlobalIndexerFactory.IDENTIFIER.equals(group.type)
+                        || supportsFmPredicate(predicate))
+                && !("es-index".equals(group.type)
+                        && isUnsupportedEsStringRange(group.field, predicate))
                 && (!RTreeGlobalIndexerFactory.IDENTIFIER.equals(group.type)
                         || RTreeGlobalIndexerFactory.canEvaluate(group.indexFields(), predicate));
+    }
+
+    static boolean supportsFmPredicate(Predicate predicate) {
+        if (!(predicate instanceof LeafPredicate)) {
+            return false;
+        }
+        LeafFunction function = ((LeafPredicate) predicate).function();
+        return function instanceof Contains
+                || function instanceof IsNull
+                || function instanceof IsNotNull;
+    }
+
+    static boolean isUnsupportedEsStringRange(DataField field, Predicate predicate) {
+        if (!(predicate instanceof LeafPredicate)
+                || !field.type().is(DataTypeFamily.CHARACTER_STRING)) {
+            return false;
+        }
+        LeafFunction function = ((LeafPredicate) predicate).function();
+        return GlobalIndexEvaluator.isRangeBound(predicate)
+                || function instanceof Between
+                || function instanceof NotBetween;
     }
 
     private static boolean supportsTextMatch(
@@ -886,20 +948,30 @@ class GlobalIndexQuery {
                 } else if (predicate instanceof LeafPredicate) {
                     matches = predicate.visit(reader).get();
                 } else {
-                    CompoundPredicate range = (CompoundPredicate) predicate;
-                    Optional<RangeScan> scan = GlobalIndexEvaluator.planRange(reader, range);
+                    CompoundPredicate compound = (CompoundPredicate) predicate;
+                    Optional<RangeScan> scan =
+                            isPairedRange(compound)
+                                    ? GlobalIndexEvaluator.planRange(reader, compound)
+                                    : Optional.empty();
                     matches = scan.isPresent() ? scan.get().execute().get() : Optional.empty();
-                    if (scan.isPresent() && !matches.isPresent()) {
-                        Optional<Evaluation> bounds =
-                                GlobalIndexEvaluator.evaluateBounds(
-                                                new RowType(group.indexFields()),
-                                                Collections.singletonList(reader),
-                                                range,
-                                                splitRows)
-                                        .get();
-                        if (bounds.isPresent()) {
-                            complete &= bounds.get().allPredicatesEvaluated();
-                            matches = Optional.of(bounds.get().result());
+                    if (!matches.isPresent()) {
+                        RowType type = new RowType(group.indexFields());
+                        Optional<Evaluation> evaluatedCompound =
+                                scan.isPresent()
+                                        ? GlobalIndexEvaluator.evaluateBounds(
+                                                        type,
+                                                        Collections.singletonList(reader),
+                                                        compound,
+                                                        splitRows)
+                                                .get()
+                                        : new GlobalIndexEvaluator(
+                                                        type,
+                                                        id -> Collections.singletonList(reader))
+                                                .evaluateWithContributingFields(
+                                                        compound, splitRows.results());
+                        if (evaluatedCompound.isPresent()) {
+                            complete &= evaluatedCompound.get().allPredicatesEvaluated();
+                            matches = Optional.of(evaluatedCompound.get().result());
                         }
                     }
                 }
@@ -941,6 +1013,17 @@ class GlobalIndexQuery {
                                         ? Collections.emptyList()
                                         : Collections.singletonList(predicate)))
                 : Optional.empty();
+    }
+
+    // A composite prefix can also pass a small IN or several constraints to a scalar shard.
+    private static boolean isPairedRange(CompoundPredicate compound) {
+        List<Predicate> children = compound.children();
+        return compound.function() instanceof And
+                && children.size() == 2
+                && GlobalIndexEvaluator.isRangeBound(children.get(0))
+                && GlobalIndexEvaluator.isRangeBound(children.get(1))
+                && GlobalIndexEvaluator.isLowerBound((LeafPredicate) children.get(0))
+                && !GlobalIndexEvaluator.isLowerBound((LeafPredicate) children.get(1));
     }
 
     private static GlobalIndexResult localSplitRows(

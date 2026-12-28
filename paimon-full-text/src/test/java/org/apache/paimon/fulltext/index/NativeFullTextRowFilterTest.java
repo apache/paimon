@@ -276,8 +276,13 @@ public class NativeFullTextRowFilterTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testFullTextDoesNotMaskCompositeBTreeCoverage(boolean queryInReader) throws Exception {
+    @CsvSource({
+        "false,0,false", "true,0,false",
+        "false,0,true", "true,0,true",
+        "false,2,false", "true,2,false"
+    })
+    void testLeadingBTreeCoverage(boolean queryInReader, int compositeStart, boolean withFm)
+            throws Exception {
         FileStoreTable table =
                 writeSearchTable(CONTENT, VECTORS, "fast")
                         .copy(
@@ -285,6 +290,9 @@ public class NativeFullTextRowFilterTest {
                                         CoreOptions.GLOBAL_INDEX_QUERY_IN_READER_ENABLED.key(),
                                         String.valueOf(queryInReader)));
         List<IndexFileMeta> files = buildIndex(table, "content", "full-text", null, 0, CONTENT);
+        if (withFm) {
+            files.addAll(buildIndex(table, "content", "fm", null, 0, CONTENT));
+        }
         files.addAll(buildIndex(table, "content", "btree", null, 0, Arrays.copyOf(CONTENT, 2)));
         List<DataField> fields =
                 Arrays.asList(
@@ -293,33 +301,60 @@ public class NativeFullTextRowFilterTest {
                 (GlobalIndexSingleColumnWriter)
                         GlobalIndexBuilderUtils.createIndexWriter(
                                 table, "btree", fields, table.coreOptions().toConfiguration());
-        for (int i = 0; i < CONTENT.length; i++) {
+        for (int i = compositeStart; i < CONTENT.length; i++) {
             writer.write(
                     GenericRow.of(
                             BinaryString.fromString(CONTENT[i]),
                             BinaryString.fromString(TITLES[i])),
-                    i);
+                    i - compositeStart);
         }
         files.addAll(
                 GlobalIndexBuilderUtils.toIndexFileMetas(
                         table.fileIO(),
                         table.coreOptions(),
-                        new Range(0, 3),
+                        new Range(compositeStart, 3),
                         fields,
                         "btree",
                         writer.finish(),
                         null));
         commitIndexes(table, files);
 
-        Predicate lake =
-                new PredicateBuilder(table.rowType()).equal(1, BinaryString.fromString("lake"));
-        ReadBuilder read = table.newReadBuilder().withFilter(lake);
-        List<String> titles = new ArrayList<>();
-        try (RecordReader<InternalRow> reader =
-                read.newRead().executeFilter().createReader(read.newScan().plan())) {
-            reader.forEachRemaining(row -> titles.add(row.getString(0).toString()));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        for (int id : new int[] {1, 2}) {
+            Predicate filter = builder.equal(1, BinaryString.fromString(CONTENT[id]));
+            try (DataEvolutionGlobalIndexScanner scanner =
+                    DataEvolutionGlobalIndexScanner.create(table, null, filter).get()) {
+                assertThat(scanner.unindexedRows(filter).results()).isEmpty();
+            }
+            ReadBuilder read = table.newReadBuilder().withFilter(filter);
+            List<String> titles = new ArrayList<>();
+            try (RecordReader<InternalRow> reader =
+                    read.newRead().executeFilter().createReader(read.newScan().plan())) {
+                reader.forEachRemaining(row -> titles.add(row.getString(0).toString()));
+            }
+            assertThat(titles).containsExactly(TITLES[id]);
         }
-        assertThat(titles).containsExactly(TITLES[2]);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    void testPartialFmDoesNotDiscardBitmapEquality(String mode) throws Exception {
+        FileStoreTable table = writeSearchTable(CONTENT, VECTORS, mode);
+        assertThat(table.coreOptions().globalIndexFilterRefineFromData()).isFalse();
+        List<IndexFileMeta> files = vectorIndex(table, VECTORS);
+        files.addAll(buildIndex(table, "title", "full-text", null, 0, TITLES));
+        files.addAll(buildIndex(table, "content", "full-text", null, 0, CONTENT));
+        files.addAll(buildIndex(table, "content", "bitmap", null, 0, CONTENT));
+        files.addAll(buildIndex(table, "content", "fm", null, 0, Arrays.copyOf(CONTENT, 2)));
+        commitIndexes(table, files);
+
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter =
+                PredicateBuilder.and(
+                        builder.contains(1, BinaryString.fromString("iver")),
+                        builder.equal(1, BinaryString.fromString("river")));
+        assertThat(vectorHits(table, filter, VECTORS[0], 4)).containsExactly(3L);
+        assertThat(titleHits(table, filter)).containsExactly(3L);
     }
 
     @ParameterizedTest
