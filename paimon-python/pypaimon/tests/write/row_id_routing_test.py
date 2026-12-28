@@ -41,8 +41,7 @@ from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 from pypaimon.write.row_id_plan import CapturedRowIdPlan
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _file(name, first, count):
@@ -71,9 +70,9 @@ def captured():
     splits = [_split(50, 2, 'west', 1), _split(20, 3, 'west'),
               QueryAuthSplit(_split(10, 3, 'west', dedicated=True), grant),
               _split(30, 2, 'east'), _split((1 << 63) - 1, 1, 'west')]
-    plan = Plan(splits, 7, _scan_stats=ScanStats(entries_total=17), _stats_limit=3)
+    plan = Plan(splits, 7, _scan_stats=ScanStats(entries_total=17))
     execution = PythonRowIdPlan(plan)
-    return CapturedRowIdPlan(None, plan, execution.groups, execution)
+    return CapturedRowIdPlan(None, plan, execution)
 
 
 def test_python_routing_keeps_unsorted_duplicates_and_inclusive_ends(captured):
@@ -116,7 +115,7 @@ def test_selection_deduplicates_absolute_ids_and_preserves_complete_groups(captu
     assert selected.snapshot_id == 7
     assert selected._scan_stats is not captured.plan._scan_stats
     assert selected._scan_stats == captured.plan._scan_stats
-    assert selected._stats_limit == 3
+    assert selected.stats().entries_total == 17
     assert [split.row_ranges() for split in selected.splits()] == [
         [Range(10, 12)], [Range(21, 21)], [Range((1 << 63) - 1, (1 << 63) - 1)]]
     authorized = selected.splits()[0]
@@ -135,7 +134,7 @@ def test_selection_deduplicates_absolute_ids_and_preserves_complete_groups(captu
 
 def test_empty_routing_and_selection_keep_snapshot(captured):
     ids = pa.array([], type=pa.int64())
-    for view in (captured, CapturedRowIdPlan(None, Plan([], None), [], PythonRowIdPlan(Plan([], None)))):
+    for view in (captured, CapturedRowIdPlan(None, Plan([], None), PythonRowIdPlan(Plan([], None)))):
         assert view.route(ids).to_pylist() == []
         assert view.route_by_bucket(ids).to_pylist() == []
         assert view.select(ids).splits() == []
@@ -153,7 +152,7 @@ def test_python_captured_routing_pickle_and_complete_group_scope(captured):
 
 
 @pytest.mark.parametrize('operation', ['route', 'route_by_bucket', 'select'])
-def test_native_routing_is_arrow_transport_and_never_replays_python(captured, operation):
+def test_routing_is_arrow_transport_and_never_replays_python(captured, operation):
     core = Mock()
     expected = (Plan([], 7) if operation == 'select' else pa.array([10, 20], type=pa.int64()))
     getattr(core, operation).return_value = expected
@@ -167,7 +166,7 @@ def test_native_routing_is_arrow_transport_and_never_replays_python(captured, op
             assert actual == expected
             assert actual._scan_stats is not captured.plan._scan_stats
             assert actual._scan_stats == captured.plan._scan_stats
-            assert actual._stats_limit == 3
+            assert actual.stats().entries_total == 17
         else:
             assert actual is expected
     transported = getattr(core, operation).call_args.args[0]
@@ -182,7 +181,7 @@ def test_native_routing_is_arrow_transport_and_never_replays_python(captured, op
     assert raised.value is failure
 
 
-def test_native_routing_pickle_rebuilds_only_the_captured_plan(captured, monkeypatch):
+def test_routing_pickle_rebuilds_only_the_captured_plan(captured, monkeypatch):
     sdk = SimpleNamespace(RowIdPlan=Mock())
     monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', sdk)
     sdk.RowIdPlan.return_value.route.return_value = pa.array([20, 10], type=pa.int64())
@@ -218,7 +217,7 @@ def test_dedicated_files_do_not_merge_normal_owners_or_fill_row_id_gaps(dedicate
     grant = TableQueryAuthResult(['value > 0'], {})
     plan = Plan([QueryAuthSplit(split, grant)], 7)
     execution = PythonRowIdPlan(plan)
-    captured = CapturedRowIdPlan(None, plan, execution.groups, execution)
+    captured = CapturedRowIdPlan(None, plan, execution)
     assert [(first, last) for first, last, _ in captured.groups] == [(10, 12), (20, 22)]
     assert captured.route(pa.array([10, 21])).to_pylist() == [10, 20]
     assert captured.route_by_bucket(pa.array([10, 21])).to_pylist() == [10, 10]
@@ -248,7 +247,7 @@ def test_overlapping_normal_anchors_with_different_ranges_are_rejected():
 @pytest.mark.parametrize('selected_ids', [[], [10, 21]])
 def test_selected_plan_stats_keep_work_and_update_output_without_mutating_original(captured, state, selected_ids):
     counters = {field: 0 for field in _NATIVE_COUNTER_FIELDS}
-    counters.update(manifest_entries_read=99, manifest_entries_after_merge=27)
+    counters.update(manifest_entries_read=99, manifest_entries_after_merge=27, limit=3)
     captured.plan._scan_stats = None
     captured.plan._native_stats = SimpleNamespace(**counters)
     if state == 'materialized':

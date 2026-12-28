@@ -37,6 +37,8 @@ import org.apache.paimon.index.IndexPathFactory;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateRemapper;
+import org.apache.paimon.predicate.PredicateVisitor;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
@@ -46,6 +48,7 @@ import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RoaringNavigableMap64;
+import org.apache.paimon.utils.TypeUtils;
 
 import javax.annotation.Nullable;
 
@@ -139,7 +142,12 @@ class RawFullTextReadImpl {
             RoaringNavigableMap64 rawRows,
             Map<String, List<IndexFullTextSearchSplit>> splitsByColumn,
             ExecutorService executor) {
-        RowType readType = SpecialFields.rowTypeWithRowId(table.rowType());
+        RowType projectedType =
+                SpecialFields.rowTypeWithRowId(new RowType(Collections.singletonList(textColumn)));
+        RowType readType =
+                TypeUtils.withMissingFields(
+                        table.rowType(), projectedType, PredicateVisitor.collectFieldNames(filter));
+        Predicate readFilter = filter == null ? null : PredicateRemapper.remap(filter, readType);
         ReadBuilder readBuilder = table.newReadBuilder().withReadType(readType);
         TableScan.Plan plan =
                 planRowRanges(table, planSnapshot, partitionFilter, readType, rawRowRanges);
@@ -148,7 +156,8 @@ class RawFullTextReadImpl {
                 createRawFullTextIndexes(splitsByColumn, readType, rawRowRanges);
         // Every raw row is indexed so the temporary index scores against the full raw corpus;
         // the row filter only decides which rows the search may return.
-        RoaringNavigableMap64 matchingRows = filter == null ? null : new RoaringNavigableMap64();
+        RoaringNavigableMap64 matchingRows =
+                readFilter == null ? null : new RoaringNavigableMap64();
 
         try {
             try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(plan);
@@ -162,7 +171,7 @@ class RawFullTextReadImpl {
                     for (RawFullTextIndex rawIndex : rawIndexes.values()) {
                         rawIndex.write(row, rowId);
                     }
-                    if (matchingRows != null && filter.test(row)) {
+                    if (matchingRows != null && readFilter.test(row)) {
                         matchingRows.add(rowId);
                     }
                 }

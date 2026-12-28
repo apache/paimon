@@ -206,6 +206,8 @@ def test_submit_failure_closes_reader_before_first_read() -> None:
 
 
 class SingleVectorParallelReadTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
+    # This suite observes the Python split executor directly.
+    catalog_options = {"native.enabled": False}
     pa_schema = pa.schema([("embedding", pa.list_(pa.float32())), ("pt", pa.int32())])
     table_options = {"row-tracking.enabled": "true", "data-evolution.enabled": "true", "bucket": "-1",
                      "file.format": "parquet", "global-index.search-mode": "full"}

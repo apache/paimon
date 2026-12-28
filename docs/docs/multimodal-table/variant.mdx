@@ -37,7 +37,8 @@ instead of storing its JSON text. The data is parsed when it is converted to `VA
 can extract a path as a requested SQL type.
 
 `VARIANT` does not require Data Evolution mode. SQL support requires Spark 4.0 or later, or Flink
-2.1 or later. Variant data files can use Parquet or ROW; ORC and Avro do not support this type.
+2.1 or later; Spark 3 reads and writes `VARIANT` as a JSON string (see [Limitations](#limitations)).
+Variant data files can use Parquet or ROW; ORC and Avro do not support this type.
 
 ## Variant vs. JSON String
 
@@ -261,3 +262,13 @@ and result are the same for plain, shredded, and mixed-layout files.
 - Variant extraction does not by itself create an index or guarantee predicate pushdown. Use
   shredding to reduce sub-column I/O; use an appropriate index or modeled table column when a path
   needs indexed filtering.
+- Spark 3 has no `VARIANT` type, so Paimon exposes a `VARIANT` column to Spark 3 as a JSON
+  `STRING`. Values are written by parsing that string and read back as normalized JSON, so string
+  comparisons on the column only match the normalized form. Because every write re-parses the JSON
+  text, a Variant value holding a type that JSON cannot express — `DATE`, `TIMESTAMP`,
+  `TIMESTAMP_NTZ`, `BINARY` or `UUID`, which only Flink or Spark 4 can create — comes back as a
+  `STRING` after a read-modify-write through Spark 3; the text is preserved, only the Variant type
+  is lost. Comparing the column with a string literal is never pushed down, so such filters are
+  evaluated in Spark after reading the Variant. Writes to such a table fail when
+  `write.merge-schema.type-widening` is enabled, because the incoming `STRING` can't be merged into
+  the `VARIANT` column; the write is rejected before any data or schema change is committed.

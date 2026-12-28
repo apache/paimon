@@ -245,7 +245,7 @@ public class GenericIndexTopoBuilder {
         LOG.info("Selected row ranges to build: {}.", rowRangesToBuild);
         if (rowRangesToBuild.isEmpty()) {
             LOG.info("No row ranges found, nothing to index.");
-            return false;
+            return commitDeleteOnly(env, table, indexType, deletedIndexEntries);
         }
 
         // Compute shard tasks at file level from the provided entries
@@ -253,7 +253,7 @@ public class GenericIndexTopoBuilder {
                 computeShardTasks(table, entries, rowsPerShard, rowRangesToBuild);
         if (shardTasks.isEmpty()) {
             LOG.info("No shard tasks generated, nothing to index.");
-            return false;
+            return commitDeleteOnly(env, table, indexType, deletedIndexEntries);
         }
         LOG.info("Generated {} shard tasks with rowsPerShard={}.", shardTasks.size(), rowsPerShard);
 
@@ -293,19 +293,34 @@ public class GenericIndexTopoBuilder {
                         .setParallelism(parallelism);
 
         if (!deletedIndexEntries.isEmpty()) {
-            List<Committable> deleteCommittables = createDeleteCommittables(deletedIndexEntries);
-            DataStream<Committable> deletes =
-                    StreamExecutionEnvironmentUtils.fromData(
-                                    env,
-                                    new CommittableTypeInfo(),
-                                    deleteCommittables.toArray(new Committable[0]))
-                            .name("Index Delete Source")
-                            .setParallelism(1);
-            built = built.union(deletes);
+            built = built.union(createDeleteStream(env, deletedIndexEntries));
         }
 
         commit(table, indexType, built);
         return true;
+    }
+
+    private static boolean commitDeleteOnly(
+            StreamExecutionEnvironment env,
+            FileStoreTable table,
+            String indexType,
+            List<IndexManifestEntry> deletedIndexEntries) {
+        if (deletedIndexEntries.isEmpty()) {
+            return false;
+        }
+        commit(table, indexType, createDeleteStream(env, deletedIndexEntries));
+        return true;
+    }
+
+    private static DataStream<Committable> createDeleteStream(
+            StreamExecutionEnvironment env, List<IndexManifestEntry> deletedIndexEntries) {
+        List<Committable> deleteCommittables = createDeleteCommittables(deletedIndexEntries);
+        return StreamExecutionEnvironmentUtils.fromData(
+                        env,
+                        new CommittableTypeInfo(),
+                        deleteCommittables.toArray(new Committable[0]))
+                .name("Index Delete Source")
+                .setParallelism(1);
     }
 
     static List<IndexedSplit> computeShardTasks(

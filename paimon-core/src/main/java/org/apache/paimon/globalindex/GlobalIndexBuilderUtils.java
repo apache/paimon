@@ -193,7 +193,7 @@ public class GlobalIndexBuilderUtils {
                 continue;
             }
             if (!sameExtraFieldIds(meta.extraFieldIds(), extraFieldIds)
-                    && !(extraFieldIds == null && CentroidIndexMeta.hasBitmapFields(meta))) {
+                    && !(extraFieldIds == null && CentroidIndexMeta.hasScalarFields(meta))) {
                 continue;
             }
             entries.add(entry);

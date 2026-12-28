@@ -24,7 +24,7 @@ from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.options import Options
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader
-from pypaimon.execution.python.read.reader.video_format_reader import VideoFileMeta
+from pypaimon.execution.python.read.reader.video_format_reader import VideoColumnIndex, VideoFileMeta
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.blob import (
     Blob,
@@ -148,6 +148,19 @@ class VideoFormatTest(unittest.TestCase):
         self.assertEqual((3, 4, 8), meta.frame(5))
         self.assertEqual((0, 3, 10), meta.frame(6))
 
+        # Cross a run boundary halfway through the second physical video.
+        self.assertEqual(
+            [(VideoFrameDescriptor(target, 3, 4, 8), 1),
+             (VideoFrameDescriptor(target, 0, 3, 10), 1)],
+            list(meta.frame_ranges(target, 5, 7)))
+        self.assertEqual([], list(meta.frame_ranges(target, 7, 7)))
+        for start in (2, 3):
+            with self.assertRaisesRegex(ValueError, "Expected video"):
+                list(meta.frame_ranges(target, start, start + 1))
+        for start, stop in ((-1, 2), (3, 2), (5, 8)):
+            with self.assertRaises(IndexError):
+                list(meta.frame_ranges(target, start, stop))
+
         written_target = (self.root / "written.video").as_uri()
         writer = VideoFormatWriter(
             self.file_io.new_output_stream(written_target),
@@ -167,6 +180,29 @@ class VideoFormatTest(unittest.TestCase):
         writer.close()
         self.assertEqual(fixture, (self.root / "written.video").read_bytes())
 
+    def test_video_column_row_ids_across_files(self):
+        from types import SimpleNamespace
+        fixture = self._fixture_bytes(self.VIDEO_FIXTURE.with_name('video-v1-moov.hex'))
+
+        def video(start, count=2):
+            path = self.root / f"{start}.video"
+            path.write_bytes(fixture)
+            return SimpleNamespace(first_row_id=start, row_count=count, file_size=len(fixture),
+                                   physical_path=path.as_uri)
+
+        a, b, c = video(10), video(12), video(15)
+        index = VideoColumnIndex(self.file_io, [c, b, a])
+        self.assertEqual([
+            (VideoFrameDescriptor(a.physical_path(), 0, 24, 8, 16, 8), 1),
+            (VideoFrameDescriptor(b.physical_path(), 0, 24, 7, 16, 8), 2),
+        ], list(index.frame_ranges(11, 14)))
+        self.assertEqual([], list(index.frame_ranges(12, 12)))
+        for start, stop in ((9, 11), (13, 16), (17, 18), (12, 11)):
+            with self.assertRaises(ValueError):
+                list(index.frame_ranges(start, stop))
+        with self.assertRaisesRegex(ValueError, "row count"):
+            list(VideoColumnIndex(self.file_io, [video(25, 3)]).frame_ranges(25, 26))
+
     def test_moov_fixture_and_invalid_ranges(self):
         import io
         fixture = self._fixture_bytes(self.VIDEO_FIXTURE.with_name('video-v1-moov.hex'))
@@ -174,6 +210,12 @@ class VideoFormatTest(unittest.TestCase):
         self.assertEqual((16, 8), meta.moov_range(0))
         self.assertEqual((0, 24, 7), meta.frame(0))
         self.assertEqual((0, 24, 8), meta.frame(1))
+        self.assertEqual(
+            [(VideoFrameDescriptor("data.video", 0, 24, 7, 16, 8), 2)],
+            list(meta.frame_ranges("data.video", 0, 2)))
+        meta.select([1])
+        with self.assertRaisesRegex(ValueError, "unfiltered"):
+            list(meta.frame_ranges("data.video", 0, 1))
         for offset, size in [(-1, 8), (1, 0), (24, 1), (16, 9)]:
             with self.assertRaisesRegex(ValueError, 'Moov range'):
                 VideoFrameDescriptor('x', 0, 24, 0, offset, size)

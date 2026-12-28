@@ -17,7 +17,6 @@
 
 from typing import Optional
 
-from pypaimon.api.rest_api import RESTApi
 from pypaimon.api.rest_util import RESTUtil
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_loader import CatalogLoader
@@ -31,8 +30,6 @@ from pypaimon.snapshot.snapshot_loader import SnapshotLoader
 
 
 class CatalogEnvironment:
-
-    _READ_VIA_OPTION = RESTApi.HEADER_PREFIX + RESTApi.READ_VIA_HEADER
 
     def __init__(
             self,
@@ -126,13 +123,15 @@ class CatalogEnvironment:
         )
         if not rest_catalog:
             return context
-        if context.options.contains_key(self._READ_VIA_OPTION):
+        from pypaimon.api.rest_api import RESTApi
+        read_via = RESTApi.HEADER_PREFIX + RESTApi.READ_VIA_HEADER
+        if context.options.contains_key(read_via):
             return context
 
         dependency_options = context.options.copy()
         if not dependency_options.contains(CatalogOptions.METASTORE):
             dependency_options.set(CatalogOptions.METASTORE, "rest")
-        dependency_options.to_map()[self._READ_VIA_OPTION] = RESTUtil.encode_string(
+        dependency_options.to_map()[read_via] = RESTUtil.encode_string(
             JSON.to_json(self.identifier, separators=(",", ":"))
         )
         return context.with_options(dependency_options)

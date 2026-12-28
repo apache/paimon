@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -27,6 +28,7 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.partition.PartitionUtils;
+import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.ReadonlyTable;
@@ -44,6 +46,8 @@ import org.apache.paimon.utils.IteratorRecordReader;
 import org.apache.paimon.utils.ProjectedRow;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -106,6 +110,11 @@ public class AllPartitionsTable implements ReadonlyTable {
     @Override
     public String name() {
         return ALL_PARTITIONS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return Identifier.create(Catalog.SYSTEM_DATABASE_NAME, name());
     }
 
     @Override
@@ -191,15 +200,24 @@ public class AllPartitionsTable implements ReadonlyTable {
     private static class AllPartitionsRead implements InnerTableRead {
 
         private RowType readType;
+        @Nullable private Predicate predicate;
+        private boolean executeFilter = false;
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
+            this.predicate = predicate;
             return this;
         }
 
         @Override
         public InnerTableRead withReadType(RowType readType) {
             this.readType = readType;
+            return this;
+        }
+
+        @Override
+        public TableRead executeFilter() {
+            this.executeFilter = true;
             return this;
         }
 
@@ -215,6 +233,13 @@ public class AllPartitionsTable implements ReadonlyTable {
             }
             List<? extends InternalRow> rows = ((AllPartitionsSplit) split).rows;
             Iterator<? extends InternalRow> iterator = rows.iterator();
+            Predicate rowFilter =
+                    executeFilter
+                            ? predicate
+                            : LeafPredicateExtractor.rowFilterForTransforms(predicate);
+            if (rowFilter != null) {
+                iterator = Iterators.filter(iterator, rowFilter::test);
+            }
             if (readType != null) {
                 iterator =
                         Iterators.transform(

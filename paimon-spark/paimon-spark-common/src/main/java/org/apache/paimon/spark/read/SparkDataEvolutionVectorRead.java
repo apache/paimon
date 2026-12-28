@@ -97,12 +97,16 @@ public class SparkDataEvolutionVectorRead extends DataEvolutionVectorRead {
             try {
                 IndexVectorSearchSplit split = splits.get(i);
                 RoaringNavigableMap64 preFilter = preFilters.isEmpty() ? null : preFilters.get(i);
+                RoaringNavigableMap64 exactMatches = postFilterMatches(split);
                 serializedSplits.add(
                         new SerializedSplit(
                                 InstantiationUtil.serializeObject(split),
                                 preFilter == null
                                         ? null
-                                        : InstantiationUtil.serializeObject(preFilter)));
+                                        : InstantiationUtil.serializeObject(preFilter),
+                                exactMatches == null
+                                        ? null
+                                        : InstantiationUtil.serializeObject(exactMatches)));
             } catch (IOException e) {
                 throw new RuntimeException("Failed to serialize VectorSearchSplit", e);
             }
@@ -139,6 +143,7 @@ public class SparkDataEvolutionVectorRead extends DataEvolutionVectorRead {
                                         vector,
                                         searchLimit,
                                         deserializePreFilter(group.get(i).preFilter),
+                                        deserializePreFilter(group.get(i).exactMatches),
                                         executor));
                     }
                     CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
@@ -200,7 +205,8 @@ public class SparkDataEvolutionVectorRead extends DataEvolutionVectorRead {
                                 InstantiationUtil.serializeObject(rangeGroup),
                                 preFilter == null
                                         ? null
-                                        : InstantiationUtil.serializeObject(preFilter)));
+                                        : InstantiationUtil.serializeObject(preFilter),
+                                null));
             } catch (IOException e) {
                 throw new RuntimeException("Failed to serialize raw vector row ranges", e);
             }
@@ -361,10 +367,13 @@ public class SparkDataEvolutionVectorRead extends DataEvolutionVectorRead {
 
         private final byte[] split;
         @Nullable private final byte[] preFilter;
+        @Nullable private final byte[] exactMatches;
 
-        private SerializedSplit(byte[] split, @Nullable byte[] preFilter) {
+        private SerializedSplit(
+                byte[] split, @Nullable byte[] preFilter, @Nullable byte[] exactMatches) {
             this.split = split;
             this.preFilter = preFilter;
+            this.exactMatches = exactMatches;
         }
     }
 }

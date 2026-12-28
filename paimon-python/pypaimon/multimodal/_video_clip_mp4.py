@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from pypaimon.multimodal._video_clip_codecs import VideoClipError, _read_at, _require, check_samples
 from pypaimon.multimodal.mp4 import (
     _boxes,
     _child,
@@ -35,10 +36,6 @@ from pypaimon.multimodal.mp4 import (
 HEADER_FLOOR = 128 * 1024
 
 
-class VideoClipError(ValueError):
-    """The requested frames cannot be copied without changing encoded video data."""
-
-
 @dataclass(frozen=True)
 class VideoCopyPlan:
     """The MP4 header followed by exactly length bytes at offset in the source object."""
@@ -49,11 +46,6 @@ class VideoCopyPlan:
     frames: int
     width: int
     height: int
-
-
-def _require(ok, code):
-    if not ok:
-        raise VideoClipError(code)
 
 
 def _box(kind, *data):
@@ -78,36 +70,8 @@ def _update_duration(kind, raw, scale, duration):
     return _box(kind, header)
 
 
-def _read_at(view, pos, n):
-    view.seek(int(pos))
-    buf = view.read(int(n))
-    _require(len(buf) == n, "short_index_read")
-    return buf
-
-
-def _check_idr(view, entry, offset, size):
-    """Reject open GOPs. Inspect just length prefixes and NAL headers of the first sample."""
-    codec = bytes(entry[4:8])
-    _require(codec in (b"avc1", b"avc3", b"hvc1", b"hev1"), "unsupported_codec")
-    avc = codec in (b"avc1", b"avc3")
-    config = _child(entry[86:], b"avcC" if avc else b"hvcC")
-    size_bytes = (config[4 if avc else 21] & 3) + 1
-    pos = offset
-    for _ in range(64):
-        _require(pos + size_bytes < offset + size, "invalid_nal_length")
-        data = _read_at(view, pos, size_bytes + 1)
-        length = int.from_bytes(data[:-1], "big")
-        pos += size_bytes + length
-        _require(length and pos <= offset + size, "invalid_nal_length")
-        kind = data[-1] & 31 if avc else (data[-1] >> 1) & 63
-        if (avc and 1 <= kind <= 5) or (not avc and kind <= 31):
-            _require(kind in ((5,) if avc else (19, 20)), "not_idr")
-            return
-    raise VideoClipError("no_idr")
-
-
 def build_plan(view, descriptor, count, width=None, height=None):
-    """Read MP4 metadata and NAL headers only. Preserve sample bytes and timing."""
+    """Read the MP4 index and codec headers. Preserve sample bytes and timing."""
     try:
         return _build(view, descriptor, count, width, height)
     except VideoClipError:
@@ -173,8 +137,11 @@ def _build(v, d, n, width, height):
     # Build both directions of the presentation-order to decode-order mapping.
     # Clip boundaries must enclose exactly one contiguous sequence of packets.
     order = np.arange(len(pts), dtype=np.int64)
+    codec = bytes(entry[4:8])
     ctts = _child(stbl, b"ctts", required=False)
     if ctts is not None:
+        _require(codec != b"av01", "unsupported_av1_reordering")
+        _require(codec != b"mp4v", "unsupported_mp4v_reordering")
         repeats, delta = _runs(ctts, composition=True)
         order = np.argsort(order * step + np.repeat(delta, repeats), kind="stable")
     chosen = order[first:first + n]
@@ -184,17 +151,18 @@ def _build(v, d, n, width, height):
     offsets = _sample_offsets(stbl, len(pts), d.length)
     size_table = _child(stbl, b"stsz")
     fixed = _uint(size_table, 4)
-    sizes = (
-        np.full(n, fixed, dtype=">u4")
+    sample_sizes = (
+        np.broadcast_to(np.array(fixed, dtype=">u4"), (len(pts),))
         if fixed
-        else np.frombuffer(size_table, dtype=">u4", count=n, offset=12 + 4 * lo)
+        else np.frombuffer(size_table, dtype=">u4", count=len(pts), offset=12)
     )
+    sizes = sample_sizes[lo:hi]
     _require(np.all(np.diff(offsets[lo:hi]) == sizes[:-1]), "non_contiguous_samples")
     start = int(offsets[lo])
     length = int(sizes.sum())
     _require(0 < length < 2**32 - 8 and 0 <= start < start + length <= d.length, "bad_byte_extent")
 
-    _check_idr(v, entry, start, int(sizes[0]))
+    check_samples(v, entry, offsets, sample_sizes, lo, keys[:, 0], stop=hi)
 
     # Rebase the track to PTS=0, retaining B-frame display order via ctts and elst.
     presentation = np.argsort(chosen)

@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.CatalystTypeConverters;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils;
 import org.apache.spark.sql.types.StructType;
+import org.apache.spark.unsafe.types.UTF8String;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -71,6 +72,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class SparkInternalRowTest {
 
     @TempDir java.nio.file.Path tempPath;
+
+    @Test
+    public void testWideDecimalFromString() {
+        StructType schema = SparkTypeUtils.fromPaimonRowType(RowType.of(DataTypes.DECIMAL(39, 2)));
+        SparkInternalRowWrapper row =
+                new SparkInternalRowWrapper(schema, 1)
+                        .replace(
+                                new GenericInternalRow(new Object[] {UTF8String.fromString("10")}));
+        assertThat(row.getDecimal(0, 39, 2).toString()).isEqualTo("10.00");
+        assertThatThrownBy(() -> row.getDecimal(0, 39, 38))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(39, 38)");
+    }
 
     @Test
     public void testCompactDecimalRead() {

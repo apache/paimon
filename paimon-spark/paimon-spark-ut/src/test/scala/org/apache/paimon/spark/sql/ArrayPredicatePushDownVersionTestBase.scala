@@ -19,9 +19,9 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.spark.PaimonSparkTestBase
-import org.apache.paimon.spark.catalyst.optimizer.{PaimonArrayContains, PaimonArraysOverlap, PushDownArrayPredicates}
+import org.apache.paimon.spark.catalyst.optimizer.{PaimonArrayContains, PaimonArrayExists, PaimonArraysOverlap, PushDownArrayPredicates}
 
-import org.apache.spark.sql.catalyst.expressions.{ArrayContains, ArraysOverlap, Expression}
+import org.apache.spark.sql.catalyst.expressions.{ArrayContains, ArrayExists, ArraysOverlap, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 
 abstract class ArrayPredicatePushDownVersionTestBase extends PaimonSparkTestBase {
@@ -38,11 +38,17 @@ abstract class ArrayPredicatePushDownVersionTestBase extends PaimonSparkTestBase
 
   test("rewrite array predicates only for supported Spark versions") {
     withTable("t") {
-      sql("CREATE TABLE t (id INT, tags ARRAY<STRING>)")
+      sql(
+        "CREATE TABLE t (id INT, tags ARRAY<STRING>, entries ARRAY<STRUCT<tag_id: BIGINT, tag_key: STRING>>)")
 
       Seq(
         "SELECT * FROM t WHERE array_contains(tags, 'red')",
-        "SELECT * FROM t WHERE arrays_overlap(tags, array('red', 'blue'))"
+        "SELECT * FROM t WHERE arrays_overlap(tags, array('red', 'blue'))",
+        "SELECT * FROM t WHERE exists(tags, x -> x = 'red')",
+        "SELECT * FROM t WHERE array_contains(entries.tag_id, 10L)",
+        "SELECT * FROM t WHERE arrays_overlap(entries.tag_id, array(10L, 20L))",
+        "SELECT * FROM t WHERE array_contains(transform(entries, x -> x.tag_id), 10L)",
+        "SELECT * FROM t WHERE exists(entries, x -> x.tag_id = 10L)"
       ).foreach {
         query =>
           val optimizedPlan = sql(query).queryExecution.optimizedPlan
@@ -60,7 +66,7 @@ abstract class ArrayPredicatePushDownVersionTestBase extends PaimonSparkTestBase
     containsExpression(
       plan,
       {
-        case _: PaimonArrayContains | _: PaimonArraysOverlap => true
+        case _: PaimonArrayContains | _: PaimonArraysOverlap | _: PaimonArrayExists => true
         case _ => false
       })
 
@@ -68,7 +74,7 @@ abstract class ArrayPredicatePushDownVersionTestBase extends PaimonSparkTestBase
     containsExpression(
       plan,
       {
-        case _: ArrayContains | _: ArraysOverlap => true
+        case _: ArrayContains | _: ArraysOverlap | _: ArrayExists => true
         case _ => false
       })
 

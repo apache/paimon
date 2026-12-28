@@ -85,6 +85,12 @@ public abstract class FileIndexReader implements FunctionVisitor<FileIndexResult
     }
 
     @Override
+    public FileIndexResult visitTextMatch(
+            FieldRef fieldRef, String query, boolean all, String options) {
+        return REMAIN;
+    }
+
+    @Override
     public FileIndexResult visitArrayContains(FieldRef fieldRef, Object literal) {
         return REMAIN;
     }

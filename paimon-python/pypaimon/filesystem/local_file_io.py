@@ -65,6 +65,11 @@ class LocalFileIO(FileIO):
         self.filesystem = PaimonLocalFileSystem()
         self.uri_reader_factory = UriReaderFactory(self.properties)
     
+    def __reduce__(self):
+        if type(self) is LocalFileIO:
+            return LocalFileIO, (self.path, self.properties)
+        return super().__reduce__()
+
     @staticmethod
     def create():
         return LocalFileIO()
@@ -140,6 +145,7 @@ class LocalFileIO(FileIO):
                     else pafs.FileType.NotFound
                 )
                 self.mtime = stat_info.st_mtime
+                self.mtime_ns = stat_info.st_mtime_ns
         
         return LocalFileStatus(file_path, path)
     

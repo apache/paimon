@@ -144,7 +144,7 @@ def append_only_table(local_paimon_catalog):
             pa.field("dt", pa.string()),
         ]),
         partition_keys=["dt"],
-        options={"bucket": "1", "file.format": "parquet"},
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
     )
     catalog.create_table("test_db.append_table", schema, ignore_if_exists=False)
     return catalog.get_table("test_db.append_table"), tmp_path
@@ -521,7 +521,7 @@ def test_read_paimon_multiple_batches(local_paimon_catalog):
             ]
         ),
         partition_keys=["dt"],
-        options={"bucket": "1", "file.format": "parquet"},
+        options={"bucket": "1", "bucket-key": "id", "file.format": "parquet"},
     )
     catalog.create_table("test_db.multi_batch", schema, ignore_if_exists=False)
     table = catalog.get_table("test_db.multi_batch")

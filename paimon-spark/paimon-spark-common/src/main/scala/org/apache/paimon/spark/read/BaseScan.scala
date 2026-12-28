@@ -81,8 +81,10 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
   def inputPartitions: Seq[PaimonInputPartition] = getInputPartitions(inputSplits)
 
   protected def getInputSplits: Array[Split]
+  protected def parquetPrefetchDepth: Int = 0
+
   protected def getInputPartitions(splits: Array[Split]): Seq[PaimonInputPartition] = {
-    BinPackingSplits(coreOptions, readRowSizeRatio).pack(splits)
+    BinPackingSplits(coreOptions, readRowSizeRatio).pack(splits, parquetPrefetchDepth)
   }
 
   val coreOptions: CoreOptions = CoreOptions.fromMap(table.options())
@@ -128,7 +130,9 @@ trait BaseScan extends Scan with SupportsReportStatistics with Logging {
     }
 
     if (ROW_TRACKING_META_COLUMNS.contains(fieldName)) {
-      if (!coreOptions.rowTrackingEnabled()) {
+      val physicalPosition = fieldName == ROW_ID_COLUMN && !table.primaryKeys().isEmpty &&
+        pushedVectorSearch.exists(_.distanceRange() != null)
+      if (!coreOptions.rowTrackingEnabled() && !physicalPosition) {
         throw new UnsupportedOperationException(
           s"Only row-tracking tables support metadata column: $fieldName")
       }

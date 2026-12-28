@@ -154,13 +154,57 @@ abstract class AbstractDataTableScan implements DataTableScan {
         TableQueryAuthResult queryAuthResult = applyAuthRules();
         applyAuthReadType(queryAuthResult);
         Plan plan = planWithoutAuth();
+        if (options.queryAuthEnabled()
+                && options.dataEvolutionEnabled()
+                && options.startupMode() == CoreOptions.StartupMode.INCREMENTAL) {
+            queryAuthResult = authorizeComparison(plan, queryAuthResult);
+        }
+        protectDiffSnapshots(plan);
         if (queryAuthResult != null) {
             plan = queryAuthResult.convertPlan(plan);
         }
         return plan;
     }
 
+    @Nullable
+    private TableQueryAuthResult authorizeComparison(
+            Plan plan, @Nullable TableQueryAuthResult initial) {
+        // All paired splits share one comparison projection, known only after manifest planning.
+        for (Split split : plan.splits()) {
+            if (!(split instanceof RowDiffSplit)) {
+                continue;
+            }
+            List<String> columns = ((RowDiffSplit) split).comparisonFields(schema, schemaManager);
+            if (readType == null || readType.getFieldNames().containsAll(columns)) {
+                break;
+            }
+            TableQueryAuthResult expanded = authQuery(columns);
+            // Pruning has already used the original filter and masks.
+            TableQueryAuthResult empty = new TableQueryAuthResult(null, null);
+            TableQueryAuthResult previous = initial == null ? empty : initial;
+            TableQueryAuthResult current = expanded == null ? empty : expanded;
+            Set<String> added = new HashSet<>(current.extractColumnMasking().keySet());
+            added.removeAll(previous.extractColumnMasking().keySet());
+            checkArgument(
+                    previous.hasSameRowFilter(current)
+                            && current.extractColumnMasking()
+                                    .entrySet()
+                                    .containsAll(previous.extractColumnMasking().entrySet())
+                            && columns.containsAll(added)
+                            && Collections.disjoint(added, readType.getFieldNames())
+                            && Collections.disjoint(
+                                    added, PredicateVisitor.collectFieldNames(userFilter))
+                            && Collections.disjoint(added, partitionFilterFields),
+                    "Authorization rules changed while planning DIFF.");
+            return expanded;
+        }
+        return initial;
+    }
+
     protected abstract TableScan.Plan planWithoutAuth();
+
+    /** Create read protection only after all comparison columns have been authorized. */
+    protected void protectDiffSnapshots(Plan plan) {}
 
     private void applyAuthFilter(@Nullable Predicate authPredicate) {
         if (Objects.equals(authPredicate, appliedAuthPredicate)
@@ -303,16 +347,25 @@ abstract class AbstractDataTableScan implements DataTableScan {
 
     @Nullable
     protected TableQueryAuthResult authQuery() {
+        return authQuery(Collections.emptyList());
+    }
+
+    @Nullable
+    private TableQueryAuthResult authQuery(List<String> comparisonFields) {
         if (!options.queryAuthEnabled()) {
             return null;
         }
         List<String> select = readType == null ? null : readType.getFieldNames();
-        if (select != null && (userFilter != null || !partitionFilterFields.isEmpty())) {
+        if (select != null
+                && (userFilter != null
+                        || !partitionFilterFields.isEmpty()
+                        || !comparisonFields.isEmpty())) {
             // Authorize query operands before pruning or reading their values. Dependencies of
             // trusted row filters and masks are supplied by the catalog and are not user selects.
             Set<String> fields = new LinkedHashSet<>(select);
             fields.addAll(PredicateVisitor.collectFieldNames(userFilter));
             fields.addAll(partitionFilterFields);
+            fields.addAll(comparisonFields);
             select = new ArrayList<>(fields);
         }
         TableQueryAuthResult result = queryAuth.auth(select);
@@ -660,6 +713,14 @@ abstract class AbstractDataTableScan implements DataTableScan {
                             snapshotManager,
                             toSnapshotScanMode(scanMode));
                 } else {
+                    if (options.dataEvolutionEnabled()
+                            && startTag.get().id() == endTag.get().id()
+                            && !startTag.get()
+                                    .trimToSnapshot()
+                                    .equals(endTag.get().trimToSnapshot())) {
+                        throw new IllegalStateException(
+                                "Tags refer to different snapshots with the same ID.");
+                    }
                     return IncrementalDiffStartingScanner.betweenTags(
                             startTag.get(), endTag.get(), snapshotManager, incrementalBetween);
                 }

@@ -63,9 +63,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -87,6 +89,8 @@ import static org.apache.paimon.CoreOptions.LIST_AGG_DELIMITER;
 import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY;
 import static org.apache.paimon.CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS;
 import static org.apache.paimon.CoreOptions.MAP_STORAGE_LAYOUT;
+import static org.apache.paimon.CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS;
+import static org.apache.paimon.CoreOptions.MERGE_MAP_TS_FIELD;
 import static org.apache.paimon.CoreOptions.NESTED_KEY;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE;
 import static org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP;
@@ -119,6 +123,17 @@ final class SchemaManagerUtils {
             throws Catalog.ColumnAlreadyExistException, Catalog.ColumnNotExistException {
         Map<String, String> oldOptions = new HashMap<>(oldTableSchema.options());
         Map<String, String> newOptions = new HashMap<>(oldTableSchema.options());
+
+        // A name can be reused in one ALTER, so apply stats mode changes in order.
+        Set<String> renamedStatsKeys = new HashSet<>();
+        for (RenameColumn rename : Iterables.filter(changes, RenameColumn.class)) {
+            if (rename.fieldNames().length == 1) {
+                renamedStatsKeys.add(statsModeKey(rename.fieldNames()[0]));
+                renamedStatsKeys.add(statsModeKey(rename.newName()));
+            }
+        }
+        Map<String, String> statsModeSources = new HashMap<>();
+
         boolean disableNullToNotNull =
                 Boolean.parseBoolean(
                         oldOptions.getOrDefault(
@@ -163,8 +178,9 @@ final class SchemaManagerUtils {
                 if (hasSnapshots.get() && !unchanged) {
                     checkAlterTableOption(oldOptions, setOption.key(), oldValue, newValue);
                 }
-                if (!unchanged) {
+                if (!unchanged || renamedStatsKeys.contains(setOption.key())) {
                     newOptions.put(setOption.key(), setOption.value());
+                    statsModeSources.remove(setOption.key());
                 }
             } else if (change instanceof RemoveOption) {
                 RemoveOption removeOption = (RemoveOption) change;
@@ -174,7 +190,18 @@ final class SchemaManagerUtils {
                 if (hasSnapshots.get()) {
                     checkResetTableOption(oldOptions, removeOption.key());
                 }
-                newOptions.remove(removeOption.key());
+                String key = removeOption.key();
+                newOptions.remove(key);
+                statsModeSources.remove(key);
+                // A reset can still refer to the old name, unless another column now owns it.
+                if (statsModeSources.containsValue(key)
+                        && newFields.stream().noneMatch(f -> statsModeKey(f.name()).equals(key))) {
+                    for (Map.Entry<String, String> entry : statsModeSources.entrySet()) {
+                        if (entry.getValue().equals(key)) {
+                            newOptions.remove(entry.getKey());
+                        }
+                    }
+                }
             } else if (change instanceof UpdateComment) {
                 UpdateComment updateComment = (UpdateComment) change;
                 newComment = updateComment.comment();
@@ -293,6 +320,9 @@ final class SchemaManagerUtils {
                                             field.defaultValue(),
                                             field.generationExpression());
                             newFields.set(i, newField);
+                            if (rename.fieldNames().length == 1) {
+                                moveStatsMode(rename, newOptions, statsModeSources);
+                            }
                             return;
                         }
                     }
@@ -302,6 +332,11 @@ final class SchemaManagerUtils {
                 dropColumnValidation(oldTableSchema, drop);
                 if (drop.fieldNames().length == 1) {
                     String dropName = drop.fieldNames()[0];
+                    String key = statsModeKey(dropName);
+                    if (renamedStatsKeys.contains(key)) {
+                        newOptions.remove(key);
+                        statsModeSources.remove(key);
+                    }
                     newFields.stream()
                             .filter(f -> f.name().equals(dropName))
                             .findFirst()
@@ -475,6 +510,7 @@ final class SchemaManagerUtils {
                         newSchema.primaryKeys(),
                         applyRenameColumnToSequenceGroupDeleteOption(newSchema, changes),
                         newSchema.comment());
+        newTableSchema.options().keySet().forEach(CoreOptions::validateSchemaOption);
         String strategy = DATA_FILE_EXTERNAL_PATHS_STRATEGY.key();
         SchemaValidation.validateExternalPathStrategyChange(
                 oldOptions.get(strategy), newTableSchema.options().get(strategy));
@@ -651,6 +687,21 @@ final class SchemaManagerUtils {
         }
     }
 
+    private static String statsModeKey(String fieldName) {
+        return FIELDS_PREFIX + "." + fieldName + "." + CoreOptions.STATS_MODE_SUFFIX;
+    }
+
+    private static void moveStatsMode(
+            RenameColumn rename, Map<String, String> options, Map<String, String> sources) {
+        String key = statsModeKey(rename.fieldNames()[0]);
+        String target = statsModeKey(rename.newName());
+        String mode = options.remove(key);
+        String source = sources.remove(key);
+        if (mode != null && options.putIfAbsent(target, mode) == null) {
+            sources.put(target, source == null ? key : source);
+        }
+    }
+
     static Map<String, String> applyRenameColumnsToOptions(
             Map<String, String> options, Iterable<SchemaChange> changes) {
         Iterable<RenameColumn> renameColumns =
@@ -701,6 +752,13 @@ final class SchemaManagerUtils {
                                 FIELDS_PREFIX + "." + fieldName + "." + PRODUCT_FAIL_ON_OVERFLOW,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + DISTINCT,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + LIST_AGG_DELIMITER,
+                        fieldName -> FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_TS_FIELD,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + MERGE_MAP_OVERWRITE_ON_EQUAL_TS,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + MAP_STORAGE_LAYOUT,
                         fieldName ->
                                 FIELDS_PREFIX
@@ -740,6 +798,8 @@ final class SchemaManagerUtils {
                     matchedSuffix = SEQUENCE_GROUP;
                 } else if (key.endsWith(NESTED_KEY)) {
                     matchedSuffix = NESTED_KEY;
+                    // The value names fields of the array element.
+                    valueContainsFieldNames = false;
                 }
 
                 if (matchedSuffix != null) {

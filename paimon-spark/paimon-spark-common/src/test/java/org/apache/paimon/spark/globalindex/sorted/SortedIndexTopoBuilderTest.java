@@ -18,23 +18,43 @@
 
 package org.apache.paimon.spark.globalindex.sorted;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.GlobalIndexKeyExtractor;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.bitmap.MultiValueGlobalIndexer;
+import org.apache.paimon.globalindex.sorted.SortedGlobalIndexScanner;
+import org.apache.paimon.index.GlobalIndexMeta;
+import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.memory.MemorySlice;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaUtils;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder.BuildTaskLookup;
 import org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder.SortedBuildTask;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.SpecialFields;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.RowRangeIndex;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -44,13 +64,16 @@ import org.apache.spark.sql.catalyst.plans.logical.Sort;
 import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning;
 import org.apache.spark.sql.functions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,6 +81,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link SortedIndexTopoBuilder}. */
 public class SortedIndexTopoBuilderTest {
+
+    @TempDir java.nio.file.Path tempDir;
 
     private static final String TASK_ID = "task_id";
     private static final String INDEX_KEY = "index_key";
@@ -264,6 +289,60 @@ public class SortedIndexTopoBuilderTest {
         tasks.add(new SortedBuildTask(0, new Range(0, 1499), new byte[0]));
 
         assertThat(SortedIndexTopoBuilder.calculateParallelism(tasks, 1000L, 16)).isEqualTo(1);
+    }
+
+    @Test
+    void testPreserveDeletedIndexEntriesWhenRefreshHasEmptySplits() throws Exception {
+        Path tablePath = new Path(tempDir.toUri());
+        Options options = new Options();
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.FILE_FORMAT.key(), "avro")
+                        .build();
+        TableSchema tableSchema =
+                SchemaUtils.forceCommit(
+                        new FileSystemSchemaManager(LocalFileIO.create(), tablePath), schema);
+        FileStoreTable table =
+                FileStoreTableFactory.create(LocalFileIO.create(), tablePath, tableSchema);
+
+        DataField field = new DataField(0, "id", DataTypes.INT());
+        RowType readType = SpecialFields.rowTypeWithRowId(RowType.of(field));
+        IndexFileMeta staleIndex =
+                new IndexFileMeta("btree", "stale-index", 128L, 10L, (GlobalIndexMeta) null, null);
+        IndexManifestEntry deletedEntry =
+                new IndexManifestEntry(FileKind.DELETE, BinaryRow.EMPTY_ROW, 0, staleIndex);
+        SortedGlobalIndexScanner scanner =
+                new SortedGlobalIndexScanner(table, "btree", options) {
+                    @Override
+                    public Optional<ScanResult<DataSplit>> incrementalScan() {
+                        return Optional.of(
+                                new ScanResult<DataSplit>(
+                                        1L,
+                                        RowRangeIndex.create(
+                                                Collections.singletonList(new Range(0, 9))),
+                                        Collections.emptyList(),
+                                        Collections.singletonList(deletedEntry)));
+                    }
+                };
+
+        List<CommitMessage> messages =
+                new SortedIndexTopoBuilder()
+                        .buildIndex(
+                                null,
+                                null,
+                                null,
+                                table,
+                                "btree",
+                                readType,
+                                field,
+                                Collections.emptyList(),
+                                options,
+                                () -> scanner);
+
+        assertThat(messages).hasSize(1);
+        CommitMessageImpl commit = (CommitMessageImpl) messages.get(0);
+        assertThat(commit.newFilesIncrement().deletedIndexFiles()).containsExactly(staleIndex);
     }
 
     private static Dataset<Row> taskInput(SparkSession spark, long taskId) {

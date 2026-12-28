@@ -24,9 +24,6 @@ from pypaimon.execution.native.table import _options_to_native
 
 
 def _native_reader_type():
-    from pypaimon.execution.native.runtime import native_runtime_available
-    if not native_runtime_available():
-        return None
     from pypaimon_rust.datafusion import VindexVectorGlobalIndexReader
     return VindexVectorGlobalIndexReader
 
@@ -69,6 +66,8 @@ class NativeVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
         return _completed_future(results)
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
+        if include_row_ids is not None and include_row_ids.is_empty():
+            return [None] * len(vectors)
         self._ensure_loaded()
         results = self._reader.search(
             vectors, limit, filter_bytes=_filter_bytes(include_row_ids),

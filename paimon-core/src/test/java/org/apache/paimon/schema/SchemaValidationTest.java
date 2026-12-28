@@ -56,6 +56,43 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SchemaValidationTest {
 
+    @Test
+    void testWideDecimalIcebergMetadata() {
+        TableSchema schema =
+                TableSchema.create(
+                        0,
+                        Schema.newBuilder()
+                                .column("amounts", DataTypes.ARRAY(DataTypes.DECIMAL(76, 38)))
+                                .option("metadata.iceberg.storage", "table-location")
+                                .build());
+        assertThatThrownBy(() -> validateTableSchema(schema))
+                .hasMessageContaining("Iceberg metadata does not support DECIMAL precision");
+        assertThatThrownBy(
+                        () ->
+                                SchemaValidation.validateHistoricalIcebergTypes(
+                                        () -> singletonList(schema),
+                                        new CoreOptions(schema.options())))
+                .hasMessageContaining("Iceberg metadata does not support DECIMAL precision");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"file.format.per.level", "changelog-file.format"})
+    void testWideDecimalOrcOverride(String option) {
+        Schema.Builder builder =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amounts", DataTypes.ARRAY(DataTypes.DECIMAL(76, 38)))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("changelog-producer", "input")
+                        .option("file.format", "parquet");
+        validateTableSchema(TableSchema.create(0, builder.build()));
+        builder.option(option, option.equals("file.format.per.level") ? "0:orc" : "orc");
+        assertThatThrownBy(() -> validateTableSchema(TableSchema.create(0, builder.build())))
+                .hasMessageContaining("ORC does not support DECIMAL")
+                .hasMessageContaining(option);
+    }
+
     @ParameterizedTest
     @ValueSource(
             strings = {

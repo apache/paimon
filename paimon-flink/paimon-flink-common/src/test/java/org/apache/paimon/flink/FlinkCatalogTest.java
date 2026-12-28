@@ -346,6 +346,15 @@ public class FlinkCatalogTest extends FlinkCatalogTestBase {
         checkCreateTable(path1, table, (CatalogTable) catalog.getTable(path1));
     }
 
+    @Test
+    public void testTimeTravelOptionsAreDynamicOnly() throws Exception {
+        catalog.createDatabase(path1.getDatabaseName(), null, false);
+        CatalogTable table = createTable(Collections.singletonMap("scan.snapshot-id", "1"));
+        assertThatThrownBy(() -> catalog.createTable(path1, table, false))
+                .hasStackTraceContaining("dynamic option");
+        assertThat(catalog.tableExists(path1)).isFalse();
+    }
+
     @ParameterizedTest
     @MethodSource("batchOptionProvider")
     public void testAlterPartitionedTable(Map<String, String> options) throws Exception {
@@ -917,10 +926,9 @@ public class FlinkCatalogTest extends FlinkCatalogTestBase {
             options.put("is_streaming", String.valueOf(isStreaming));
             options.put("scan.mode", mode.toString());
             if (mode == CoreOptions.StartupMode.FROM_SNAPSHOT
-                    || mode == CoreOptions.StartupMode.FROM_SNAPSHOT_FULL) {
-                options.put("scan.snapshot-id", "1");
-            } else if (mode == CoreOptions.StartupMode.FROM_TIMESTAMP) {
-                options.put("scan.timestamp-millis", System.currentTimeMillis() + "");
+                    || mode == CoreOptions.StartupMode.FROM_SNAPSHOT_FULL
+                    || mode == CoreOptions.StartupMode.FROM_TIMESTAMP) {
+                continue;
             } else if (mode == CoreOptions.StartupMode.FROM_FILE_CREATION_TIME) {
                 options.put(SCAN_FILE_CREATION_TIME_MILLIS.key(), System.currentTimeMillis() + "");
             } else if (mode == CoreOptions.StartupMode.INCREMENTAL) {

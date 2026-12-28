@@ -512,7 +512,56 @@ try (RecordReader<InternalRow> reader = readBuilder.newRead().createReader(plan)
 
 </Tabs>
 
-### Distance Range Search (Java)
+### Distance Range Search
+
+#### Spark SQL
+
+Pass `min_distance`, `max_distance`, or both to `vector_search` on a column with a configured
+vector index. Both bounds are inclusive. Use squared Euclidean distance for L2, one minus
+cosine similarity for cosine, and the negative dot product for inner product.
+
+Set `k = 0` to stream every match. A positive `k` selects the nearest matches after applying
+the distance bounds, pushed filters and deletion vectors. For example, this query selects
+up to ten active items within the distance range.
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'items', 'embedding', array(0.1f, 0.2f, 0.3f), 10,
+    map('min_distance', '0.05', 'max_distance', '0.2')
+)
+WHERE status = 'active'
+ORDER BY __paimon_search_score DESC, id;
+```
+
+Use `LATERAL` to search separately for each input vector. This example streams all matches
+for each query and uses a string to specify the upper bound.
+
+```sql
+SELECT q.query_id, r.id, r.__paimon_search_score
+FROM VALUES (1, array(1.0f, 0.0f, 0.0f)), (2, array(0.0f, 1.0f, 0.0f))
+AS q(query_id, v),
+LATERAL (
+    SELECT id, __paimon_search_score
+    FROM vector_search('items', 'embedding', q.v, 0, 'max_distance=0.2')
+) r;
+```
+
+For a standalone query with a positive `k` and `vector-search.distribute.enabled=true`,
+Spark can search buckets in parallel. When two distances round to the same score, Spark uses
+the original distances to select the nearer match.
+
+The default `detail` mode also searches eligible compacted files without an active index.
+Use `vector-index.search-mode=fast` to search only indexed files.
+
+In a primary-key range query, `_ROW_ID` is the row position within its source file. Different
+files can have the same position. Use the primary key to identify a row across files.
+
+Partitioned tables require `spark.paimon.read.allow.fullScan=true`, even with a partition
+filter. Queries with `k = 0` do not support automatic read protection tags
+(`scan.plan-auto-tag-for-read.time-retained`).
+
+#### Java
 
 Use `newVectorRangeRead` on a configured single-vector column. The same Java API works on
 [Data Evolution tables](../multimodal-table/global-index/vector). On a primary-key table,

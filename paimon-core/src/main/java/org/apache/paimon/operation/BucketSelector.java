@@ -31,15 +31,18 @@ import org.apache.paimon.predicate.In;
 import org.apache.paimon.predicate.LeafPredicate;
 import org.apache.paimon.predicate.PartitionValuePredicateVisitor;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BiFilter;
 
 import org.apache.paimon.shade.guava30.com.google.common.collect.ImmutableSet;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -66,6 +69,9 @@ public class BucketSelector implements ManifestBucketFilter {
     private final RowType partitionType;
     private final RowType bucketKeyType;
     private final Predicate predicate;
+    @Nullable private final Predicate keyFilter;
+    // The same key predicate can be routed once per bucket count across partitions.
+    private final Map<Integer, Map<Integer, Predicate>> filtersByBucketCount;
     private final Map<BinaryRow, Optional<PartitionSelector>> partitionSelectors;
     private final Optional<PartitionSelector> manifestSelector;
 
@@ -97,6 +103,19 @@ public class BucketSelector implements ManifestBucketFilter {
             RowType rowType,
             RowType partitionType,
             RowType bucketKeyType) {
+        this(predicate, coreOptions, rowType, partitionType, bucketKeyType, null);
+    }
+
+    BucketSelector(
+            Predicate predicate,
+            CoreOptions coreOptions,
+            RowType rowType,
+            RowType partitionType,
+            RowType bucketKeyType,
+            @Nullable Predicate keyFilter) {
+        this.keyFilter = keyFilter;
+        this.filtersByBucketCount =
+                keyFilter == null ? Collections.emptyMap() : new ConcurrentHashMap<>();
         this.predicate = predicate;
         this.coreOptions = coreOptions;
         this.rowType = rowType;
@@ -129,6 +148,11 @@ public class BucketSelector implements ManifestBucketFilter {
         return manifestSelector
                 .map(selector -> selector.mayContain(minBucket, maxBucket, totalBuckets))
                 .orElse(true);
+    }
+
+    Predicate keyFilterForBucket(int bucket, int totalBuckets, Predicate fallback) {
+        Map<Integer, Predicate> filters = filtersByBucketCount.get(totalBuckets);
+        return filters == null ? fallback : filters.getOrDefault(bucket, fallback);
     }
 
     private Optional<PartitionSelector> createPartitionSelector(BinaryRow partition) {
@@ -164,8 +188,9 @@ public class BucketSelector implements ManifestBucketFilter {
         // across concurrent partition selectors.
         BucketFunction bucketFunction = BucketFunction.create(coreOptions, bucketKeyType);
 
+        List<Predicate> conjuncts = splitAnd(bucketPredicate);
         nextAnd:
-        for (Predicate andPredicate : splitAnd(bucketPredicate)) {
+        for (Predicate andPredicate : conjuncts) {
             Integer reference = null;
             List<Object> values = new ArrayList<>();
             for (Predicate orPredicate : splitOr(andPredicate)) {
@@ -228,7 +253,15 @@ public class BucketSelector implements ManifestBucketFilter {
                 new ArrayList<>(),
                 0);
 
-        return Optional.of(new PartitionSelector(bucketKeys, bucketFunction));
+        // Only replace a complete single-key IN (or its equivalent OR of equalities).
+        boolean route =
+                keyFilter != null
+                        && bucketValues.length == 1
+                        && rowCount > 1
+                        && conjuncts.size() == 1
+                        && keyFilter.equals(bucketPredicate);
+        return Optional.of(
+                new PartitionSelector(bucketKeys, bucketFunction, route ? bucketValues[0] : null));
     }
 
     private static void assembleRows(
@@ -250,7 +283,7 @@ public class BucketSelector implements ManifestBucketFilter {
     }
 
     @ThreadSafe
-    private static class PartitionSelector implements BiFilter<Integer, Integer> {
+    private class PartitionSelector implements BiFilter<Integer, Integer> {
 
         private final List<BinaryRow> bucketKeys;
 
@@ -258,25 +291,48 @@ public class BucketSelector implements ManifestBucketFilter {
 
         private final Map<Integer, Set<Integer>> buckets = new ConcurrentHashMap<>();
 
-        public PartitionSelector(List<BinaryRow> bucketKeys, BucketFunction bucketFunction) {
+        @Nullable private final List<Object> literals;
+
+        private PartitionSelector(
+                List<BinaryRow> bucketKeys,
+                BucketFunction bucketFunction,
+                @Nullable List<Object> literals) {
+            this.literals = literals;
             this.bucketKeys = bucketKeys;
             this.bucketFunction = bucketFunction;
         }
 
         @Override
         public boolean test(Integer bucket, Integer numBucket) {
-            return buckets.computeIfAbsent(numBucket, k -> createBucketSet(numBucket))
-                    .contains(bucket);
+            return buckets.computeIfAbsent(numBucket, this::createBucketSet).contains(bucket);
         }
 
         // Different bucket counts can miss the cache concurrently. The provider function is
         // confined to this selector, but is not required to support overlapping calls.
         private synchronized Set<Integer> createBucketSet(int numBucket) {
+            if (literals != null && numBucket > 1) {
+                return filtersByBucketCount
+                        .computeIfAbsent(numBucket, this::groupKeyFilters)
+                        .keySet();
+            }
             ImmutableSet.Builder<Integer> builder = new ImmutableSet.Builder<>();
             for (BinaryRow key : bucketKeys) {
                 builder.add(bucketFunction.bucket(key, numBucket));
             }
             return builder.build();
+        }
+
+        private Map<Integer, Predicate> groupKeyFilters(int numBucket) {
+            // For a single field, assembleRows preserves literal order.
+            Map<Integer, List<Object>> grouped = new HashMap<>();
+            for (int i = 0; i < bucketKeys.size(); i++) {
+                int bucket = bucketFunction.bucket(bucketKeys.get(i), numBucket);
+                grouped.computeIfAbsent(bucket, k -> new ArrayList<>()).add(literals.get(i));
+            }
+            PredicateBuilder builder = new PredicateBuilder(bucketKeyType);
+            Map<Integer, Predicate> filters = new HashMap<>();
+            grouped.forEach((bucket, values) -> filters.put(bucket, builder.in(0, values)));
+            return filters;
         }
 
         private boolean mayContain(int minBucket, int maxBucket, int totalBuckets) {

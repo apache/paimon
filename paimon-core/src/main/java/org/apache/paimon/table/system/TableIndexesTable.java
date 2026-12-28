@@ -21,16 +21,19 @@ package org.apache.paimon.table.system;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.DeletionVectorMeta;
 import org.apache.paimon.index.GlobalIndexMeta;
 import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMetaSerializer;
 import org.apache.paimon.manifest.IndexManifestEntry;
+import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
@@ -56,6 +59,8 @@ import org.apache.paimon.shade.guava30.com.google.common.collect.Iterators;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -89,7 +94,8 @@ public class TableIndexesTable implements ReadonlyTable {
                             new DataField(7, "row_range_start", new BigIntType(true)),
                             new DataField(8, "row_range_end", new BigIntType(true)),
                             new DataField(9, "index_field_id", new IntType(true)),
-                            new DataField(10, "index_field_name", newStringType(true))));
+                            new DataField(10, "index_field_name", newStringType(true)),
+                            new DataField(11, "scan_snapshot_id", new BigIntType(true))));
 
     private final FileStoreTable dataTable;
 
@@ -110,6 +116,11 @@ public class TableIndexesTable implements ReadonlyTable {
     @Override
     public String name() {
         return dataTable.name() + SYSTEM_TABLE_SPLITTER + TABLE_INDEXES;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(dataTable, TABLE_INDEXES);
     }
 
     @Override
@@ -168,6 +179,8 @@ public class TableIndexesTable implements ReadonlyTable {
     private static class IndexesRead implements InnerTableRead {
 
         private RowType readType;
+        @Nullable private Predicate predicate;
+        private boolean executeFilter = false;
 
         private final FileStoreTable dataTable;
 
@@ -177,12 +190,19 @@ public class TableIndexesTable implements ReadonlyTable {
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
+            this.predicate = predicate;
             return this;
         }
 
         @Override
         public InnerTableRead withReadType(RowType readType) {
             this.readType = readType;
+            return this;
+        }
+
+        @Override
+        public TableRead executeFilter() {
+            this.executeFilter = true;
             return this;
         }
 
@@ -214,6 +234,13 @@ public class TableIndexesTable implements ReadonlyTable {
                                             indexManifestEntry,
                                             partitionCastExecutor,
                                             logicalRowType));
+            Predicate rowFilter =
+                    executeFilter
+                            ? predicate
+                            : LeafPredicateExtractor.rowFilterForTransforms(predicate);
+            if (rowFilter != null) {
+                rows = Iterators.filter(rows, rowFilter::test);
+            }
             if (readType != null) {
                 rows =
                         Iterators.transform(
@@ -233,6 +260,7 @@ public class TableIndexesTable implements ReadonlyTable {
                     indexManifestEntry.indexFile().dvRanges();
             GlobalIndexMeta globalMeta = indexManifestEntry.indexFile().globalIndexMeta();
             String indexFieldName = null;
+            Long scanSnapshotId = null;
             if (globalMeta != null) {
                 try {
                     indexFieldName =
@@ -246,6 +274,8 @@ public class TableIndexesTable implements ReadonlyTable {
                             globalMeta.indexFieldId(),
                             e);
                 }
+                scanSnapshotId =
+                        decodeScanSnapshotId(globalMeta, indexManifestEntry.indexFile().fileName());
             }
             return GenericRow.of(
                     partitionCastExecutor.cast(indexManifestEntry.partition()),
@@ -260,7 +290,26 @@ public class TableIndexesTable implements ReadonlyTable {
                     globalMeta != null ? globalMeta.rowRangeStart() : null,
                     globalMeta != null ? globalMeta.rowRangeEnd() : null,
                     globalMeta != null ? globalMeta.indexFieldId() : null,
-                    indexFieldName != null ? BinaryString.fromString(indexFieldName) : null);
+                    indexFieldName != null ? BinaryString.fromString(indexFieldName) : null,
+                    scanSnapshotId);
+        }
+
+        @Nullable
+        private static Long decodeScanSnapshotId(GlobalIndexMeta globalMeta, String fileName) {
+            byte[] sourceMeta = globalMeta.sourceMeta();
+            if (!DataEvolutionIndexSourceMeta.isDataEvolutionMeta(sourceMeta)) {
+                return null;
+            }
+            try {
+                return DataEvolutionIndexSourceMeta.deserialize(sourceMeta).scanSnapshotId();
+            } catch (IllegalArgumentException e) {
+                // Unsupported or corrupted source metadata should not fail index listing.
+                LOG.debug(
+                        "Failed to decode data-evolution source metadata for index file {}.",
+                        fileName,
+                        e);
+                return null;
+            }
         }
     }
 

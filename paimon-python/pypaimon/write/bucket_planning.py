@@ -188,7 +188,7 @@ class PostponeBucketPlanning:
                 .format(options.bucket())
             )
         bucket_function = str(
-            table.table_schema.options.get("bucket-function.type", "default")
+            table.options().get("bucket-function.type", "default")
         ).strip().lower()
         if bucket_function != "default":
             raise ValueError(

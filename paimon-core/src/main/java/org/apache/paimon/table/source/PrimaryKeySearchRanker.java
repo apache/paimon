@@ -50,28 +50,34 @@ public final class PrimaryKeySearchRanker {
     public static List<PrimaryKeySearchPosition> topKByScore(
             List<List<PrimaryKeySearchPosition>> rankings, int limit) {
         checkArgument(limit > 0, "Search result limit must be positive: %s.", limit);
+        // Vector scores are monotonic but can lose precision. For non-vector results both
+        // distances are NaN, so equal scores retain physical position order.
+        Comparator<PrimaryKeySearchPosition> bestFirst =
+                Comparator.comparingDouble(PrimaryKeySearchPosition::score)
+                        .reversed()
+                        .thenComparingDouble(position -> position.vectorDistance)
+                        .thenComparing(Comparator.naturalOrder());
         Map<PrimaryKeySearchPosition, PrimaryKeySearchPosition> unique = new HashMap<>();
         for (List<PrimaryKeySearchPosition> ranking : rankings) {
             for (PrimaryKeySearchPosition position : ranking) {
                 PrimaryKeySearchPosition previous = unique.get(position);
-                if (previous == null || LOCAL_BEST_FIRST.compare(position, previous) < 0) {
+                if (previous == null || bestFirst.compare(position, previous) < 0) {
                     unique.put(position, position);
                 }
             }
         }
 
-        PriorityQueue<PrimaryKeySearchPosition> topK =
-                new PriorityQueue<>(limit, LOCAL_BEST_FIRST.reversed());
+        PriorityQueue<PrimaryKeySearchPosition> topK = new PriorityQueue<>(bestFirst.reversed());
         for (PrimaryKeySearchPosition position : unique.values()) {
             if (topK.size() < limit) {
                 topK.add(position);
-            } else if (LOCAL_BEST_FIRST.compare(position, topK.peek()) < 0) {
+            } else if (bestFirst.compare(position, topK.peek()) < 0) {
                 topK.poll();
                 topK.add(position);
             }
         }
         List<PrimaryKeySearchPosition> result = new ArrayList<>(topK);
-        result.sort(LOCAL_BEST_FIRST);
+        result.sort(bestFirst);
         return Collections.unmodifiableList(result);
     }
 

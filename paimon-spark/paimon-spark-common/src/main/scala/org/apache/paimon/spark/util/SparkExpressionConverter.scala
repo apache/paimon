@@ -22,11 +22,13 @@ import org.apache.paimon.data.{BinaryString, Decimal, Timestamp}
 import org.apache.paimon.predicate._
 import org.apache.paimon.spark.{PaimonImplicits, SparkTypeUtils}
 import org.apache.paimon.spark.util.shim.TypeUtils.treatPaimonTimestampTypeAsSparkTimestampType
-import org.apache.paimon.types.{DataTypeChecks, DataTypeFamily, DecimalType, RowType}
+import org.apache.paimon.types.{ArrayType, DataTypeChecks, DataTypeFamily, DecimalType, RowType}
 import org.apache.paimon.types.DataTypeRoot._
+import org.apache.paimon.utils.TypeCheckUtils
 
 import org.apache.spark.sql.catalyst.util.{ArrayData, DateTimeUtils}
 import org.apache.spark.sql.connector.expressions.{Cast, Expression, Extract, GeneralScalarExpression, Literal, NamedReference}
+import org.apache.spark.sql.connector.expressions.filter.{Predicate => SparkPredicate}
 import org.apache.spark.sql.types.{ArrayType => SparkArrayType, BooleanType, ByteType, DataType => SparkDataType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType}
 
 import scala.collection.JavaConverters._
@@ -70,6 +72,59 @@ object SparkExpressionConverter {
   private val EXTRACT_DAY_OF_YEAR = "DAY_OF_YEAR"
   private val EXTRACT_WEEK = "WEEK"
   private val EXTRACT_YEAR_OF_WEEK = "YEAR_OF_WEEK"
+
+  /**
+   * Convert a Spark array target [[Expression]] to a Paimon [[Transform]] for array membership
+   * predicates. In addition to regular transforms, this decodes the `PaimonArrayField` V2 bridge
+   * (`tags = 'child_name'`) into an [[ArrayFieldTransform]].
+   */
+  def toPaimonArrayTransform(exp: Expression, rowType: RowType): Option[Transform] = exp match {
+    case p: SparkPredicate if p.name() == "=" =>
+      p.children() match {
+        case Array(ref: NamedReference, child: Literal[_])
+            if child.value() != null && child.dataType() == StringType =>
+          toPaimonArrayFieldTransform(ref, child.value().toString, rowType)
+        case _ => None
+      }
+    case _ => toPaimonTransform(exp, rowType)
+  }
+
+  private def toPaimonArrayFieldTransform(
+      ref: NamedReference,
+      childName: String,
+      rowType: RowType): Option[Transform] = {
+    val parts = ref.fieldNames()
+    if (parts.length != 1) {
+      return None
+    }
+    val index = rowType.getFieldIndex(parts.head)
+    if (index == -1) {
+      return None
+    }
+    val root = rowType.getField(parts.head)
+    root.`type`() match {
+      case arrayType: ArrayType =>
+        arrayType.getElementType match {
+          case elementRow: RowType =>
+            val childIndex = elementRow.getFieldIndex(childName)
+            if (childIndex == -1) {
+              None
+            } else {
+              val childField = elementRow.getFields.get(childIndex)
+              if (TypeCheckUtils.isComparable(childField.`type`())) {
+                Some(
+                  new ArrayFieldTransform(
+                    new FieldRef(index, root.name(), root.`type`()),
+                    childField.id()))
+              } else {
+                None
+              }
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+  }
 
   /** Convert Spark [[Expression]] to Paimon [[Transform]], return None if not supported. */
   def toPaimonTransform(exp: Expression, rowType: RowType): Option[Transform] = {

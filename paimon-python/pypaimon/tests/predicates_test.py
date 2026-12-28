@@ -195,7 +195,7 @@ def test_by_simple_stats_with_nan(data_type, method, arity, finite_result):
         assert predicate.test_by_simple_stats(stats, 1) == expected, values
 
 
-@pytest.mark.python_plan
+@pytest.mark.python_only
 @pytest.mark.parametrize('upper_bound', [3.0, float('nan')])
 def test_append_read_with_nan_stats(tmp_path, upper_bound):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -320,9 +320,7 @@ def test_wide_integer_membership_rejects_boolean_literal():
         predicate.to_arrow(pa.schema([('n', pa.int64())]))
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_read
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize('source', ['equal-sdk', 'equal-sql', 'like-sdk', 'like-sql'])
 @pytest.mark.parametrize('combine', ['and', 'or'])
 def test_append_numeric_compound_filters(tmp_path, source, combine):
@@ -725,6 +723,11 @@ class PredicateTest(unittest.TestCase):
         predicate = predicate_builder.is_not_in('f0', [1, 2])
         _check_filtered_result(table.new_read_builder().with_filter(predicate), self.df.loc[2:4])
 
+    def test_is_not_in_empty_string_list(self):
+        read = self.catalog.get_table('default.test_append').new_read_builder()
+        predicate = read.new_predicate_builder().is_not_in('f1', [])
+        _check_filtered_result(read.with_filter(predicate), self.df.iloc[:4])
+
     def test_is_not_in_with_null_literal_append(self):
         table = self.catalog.get_table('default.test_append')
         predicate_builder = table.new_read_builder().new_predicate_builder()
@@ -768,13 +771,12 @@ class PredicateTest(unittest.TestCase):
         predicate = predicate_builder.like('f1', 'ab%')
         _check_filtered_result(table.new_read_builder().with_filter(predicate), self.df.loc[0:1])
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_like_prefix_file_pruning(self):
         schema = pa.schema([('dt', pa.string()), ('id', pa.int32()), ('name', pa.string())])
         self.catalog.create_table('default.like_prefix', Schema.from_pyarrow_schema(
             schema, partition_keys=['dt'], options={
                 'file.format': 'parquet', 'write-only': 'true',
-                'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
             }), False)
         table = self.catalog.get_table('default.like_prefix')
         for dt, ids, names in [
@@ -839,13 +841,12 @@ class PredicateTest(unittest.TestCase):
         predicate = predicate_builder.like('f1', '%bc')
         _check_filtered_result(table.new_read_builder().with_filter(predicate), self.df.loc[0:2])
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_like_newline_pk_merge(self):
         pa_schema = pa.schema([('f0', pa.int64()), ('f1', pa.string())])
         self.catalog.create_table('default.test_like_newline', Schema.from_pyarrow_schema(
             pa_schema, primary_keys=['f0'], options={
                 'bucket': '1', 'file.format': 'parquet',
-                'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
             }), False)
         table = self.catalog.get_table('default.test_like_newline')
         df = pd.DataFrame({
@@ -1126,7 +1127,7 @@ class PredicateTest(unittest.TestCase):
         ).test_by_simple_stats(stats, 2))
         self.assertFalse(not_in_predicate.test_by_simple_stats(stats, 2))
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_pk_reader_with_filter(self):
         pa_schema = pa.schema([
             pa.field('key1', pa.int32(), nullable=False),

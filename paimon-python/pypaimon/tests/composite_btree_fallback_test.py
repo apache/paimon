@@ -146,7 +146,7 @@ class CompositeBTreeFallbackTest(
                         self.assertEqual([Range(5, 9)], scanner.unindexed_ranges(
                             predicate, contributing_field_ids=evaluation.contributing_field_ids))
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_queries_preserve_fallback_and_fast_mode(self):
         table = self._table_with_partial_index()
         snapshot = table.snapshot_manager().get_latest_snapshot()
@@ -215,7 +215,7 @@ class CompositeBTreeFallbackTest(
         rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
         return sorted(rows.column('a').to_pylist(), key=lambda value: (value is not None, value))
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_java_composite_index_and_partial_coverage(self):
         schema = pa.schema([('a', pa.int32()), ('b', pa.int32()), ('c', pa.int32())])
         table = self._create_table(pa_schema=schema)
@@ -322,7 +322,7 @@ class CompositeBTreeFallbackTest(
         self.assertIn('java-v2-composite-ac.btree', reads)
         self.assertIn('java-v2-composite-reversed.btree', reads)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_explicit_composite_files_and_remaining_scalar_predicate(self):
         schema = pa.schema([('a', pa.int32()), ('b', pa.int32()), ('c', pa.int32())])
         table = self._create_table(pa_schema=schema)
@@ -366,7 +366,7 @@ class CompositeBTreeFallbackTest(
                 self.assertEqual(frozenset([0, 1, 2]), evaluation.contributing_field_ids)
                 self.assertEqual((Range(0, 6),), evaluation.indexed_ranges)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_composite_and_scalar_use_intersected_coverage(self):
         schema = pa.schema([('a', pa.int32()), ('b', pa.int32()), ('c', pa.int32())])
         table = self._create_table(pa_schema=schema)
@@ -404,7 +404,7 @@ class CompositeBTreeFallbackTest(
         expected = self._rows(table.copy({'global-index.enabled': 'false'}), predicate)
         self.assertEqual(expected, actual)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_composite_key_residual_keeps_fast_coverage(self):
         table = self._create_table()
         self._write_arrow(table, pa.table({
@@ -505,7 +505,7 @@ class CompositeBTreeFallbackTest(
         self.assertIsNone(plan_composite(fields, PredicateBuilder.and_predicates([
             builder.equal('a', 1), builder.less_than('t', time(0, 0, 0, 123456))])))
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_time_submillisecond_bound_does_not_prune_matching_row(self):
         schema = pa.schema([('a', pa.int32()), ('t', pa.time32('ms'))])
         table = self._create_table(pa_schema=schema)
@@ -534,7 +534,7 @@ class CompositeBTreeFallbackTest(
             actual = self._rows(table.copy({'scalar-index.search-mode': 'full'}), predicate)
         self.assertEqual(expected, actual)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_corrupt_selected_composite_metadata_is_not_hidden(self):
         table = self._create_table()
         self._write_arrow(table, pa.table({
@@ -571,7 +571,7 @@ class CompositeBTreeFallbackTest(
                 scalar_files.append(IndexFileMeta(
                     index_type='btree', file_name=written.file_name,
                     file_size=file_io.get_file_size(index_path + '/' + written.file_name),
-                    row_count=7,
+                    row_count=written.row_count,
                     global_index_meta=GlobalIndexMeta(
                         0, 6, field.id, None, written.meta),
                 ))

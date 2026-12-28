@@ -33,11 +33,13 @@ import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarBinaryType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
+import org.apache.paimon.utils.SortUtil;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -141,11 +143,15 @@ public final class SortedGlobalIndexTestUtils {
             }
         }
 
-        Comparator<Object> comparator =
-                (keyExtractor.keyType() instanceof RowType
-                                ? new CompositeKeySerializer((RowType) keyExtractor.keyType())
-                                : KeySerializer.create(keyExtractor.keyType()))
-                        .createComparator();
+        Comparator<Object> comparator;
+        if (keyExtractor.keyType() instanceof VarBinaryType) {
+            comparator = (a, b) -> SortUtil.compareBinary((byte[]) a, (byte[]) b);
+        } else if (keyExtractor.keyType() instanceof RowType) {
+            comparator =
+                    new CompositeKeySerializer((RowType) keyExtractor.keyType()).createComparator();
+        } else {
+            comparator = KeySerializer.create(keyExtractor.keyType()).createComparator();
+        }
         rows.sort(
                 (left, right) -> {
                     if (left.getKey() == null) {

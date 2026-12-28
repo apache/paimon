@@ -81,6 +81,18 @@ under the License.
             <td>Whether to read row in the form of changelog (add rowkind column in row to represent its change type).</td>
         </tr>
         <tr>
+            <td><h5>read.parquet.prefetch</h5></td>
+            <td style="word-wrap: break-word;">0</td>
+            <td>Integer</td>
+            <td>Number of subsequent Parquet files to prefetch per task for append tables. Values above three are capped at three. Zero disables prefetching.</td>
+        </tr>
+        <tr>
+            <td><h5>read.parquet.prefetch-threads</h5></td>
+            <td style="word-wrap: break-word;">32</td>
+            <td>Integer</td>
+            <td>Maximum number of prefetch threads shared by tasks in each executor. Set a positive value in the Spark application configuration before startup.</td>
+        </tr>
+        <tr>
             <td><h5>read.repartition-large-blob-scan.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
@@ -123,6 +135,12 @@ under the License.
             <td>Whether to verify SparkSession is initialized with required configurations.</td>
         </tr>
         <tr>
+            <td><h5>scan.parallelism</h5></td>
+            <td style="word-wrap: break-word;">(none)</td>
+            <td>Integer</td>
+            <td>For regular batch scans, a positive value sets the target number of input partitions. If the option is unset, Paimon uses size-based split packing. Zero and negative values are invalid. The actual partition count cannot exceed the number of independently readable files or whole splits.</td>
+        </tr>
+        <tr>
             <td><h5>scan.preserve-data-grouping</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
@@ -139,6 +157,12 @@ under the License.
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
             <td>Whether to adjust the target split size based on pruned (projected) columns. If enabled, split size estimation uses only the columns actually being read.</td>
+        </tr>
+        <tr>
+            <td><h5>vector-search.lateral-join.centroid-shuffle.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to partition lateral vector queries by routed centroid ID before searching index shards. Unsupported queries fail when this option is enabled.</td>
         </tr>
         <tr>
             <td><h5>vector-search.lateral-join.parallelism</h5></td>

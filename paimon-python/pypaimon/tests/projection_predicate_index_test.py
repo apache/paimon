@@ -238,7 +238,7 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
         for tag_type, tag in ((pa.string(), 'zzz'), (pa.int32(), 42)):
             schema = pa.schema([('tag', tag_type), ('name', pa.string())])
             identifier = 'default.projected_stats_{}'.format(tag_type)
-            options = {'file.format': 'parquet', 'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}
+            options = {'file.format': 'parquet'}
             self.catalog.create_table(identifier, Schema.from_pyarrow_schema(schema, options=options), False)
             table = self.catalog.get_table(identifier)
             for name in ('pro-1', 'other'):

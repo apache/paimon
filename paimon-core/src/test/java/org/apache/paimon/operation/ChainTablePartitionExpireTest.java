@@ -46,14 +46,18 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.TableCommitImpl;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -576,6 +580,174 @@ public class ChainTablePartitionExpireTest {
         assertThat(expire.isValueAllExpired(Collections.singletonList(afterCutoff), now)).isFalse();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testExpireWithDatePartition(boolean legacyPartitionName) throws Exception {
+        Path tablePath = tablePath("date_partition_" + legacyPartitionName);
+        createDateChainTable(tablePath, false, legacyPartitionName);
+        FileStoreTable mainTable = loadTable(tablePath);
+        FileStoreTable snapshotTable = mainTable.switchToBranch("snapshot");
+        FileStoreTable deltaTable = mainTable.switchToBranch("delta");
+
+        writeDate(snapshotTable, "2025-01-01", "v1");
+        writeDate(snapshotTable, "2025-02-01", "v2");
+        writeDate(snapshotTable, "2025-03-01", "v3");
+
+        writeDate(deltaTable, "2025-01-10", "v4");
+        writeDate(deltaTable, "2025-02-10", "v5");
+        writeDate(deltaTable, "2025-03-15", "v6");
+
+        snapshotTable = loadTable(tablePath).switchToBranch("snapshot");
+        deltaTable = loadTable(tablePath).switchToBranch("delta");
+
+        Map<String, String> expireOptions =
+                buildDateOptions(Duration.ofDays(20), false, legacyPartitionName);
+        ChainTablePartitionExpire expire =
+                new ChainTablePartitionExpire(
+                        Duration.ofDays(20),
+                        Duration.ZERO,
+                        snapshotTable,
+                        deltaTable,
+                        CoreOptions.fromMap(expireOptions),
+                        snapshotTable.schema().logicalPartitionType(),
+                        false,
+                        Integer.MAX_VALUE,
+                        0,
+                        null,
+                        null);
+        LocalDateTime now = LocalDateTime.of(2025, 3, 31, 0, 0);
+
+        assertThat(
+                        expire.isValueAllExpired(
+                                Collections.singletonList(
+                                        findDatePartition(snapshotTable, "2025-01-01")),
+                                now))
+                .isTrue();
+        assertThat(
+                        expire.isValueAllExpired(
+                                Collections.singletonList(
+                                        findDatePartition(snapshotTable, "2025-02-01")),
+                                now))
+                .isTrue();
+        assertThat(
+                        expire.isValueAllExpired(
+                                Collections.singletonList(
+                                        findDatePartition(snapshotTable, "2025-03-01")),
+                                now))
+                .isFalse();
+        assertThat(
+                        expire.isValueAllExpired(
+                                Collections.singletonList(
+                                        findDatePartition(deltaTable, "2025-03-15")),
+                                now))
+                .isFalse();
+
+        expire.setLastCheck(LocalDateTime.of(2025, 1, 1, 0, 0));
+        List<Map<String, String>> expired = expire.expire(now, Long.MAX_VALUE);
+
+        assertThat(expired)
+                .containsExactlyInAnyOrder(
+                        Collections.singletonMap(
+                                "dt", storedDatePartition("2025-01-10", legacyPartitionName)),
+                        Collections.singletonMap(
+                                "dt", storedDatePartition("2025-02-10", legacyPartitionName)),
+                        Collections.singletonMap(
+                                "dt", storedDatePartition("2025-01-01", legacyPartitionName)),
+                        Collections.singletonMap(
+                                "dt", storedDatePartition("2025-02-01", legacyPartitionName)));
+
+        snapshotTable = loadTable(tablePath).switchToBranch("snapshot");
+        deltaTable = loadTable(tablePath).switchToBranch("delta");
+        assertThat(listDatePartitions(snapshotTable)).containsExactly("2025-03-01");
+        assertThat(listDatePartitions(deltaTable)).containsExactly("2025-03-15");
+    }
+
+    @Test
+    public void testExpireWithGroupedDatePartition() throws Exception {
+        Path tablePath = tablePath("grouped_date_partition");
+        createDateChainTable(tablePath, true, null);
+        FileStoreTable mainTable = loadTable(tablePath);
+        FileStoreTable snapshotTable = mainTable.switchToBranch("snapshot");
+        FileStoreTable deltaTable = mainTable.switchToBranch("delta");
+
+        // Group "US": snapshots 2025-01-01, 2025-02-01, 2025-03-01; deltas 2025-01-10, 2025-02-10
+        writeGroupedDate(snapshotTable, "US", "2025-01-01", "v1");
+        writeGroupedDate(snapshotTable, "US", "2025-02-01", "v2");
+        writeGroupedDate(snapshotTable, "US", "2025-03-01", "v3");
+        writeGroupedDate(deltaTable, "US", "2025-01-10", "d1");
+        writeGroupedDate(deltaTable, "US", "2025-02-10", "d2");
+
+        // Group "EU": only one snapshot before cutoff, so nothing should expire
+        writeGroupedDate(snapshotTable, "EU", "2025-02-15", "v4");
+        writeGroupedDate(snapshotTable, "EU", "2025-03-20", "v5");
+        writeGroupedDate(deltaTable, "EU", "2025-02-20", "d3");
+
+        snapshotTable = loadTable(tablePath).switchToBranch("snapshot");
+        deltaTable = loadTable(tablePath).switchToBranch("delta");
+
+        RecordingPartitionModification snapshotModification = new RecordingPartitionModification();
+        RecordingPartitionModification deltaModification = new RecordingPartitionModification();
+        Map<String, String> expireOptions = buildDateOptions(Duration.ofDays(30), true, null);
+
+        ChainTablePartitionExpire expire =
+                new ChainTablePartitionExpire(
+                        Duration.ofDays(30),
+                        Duration.ZERO,
+                        snapshotTable,
+                        deltaTable,
+                        CoreOptions.fromMap(expireOptions),
+                        snapshotTable.schema().logicalPartitionType(),
+                        false,
+                        Integer.MAX_VALUE,
+                        0,
+                        snapshotModification,
+                        deltaModification);
+        LocalDateTime now = LocalDateTime.of(2025, 3, 31, 0, 0);
+
+        assertThat(
+                        expire.isValueAllExpired(
+                                Collections.singletonList(
+                                        findGroupedDatePartition(
+                                                snapshotTable, "US", "2025-01-01")),
+                                now))
+                .isTrue();
+        assertThat(
+                        expire.isValueAllExpired(
+                                Collections.singletonList(
+                                        findGroupedDatePartition(
+                                                snapshotTable, "US", "2025-02-01")),
+                                now))
+                .isFalse();
+        assertThat(
+                        expire.isValueAllExpired(
+                                Collections.singletonList(
+                                        findGroupedDatePartition(
+                                                snapshotTable, "EU", "2025-02-15")),
+                                now))
+                .isFalse();
+
+        expire.setLastCheck(LocalDateTime.of(2025, 1, 1, 0, 0));
+        List<Map<String, String>> expired = expire.expire(now, Long.MAX_VALUE);
+
+        String expectedDeltaDt = storedDatePartition("2025-01-10", true);
+        String expectedSnapshotDt = storedDatePartition("2025-01-01", true);
+
+        Map<String, String> expectedDeltaSpec = new HashMap<>();
+        expectedDeltaSpec.put("region", "US");
+        expectedDeltaSpec.put("dt", expectedDeltaDt);
+        Map<String, String> expectedSnapshotSpec = new HashMap<>();
+        expectedSnapshotSpec.put("region", "US");
+        expectedSnapshotSpec.put("dt", expectedSnapshotDt);
+
+        assertThat(expired).containsExactlyInAnyOrder(expectedDeltaSpec, expectedSnapshotSpec);
+        assertThat(deltaModification.droppedValues("region")).containsOnly("US");
+        assertThat(deltaModification.droppedValues("dt"))
+                .containsExactlyInAnyOrder(expectedDeltaDt, expectedDeltaDt + ".done");
+        assertThat(snapshotModification.droppedValues("region")).containsOnly("US");
+        assertThat(snapshotModification.droppedValues("dt"))
+                .containsExactlyInAnyOrder(expectedSnapshotDt, expectedSnapshotDt + ".done");
+    }
+
     // ========== Helper methods ==========
 
     private BinaryRow findPartition(FileStoreTable table, String dtValue) {
@@ -584,6 +756,15 @@ public class ChainTablePartitionExpireTest {
                 .filter(p -> p.getString(0).toString().equals(dtValue))
                 .findFirst()
                 .orElseThrow(() -> new RuntimeException("Partition " + dtValue + " not found"));
+    }
+
+    private BinaryRow findDatePartition(FileStoreTable table, String date) {
+        int epochDay = toEpochDay(date);
+        return table.newSnapshotReader().partitionEntries().stream()
+                .map(PartitionEntry::partition)
+                .filter(p -> p.getInt(0) == epochDay)
+                .findFirst()
+                .orElseThrow(() -> new RuntimeException("Partition " + date + " not found"));
     }
 
     private BinaryRow findGroupedPartition(FileStoreTable table, String region, String dt) {
@@ -598,6 +779,18 @@ public class ChainTablePartitionExpireTest {
                         () ->
                                 new RuntimeException(
                                         "Partition " + region + "|" + dt + " not found"));
+    }
+
+    private BinaryRow findGroupedDatePartition(FileStoreTable table, String region, String date) {
+        int epochDay = toEpochDay(date);
+        return table.newSnapshotReader().partitionEntries().stream()
+                .map(PartitionEntry::partition)
+                .filter(p -> p.getString(0).toString().equals(region) && p.getInt(1) == epochDay)
+                .findFirst()
+                .orElseThrow(
+                        () ->
+                                new RuntimeException(
+                                        "Partition " + region + "|" + date + " not found"));
     }
 
     @Test
@@ -824,6 +1017,23 @@ public class ChainTablePartitionExpireTest {
     }
 
     private void createChainTable(Path tablePath, boolean withGroupPartition) throws Exception {
+        createChainTable(tablePath, withGroupPartition, DataTypes.STRING(), "yyyyMMdd", null);
+    }
+
+    private void createDateChainTable(
+            Path tablePath, boolean withGroupPartition, Boolean legacyPartitionName)
+            throws Exception {
+        createChainTable(
+                tablePath, withGroupPartition, DataTypes.DATE(), "yyyy-MM-dd", legacyPartitionName);
+    }
+
+    private void createChainTable(
+            Path tablePath,
+            boolean withGroupPartition,
+            DataType dtType,
+            String timestampFormatter,
+            Boolean legacyPartitionName)
+            throws Exception {
         LocalFileIO fileIO = LocalFileIO.create();
         SchemaManager schemaManager = new FileSystemSchemaManager(fileIO, tablePath);
 
@@ -839,7 +1049,7 @@ public class ChainTablePartitionExpireTest {
                             RowType.of(
                                             new org.apache.paimon.types.DataType[] {
                                                 DataTypes.STRING(),
-                                                DataTypes.STRING(),
+                                                dtType,
                                                 DataTypes.STRING(),
                                                 DataTypes.STRING()
                                             },
@@ -854,9 +1064,7 @@ public class ChainTablePartitionExpireTest {
                     new Schema(
                             RowType.of(
                                             new org.apache.paimon.types.DataType[] {
-                                                DataTypes.STRING(),
-                                                DataTypes.STRING(),
-                                                DataTypes.STRING()
+                                                dtType, DataTypes.STRING(), DataTypes.STRING()
                                             },
                                             new String[] {"dt", "pk", "v"})
                                     .getFields(),
@@ -872,14 +1080,21 @@ public class ChainTablePartitionExpireTest {
         mainTable.createBranch("delta");
 
         List<SchemaChange> chainTableOptions =
-                Arrays.asList(
-                        SchemaChange.setOption("chain-table.enabled", "true"),
-                        SchemaChange.setOption("scan.fallback-snapshot-branch", "snapshot"),
-                        SchemaChange.setOption("scan.fallback-delta-branch", "delta"),
-                        SchemaChange.setOption("partition.timestamp-pattern", "$dt"),
-                        SchemaChange.setOption("partition.timestamp-formatter", "yyyyMMdd"));
+                new ArrayList<>(
+                        Arrays.asList(
+                                SchemaChange.setOption("chain-table.enabled", "true"),
+                                SchemaChange.setOption("scan.fallback-snapshot-branch", "snapshot"),
+                                SchemaChange.setOption("scan.fallback-delta-branch", "delta"),
+                                SchemaChange.setOption("partition.timestamp-pattern", "$dt"),
+                                SchemaChange.setOption(
+                                        "partition.timestamp-formatter", timestampFormatter)));
+        if (legacyPartitionName != null) {
+            chainTableOptions.add(
+                    SchemaChange.setOption(
+                            CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(),
+                            String.valueOf(legacyPartitionName)));
+        }
         if (withGroupPartition) {
-            chainTableOptions = new java.util.ArrayList<>(chainTableOptions);
             chainTableOptions.add(SchemaChange.setOption("chain-table.chain-partition-keys", "dt"));
         }
         schemaManager.commitChanges(chainTableOptions);
@@ -909,32 +1124,48 @@ public class ChainTablePartitionExpireTest {
     }
 
     private void write(FileStoreTable table, String dt, String v) throws Exception {
-        StreamTableWrite write =
-                table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"))
-                        .newWrite(commitUser);
-        write.write(
+        writeRow(
+                table,
                 GenericRow.of(
                         BinaryString.fromString(dt),
                         BinaryString.fromString(v),
                         BinaryString.fromString(v)));
-        TableCommitImpl commit = table.newCommit(commitUser);
-        List<CommitMessage> commitMessages = write.prepareCommit(true, 0);
-        commit.commit(0, commitMessages);
-        write.close();
-        commit.close();
+    }
+
+    private void writeDate(FileStoreTable table, String date, String v) throws Exception {
+        writeRow(
+                table,
+                GenericRow.of(
+                        toEpochDay(date), BinaryString.fromString(v), BinaryString.fromString(v)));
     }
 
     private void writeGrouped(FileStoreTable table, String region, String dt, String v)
             throws Exception {
-        StreamTableWrite write =
-                table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"))
-                        .newWrite(commitUser);
-        write.write(
+        writeRow(
+                table,
                 GenericRow.of(
                         BinaryString.fromString(region),
                         BinaryString.fromString(dt),
                         BinaryString.fromString(v),
                         BinaryString.fromString(v)));
+    }
+
+    private void writeGroupedDate(FileStoreTable table, String region, String date, String v)
+            throws Exception {
+        writeRow(
+                table,
+                GenericRow.of(
+                        BinaryString.fromString(region),
+                        toEpochDay(date),
+                        BinaryString.fromString(v),
+                        BinaryString.fromString(v)));
+    }
+
+    private void writeRow(FileStoreTable table, GenericRow row) throws Exception {
+        StreamTableWrite write =
+                table.copy(Collections.singletonMap(CoreOptions.WRITE_ONLY.key(), "true"))
+                        .newWrite(commitUser);
+        write.write(row);
         TableCommitImpl commit = table.newCommit(commitUser);
         List<CommitMessage> commitMessages = write.prepareCommit(true, 0);
         commit.commit(0, commitMessages);
@@ -950,6 +1181,22 @@ public class ChainTablePartitionExpireTest {
                 .collect(Collectors.toList());
     }
 
+    private List<String> listDatePartitions(FileStoreTable table) {
+        return table.newSnapshotReader().partitionEntries().stream()
+                .map(PartitionEntry::partition)
+                .map(p -> LocalDate.ofEpochDay(p.getInt(0)).toString())
+                .sorted()
+                .collect(Collectors.toList());
+    }
+
+    private int toEpochDay(String date) {
+        return (int) LocalDate.parse(date).toEpochDay();
+    }
+
+    private String storedDatePartition(String date, boolean legacyPartitionName) {
+        return legacyPartitionName ? String.valueOf(toEpochDay(date)) : date;
+    }
+
     private List<String> listGroupedPartitions(FileStoreTable table) {
         return table.newSnapshotReader().partitionEntries().stream()
                 .map(PartitionEntry::partition)
@@ -959,12 +1206,30 @@ public class ChainTablePartitionExpireTest {
     }
 
     private Map<String, String> buildOptions(Duration expirationTime, boolean withGroupPartition) {
+        return buildOptions(expirationTime, withGroupPartition, "yyyyMMdd", null);
+    }
+
+    private Map<String, String> buildDateOptions(
+            Duration expirationTime, boolean withGroupPartition, Boolean legacyPartitionName) {
+        return buildOptions(expirationTime, withGroupPartition, "yyyy-MM-dd", legacyPartitionName);
+    }
+
+    private Map<String, String> buildOptions(
+            Duration expirationTime,
+            boolean withGroupPartition,
+            String timestampFormatter,
+            Boolean legacyPartitionName) {
         Map<String, String> opts = new HashMap<>();
         opts.put("partition.timestamp-pattern", "$dt");
-        opts.put("partition.timestamp-formatter", "yyyyMMdd");
+        opts.put("partition.timestamp-formatter", timestampFormatter);
         opts.put("scan.fallback-snapshot-branch", "snapshot");
         opts.put("scan.fallback-delta-branch", "delta");
         opts.put(CoreOptions.PARTITION_EXPIRATION_TIME.key(), expirationTime.toDays() + " d");
+        if (legacyPartitionName != null) {
+            opts.put(
+                    CoreOptions.PARTITION_GENERATE_LEGACY_NAME.key(),
+                    String.valueOf(legacyPartitionName));
+        }
         if (withGroupPartition) {
             opts.put("chain-table.chain-partition-keys", "dt");
         }

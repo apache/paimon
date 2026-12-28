@@ -34,7 +34,6 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.read_support import close_read_source
 from pypaimon.read.datasource.split_provider import SplitProvider
 from pypaimon.read.split import DataSplit, Split
-from pypaimon.schema.data_types import PyarrowFieldParser
 
 logger = logging.getLogger(__name__)
 
@@ -138,25 +137,15 @@ class RayDatasource(Datasource):
         # provider-method dispatch over all chunks.
         table = self._split_provider.table()
         predicate = self._split_provider.predicate()
-        read_type = self._split_provider.read_type()
-        output_projection = self._split_provider.output_projection()
         splits = self._split_provider.splits()
         limit = self._split_provider.limit()
         if per_task_row_limit is not None:
             limit = per_task_row_limit if limit is None else min(limit, per_task_row_limit)
-        include_row_kind = self._split_provider.include_row_kind()
         if not splits:
             return []
 
         if self._schema is None:
-            self._schema = PyarrowFieldParser.from_paimon_schema(read_type)
-            if output_projection is not None:
-                from pypaimon.read.table_read import TableRead
-                self._schema = TableRead._apply_output_projection_to_schema(
-                    self._schema, output_projection)
-            if include_row_kind:
-                from pypaimon.read.table_read import TableRead
-                self._schema = TableRead._add_row_kind_to_schema(self._schema)
+            self._schema = self._split_provider.arrow_schema()
         schema = self._schema
 
         if parallelism > len(splits):
@@ -165,26 +154,11 @@ class RayDatasource(Datasource):
                 f"Reducing the parallelism to {parallelism}, as that is the number of splits"
             )
 
-        # Create a partial function to avoid capturing self in closure
-        # This reduces serialization overhead (see https://github.com/ray-project/ray/issues/49107)
-        def _get_read_task(
-                splits: List[Split],
-                table=table,
-                predicate=predicate,
-                read_type=read_type,
-                schema=schema,
-                limit=limit,
-                output_projection=output_projection,
-                include_row_kind=include_row_kind,
-        ) -> Iterable[pyarrow.Table]:
-            """Read function that will be executed by Ray workers."""
-            from pypaimon.read.table_read import TableRead
-            worker_table_read = TableRead(
-                table, predicate, read_type, limit=limit,
-                output_projection=output_projection,
-                include_row_kind=include_row_kind)
+        new_read = self._split_provider.reader_factory(limit)
 
-            batch_reader = worker_table_read.to_arrow_batch_reader(splits)
+        def _get_read_task(splits: List[Split]) -> Iterable[pyarrow.Table]:
+            """Build a reader matching the driver's scan, without capturing the provider."""
+            batch_reader = new_read().to_arrow_batch_reader(splits)
             failure = None
             try:
                 has_data = False
@@ -208,18 +182,6 @@ class RayDatasource(Datasource):
             finally:
                 close_read_source(batch_reader, failure)
 
-        # Use partial to create read function without capturing self
-        get_read_task = partial(
-            _get_read_task,
-            table=table,
-            predicate=predicate,
-            read_type=read_type,
-            schema=schema,
-            limit=limit,
-            output_projection=output_projection,
-            include_row_kind=include_row_kind,
-        )
-
         read_tasks = []
 
         # Distribute splits across tasks using load balancing algorithm
@@ -233,7 +195,8 @@ class RayDatasource(Datasource):
 
             for split in chunk_splits:
                 if predicate is None and total_rows is not None:
-                    row_count = split.merged_row_count()
+                    count = getattr(split, "merged_row_count", None)
+                    row_count = count() if count is not None else None
                     if row_count is None:
                         # Physical rows cannot replace unknown counts after filtering or merging.
                         total_rows = None
@@ -270,7 +233,7 @@ class RayDatasource(Datasource):
 
             metadata = BlockMetadata(**metadata_kwargs)
 
-            read_fn = partial(get_read_task, chunk_splits)
+            read_fn = partial(_get_read_task, chunk_splits)
             read_fn.__name__ = "read_paimon_table"
             read_task_kwargs = {
                 'read_fn': read_fn,

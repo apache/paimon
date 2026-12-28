@@ -74,6 +74,10 @@ public interface FunctionVisitor<T> extends PredicateVisitor<T> {
 
     T visitContains(FieldRef fieldRef, Object literal);
 
+    default T visitTextMatch(FieldRef fieldRef, String query, boolean all, String options) {
+        throw new UnsupportedOperationException();
+    }
+
     default T visitBBoxIntersects(
             FieldRef fieldRef, double minX, double minY, double maxX, double maxY) {
         throw new UnsupportedOperationException();

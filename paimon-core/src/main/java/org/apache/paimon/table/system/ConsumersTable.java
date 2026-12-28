@@ -19,6 +19,7 @@
 package org.apache.paimon.table.system;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.consumer.ConsumerManager;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -98,6 +99,11 @@ public class ConsumersTable implements ReadonlyTable {
     @Override
     public String name() {
         return location.getName() + SYSTEM_TABLE_SPLITTER + CONSUMERS;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(dataTable, CONSUMERS);
     }
 
     @Override
@@ -182,7 +188,8 @@ public class ConsumersTable implements ReadonlyTable {
 
         private final FileIO fileIO;
         private RowType readType;
-        @Nullable private Predicate rowFilter;
+        @Nullable private Predicate predicate;
+        private boolean executeFilter = false;
         private final List<String> consumerIds = new ArrayList<>();
 
         public ConsumersRead(FileIO fileIO) {
@@ -191,7 +198,7 @@ public class ConsumersTable implements ReadonlyTable {
 
         @Override
         public InnerTableRead withFilter(Predicate predicate) {
-            this.rowFilter = LeafPredicateExtractor.rowFilterForTransforms(predicate);
+            this.predicate = predicate;
             if (predicate == null) {
                 return this;
             }
@@ -234,6 +241,12 @@ public class ConsumersTable implements ReadonlyTable {
         }
 
         @Override
+        public TableRead executeFilter() {
+            this.executeFilter = true;
+            return this;
+        }
+
+        @Override
         public TableRead withIOManager(IOManager ioManager) {
             return this;
         }
@@ -259,6 +272,10 @@ public class ConsumersTable implements ReadonlyTable {
             }
             Iterator<InternalRow> rows =
                     Iterators.transform(consumers.entrySet().iterator(), this::toRow);
+            Predicate rowFilter =
+                    executeFilter
+                            ? predicate
+                            : LeafPredicateExtractor.rowFilterForTransforms(predicate);
             if (rowFilter != null) {
                 rows = Iterators.filter(rows, rowFilter::test);
             }

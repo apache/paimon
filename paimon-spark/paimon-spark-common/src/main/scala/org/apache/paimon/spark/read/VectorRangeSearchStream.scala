@@ -18,6 +18,7 @@
 
 package org.apache.paimon.spark.read
 
+import org.apache.paimon.globalindex.ScoredGlobalIndexResult
 import org.apache.paimon.table.source.VectorRangeRead
 
 import java.io.IOException
@@ -27,8 +28,7 @@ import java.util.concurrent.{ExecutionException, Executors, FutureTask}
 final private[spark] case class VectorRangeChunk(
     task: VectorRangeRead.Task,
     query: Int,
-    rowIds: Array[Long],
-    scores: Array[Float])
+    matches: ScoredGlobalIndexResult)
 
 /** Adapts the synchronous Native consumer to Spark's pull iterator with bounded buffering. */
 final private[spark] class VectorRangeSearchStream(read: VectorRangeRead) extends AutoCloseable {
@@ -54,14 +54,14 @@ final private[spark] class VectorRangeSearchStream(read: VectorRangeRead) extend
           read.searchBatch(
             task,
             queries,
-            (query: Int, rowIds: Array[Long], scores: Array[Float]) =>
+            (query: Int, matches: ScoredGlobalIndexResult) =>
               monitor.synchronized {
                 // A native callback thread can also be waiting when the Spark task closes.
                 while (!closed && chunks.size() == maxQueuedChunks) {
                   monitor.wait()
                 }
                 checkOpen()
-                chunks.addLast(VectorRangeChunk(task, query, rowIds, scores))
+                chunks.addLast(VectorRangeChunk(task, query, matches))
                 monitor.notifyAll()
               }
           )

@@ -174,6 +174,47 @@ public class BucketsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testBucketFilterOrder() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "4")
+                        .build();
+        catalog.createTable(identifier("FourBuckets"), schema, false);
+        InternalRow[] rows = new InternalRow[64];
+        for (int i = 0; i < rows.length; i++) {
+            rows[i] = GenericRow.of(i, i);
+        }
+        write(getTable(identifier("FourBuckets")), rows);
+
+        Table table = catalog.getTable(identifier("FourBuckets" + SYSTEM_TABLE_SPLITTER + BUCKETS));
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        int bucket = builder.indexOf("bucket");
+        int count = builder.indexOf("record_count");
+        Predicate lower = builder.greaterThan(bucket, 0);
+        Predicate upper = builder.lessThan(bucket, 3);
+        for (Predicate filter :
+                Arrays.asList(
+                        PredicateBuilder.and(lower, upper),
+                        PredicateBuilder.and(upper, lower),
+                        PredicateBuilder.and(
+                                builder.greaterOrEqual(bucket, 1),
+                                builder.lessOrEqual(bucket, 2)))) {
+            assertThat(readWithFilter(table, filter, new int[] {bucket}))
+                    .containsExactly(GenericRow.of(1), GenericRow.of(2));
+            assertThat(readWithFilter(table, filter, new int[] {count})).hasSize(2);
+        }
+
+        Predicate empty =
+                PredicateBuilder.and(builder.greaterThan(bucket, 2), builder.lessThan(bucket, 1));
+        assertThat(readWithFilter(table, empty, null)).isEmpty();
+        Predicate combined = PredicateBuilder.and(lower, upper, builder.greaterThan(count, 64L));
+        assertThat(readWithFilter(table, combined, new int[] {bucket})).isEmpty();
+    }
+
+    @Test
     public void testBucketsTableWithCombinedFilter() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(BucketsTable.TABLE_TYPE);
 

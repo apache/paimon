@@ -34,29 +34,51 @@ class GlobalIndexResult(ABC):
         """Whether these row ids are matches rather than a candidate superset."""
         return True
 
+    def _candidate_rows(self):
+        return None if self.is_exact() else self.results()
+
     def offset(self, start_offset: int) -> 'GlobalIndexResult':
         """Returns a new result with row IDs offset by the given amount."""
         if start_offset == 0:
             return self
-        bitmap = self.results()
+        shifted = self._offset_bitmap(self.results(), start_offset)
+        candidates = self._candidate_rows()
+        if candidates is not None:
+            candidates = shifted if candidates is self.results() else self._offset_bitmap(candidates, start_offset)
+        return SimpleGlobalIndexResult(shifted, candidates=candidates)
+
+    @staticmethod
+    def _offset_bitmap(bitmap, start_offset):
         offset_bitmap = RoaringBitmap64()
-        for row_id in bitmap:
-            offset_bitmap.add(row_id + start_offset)
-        return SimpleGlobalIndexResult(offset_bitmap, self.is_exact())
+        # An exact local domain [0, n) can be shifted in one range operation.
+        # Avoid iterating through every matching row in a fully covered shard.
+        count = bitmap.cardinality()
+        if count and bitmap.max() == count - 1 and 0 <= start_offset < (1 << 64) - count:
+            offset_bitmap.add_range(start_offset, start_offset + count - 1)
+        else:
+            for row_id in bitmap:
+                offset_bitmap.add(row_id + start_offset)
+        return offset_bitmap
 
     def and_(self, other: 'GlobalIndexResult') -> 'GlobalIndexResult':
         """Returns the intersection of this result and the other result."""
-        return SimpleGlobalIndexResult(
-            RoaringBitmap64.and_(self.results(), other.results()),
-            self.is_exact() and other.is_exact(),
-        )
+        rows = RoaringBitmap64.and_(self.results(), other.results())
+        return SimpleGlobalIndexResult(rows, candidates=self._union_candidates(other))
 
     def or_(self, other: 'GlobalIndexResult') -> 'GlobalIndexResult':
         """Returns the union of this result and the other result."""
-        return SimpleGlobalIndexResult(
-            RoaringBitmap64.or_(self.results(), other.results()),
-            self.is_exact() and other.is_exact(),
-        )
+        rows = RoaringBitmap64.or_(self.results(), other.results())
+        return SimpleGlobalIndexResult(rows, candidates=self._union_candidates(other))
+
+    def _union_candidates(self, other):
+        # Keep candidate coverage for every nonempty branch. A sibling OR
+        # can add hits on a BTree shard excluded by an earlier conjunction.
+        left, right = self._candidate_rows(), other._candidate_rows()
+        if left is None:
+            return right
+        if right is None:
+            return left
+        return RoaringBitmap64.or_(left, right)
 
     def is_empty(self) -> bool:
         """Check if the result is empty."""
@@ -90,12 +112,17 @@ class GlobalIndexResult(ABC):
 
 class SimpleGlobalIndexResult(GlobalIndexResult):
 
-    def __init__(self, result: RoaringBitmap64, is_exact: bool = True):
+    def __init__(self, result: RoaringBitmap64, is_exact: bool = True, *, candidates=None):
         self._result = result
-        self._is_exact = is_exact
+        self._candidates = candidates if is_exact else result
+
+    def _candidate_rows(self):
+        return None if self.is_empty() else self._candidates
 
     def is_exact(self) -> bool:
-        return self._is_exact or self.is_empty()
+        if self._candidates is None or self.is_empty():
+            return True
+        return self._candidates is not self._result and not self._result.intersection_cardinality(self._candidates)
 
     def results(self) -> RoaringBitmap64:
         return self._result

@@ -26,6 +26,7 @@ import org.apache.paimon.manifest.BucketFilter;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
@@ -61,6 +62,38 @@ public class BucketSelectorTest {
 
         Set<Integer> selected = selectedBuckets(selector, BinaryRow.EMPTY_ROW, NUM_BUCKETS);
         assertThat(selected).hasSize(1);
+    }
+
+    @Test
+    public void testKeyFiltersUseActualBucketCount() {
+        RowType type = DataTypes.ROW(DataTypes.FIELD(0, "k", DataTypes.INT()));
+        PredicateBuilder builder = new PredicateBuilder(type);
+        Predicate in = builder.in(0, Arrays.asList(2, 3, 6));
+        CoreOptions options =
+                new CoreOptions(
+                        Collections.singletonMap(CoreOptions.BUCKET_FUNCTION_TYPE.key(), "mod"));
+        BucketSelector selector = new BucketSelector(in, options, type, RowType.of(), type, in);
+
+        assertThat(selector.test(BinaryRow.EMPTY_ROW, 0, 2)).isTrue();
+        assertThat(selector.test(BinaryRow.EMPTY_ROW, 0, 3)).isTrue();
+        assertThat(selector.keyFilterForBucket(0, 2, in))
+                .isEqualTo(builder.in(0, Arrays.asList(2, 6)));
+        assertThat(selector.keyFilterForBucket(0, 3, in))
+                .isEqualTo(builder.in(0, Arrays.asList(3, 6)));
+        assertThat(selector.keyFilterForBucket(0, 0, in)).isSameAs(in);
+        assertThat(selector.keyFilterForBucket(-2, 2, in)).isSameAs(in);
+
+        Predicate range = builder.greaterThan(0, 1);
+        BucketSelector different = new BucketSelector(in, options, type, RowType.of(), type, range);
+        assertThat(different.test(BinaryRow.EMPTY_ROW, 0, 2)).isTrue();
+        assertThat(different.keyFilterForBucket(0, 2, range)).isSameAs(range);
+
+        BucketSelector postponed =
+                new BucketSelectConverter(
+                                BucketMode.POSTPONE_MODE, options, type, RowType.of(), type)
+                        .createSelector(in, in);
+        assertThat(postponed.test(BinaryRow.EMPTY_ROW, 0, 2)).isTrue();
+        assertThat(postponed.keyFilterForBucket(0, 2, in)).isSameAs(in);
     }
 
     @Test

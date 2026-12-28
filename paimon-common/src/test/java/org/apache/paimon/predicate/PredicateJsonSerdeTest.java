@@ -317,6 +317,20 @@ class PredicateJsonSerdeTest {
     }
 
     @Test
+    void testTextMatchRoundTrip() {
+        PredicateBuilder builder = newBuilder();
+        Predicate any = builder.matchAny(1, "error \"timeout\"");
+        Predicate all = builder.textMatch(2, "服务 超时", true, "{\"tokenizer\":\"jieba\"}");
+        Predicate predicate = PredicateBuilder.or(any, all);
+        assertThat(parse(toJson(predicate))).isEqualTo(predicate);
+        assertThat(any.negate()).isEmpty();
+        assertThat(all.negate()).isEmpty();
+        assertThatThrownBy(() -> builder.matchAll(0, "1"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("character string");
+    }
+
+    @Test
     void testTemporalAndDecimalLiteralsRoundTrip() {
         Predicate predicate =
                 PredicateBuilder.and(

@@ -185,14 +185,43 @@ def _cast_time(value_str: str) -> datetime.time:
         raise ValueError(f"Invalid TIME literal: {value_str!r}") from None
 
 
-def _cast_literal(value_str: str, type_name: str) -> Any:
+def _cast_timestamp(value_str: str) -> datetime.datetime:
+    """Parse a timestamp without a time zone, preserving microseconds."""
+    parts = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:[ T](\S+))?', value_str.strip())
+    if parts is not None:
+        date_str, time_str = parts.groups()
+        try:
+            date = _cast_date(date_str)
+            time = _cast_time(time_str) if time_str else datetime.time()
+            return datetime.datetime.combine(date, time)
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid TIMESTAMP literal: {value_str!r}") from None
+
+
+def _cast_boolean(value_str: str) -> bool:
+    """Parse a BOOLEAN literal, accepting the same spellings as Java ``BinaryStringUtils.toBoolean``."""
+    literal = value_str.lower()
+    if literal in ('t', 'true', 'y', 'yes', '1'):
+        return True
+    if literal in ('f', 'false', 'n', 'no', '0'):
+        return False
+    raise ValueError(f"Invalid BOOLEAN literal: {value_str!r}")
+
+
+def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     """Cast a literal string to the appropriate Python type based on the field type."""
+    if value_str is None:
+        return None
+
     integer_types = {'TINYINT', 'SMALLINT', 'INT', 'INTEGER', 'BIGINT'}
     float_types = {'FLOAT', 'DOUBLE'}
     decimal_types = {'DECIMAL', 'NUMERIC', 'DEC'}
 
     base_type = type_name.split('(')[0].strip()
 
+    if base_type in ('BLOB', 'BINARY', 'VARBINARY'):
+        return value_str.encode('utf-8')
     if base_type in integer_types:
         return int(value_str)
     if base_type in float_types:
@@ -200,21 +229,19 @@ def _cast_literal(value_str: str, type_name: str) -> Any:
     if base_type in decimal_types:
         return _cast_decimal(value_str, type_name)
     if base_type == 'BOOLEAN':
-        return value_str.lower() in ('true', '1', 'yes')
+        return _cast_boolean(value_str)
     if base_type == 'DATE':
-        # DATE/TIME columns read back as datetime.date / datetime.time; leaving the
-        # literal a string makes the arrow comparison kernel raise instead of
-        # filtering. TIMESTAMP is intentionally left out: its LOCAL TIME ZONE form
-        # reads back tz-aware and needs dedicated normalization.
         return _cast_date(value_str)
     if base_type == 'TIME':
         return _cast_time(value_str)
+    if re.fullmatch(r'TIMESTAMP\b(?:\s*\(\s*\d+\s*\))?(?:\s*WITHOUT\s+TIME\s+ZONE)?', type_name):
+        return _cast_timestamp(value_str)
     return value_str
 
 
 _TOKEN_PATTERN = re.compile(
     r"""
-      '(?:[^'\\]|\\.)*'       # single-quoted string
+      '(?:[^'\\]|\\.|'')*'    # single-quoted string ('' is an escaped quote)
     | "(?:[^"\\]|\\.)*"        # double-quoted string
     | <=                       # <=
     | >=                       # >=
@@ -361,10 +388,14 @@ def _parse_primary(
             tokens = tokens[1:]  # consume 'AND'
             upper_str, tokens = _consume_literal(tokens)
             upper_value = _cast_literal(upper_str, field_type)
+            # x NOT BETWEEN a AND b is x < a OR x > b. In a WHERE clause
+            # only the comparison with the non-null bound can match a row.
+            if lower_value is None:
+                return builder.greater_than(field_name, upper_value), tokens
+            if upper_value is None:
+                return builder.less_than(field_name, lower_value), tokens
             return builder.not_between(field_name, lower_value, upper_value), tokens
         elif next_keyword == 'LIKE':
-            if len(tokens) > 1 and tokens[1].upper() == 'NULL':
-                return builder.not_like(field_name, None), tokens[2:]
             pattern_str, tokens = _consume_literal(tokens[1:])
             return builder.not_like(field_name, pattern_str), tokens
         else:
@@ -452,10 +483,10 @@ def _parse_in_list(tokens: List[str], field_type: str) -> (List[Any], List[str])
     raise ValueError("Missing closing ')' in IN list")
 
 
-def _consume_literal(tokens: List[str]) -> (str, List[str]):
+def _consume_literal(tokens: List[str]) -> (Optional[str], List[str]):
     """Consume a single literal value from the token stream.
 
-    Handles quoted strings (strips quotes) and unquoted values.
+    Only an unquoted NULL denotes a null value. Quoted 'NULL' remains text.
     """
     if not tokens:
         raise ValueError("Expected a literal value but reached end of expression")
@@ -463,9 +494,13 @@ def _consume_literal(tokens: List[str]) -> (str, List[str]):
     token = tokens[0]
     tokens = tokens[1:]
 
+    if token.upper() == 'NULL':
+        return None, tokens
+
     # Strip surrounding quotes from string literals
-    if (token.startswith("'") and token.endswith("'")) or \
-       (token.startswith('"') and token.endswith('"')):
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        return token[1:-1].replace("''", "'"), tokens
+    if (token.startswith('"') and token.endswith('"')):
         return token[1:-1], tokens
 
     return token, tokens

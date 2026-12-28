@@ -191,7 +191,7 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
             self, table, commit_user: str, commit_identifier: int,
             _precomputed_files_info: Optional[RowIdFileIndex] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.commit_user = commit_user
@@ -330,9 +330,12 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
             entry = self._first_row_id_index.get(first_row_id)
             if entry is None:
                 raise ValueError(f"No existing file found for first_row_id {first_row_id}")
-            split, _files = entry
+            split, files = entry
 
             group_data = data.filter(pc.equal(first_row_id_array, first_row_id))
+            if split.data_deletion_files is not None:
+                from pypaimon.execution.python.write.row_id_plan import validate_live_row_ids
+                validate_live_row_ids(self.table, split, files, group_data[SpecialFields.ROW_ID.name])
             group_blob_object_columns = None
             if blob_object_columns:
                 group_indices = [

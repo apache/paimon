@@ -33,6 +33,8 @@ from pypaimon.execution.python.globalindex.btree.btree_index_reader import BTree
 from pypaimon.execution.python.globalindex.btree.btree_index_writer import BTreeIndexWriter
 from pypaimon.execution.python.globalindex.btree.lazy_filtered_btree_reader import LazyFilteredBTreeReader
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
+from pypaimon.globalindex.global_index_result import GlobalIndexResult
+from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 from pypaimon.globalindex.global_index_reader import FieldRef
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.execution.python.globalindex.offset_global_index_reader import OffsetGlobalIndexReader
@@ -256,6 +258,82 @@ class BTreeIndexReaderTest(unittest.TestCase):
     def _reader(self, file_io):
         return BTreeIndexReader(
             self.serializer, file_io, '/unused', self.io_meta)
+
+
+class BTreeAllMatchTest(unittest.TestCase):
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = directory.name
+        self.executor = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.executor.shutdown)
+        self.serializer = create_serializer(AtomicType('INT'))
+        self.field = FieldRef(0, 'id', 'INT')
+        self.file_io = LocalFileIO()
+
+    def _file(self, *rows):
+        writer = BTreeIndexWriter(self.file_io, self.path, self.serializer)
+        for key, row in rows:
+            writer.write(key, row)
+        entry, = writer.finish()
+        size = self.file_io.get_file_size(os.path.join(self.path, entry.file_name))
+        return GlobalIndexIOMeta(entry.file_name, size, entry.meta, row_count=entry.row_count)
+
+    def _reader(self, files, count, budget=0):
+        reader = LazyFilteredBTreeReader(
+            self.serializer, self.file_io, self.path, files, self.executor, budget, total_row_count=count)
+        self.addCleanup(reader.close)
+        return reader
+
+    def test_all_match_with_offset_does_not_open_files_or_iterate_rows(self):
+        files = [self._file((10, 0), (10, 2)), self._file((10, 1), (10, 3))]
+        base = 1 << 33
+        reader = OffsetGlobalIndexReader(self._reader(files, 4), base, base + 3)
+        with patch.object(self.file_io, 'new_input_stream', side_effect=AssertionError('Unexpected BTree read')), \
+                patch.object(RoaringBitmap64, '__iter__', side_effect=AssertionError('Unexpected bitmap iteration')):
+            for visit, values in [
+                    (reader.visit_equal, (10,)), (reader.visit_between, (10, 10)),
+                    (reader.visit_less_than, (11,)), (reader.visit_less_or_equal, (10,)),
+                    (reader.visit_greater_than, (9,)), (reader.visit_greater_or_equal, (10,))]:
+                with self.subTest(visit=visit.__name__):
+                    result = visit(self.field, *values).result()
+                    self.assertTrue(result.is_exact())
+                    self.assertEqual(list(range(base, base + 4)), result.results().to_list())
+
+    def test_bounds_cover_every_file_before_bypassing_scan_budget(self):
+        files = [self._file((10, 2), (20, 0)), self._file((30, 1))]
+        reader = self._reader(files, 3)
+        self.assertEqual([0, 1, 2], reader.visit_between(self.field, 10, 30).result().results().to_list())
+        self.assertFalse(reader._reader_cache)
+        self.assertIsNone(reader.visit_less_than(self.field, 30).result())
+        self.assertIsNone(reader.visit_greater_than(self.field, 10).result())
+        self.assertIsNone(reader.visit_between(self.field, 11, 30).result())
+        self.assertIsNone(reader.visit_between(self.field, None, 30).result())
+        self.assertEqual([2], reader.visit_equal(self.field, 10).result().results().to_list())
+        self.assertEqual([1, 2], reader.visit_in(self.field, [10, 30]).result().results().to_list())
+
+    def test_null_sparse_and_unknown_counts_require_postings(self):
+        sparse = self._file((10, 1), (10, 3))
+        unknown = self._file((10, 0), (10, 1))
+        unknown.row_count = -1
+        for file, count, expected in [
+                (self._file((None, 0), (10, 1)), 2, [1]),
+                (sparse, 4, [1, 3]), (sparse, 1, [1, 3]), (sparse, None, [1, 3]),
+                (unknown, 2, [0, 1])]:
+            with self.subTest(file=file.file_name, count=count):
+                reader = self._reader([file], count)
+                self.assertEqual(expected, reader.visit_equal(self.field, 10).result().results().to_list())
+                self.assertEqual([file.file_name], list(reader._reader_cache))
+
+    def test_offset_keeps_sparse_ids_and_exactness(self):
+        for rows in ([], [0, 1, 2], [1, 2, 3], [0, 2, 3]):
+            bitmap = RoaringBitmap64()
+            for row in rows:
+                bitmap.add(row)
+            result = GlobalIndexResult.create(bitmap, is_exact=False).offset(7)
+            self.assertEqual([row + 7 for row in rows], result.results().to_list())
+            self.assertEqual(not rows, result.is_exact())
 
 
 class JavaBTreeIndexReaderTest(unittest.TestCase):

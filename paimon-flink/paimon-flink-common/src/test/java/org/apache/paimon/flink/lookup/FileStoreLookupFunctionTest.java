@@ -20,13 +20,14 @@ package org.apache.paimon.flink.lookup;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.FlinkConnectorOptions;
-import org.apache.paimon.flink.FlinkRowData;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.LocalQueryExecutor;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.QueryExecutor;
 import org.apache.paimon.flink.lookup.PrimaryKeyPartialLookupTable.RemoteQueryExecutor;
+import org.apache.paimon.flink.lookup.partitioner.BucketIdExtractor;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -44,7 +45,9 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.TraceableFileIO;
 
+import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.StringData;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.Appender;
@@ -63,6 +66,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
+import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -248,7 +252,7 @@ public class FileStoreLookupFunctionTest {
     public void testLookupScanLeak() throws Exception {
         createLookupFunction(false);
         commit(writeCommit(1));
-        lookupFunction.lookup(new FlinkRowData(GenericRow.of(1, 1, 10L)));
+        lookupFunction.lookup(GenericRowData.of(1, 1, 10L));
         assertThat(
                         TraceableFileIO.openInputStreams(
                                         s -> s.toString().contains(tempDir.toString()))
@@ -256,7 +260,7 @@ public class FileStoreLookupFunctionTest {
                 .isEqualTo(0);
 
         commit(writeCommit(10));
-        lookupFunction.lookup(new FlinkRowData(GenericRow.of(1, 1, 10L)));
+        lookupFunction.lookup(GenericRowData.of(1, 1, 10L));
         assertThat(
                         TraceableFileIO.openInputStreams(
                                         s -> s.toString().contains(tempDir.toString()))
@@ -269,20 +273,20 @@ public class FileStoreLookupFunctionTest {
     public void testLookupExpiredSnapshot(boolean refreshAsync) throws Exception {
         createLookupFunction(refreshAsync);
         commit(writeCommit(1));
-        lookupFunction.lookup(new FlinkRowData(GenericRow.of(1, 1, 10L)));
+        lookupFunction.lookup(GenericRowData.of(1, 1, 10L));
 
         commit(writeCommit(2));
         commit(writeCommit(3));
         commit(writeCommit(4));
         commit(writeCommit(5));
-        lookupFunction.lookup(new FlinkRowData(GenericRow.of(1, 1, 10L)));
+        lookupFunction.lookup(GenericRowData.of(1, 1, 10L));
     }
 
     @Test
     public void testLookupDynamicPartition() throws Exception {
         createLookupFunction(true, false, true, false, null);
         commit(writeCommit(1));
-        lookupFunction.lookup(new FlinkRowData(GenericRow.of(1, 1, 10L)));
+        lookupFunction.lookup(GenericRowData.of(1, 1, 10L));
         assertThat(
                         TraceableFileIO.openInputStreams(
                                         s -> s.toString().contains(tempDir.toString()))
@@ -290,7 +294,7 @@ public class FileStoreLookupFunctionTest {
                 .isEqualTo(0);
 
         commit(writeCommit(10));
-        lookupFunction.lookup(new FlinkRowData(GenericRow.of(1, 1, 10L)));
+        lookupFunction.lookup(GenericRowData.of(1, 1, 10L));
         assertThat(
                         TraceableFileIO.openInputStreams(
                                         s -> s.toString().contains(tempDir.toString()))
@@ -377,8 +381,7 @@ public class FileStoreLookupFunctionTest {
         writer.write(expectedRow);
         commit(writer.prepareCommit(true, 1));
 
-        List<RowData> result =
-                new ArrayList<>(lookupFunction.lookup(new FlinkRowData(GenericRow.of(1, 1, 1L))));
+        List<RowData> result = new ArrayList<>(lookupFunction.lookup(GenericRowData.of(1, 1, 1L)));
         assertThat(result).size().isEqualTo(1);
         RowData resultRow = result.get(0);
         assertThat(resultRow.getInt(0)).isEqualTo(expectedRow.getInt(0));
@@ -397,11 +400,44 @@ public class FileStoreLookupFunctionTest {
         expectedRow = GenericRow.of(5, 5, 5L);
         assertThat(lookupFunction.shouldDoFullLoad()).isTrue();
         lookupFunction.tryRefresh();
-        result = new ArrayList<>(lookupFunction.lookup(new FlinkRowData(GenericRow.of(5, 5, 5L))));
+        result = new ArrayList<>(lookupFunction.lookup(GenericRowData.of(5, 5, 5L)));
         assertThat(result).size().isEqualTo(1);
         resultRow = result.get(0);
         assertThat(resultRow.getInt(0)).isEqualTo(expectedRow.getInt(0));
         assertThat(resultRow.getInt(1)).isEqualTo(expectedRow.getInt(1));
+    }
+
+    @Test
+    public void testWideDecimalLookupKey() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.DECIMAL(39, 2))
+                        .primaryKey("amount")
+                        .option("bucket", "2")
+                        .option("lookup.cache", "full")
+                        .build();
+        TableSchema stored = new FileSystemSchemaManager(fileIO, tablePath).createTable(schema);
+        table = FileStoreTableFactory.create(fileIO, tablePath, stored);
+        try (StreamTableWrite writer = table.newStreamWriteBuilder().newWrite()) {
+            writer.write(GenericRow.of(1, Decimal.fromBigDecimal(BigDecimal.ONE, 39, 2)));
+            commit(writer.prepareCommit(true, 1));
+        }
+        lookupFunction =
+                new FileStoreLookupFunction(table, new int[] {1, 0}, new int[] {0}, null, null);
+        lookupFunction.open(tempDir.toString());
+        BucketIdExtractor extractor =
+                new BucketIdExtractor(2, stored, stored.primaryKeys(), stored.bucketKeys());
+        RowData exact = GenericRowData.of(StringData.fromString("1.00"));
+        assertThat(lookupFunction.lookup(exact)).hasSize(1);
+        int bucket = extractor.extractBucketId(exact);
+        for (String value : Arrays.asList("1", "1.0", "0.999", "1.004")) {
+            RowData key = GenericRowData.of(StringData.fromString(value));
+            assertThat(extractor.extractBucketId(key)).isEqualTo(bucket);
+            assertThat(lookupFunction.lookup(key)).hasSize(1);
+        }
+        assertThat(lookupFunction.lookup(GenericRowData.of(StringData.fromString("1.005"))))
+                .isEmpty();
     }
 
     @Test
@@ -423,8 +459,7 @@ public class FileStoreLookupFunctionTest {
             List<RowData> rows =
                     new ArrayList<>(
                             lookupFunction.lookup(
-                                    new FlinkRowData(
-                                            GenericRow.of(BinaryString.fromString("key-1")))));
+                                    GenericRowData.of(StringData.fromString("key-1"))));
             assertThat(rows).hasSize(1);
             assertThat(rows.get(0).getArity()).isEqualTo(2);
             assertThat(rows.get(0).getString(0).toString()).isEqualTo("value-1");
@@ -437,8 +472,7 @@ public class FileStoreLookupFunctionTest {
 
         appender = addLookupFunctionAppender(Level.DEBUG);
         try {
-            lookupFunction.lookup(
-                    new FlinkRowData(GenericRow.of(BinaryString.fromString("key-1"))));
+            lookupFunction.lookup(GenericRowData.of(StringData.fromString("key-1")));
             assertThat(((CollectingAppender) appender).messages)
                     .anyMatch(
                             message ->

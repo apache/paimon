@@ -37,6 +37,7 @@ import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataTypes;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -105,6 +106,52 @@ public class SchemasTableTest extends TableTestBase {
     }
 
     @Test
+    public void testExecuteFilter() throws Exception {
+        PredicateBuilder builder = new PredicateBuilder(schemasTable.rowType());
+        int fields = builder.indexOf("fields");
+
+        assertThat(readWithFilter(builder.contains(fields, BinaryString.fromString("ZZZ")), true))
+                .isEmpty();
+        assertThat(readWithFilter(builder.contains(fields, BinaryString.fromString("col1")), true))
+                .containsExactlyElementsOf(getExpectedResult());
+        assertThat(readWithFilter(null, true)).containsExactlyElementsOf(getExpectedResult());
+    }
+
+    @Test
+    public void testExecuteFilterWithSchemaId() throws Exception {
+        catalog.alterTable(identifier("T"), SchemaChange.addColumn("col2", DataTypes.INT()), false);
+        PredicateBuilder builder = new PredicateBuilder(schemasTable.rowType());
+        int id = builder.indexOf("schema_id");
+        int fields = builder.indexOf("fields");
+        Predicate noMatch =
+                PredicateBuilder.and(
+                        builder.equal(id, 0L),
+                        builder.contains(fields, BinaryString.fromString("col2")));
+        Predicate match =
+                PredicateBuilder.and(
+                        builder.in(id, Arrays.asList(1L, 99L)),
+                        builder.contains(fields, BinaryString.fromString("col1")));
+
+        assertThat(readWithFilter(noMatch, true)).isEmpty();
+        assertThat(readWithFilter(match, true))
+                .containsExactly(toExpectedRow(schemaManager.schema(1L)));
+    }
+
+    @Test
+    public void testExecuteFilterBeforeProjection() throws Exception {
+        catalog.alterTable(identifier("T"), SchemaChange.addColumn("col2", DataTypes.INT()), false);
+        PredicateBuilder builder = new PredicateBuilder(schemasTable.rowType());
+        int id = builder.indexOf("schema_id");
+        int fields = builder.indexOf("fields");
+
+        Predicate noMatch = builder.contains(fields, BinaryString.fromString("ZZZ"));
+        Predicate match = builder.contains(fields, BinaryString.fromString("col2"));
+
+        assertThat(readWithFilter(noMatch, true, id)).isEmpty();
+        assertThat(readWithFilter(match, true, id)).containsExactly(GenericRow.of(1L));
+    }
+
+    @Test
     public void testReadSchemasWithEqualFilterOnUnknownId() throws Exception {
         PredicateBuilder builder = new PredicateBuilder(schemasTable.rowType());
         Predicate predicate =
@@ -151,12 +198,22 @@ public class SchemasTableTest extends TableTestBase {
     }
 
     private List<InternalRow> readWithFilter(Predicate predicate) throws Exception {
+        return readWithFilter(predicate, false);
+    }
+
+    private List<InternalRow> readWithFilter(
+            Predicate predicate, boolean executeFilter, int... projection) throws Exception {
         ReadBuilder readBuilder = schemasTable.newReadBuilder().withFilter(predicate);
+        if (projection.length > 0) {
+            readBuilder.withProjection(projection);
+        }
+        TableRead read = readBuilder.newRead();
+        if (executeFilter) {
+            read = read.executeFilter();
+        }
         List<InternalRow> result = new ArrayList<>();
-        InternalRowSerializer serializer = new InternalRowSerializer(schemasTable.rowType());
-        readBuilder
-                .newRead()
-                .createReader(readBuilder.newScan().plan())
+        InternalRowSerializer serializer = new InternalRowSerializer(readBuilder.readType());
+        read.createReader(readBuilder.newScan().plan())
                 .forEachRemaining(row -> result.add(serializer.copy(row)));
         return result;
     }

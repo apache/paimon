@@ -588,6 +588,11 @@ public class DataEvolutionBatchScan implements DataTableScan {
         return batchScan.readProtectionTagName();
     }
 
+    @Override
+    public List<String> readProtectionTagNames() {
+        return batchScan.readProtectionTagNames();
+    }
+
     private static boolean supportsIndexQuery(CoreOptions options) {
         CoreOptions.StreamScanMode streamMode =
                 options.toConfiguration().get(CoreOptions.STREAM_SCAN_MODE);

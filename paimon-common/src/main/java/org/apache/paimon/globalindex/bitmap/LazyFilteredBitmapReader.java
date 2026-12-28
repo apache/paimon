@@ -22,6 +22,7 @@ import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
 import org.apache.paimon.predicate.FieldRef;
@@ -43,7 +44,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 
 /** Reader for bitmap global index files. */
-public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<BitmapIndexReader> {
+public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<BitmapIndexReader>
+        implements RangePlanningGlobalIndexReader {
 
     private final GlobalIndexFileReader fileReader;
     private final KeySerializer keySerializer;
@@ -160,6 +162,17 @@ public class LazyFilteredBitmapReader extends SortedFileGlobalIndexReader<Bitmap
     @Override
     protected Optional<GlobalIndexResult> visitIn(BitmapIndexReader reader, List<Object> literals) {
         return reader.visitIn(literals);
+    }
+
+    @Override
+    public Optional<RangeScan> planRange(
+            FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
+        return planRangeFiles(
+                from,
+                to,
+                fromInclusive,
+                toInclusive,
+                reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
     }
 
     @Override

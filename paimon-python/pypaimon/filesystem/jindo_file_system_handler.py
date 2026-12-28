@@ -35,13 +35,6 @@ except ImportError:
     jfs = None
     jutil = None
 
-try:
-    import pyjindo.ossfs as jossfs
-    JINDO_OSSFS_AVAILABLE = True
-except ImportError:
-    jossfs = None
-    JINDO_OSSFS_AVAILABLE = False
-
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
 from pypaimon.filesystem import oss_user_agent
@@ -153,9 +146,20 @@ def build_jindo_config(catalog_options: Options):
     return config
 
 
+def _load_jindo_ossfs():
+    # This optional module registers fsspec entry points. Plain PyArrow
+    # reads only use pyjindo.fs and should not initialize the PVFS backend.
+    try:
+        import pyjindo.ossfs as jossfs
+        return jossfs
+    except ImportError:
+        return None
+
+
 def create_jindo_oss_filesystem(root_uri: str, catalog_options: Options):
     """Create a Jindo OSS filesystem for ``PaimonVirtualFileSystem``."""
-    if not (JINDO_AVAILABLE and JINDO_OSSFS_AVAILABLE):
+    jossfs = _load_jindo_ossfs() if JINDO_AVAILABLE else None
+    if jossfs is None:
         raise ImportError(
             "pyjindo.ossfs is not available. Please install pyjindosdk>=6.10.4."
         )

@@ -18,14 +18,11 @@
 """Builder to build vector search."""
 
 from abc import ABC, abstractmethod
-from copy import copy
 from math import isfinite
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.common.options.options import Options
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
 
 
@@ -226,19 +223,16 @@ class AbstractVectorSearchBuilderImpl:
 
     def new_vector_search_scan(self):
         # type: () -> VectorSearchScan
-        reject_search_under_query_auth(self._table)
+        search = self._table._search
         if self._vector_column is None:
             raise ValueError("Vector column must be set via with_vector_column()")
         self._validate_query_matrix_column()
-        from pypaimon.table.source.search_dispatch import create_vector_scan
-        execution = copy(self)
-        execution._options = dict(self._options)
-        return create_vector_scan(self, execution, self._native_batch_search)
+        return search.new_vector_scan(self)
 
     def _is_primary_key_vector_search(self):
-        if self._vector_column is None or not getattr(self._table.table_schema, 'primary_keys', None):
+        if self._vector_column is None or not self._table.primary_keys:
             return False
-        return self._vector_column.name in VectorIndexOptions.columns(Options(dict(self._table.table_schema.options)))
+        return self._vector_column.name in VectorIndexOptions.columns(self._table.options.options)
 
     def _validate_query_matrix_column(self):
         if getattr(self, '_multi_vector', None) is not None and (
@@ -276,14 +270,12 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
 
     def execute_local(self):
         if self._multi_vector is not None:
-            reject_search_under_query_auth(self._table)
             self._validate_query_matrix_column()
-        from pypaimon.table.source.search_dispatch import execute_vector_search
-        return execute_vector_search(self, self._query_vector)
+        return self._table._search.execute_vector(self)
 
     def new_vector_search_read(self):
         # type: () -> VectorSearchRead
-        reject_search_under_query_auth(self._table)
+        search = self._table._search
         if self._limit <= 0:
             raise ValueError("Limit must be positive, set via with_limit()")
         if self._vector_column is None:
@@ -291,8 +283,4 @@ class VectorSearchBuilderImpl(AbstractVectorSearchBuilderImpl, VectorSearchBuild
         self._validate_query_matrix_column()
         if self._query_vector is None and self._multi_vector is None:
             raise ValueError("Query must be set via with_query_vector() or with_multi_vector()")
-        from pypaimon.table.source.search_dispatch import create_vector_read
-        execution = copy(self)
-        execution._options = dict(self._options)
-        execution._query_vector = copy(self._query_vector)
-        return create_vector_read(execution)
+        return search.new_vector_read(self)

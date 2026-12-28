@@ -22,6 +22,7 @@ import org.apache.paimon.globalindex.GlobalIndexCache;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.KeySerializer;
+import org.apache.paimon.globalindex.RangePlanningGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedFileGlobalIndexReader;
 import org.apache.paimon.globalindex.SortedIndexFileMeta;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -49,7 +50,8 @@ import java.util.function.Supplier;
  * each selected file in parallel via an executor. Each index file is synchronized independently to
  * allow maximum concurrency.
  */
-public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIndexReader> {
+public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIndexReader>
+        implements RangePlanningGlobalIndexReader {
 
     private final KeySerializer keySerializer;
     private final List<DataField> indexFields;
@@ -193,6 +195,12 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
                 () -> super.visitBetween(fieldRef, from, to));
     }
 
+    @Override
+    protected GlobalIndexResult baseRows() {
+        GlobalIndexResult allRows = super.baseRows();
+        return rowIdFilter == null ? allRows : allRows.and(GlobalIndexResult.create(rowIdFilter));
+    }
+
     // Only use for predicates whose matching keys form one contiguous interval.
     private CompletableFuture<Optional<GlobalIndexResult>> visitWithAllMatch(
             java.util.function.Predicate<Object> predicate,
@@ -200,11 +208,7 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
         if (fullRangeBounds != null
                 && predicate.test(fullRangeBounds.getLeft())
                 && predicate.test(fullRangeBounds.getRight())) {
-            return CompletableFuture.completedFuture(
-                    Optional.of(
-                            rowIdFilter == null
-                                    ? GlobalIndexResult.fromRange(new Range(0, totalRowCount - 1))
-                                    : GlobalIndexResult.create(rowIdFilter)));
+            return CompletableFuture.completedFuture(Optional.of(baseRows()));
         }
         return fallback.get();
     }
@@ -269,13 +273,27 @@ public class LazyFilteredBTreeReader extends SortedFileGlobalIndexReader<BTreeIn
     }
 
     @Override
-    public CompletableFuture<Optional<GlobalIndexResult>> visitRange(
+    public Optional<RangeScan> planRange(
             FieldRef fieldRef, Object from, Object to, boolean fromInclusive, boolean toInclusive) {
-        return visitRange(
-                fieldRef,
-                from,
-                to,
-                reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
+        Optional<RangeScan> scan =
+                planRangeFiles(
+                        from,
+                        to,
+                        fromInclusive,
+                        toInclusive,
+                        reader -> reader.visitRange(from, to, fromInclusive, toInclusive));
+        if (scan.isPresent() || fullRangeBounds == null || from == null || to == null) {
+            return scan;
+        }
+
+        // Even when no scan fits, visitWithAllMatch can prove a bound from the file extrema.
+        int lower = comparator.compare(fullRangeBounds.getLeft(), from);
+        int upper = comparator.compare(fullRangeBounds.getRight(), to);
+        boolean allMatchLower = lower > 0 || (lower == 0 && fromInclusive);
+        boolean allMatchUpper = upper < 0 || (upper == 0 && toInclusive);
+        return allMatchLower || allMatchUpper
+                ? Optional.of(RangeScan.BOUNDS_ONLY)
+                : Optional.empty();
     }
 
     @Override

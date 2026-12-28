@@ -21,6 +21,7 @@ package org.apache.paimon.spark.procedure;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.OrderType;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.append.AppendCompactCoordinator;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.append.cluster.IncrementalClusterManager;
@@ -235,18 +236,7 @@ public class CompactProcedure extends BaseProcedure {
                                         spark(),
                                         relation);
                     }
-                    HashMap<String, String> dynamicOptions = new HashMap<>();
-                    ProcedureUtils.putIfNotEmpty(
-                            dynamicOptions, CoreOptions.WRITE_ONLY.key(), "false");
-                    ProcedureUtils.putAllOptions(dynamicOptions, options);
-                    if (optionsMap != null) {
-                        for (int i = 0; i < optionsMap.numElements(); i++) {
-                            dynamicOptions.put(
-                                    optionsMap.keyArray().getUTF8String(i).toString(),
-                                    optionsMap.valueArray().getUTF8String(i).toString());
-                        }
-                    }
-                    table = table.copy(dynamicOptions);
+                    table = table.copy(compactOptions(options, optionsMap));
                     if (coreOptions.clusteringIncrementalEnabled()
                             && (!OrderType.NONE.name().equals(sortType))) {
                         throw new IllegalArgumentException(
@@ -273,7 +263,22 @@ public class CompactProcedure extends BaseProcedure {
         return "This procedure execute compact action on paimon table.";
     }
 
-    private boolean blank(InternalRow args, int index) {
+    static Map<String, String> compactOptions(
+            @Nullable String options, @Nullable MapData optionsMap) {
+        HashMap<String, String> dynamicOptions = new HashMap<>();
+        ProcedureUtils.putIfNotEmpty(dynamicOptions, CoreOptions.WRITE_ONLY.key(), "false");
+        ProcedureUtils.putAllOptions(dynamicOptions, options);
+        if (optionsMap != null) {
+            for (int i = 0; i < optionsMap.numElements(); i++) {
+                dynamicOptions.put(
+                        optionsMap.keyArray().getUTF8String(i).toString(),
+                        optionsMap.valueArray().getUTF8String(i).toString());
+            }
+        }
+        return dynamicOptions;
+    }
+
+    static boolean blank(InternalRow args, int index) {
         return args.isNullAt(index) || StringUtils.isNullOrWhitespaceOnly(args.getString(index));
     }
 
@@ -500,34 +505,9 @@ public class CompactProcedure extends BaseProcedure {
             @Nullable PartitionPredicate partitionPredicate,
             @Nullable Duration partitionIdleTime,
             JavaSparkContext javaSparkContext) {
-        List<AppendCompactTask> compactionTasks;
-        try {
-            compactionTasks = new AppendCompactCoordinator(table, false, partitionPredicate).run();
-        } catch (EndOfScanException e) {
-            compactionTasks = new ArrayList<>();
-        }
-        if (partitionIdleTime != null) {
-            SnapshotReader snapshotReader = table.newSnapshotReader();
-            if (partitionPredicate != null) {
-                snapshotReader.withPartitionFilter(partitionPredicate);
-            }
-            Map<BinaryRow, Long> partitionInfo =
-                    snapshotReader.partitionEntries().stream()
-                            .collect(
-                                    Collectors.toMap(
-                                            PartitionEntry::partition,
-                                            PartitionEntry::lastFileCreationTime));
-            long historyMilli =
-                    LocalDateTime.now()
-                            .minus(partitionIdleTime)
-                            .atZone(ZoneId.systemDefault())
-                            .toInstant()
-                            .toEpochMilli();
-            compactionTasks =
-                    compactionTasks.stream()
-                            .filter(task -> partitionInfo.get(task.partition()) <= historyMilli)
-                            .collect(Collectors.toList());
-        }
+        List<AppendCompactTask> compactionTasks =
+                new UnawareBucketCompactionPlan(table, null, partitionPredicate, partitionIdleTime)
+                        .tasks();
         if (compactionTasks.isEmpty()) {
             LOG.info(
                     "No append compact task to execute for table {}, skip this compact job.",
@@ -792,23 +772,78 @@ public class CompactProcedure extends BaseProcedure {
         return messages;
     }
 
-    static Set<BinaryRow> getPartitionsToCompact(
-            SnapshotReader snapshotReader, @Nullable Duration partitionIdleTime) {
-        return partitionIdleTime == null
-                ? Collections.emptySet()
-                : getHistoryPartition(snapshotReader, partitionIdleTime);
+    /** Plans one batch, pinning metadata reads to a snapshot only for previews. */
+    static class UnawareBucketCompactionPlan {
+
+        private final AppendCompactCoordinator coordinator;
+        private final List<AppendCompactTask> tasks;
+
+        UnawareBucketCompactionPlan(
+                FileStoreTable table,
+                @Nullable Snapshot previewSnapshot,
+                @Nullable PartitionPredicate partitionPredicate,
+                @Nullable Duration partitionIdleTime) {
+            coordinator =
+                    previewSnapshot == null
+                            ? new AppendCompactCoordinator(table, false, partitionPredicate)
+                            : AppendCompactCoordinator.forSnapshot(
+                                    table, previewSnapshot, partitionPredicate);
+            List<AppendCompactTask> plannedTasks;
+            try {
+                plannedTasks = coordinator.run();
+            } catch (EndOfScanException e) {
+                plannedTasks = Collections.emptyList();
+            }
+            if (partitionIdleTime != null && !plannedTasks.isEmpty()) {
+                // Execution must see writes that arrived while the coordinator was planning.
+                SnapshotReader reader = table.newSnapshotReader();
+                if (previewSnapshot != null) {
+                    reader.withSnapshot(previewSnapshot);
+                }
+                if (partitionPredicate != null) {
+                    reader.withPartitionFilter(partitionPredicate);
+                }
+                List<PartitionEntry> partitionEntries = reader.partitionEntries();
+                long cutoff = partitionIdleCutoff(partitionIdleTime);
+                Set<BinaryRow> idlePartitions = filterIdlePartitions(partitionEntries, cutoff);
+                plannedTasks =
+                        plannedTasks.stream()
+                                .filter(task -> idlePartitions.contains(task.partition()))
+                                .collect(Collectors.toList());
+            }
+            tasks = plannedTasks;
+        }
+
+        List<AppendCompactTask> tasks() {
+            return tasks;
+        }
+
+        long deletedRowCount(BinaryRow partition, String fileName) {
+            return coordinator.deletedRowCount(partition, fileName);
+        }
     }
 
-    private static Set<BinaryRow> getHistoryPartition(
-            SnapshotReader snapshotReader, Duration partitionIdleTime) {
-        long historyMilli =
-                LocalDateTime.now()
-                        .minus(partitionIdleTime)
-                        .atZone(ZoneId.systemDefault())
-                        .toInstant()
-                        .toEpochMilli();
-        return snapshotReader.partitionEntries().stream()
-                .filter(partition -> partition.lastFileCreationTime() <= historyMilli)
+    static Set<BinaryRow> getPartitionsToCompact(
+            SnapshotReader snapshotReader, @Nullable Duration partitionIdleTime) {
+        if (partitionIdleTime == null) {
+            return Collections.emptySet();
+        }
+        long cutoff = partitionIdleCutoff(partitionIdleTime);
+        return filterIdlePartitions(snapshotReader.partitionEntries(), cutoff);
+    }
+
+    private static long partitionIdleCutoff(Duration idleTime) {
+        return LocalDateTime.now()
+                .minus(idleTime)
+                .atZone(ZoneId.systemDefault())
+                .toInstant()
+                .toEpochMilli();
+    }
+
+    private static Set<BinaryRow> filterIdlePartitions(
+            List<PartitionEntry> partitionEntries, long cutoff) {
+        return partitionEntries.stream()
+                .filter(partition -> partition.lastFileCreationTime() <= cutoff)
                 .map(PartitionEntry::partition)
                 .collect(Collectors.toSet());
     }
@@ -826,7 +861,17 @@ public class CompactProcedure extends BaseProcedure {
         if (partitionPredicate != null) {
             snapshotReader.withPartitionFilter(partitionPredicate);
         }
-        Map<BinaryRow, DataSplit[]> packedSplits = packForSort(snapshotReader.read().dataSplits());
+        sortAndOverwrite(table, orderType, sortColumns, relation, snapshotReader.read());
+    }
+
+    @VisibleForTesting
+    void sortAndOverwrite(
+            FileStoreTable table,
+            OrderType orderType,
+            List<String> sortColumns,
+            DataSourceV2Relation relation,
+            SnapshotReader.Plan plan) {
+        Map<BinaryRow, DataSplit[]> packedSplits = packForSort(plan.dataSplits());
         // Build the sorter before the emptiness check on purpose: its constructor validates the
         // order columns, and that validation must keep failing fast even for an empty table.
         TableSorter sorter = TableSorter.getSorter(table, orderType, sortColumns);
@@ -856,7 +901,17 @@ public class CompactProcedure extends BaseProcedure {
                         .reduce(Dataset::union)
                         .orElse(null);
         if (datasetForWrite != null) {
-            PaimonSparkWriter writer = PaimonSparkWriter.apply(table);
+            // The dynamic partition overwrite below replaces every file of the touched partitions
+            // in the snapshot it commits on. Files appended by others after the scanned snapshot
+            // are not in the rewritten data and would be silently dropped, so use strict mode to
+            // fail the commit instead. Strict mode is forced because the check is skipped when it
+            // is disabled.
+            Map<String, String> commitOptions = new HashMap<>();
+            commitOptions.put(
+                    CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(), String.valueOf(plan.snapshotId()));
+            commitOptions.put(CoreOptions.COMMIT_STRICT_MODE_ENABLED.key(), "true");
+            FileStoreTable writeTable = table.copyWithoutTimeTravel(commitOptions);
+            PaimonSparkWriter writer = PaimonSparkWriter.apply(writeTable);
             // Use dynamic partition overwrite
             writer.withOverwrite();
             writer.commit(writer.write(datasetForWrite));

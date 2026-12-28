@@ -74,6 +74,10 @@ class Classic4Api extends ClassicApi with ClassicConversions {
     spark.sharedState.cacheManager.recacheByPlan(spark, plan)
   }
 
+  override def uncacheQuery(spark: SparkSession, plan: LogicalPlan, cascade: Boolean): Unit = {
+    spark.sharedState.cacheManager.uncacheQuery(spark, plan, cascade)
+  }
+
   override def prepareExecutedPlan(spark: SparkSession, logicalPlan: LogicalPlan): SparkPlan = {
     QueryExecution.prepareExecutedPlan(spark, logicalPlan)
   }

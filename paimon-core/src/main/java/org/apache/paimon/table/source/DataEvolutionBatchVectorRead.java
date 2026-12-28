@@ -166,6 +166,7 @@ public class DataEvolutionBatchVectorRead extends AbstractDataEvolutionVectorRea
                                 vectors,
                                 searchLimit,
                                 preFilters.isEmpty() ? null : preFilters.get(submitted),
+                                postFilterMatches(split),
                                 executor));
                 submitted++;
             }

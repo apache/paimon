@@ -24,18 +24,17 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 
 
 def _initial_level_table(tmp_path, levels):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('db', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options={
-            'bucket': '1', 'write.native.enabled': 'false',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+            'bucket': '1',
         }), False)
     table = catalog.get_table('db.t')
     for level in levels:

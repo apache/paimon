@@ -134,6 +134,8 @@ AQE and non-AQE queries use the same scan policy.
 ### Batch Time Travel
 
 Paimon batch reads with time travel can specify a snapshot or a tag and read the corresponding data.
+Time travel options such as `scan.snapshot-id` and `scan.version` apply to a query only.
+Paimon rejects them in `TBLPROPERTIES`.
 
 Requires Spark 3.3+.
 

@@ -20,8 +20,6 @@ package org.apache.paimon.deletionvectors.append;
 
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
-import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVectorsIndexFile;
 import org.apache.paimon.fs.Path;
@@ -133,19 +131,8 @@ public class AppendDeleteFileMaintainer implements BaseAppendDeleteFileMaintaine
     public void notifyNewDeletionVector(String dataFile, DeletionVector deletionVector) {
         DeletionFile previous = notifyRemovedDeletionVector(dataFile);
         if (previous != null) {
-            DeletionVector existing = dvIndexFile.readDeletionVector(previous);
-            if (deletionVector instanceof Bitmap64DeletionVector
-                    && existing instanceof BitmapDeletionVector) {
-                existing =
-                        Bitmap64DeletionVector.fromBitmapDeletionVector(
-                                (BitmapDeletionVector) existing);
-            } else if (deletionVector instanceof BitmapDeletionVector
-                    && existing instanceof Bitmap64DeletionVector) {
-                deletionVector =
-                        Bitmap64DeletionVector.fromBitmapDeletionVector(
-                                (BitmapDeletionVector) deletionVector);
-            }
-            deletionVector.merge(existing);
+            deletionVector =
+                    DeletionVector.merge(deletionVector, dvIndexFile.readDeletionVector(previous));
         }
         deletionVectors.put(dataFile, deletionVector);
     }

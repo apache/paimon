@@ -32,7 +32,7 @@ import pytest
 
 SQLContext = pytest.importorskip('pypaimon_rust.datafusion').SQLContext
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 WAREHOUSE = os.environ.get("PAIMON_TEST_WAREHOUSE")

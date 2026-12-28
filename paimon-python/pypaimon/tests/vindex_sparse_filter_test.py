@@ -48,6 +48,8 @@ def index_bytes(request):
                          ids=['live-null', 'null-only', 'empty'])
 def test_python_ivfpq_sparse_filter(index_bytes, batch_size, selected, expected):
     class FileIO:
+        stream = None
+
         def new_input_stream(self, path):
             self.stream = io.BytesIO(index_bytes)
             return self.stream
@@ -63,8 +65,10 @@ def test_python_ivfpq_sparse_filter(index_bytes, batch_size, selected, expected)
     reader = _create_vector_reader('ivf-pq', file_io, '/indexes', [GlobalIndexIOMeta('file', len(index_bytes))])
     with reader:
         search = reader.visit_batch_vector_search if batch_size else reader.visit_vector_search
-        reference = search(query).result()
         results = search(query.with_include_row_ids(include)).result()
+        if not selected:
+            assert file_io.stream is None
+        reference = search(query).result()
         if not batch_size:
             reference, results = [reference], [results]
         assert len(results) == len(reference) == (batch_size or 1)

@@ -328,6 +328,11 @@ public final class ProjectedDataFileMeta implements DataFileMeta {
     }
 
     @Override
+    public DataFileMeta assignDeleteRowCount(long deleteRowCount) {
+        throw unsupportedOperation("assignDeleteRowCount(long)");
+    }
+
+    @Override
     public DataFileMeta copy(List<String> newExtraFiles) {
         throw unsupportedOperation("copy(List)");
     }

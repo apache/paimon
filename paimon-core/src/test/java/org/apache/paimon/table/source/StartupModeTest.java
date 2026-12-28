@@ -417,13 +417,14 @@ public class StartupModeTest extends ScannerTestBase {
 
     private void initializeTable(
             CoreOptions.StartupMode startupMode, Map<String, String> properties) throws Exception {
-        Options options = new Options();
+        Options options = new Options(properties);
         options.set(PATH, tablePath.toString());
-        options.set(CoreOptions.SCAN_MODE, startupMode);
-        for (Map.Entry<String, String> property : properties.entrySet()) {
-            options.set(property.getKey(), property.getValue());
+        Options dynamic = new Options().set(CoreOptions.SCAN_MODE, startupMode);
+        if (options.contains(CoreOptions.SCAN_SNAPSHOT_ID)) {
+            dynamic.set(CoreOptions.SCAN_SNAPSHOT_ID, options.get(CoreOptions.SCAN_SNAPSHOT_ID));
+            options.remove(CoreOptions.SCAN_SNAPSHOT_ID);
         }
-        table = createFileStoreTable(options);
+        table = createFileStoreTable(options).copy(dynamic.toMap());
         snapshotReader = table.newSnapshotReader();
         write = table.newWrite(commitUser);
         commit = table.newCommit(commitUser);

@@ -43,10 +43,6 @@ def test_merge_into_counts_logical_inserted_rows(
         'file.format': 'parquet',
         'vector-field': 'embedding',
         'field.embedding.vector-dim': '3',
-        'write.native.enabled': 'false',
-        'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
-        'read.native.enabled': 'false',
     }
     if vector_format is not None:
         options['vector.file.format'] = vector_format
