@@ -104,7 +104,7 @@ public final class TagRepacker {
             if (target == null
                     || target.id() >= earliest
                     || snapshots.snapshotExists(target.id())
-                    || shared(target, otherBranchManifests())) {
+                    || shared(target, retainOtherBranchFiles(retained))) {
                 return 0;
             }
             for (Snapshot earlier : groups.headMap(target).keySet()) {
@@ -113,7 +113,7 @@ public final class TagRepacker {
             return repack(target, tags.tagPath(tagName), dryRun, retained);
         }
 
-        Set<String> otherBranches = otherBranchManifests();
+        Set<String> otherBranches = retainOtherBranchFiles(retained);
         long removed = 0;
         for (Map.Entry<Snapshot, List<String>> group : groups.entrySet()) {
             Snapshot snapshot = group.getKey();
@@ -132,8 +132,8 @@ public final class TagRepacker {
         return removed;
     }
 
-    private Set<String> otherBranchManifests() throws IOException {
-        Set<String> names = new HashSet<>();
+    private Set<String> retainOtherBranchFiles(Set<String> retained) throws IOException {
+        Map<String, ManifestFileMeta> other = new HashMap<>();
         Set<String> branches = new HashSet<>(table.branchManager().branches());
         branches.add(DEFAULT_MAIN_BRANCH);
         branches.remove(table.snapshotManager().branch());
@@ -142,17 +142,20 @@ public final class TagRepacker {
             snapshots
                     .snapshotIdStream()
                     .map(snapshots::snapshot)
-                    .forEach(snapshot -> retainManifests(snapshot, names));
+                    .forEach(snapshot -> collectManifests(snapshot, other));
             table.tagManager()
                     .copyWithBranch(branch)
                     .tagObjects()
-                    .forEach(tag -> retainManifests(tag.getLeft(), names));
+                    .forEach(tag -> collectManifests(tag.getLeft(), other));
         }
-        return names;
+        // Manifest compaction can leave different manifests pointing to the same data file.
+        FileEntry.readManifestEntries(manifests, new ArrayList<>(other.values()), null)
+                .forEach(entry -> retained.add(entry.fileName()));
+        return new HashSet<>(other.keySet());
     }
 
-    private void retainManifests(Snapshot snapshot, Set<String> names) {
-        lists.readAllManifests(snapshot).forEach(meta -> names.add(meta.fileName()));
+    private void collectManifests(Snapshot snapshot, Map<String, ManifestFileMeta> other) {
+        lists.readAllManifests(snapshot).forEach(meta -> other.putIfAbsent(meta.fileName(), meta));
     }
 
     private boolean shared(Snapshot snapshot, Set<String> names) {

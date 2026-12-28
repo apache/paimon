@@ -919,6 +919,34 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    public void testRepackAfterBranchManifestCompaction(boolean dryRun) throws Exception {
+        FileStoreTable table = writeBase(false);
+        update(table, "b", 100);
+        table.createTag("A");
+        table.createBranch("dev", "A");
+        List<InternalRow> expected = read(table);
+
+        update(table, "b", 200);
+        update(table, "c", 300);
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.compactManifests();
+        }
+        table.createTag("B");
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+        table.deleteTag("A");
+        assertThat(read(reopen(table).switchToBranch("dev")))
+                .containsExactlyInAnyOrderElementsOf(expected);
+
+        long removable = new TagRepacker(reopen(table)).repack("B", dryRun);
+        compactAndExpire(table);
+        assertThat(read(reopen(table).switchToBranch("dev")))
+                .containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(removable).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     public void testRepackSkipsSharedBranchManifests(boolean keepTag) throws Exception {
         FileStoreTable table = writeVersions(false);
         table.createTag("release");
