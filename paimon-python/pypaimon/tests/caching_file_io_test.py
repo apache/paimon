@@ -128,6 +128,29 @@ class LocalDiskCacheManagerTest(unittest.TestCase):
         remaining_1 = cache.get_block("f", 1)
         self.assertTrue(remaining_0 is None or remaining_1 is None)
 
+    def test_eviction_of_block_removed_by_another_manager(self):
+        cache = LocalDiskCacheManager(self.cache_dir, max_size_bytes=8, block_size=4)
+        cache.put_block("f", 0, b"aaaa")
+
+        # Another worker scans the directory and evicts block 0.
+        other = LocalDiskCacheManager(self.cache_dir, max_size_bytes=8, block_size=4)
+        other.put_block("g", 0, b"bbbb")
+        other.put_block("g", 1, b"cccc")
+
+        cache.put_block("f", 1, b"bbbb")
+        cache.put_block("f", 2, b"cccc")
+        cache.put_block("f", 3, b"dddd")
+        self.assertEqual(b"cccc", cache.get_block("f", 2))
+        self.assertEqual(b"dddd", cache.get_block("f", 3))
+
+    def test_eviction_keeps_block_if_deletion_fails(self):
+        cache = LocalDiskCacheManager(self.cache_dir, max_size_bytes=4, block_size=4)
+        cache.put_block("f", 0, b"aaaa")
+        with patch("os.unlink", side_effect=PermissionError("read-only cache")):
+            cache.put_block("f", 1, b"bbbb")
+        self.assertEqual(b"aaaa", cache.get_block("f", 0))
+        self.assertEqual(8, cache._current_size)
+
     def test_scan_size_on_restart(self):
         cache1 = LocalDiskCacheManager(self.cache_dir, 2 ** 63 - 1, block_size=64)
         cache1.put_block("f", 0, b"x" * 100)

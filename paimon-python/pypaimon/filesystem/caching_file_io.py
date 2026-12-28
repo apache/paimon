@@ -243,6 +243,9 @@ class LocalDiskCacheManager:
         for path, size in to_delete:
             try:
                 os.unlink(path)
+            except FileNotFoundError:
+                # Another worker may have already evicted this block.
+                pass
             except OSError:
                 with self._lock:
                     self._entry_index[path] = size
