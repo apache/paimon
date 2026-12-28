@@ -626,9 +626,6 @@ def test_data_evolution_widened_split_read_aligns_outer_flat_read_type(tmp_path)
         'file.format': 'parquet',
         'data-evolution.enabled': 'true',
         'row-tracking.enabled': 'true',
-        'scan.native-plan.enabled': 'false',
-        'read.native.enabled': 'false',
-        'write.native.enabled': 'false',
     }
     catalog.create_table('db.t', Schema.from_pyarrow_schema(fields, options=options), False)
     table = catalog.get_table('db.t')
@@ -654,7 +651,16 @@ def test_data_evolution_widened_split_read_aligns_outer_flat_read_type(tmp_path)
     update_builder.new_commit().commit(messages)
 
     table = catalog.get_table('db.t')
-    read_builder = table.new_read_builder().with_projection(['id', "attributes['first']"])
+    projection = ['id', "attributes['first']"]
+    builder = table.new_read_builder().with_projection(projection)
+    builder.with_filter(PredicateBuilder(table.fields).equal('secret', 'alpha_v2'))
+    assert arrow_rows(builder.new_read().to_arrow(builder.new_scan().plan().splits())) == [
+        {'id': 1, 'attributes_first': 10}]
+
+    # The flat adapter and its widened split read are specific to Python.
+    from pypaimon.tests.table_utils import python_table
+    table = python_table(table)
+    read_builder = table.new_read_builder().with_projection(projection)
     splits = read_builder.new_scan().plan().splits()
     assert len(splits[0].files) == 2
     table_read = read_builder.new_read()

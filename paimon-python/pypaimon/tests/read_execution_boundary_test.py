@@ -256,7 +256,6 @@ def test_materialization_always_closes_a_retained_batch_source(outcome, close_er
     read.include_row_kind = False
     read._output_arrow_schema = lambda splits: schema
     read.output_projection = None
-    read._project_batch_to_output = lambda batch: batch
     native = NativeTableRead(read)
     native.read_batches = Mock(return_value=native.convert_batches(source, schema))
     with patch.object(read, '_reader_type', return_value=native, create=True), \
@@ -322,7 +321,6 @@ def test_converter_preserves_primary_failure_when_retained_source_close_fails(fa
     read = TableRead.__new__(TableRead)
     read.include_row_kind = False
     read.output_projection = None
-    read._project_batch_to_output = lambda batch: batch
     converted = NativeTableRead(read).convert_batches(source, schema)
     with patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         if failure == 'schema':
