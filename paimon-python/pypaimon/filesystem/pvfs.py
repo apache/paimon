@@ -817,7 +817,11 @@ class PaimonVirtualFileSystem(fsspec.AbstractFileSystem):
     def _create_table_store(self, table: GetTableResponse):
         created = self.__converse_ts_to_datatime(table.created_at)
         modified = self.__converse_ts_to_datatime(table.updated_at)
-        return TableStore(path=table.path, created=created, modified=modified)
+        path = table.path
+        # Older fsspec versions and virtual path conversion expect file:/// for local paths.
+        if path and path.startswith('file:/') and not path.startswith('file://'):
+            path = 'file://' + path[len('file:'):]
+        return TableStore(path=path, created=created, modified=modified)
 
     def __rest_api(self, pvfs_identifier: PVFSIdentifier):
         read_lock = self._rest_api_cache_lock.gen_rlock()
