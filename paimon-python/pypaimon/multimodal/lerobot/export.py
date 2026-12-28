@@ -535,7 +535,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     stats.update([row[name] for row in rows])
                 if image_keys:
                     images = fetch_blob_bodies(
-                        reader._table, {k: [row[k] for row in rows] for k in image_keys}, image_keys, 4)
+                        reader._table.file_io, {k: [row[k] for row in rows] for k in image_keys}, image_keys, 4)
                 for position, row in enumerate(rows):
                     frame_timestamps.append(row["timestamp"])
                     del row["dataset_id"]

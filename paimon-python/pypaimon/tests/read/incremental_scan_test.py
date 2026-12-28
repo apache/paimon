@@ -754,7 +754,7 @@ def test_snapshot_id_window_earliest_beyond_default_probe(history):
     manager = history.snapshot_manager()
     for snapshot_id in (1, 2):
         history.file_io.delete_quietly(manager.get_snapshot_path(snapshot_id))
-    with patch('pypaimon.snapshot.snapshot_manager.EARLIEST_SNAPSHOT_DEFAULT_RETRY_NUM', 1):
+    with patch('pypaimon.execution.python.snapshot_manager.EARLIEST_SNAPSHOT_DEFAULT_RETRY_NUM', 1):
         assert _read_incremental_options(history, {'incremental-between': '2,3'})[0].snapshot_id == 3
 
 

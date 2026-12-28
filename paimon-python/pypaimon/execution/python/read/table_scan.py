@@ -47,8 +47,6 @@ def _resolve_creation_timestamp_snapshot(table, creation_time_millis):
 class PythonTableScan:
     """Plan with Python's file scanner and the public scan configuration."""
 
-    _is_native = False
-
     def __init__(self, scan):
         self._scan = scan
         self._file_scanner_cache = None

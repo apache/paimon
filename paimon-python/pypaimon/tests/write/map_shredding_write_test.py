@@ -298,8 +298,8 @@ def test_map_predicate_update_and_upsert(tmp_path, stream, operation):
                 {'id': 2, 'pt': 'p', 'metrics': replacement},
                 {'id': 3, 'pt': 'p', 'metrics': []},
             ], schema=schema)
-            messages = (update.upsert_by_arrow_with_key(data, ['id'], 2) if stream
-                        else update.upsert_by_arrow_with_key(data, ['id']))
+            messages = (update.upsert_by_key(data, ['id'], 2) if stream
+                        else update.upsert_by_key(data, ['id']))
         else:
             predicate = PredicateBuilder(table.fields).equal('id', 2)
             assignment = replacement

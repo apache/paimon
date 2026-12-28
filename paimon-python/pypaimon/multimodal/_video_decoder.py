@@ -62,7 +62,7 @@ def _ordinals(indices, first, count):
         yield first + i
 
 
-def iter_clip_frames(file_io, descriptor, count, indices, table=None):
+def iter_clip_frames(file_io, descriptor, count, indices):
     """Read a single bounded payload, independently of MP4 copy boundaries."""
     first = descriptor.frame_index
     if indices is not None:
@@ -77,7 +77,8 @@ def iter_clip_frames(file_io, descriptor, count, indices, table=None):
     except ImportError as error:
         raise ImportError("VideoClip.iter_frames requires pypaimon[video].") from error
 
-    stream = (table._open_blob(descriptor) if table is not None else
+    from pypaimon.common.file_io import FileIO
+    stream = (file_io._open_video(descriptor) if isinstance(file_io, FileIO) else
               Blob.from_file(file_io, descriptor.uri, descriptor.offset, descriptor.length).new_input_stream())
     with stream as raw, io.BufferedReader(raw, buffer_size=256 * 1024) as source:
         source.video_moov_range = (descriptor.moov_offset, descriptor.moov_length)

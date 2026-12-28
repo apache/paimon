@@ -36,13 +36,13 @@ class TableMetadataReader:
         self._paths = None
 
     def schema(self, schema_id: int) -> Optional["TableSchema"]:
-        raise NotImplementedError
+        return self._table.schema_manager.get_schema(schema_id)
 
     def latest_schema(self) -> Optional["TableSchema"]:
-        raise NotImplementedError
+        return self._table.schema_manager.latest()
 
     def list_schemas(self, limit: Optional[int] = None) -> List["TableSchema"]:
-        raise NotImplementedError
+        return self._table.schema_manager.list_all(limit)
 
     def snapshot_manager(self):
         raise NotImplementedError

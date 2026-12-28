@@ -317,7 +317,7 @@ class ScanQuery:
                 _select_arrow_columns,
                 fn_kwargs={"columns": visible_columns},
                 batch_format="pyarrow")
-        setattr(ds, "_paimon_blob_table", read_table)
+        setattr(ds, "_paimon_blob_file_io", read_table.file_io)
         setattr(ds, "_paimon_blob_columns", self._readable_blob_columns())
         map_blob_cols, array_blob_cols = self._nested_blob_columns()
         setattr(ds, "_paimon_map_blob_columns", map_blob_cols)
@@ -410,7 +410,7 @@ class ScanQuery:
         def materialize(batch):
             data = {name: batch.column(blob_indices[name]).to_pylist() for name in blob_cols}
             bodies = fetch_blob_bodies(
-                read_table, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
+                read_table.file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
             return _select_arrow_columns(batch, scalar_indices), bodies
 
         return read_builder, materialize

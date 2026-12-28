@@ -67,37 +67,55 @@ def python_groups(table, plan):
 class NativeRowIdPlan:
     """Transport Arrow row IDs to Core without reading or replanning files."""
 
-    def __init__(self, table, plan, native=None, groups=None):
+    def __init__(self, table, plan, groups=None):
         self.table = table
         self.plan = plan
-        self._native = native
+        self._native = create_native_row_id_plan(table, plan)
         if groups is not None:
             self.groups = groups
 
+    @property
+    def snapshot_id(self):
+        return self._native.snapshot_id()
+
+    def __len__(self):
+        return len(self._native)
+
+    @property
+    def bucket_count(self):
+        return self._native.bucket_count()
+
     @cached_property
     def groups(self):
-        return python_groups(self.table, self._ensure_native())
+        return python_groups(self.table, self._native)
 
-    def _ensure_native(self):
-        if self._native is None:
-            self._native = create_native_row_id_plan(self.table, self.plan)
-        return self._native
+    @cached_property
+    def plan(self):
+        # A worker doing routing alone never needs Python split wrappers.
+        from pypaimon.execution.native.read.plan import _from_native_plan
+        plan = _from_native_plan(self.table, self._native.plan())
+        plan._native_stats = None
+        plan._scan_stats = self._stats
+        return plan
+
+    def __getstate__(self):
+        stats = self.plan.stats() if 'plan' in vars(self) else self._stats
+        return dict(table=self.table, _native=self._native, _stats=stats)
 
     def route(self, row_ids):
-        return self._ensure_native().route(row_ids)
+        return self._native.route(row_ids)
 
     def route_by_bucket(self, row_ids):
-        return self._ensure_native().route_by_bucket(row_ids)
+        return self._native.route_by_bucket(row_ids)
 
     def select(self, row_ids):
         from pypaimon.execution.native.read.plan import _from_native_plan
-        selected = _from_native_plan(self.table, self._ensure_native().select(row_ids))
-        return self.plan._with_splits(selected.splits())
+        selected = _from_native_plan(self.table, self._native.select(row_ids))
+        if 'plan' in vars(self):
+            return self.plan._with_splits(selected.splits())
+        # Workers only need the selected splits and the captured planning counters.
+        from pypaimon.read.plan import Plan
+        return Plan([], snapshot_id=self.snapshot_id, _scan_stats=self._stats)._with_splits(selected.splits())
 
     def for_plan(self, plan, groups):
         return NativeRowIdPlan(self.table, plan, groups=groups)
-
-    def __getstate__(self):
-        state = self.__dict__.copy()
-        state['_native'] = None
-        return state

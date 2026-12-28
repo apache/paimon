@@ -17,7 +17,7 @@
 
 from functools import cached_property
 
-from pypaimon.common.file_io import FileIO
+from pypaimon.common.file_io import FileIO, _COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION
 from pypaimon.common.uri_reader import UriReaderFactory
 
 
@@ -46,6 +46,27 @@ class RustFileIO(FileIO):
             from pypaimon.filesystem.local_file_io import LocalFileIO
             return str(LocalFileIO._to_file(path))
         return path
+
+    def _open_blob(self, descriptor, table_root=None):
+        return self._io.open_blob(descriptor.serialize())
+
+    def _open_video(self, descriptor, cache=None):
+        return self._open_blob(descriptor)
+
+    def _read_blob_descriptors(self, descriptors, parallelism):
+        return self._io.read_blobs(descriptors, parallelism=parallelism)
+
+    def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
+        return [None if view is None else bytes(view)
+                for view in self.read_ranges_coalesced_views(ranges, parallelism)]
+
+    def read_ranges_coalesced_views(self, ranges, parallelism, *,
+                                    max_retained_amplification=_COALESCE_VIEW_MAX_RETAINED_AMPLIFICATION):
+        items = [None if item is None or None in item else (str(item[0]), *item[1:]) for item in ranges]
+        views = iter(self._io.read_ranges(
+            [item for item in items if item is not None], parallelism=parallelism,
+            max_retained_amplification=max_retained_amplification))
+        return [next(views) if item is not None else None for item in items]
 
     def new_input_stream(self, path):
         return self._io.new_input_stream(self.to_filesystem_path(path))

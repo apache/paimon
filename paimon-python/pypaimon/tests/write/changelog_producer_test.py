@@ -257,7 +257,7 @@ class ChangelogProducerTest(unittest.TestCase):
         table_write.write_arrow(self._sample_data())
         table_commit.commit(table_write.prepare_commit())
 
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         snapshot_manager = SnapshotManager(table.file_io, table.table_path)
         snapshot = snapshot_manager.get_latest_snapshot()
 
@@ -303,7 +303,7 @@ class ChangelogProducerTest(unittest.TestCase):
         table_write2.close()
         table_commit2.close()
 
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         snapshot_manager = SnapshotManager(table.file_io, table.table_path)
         snapshot = snapshot_manager.get_latest_snapshot()
         self.assertEqual(snapshot.id, 2)

@@ -254,7 +254,8 @@ def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table)
     expected = Plan([], 42)
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected):
         assert scan.plan().snapshot_id == expected.snapshot_id
-    assert scan._execution._is_native
+    from pypaimon.execution.native.read.plan import NativeTableScan
+    assert isinstance(scan._execution, NativeTableScan)
 
 
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):

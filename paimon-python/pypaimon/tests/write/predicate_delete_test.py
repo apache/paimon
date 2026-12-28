@@ -201,7 +201,8 @@ def test_prepared_delete_rejects_concurrent_dv_changes_and_keeps_files(rest_clie
 def test_unavailable_native_operation_does_not_replay_in_python(rest_client):
     table = _table(rest_client)
     predicate = table.new_read_builder().new_predicate_builder().equal('id', 0)
-    with patch('pypaimon.execution.native.write.native_update.create_native_predicate_delete', return_value=None):
+    with patch('pypaimon.execution.native.write.native_update.create_native_predicate_update',
+               side_effect=NotImplementedError):
         builder = table.new_batch_write_builder()
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             builder.new_update().delete_by_predicate(predicate)

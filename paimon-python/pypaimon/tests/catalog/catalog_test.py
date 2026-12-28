@@ -152,7 +152,8 @@ def test_rust_table_metadata_and_copies_use_native_handles(catalog):
     _write(table, [{'id': 2}])
     with patch.object(RustTable, 'snapshot_manager', side_effect=AssertionError('Python snapshots')), \
             patch.object(RustTable, 'tag_manager', side_effect=AssertionError('Python tags')), \
-            patch('pypaimon.schema.schema_manager.SchemaManager.latest', side_effect=AssertionError('Python schema')):
+            patch('pypaimon.execution.python.schema_manager.SchemaManager.latest',
+                  side_effect=AssertionError('Python schema')):
         assert table.latest_snapshot().id == 2
         assert table.snapshot(1).id == 1
         assert table.copy({'scan.snapshot-id': '1'}).resolve_snapshot().id == 1
@@ -162,6 +163,9 @@ def test_rust_table_metadata_and_copies_use_native_handles(catalog):
         assert metadata.schema(0).id == 0
         assert metadata.schema(99) is None
         assert [s.id for s in metadata.list_schemas()] == [0]
+        assert metadata.list_schemas(0) == []
+        assert table.schema_manager.latest().id == 0
+        assert table.schema_manager.earliest_creation_time() > 0
         assert [s.id for s in metadata.list_snapshots()] == [1, 2]
         assert [s.id for s in metadata.list_snapshots(1)] == [1]
         assert metadata.snapshot(99) is None
@@ -340,7 +344,7 @@ def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
     source = cat.get_table('default.t')
     table = Table.from_path(source.location())
     assert isinstance(table, RustTable)
-    with patch('pypaimon.schema.schema_manager.SchemaManager.earliest_creation_time',
+    with patch('pypaimon.execution.python.schema_manager.SchemaManager.earliest_creation_time',
                side_effect=AssertionError('Python UUID lookup')):
         for view in (table, pickle.loads(pickle.dumps(table))):
             assert view.uuid() == source.uuid()
@@ -493,9 +497,30 @@ def test_optional_table_lookup_propagates_other_catalog_errors(status, resource)
     assert caught.value is error
 
 
+def test_schema_manager_commits_to_the_current_catalog(catalog):
+    _create(catalog)
+    table = catalog.get_table('default.t')
+    changes = [SchemaChange.set_option('test.key', 'value')]
+    assert table.schema_manager.commit_changes(changes).options['test.key'] == 'value'
+    assert catalog.get_table('default.t').table_schema.options['test.key'] == 'value'
+
+
+def test_path_table_schema_changes_reject_historical_reads(tmp_path):
+    from pypaimon.table.table import Table
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
+    catalog.create_database('default', True)
+    _create(catalog)
+    table = Table.from_path(catalog.get_table('default.t').table_path, {'native.enabled': 'true'})
+    changes = [SchemaChange.set_option('test.key', 'value')]
+    assert table.schema_manager.commit_changes(changes).id == 1
+    with pytest.raises(ValueError, match='historical'):
+        table.copy_with_snapshot(None).schema_manager.commit_changes(changes)
+    assert table.schema_manager.latest().id == 1
+
+
 def test_filesystem_ddl_uses_rust_schema_manager(tmp_path):
     from pypaimon_rust import CatalogError
-    from pypaimon.schema.schema_manager import SchemaManager
+    from pypaimon.execution.python.schema_manager import SchemaManager
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
     cat.create_database('default', True)

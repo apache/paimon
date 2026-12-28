@@ -355,12 +355,12 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
 
 @pytest.mark.execution_defaults
 def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_catalog):
-    from pypaimon.execution.native.write.native_update import _native_row_id_table
+    from pypaimon.execution.native.write.native_update import create_native_update
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
     with patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
-        assert _native_row_id_table(table) is create.return_value
+        create_native_update(table, 'test', ['value'])
     create.assert_called_once_with(table)
 
 

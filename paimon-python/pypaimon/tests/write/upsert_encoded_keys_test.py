@@ -139,8 +139,8 @@ def test_encoded_upsert_keys_preserve_last_wins_nulls_and_partitions(
     with ExitStack() as stack:
         _native_only(stack, table)
         update = builder.new_update().with_update_type(['value'])
-        messages = (update.upsert_by_arrow_with_key(source, ['key'], 17) if stream
-                    else update.upsert_by_arrow_with_key(source, ['key']))
+        messages = (update.upsert_by_key(source, ['key'], 17) if stream
+                    else update.upsert_by_key(source, ['key']))
     commit = builder.new_commit()
     try:
         commit.commit(messages, 17) if stream else commit.commit(messages)
@@ -169,7 +169,7 @@ def test_active_union_key_cast_failure_never_matches_or_stages(
     with ExitStack() as stack:
         _native_only(stack, table)
         with pytest.raises((ValueError, RuntimeError, pa.ArrowInvalid)):
-            table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_arrow_with_key(
+            table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
                 source, ['key'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     assert _files(table, '*.parquet') == before
@@ -199,7 +199,7 @@ def test_typed_null_union_children_match_existing_null_keys(
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
         _native_only(stack, table)
-        messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
+        messages = builder.new_update().with_update_type(['value']).upsert_by_key(source, ['key'])
     commit = builder.new_commit()
     try:
         commit.commit(messages)
@@ -254,7 +254,7 @@ def test_invalid_active_union_key_is_rejected_without_staging(rest_client, dense
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
     before = _files(table, '*.parquet')
     with pytest.raises((ValueError, RuntimeError)):
-        table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_arrow_with_key(
+        table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
             source, ['key'])
     assert _files(table, '*.parquet') == before
 
@@ -269,7 +269,7 @@ def test_all_null_key_columns_select_native_even_with_an_unrelated_physical_type
     source = pa.table({'key': keys, 'p': ['a'] * 3, 'value': pa.array([90, 91, 92], type=pa.int32())})
     source = pa.concat_tables([source.slice(0, 1), source.slice(1)])
     native_table = MagicMock()
-    with patch('pypaimon.execution.native.write.native_update._native_row_id_table', return_value=native_table):
+    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
         selected = create_native_upsert(table, 'null-keys', source, ['key'], ['value'])
     assert selected is not None
     native_table.new_batch_write_builder.assert_called_once()
@@ -286,7 +286,7 @@ def test_all_null_key_columns_update_existing_null_rows(
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
         _native_only(stack, table)
-        messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
+        messages = builder.new_update().with_update_type(['value']).upsert_by_key(source, ['key'])
     commit = builder.new_commit()
     try:
         commit.commit(messages)
@@ -310,7 +310,7 @@ def test_all_null_union_keys_update_existing_null_rows(
     builder = table.new_batch_write_builder()
     with ExitStack() as stack:
         _native_only(stack, table)
-        messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(source, ['key'])
+        messages = builder.new_update().with_update_type(['value']).upsert_by_key(source, ['key'])
     commit = builder.new_commit()
     try:
         commit.commit(messages)

@@ -1439,7 +1439,6 @@ class GlobalIndexBuildTest(
         schema_file = table.schema_manager._to_schema_path(legacy_schema.id)
         table.file_io.overwrite_file_utf8(
             schema_file, JSON.to_json(legacy_schema, indent=2))
-        table.schema_manager.schema_cache.pop(legacy_schema.id, None)
 
         legacy_table = self.catalog.get_table(name)
         self.assertEqual(bucket, legacy_table.options.bucket())

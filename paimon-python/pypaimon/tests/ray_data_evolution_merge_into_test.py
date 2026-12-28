@@ -2548,7 +2548,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                 num_partitions=_TEST_NUM_PARTITIONS,
             )
 
-        self.assertEqual(len(plan.file_groups), 2)
+        self.assertEqual(len(plan.row_id_plan), 2)
         self.assertEqual(result['num_matched'], 4)
         self.assertEqual(self._read_sorted(target)['age'], [99, 99, 99, 99])
 
@@ -3131,7 +3131,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     def test_self_merge_missing_logical_snapshot_fails_closed(self):
         self._use_python_commit_hooks()
         from pypaimon.ray import data_evolution_merge_into as merge_module
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -3284,7 +3284,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             None,
         )
         self.assertIsNone(plan.predicate)
-        self.assertEqual(len(plan.file_groups), 1)
+        self.assertEqual(len(plan.row_id_plan), 1)
 
         context = join_module._SelfMergeUpdateContext(
             table=plan.table,
@@ -3320,7 +3320,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             ):
                 messages, count, row_ids = (
                     join_module._apply_self_merge_update_group(
-                        context, plan.row_id_plan.for_split(plan.file_groups[0]), True,
+                        context, plan.row_id_plan.for_group(plan.row_id_plan.groups[0]), True,
                     )
                 )
 
@@ -3366,13 +3366,13 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             _TEST_NUM_PARTITIONS,
             None,
         )
-        self.assertGreaterEqual(len(plan.file_groups), 2)
+        self.assertGreaterEqual(len(plan.row_id_plan), 2)
 
         before = set()
         for root, _, files in os.walk(self.warehouse):
             before.update(os.path.join(root, name) for name in files)
 
-        for data_file in plan.file_groups[-1].files:
+        for data_file in plan.row_id_plan.groups[-1][2].files:
             data_file.file_path += '.missing'
 
         with self.assertRaises(Exception):

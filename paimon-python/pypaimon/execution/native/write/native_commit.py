@@ -17,6 +17,7 @@
 
 """Keep prepared commits in Rust until Python accesses their mutable fields."""
 
+
 from pypaimon.common.json_util import JSON
 from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native.table import _catalog_metastore
@@ -52,23 +53,6 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
 
 
-def _rest_catalog_supported(table):
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
-    from pypaimon.table.table_factory import is_rust_table
-
-    environment = table.catalog_environment
-    loader = getattr(environment, 'catalog_loader', None)
-    context = loader.context() if _catalog_metastore(loader) == 'rest' else None
-    return (is_rust_table(table)
-            and type(environment) is CatalogEnvironment
-            and native_file_io_supported(table.file_io, rest=True)
-            and environment.supports_version_management
-            and _rest_source_uuid(table) is not None
-            and context is not None
-            and context.options is not None)
-
-
 def _rest_source_uuid(table):
     """Identity of the catalog table used to reconstruct a copied FUSE view."""
     if table.catalog_environment.uuid is not None:
@@ -83,30 +67,29 @@ def _rest_source_uuid(table):
         return None
 
 
-def _native_rest_table(table):
-    from pypaimon.execution.native.table import _native_table
-
-    # RESTSnapshotCommit publishes with the captured UUID. Opening the table
-    # again here would bind a different schema, FileIO and authorization session.
-    native = _native_table(table, for_write=True)
-    if (native.location() != table.table_path or native.uuid() != _rest_source_uuid(table)
-            or native.branch() != table.current_branch()):
-        unsupported_native("the current REST table identity")
-    return native
-
-
 def create_native_write_table(table):
-    """Preserve the resolved schema and the catalog's publication route."""
+    """Bind the writer and publisher to the same resolved table."""
+    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
     from pypaimon.execution.native.table import _native_table
     from pypaimon_rust import TableType
 
     environment = table.catalog_environment
-    if (environment.catalog_loader and environment.supports_version_management
+    loader = environment.catalog_loader
+    if not (loader and environment.supports_version_management
             and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)):
-        if not _rest_catalog_supported(table):
-            unsupported_native("this REST catalog or FileIO")
-        return _native_rest_table(table)
-    return _native_table(table, for_write=True)
+        return _native_table(table, for_write=True)
+
+    # A REST commit must publish with the UUID captured when the table was loaded.
+    if _catalog_metastore(loader) != 'rest' or not native_file_io_supported(table.file_io, rest=True):
+        unsupported_native("this REST catalog or FileIO")
+    source_uuid = _rest_source_uuid(table)
+    if source_uuid is None:
+        unsupported_native("the current REST table identity")
+    native = _native_table(table, for_write=True)
+    if (native.location() != table.table_path or native.uuid() != source_uuid
+            or native.branch() != table.current_branch()):
+        unsupported_native("the current REST table identity")
+    return native
 
 
 def to_native_commit_messages(table, messages):
@@ -132,7 +115,7 @@ def to_native_commit_messages(table, messages):
 
 
 class _PreparedMessage(CommitMessage):
-    """Keep the original message until the mutable Python fields escape."""
+    """Reuse the SDK message across inspection, transport and commit."""
 
     # dataclasses.replace reconstructs a message from its public fields.
     # Keep CommitMessage.__init__ for that path.
@@ -180,8 +163,10 @@ class _PreparedMessage(CommitMessage):
             compact_changelog_files=files(compact.changelog_files()),
             compact_index_adds=indexes(0, compact.new_index_files()),
             compact_index_deletes=indexes(1, compact.deleted_index_files()))
-        vars(self).clear()
+        # Once mutable metadata escapes, the Python fields are authoritative.
+        # The native fast path only exposes immutable scalars and written_files().
         vars(self).update(vars(converted))
+        self._native = None
 
     def _path(self, name):
         if self._table is None:
@@ -206,7 +191,7 @@ class _PreparedMessage(CommitMessage):
 
     def __getstate__(self):
         if self._native is None:
-            return vars(self).copy()
+            return {name: getattr(self, name) for name in CommitMessage.__dataclass_fields__}
         # Transport only the Java v14 body and the layout needed for field access.
         # Neither the catalog nor its credentials belong in a commit message.
         return dict(_native=self._native.serialize(), _table=None,
@@ -220,7 +205,9 @@ class _PreparedMessage(CommitMessage):
         vars(self).update(state)
 
     def is_empty(self):
-        return self._native.is_empty() if self._native is not None else super().is_empty()
+        if self._native is None:
+            return super().is_empty()
+        return self._native.is_empty()
 
     def written_files(self):
         if self._native is None:

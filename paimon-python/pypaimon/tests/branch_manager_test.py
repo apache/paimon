@@ -249,7 +249,7 @@ class SnapshotManagerBranchAwarenessTest(unittest.TestCase):
         from pypaimon.common.identifier import Identifier
         from pypaimon.snapshot.snapshot_loader import SnapshotLoader
 
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
         sm = SnapshotManager(self.table.file_io, self.table.table_path)
         # FileSystem path has no loader. Inject one to exercise the

@@ -43,7 +43,7 @@ from pypaimon.common.time_utils import (duration_to_iso8601,
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
@@ -554,7 +554,7 @@ class FileSystemCatalog(Catalog):
             branch_name: str,
     ) -> None:
         from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         from pypaimon.tag.tag_manager import TagManager
 
         if not isinstance(identifier, Identifier):

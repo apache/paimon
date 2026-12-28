@@ -74,8 +74,8 @@ def test_partial_upsert_keys_and_values(tmp_path, streaming, row_input, key_type
         else:
             # Two chunks exercise core batch concatenation after normalization.
             source = pa.concat_tables([source.slice(0, 2), source.slice(2)])
-            messages = (update.upsert_by_arrow_with_key(source, ['key'], 7) if streaming
-                        else update.upsert_by_arrow_with_key(source, ['key']))
+            messages = (update.upsert_by_key(source, ['key'], 7) if streaming
+                        else update.upsert_by_key(source, ['key']))
     for message in messages:
         for file in message.new_files:
             assert file.write_cols is not None and 'keep' not in file.write_cols
@@ -141,8 +141,8 @@ def test_temporal_upsert_keys(tmp_path, streaming, row_input, key_type):
                         else update.upsert_by_key(rows, ['key']))
         else:
             source = source.select(['value', 'key', 'tag'])
-            messages = (update.upsert_by_arrow_with_key(source, ['key'], 7) if streaming
-                        else update.upsert_by_arrow_with_key(source, ['key']))
+            messages = (update.upsert_by_key(source, ['key'], 7) if streaming
+                        else update.upsert_by_key(source, ['key']))
     commit = builder.new_commit()
     try:
         commit.commit(messages, 7) if streaming else commit.commit(messages)
@@ -194,7 +194,7 @@ def test_upsert_reads_only_exact_input_partitions(tmp_path):
         if isinstance(table, RustTable):
             stack.enter_context(patch.object(PythonTableUpsert, '_upsert_partition',
                                              side_effect=AssertionError('Python upsert fallback')))
-        messages = builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(
+        messages = builder.new_update().with_update_type(['value']).upsert_by_key(
             source, ['id'])
     commit = builder.new_commit()
     try:

@@ -25,8 +25,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Iterable, Iterator, Optional
 from urllib.parse import urlsplit
 
-from pypaimon.common.file_io import FileIO, pread, supports_pread
-from pypaimon.filesystem.caching_file_io import CachingInputStream
+from pypaimon.common.file_io import FileIO
 from pypaimon.filesystem.uri_utils import table_relative_path
 from pypaimon.multimodal._video_clip_mp4 import VideoClipError, build_plan
 from pypaimon.table.row.blob import BlobDescriptor, OffsetInputStream, VideoFrameDescriptor
@@ -148,8 +147,6 @@ class VideoClip:
         if frame_count is not None and (type(frame_count) is not int or frame_count <= 0):
             raise ValueError("frame_count must be a positive integer or None for the remaining frames.")
         _validate_extent(descriptor)
-        from pypaimon.table.table_factory import as_rust_table
-        self._table = as_rust_table(table)
         self.table_root = str(table.location())
         self.file_io = table.file_io
         table_relative_path(self.table_root, descriptor.uri)
@@ -194,7 +191,7 @@ class VideoClip:
             raise ValueError("VideoClip is closed.")
         from pypaimon.multimodal._video_decoder import iter_clip_frames
 
-        reader = iter_clip_frames(self.file_io, self.first_frame, self.frame_count, indices, self._table)
+        reader = iter_clip_frames(self.file_io, self.first_frame, self.frame_count, indices)
         self._readers.add(reader)
         return reader
 
@@ -207,24 +204,15 @@ class VideoClip:
         if self._closed:
             raise ValueError("VideoClip is closed.")
         d = self.first_frame
-        if self._table is not None:
-            with self._table._open_blob(d) as view:
-                view.video_moov_range = (d.moov_offset, d.moov_length)
-                return build_plan(view, d, self.frame_count, width, height)
-        with self.file_io.new_input_stream(d.uri) as source:
-            view = OffsetInputStream(source, d.offset, d.length)
+        if isinstance(self.file_io, FileIO):
+            stream = self.file_io._open_video(d)
+        else:
+            stream = OffsetInputStream(self.file_io.new_input_stream(d.uri), d.offset, d.length)
+        with stream as view:
             view.video_moov_range = (d.moov_offset, d.moov_length)
-            if isinstance(self.file_io, FileIO):
-                view.video_coalesce_limits = self.file_io._resolve_coalesce_limits
-            # Concurrent cache misses can each fetch the same full block.
-            # Use the serial seek/read path for cached streams only.
-            if d.uri.startswith("oss://") and not isinstance(source, CachingInputStream) and supports_pread(source):
-                def read_at(pos, size):
-                    if pos < 0 or size < 0 or pos + size > d.length:
-                        raise VideoClipError("bad_byte_extent")
-                    return pread(source, size, d.offset + pos)
-
-                view.video_read_at = read_at
+            if isinstance(view, OffsetInputStream):
+                from pypaimon.execution.python.video import configure_clip_reads
+                configure_clip_reads(view, self.file_io, d)
             return build_plan(view, d, self.frame_count, width, height)
 
     def to_presigned_url(self, validity=timedelta(minutes=15), *,
