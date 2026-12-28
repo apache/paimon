@@ -15,7 +15,10 @@
 # limitations under the License.
 
 
-from unittest.mock import patch
+import pickle
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import Mock, patch
 
 import fastavro
 import pyarrow as pa
@@ -23,6 +26,7 @@ import pyarrow.orc as orc
 import pyarrow.parquet as pq
 import pytest
 
+from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -106,6 +110,66 @@ def test_format_reader_uses_block_cache(tmp_path, disk, metadata_cache, file_for
                 assert _read(file_io, path.as_uri(), file_format, rows) == expected
     finally:
         _reset_file_format_dataset_cache()
+
+
+@pytest.mark.parametrize('whitelist', ['meta', 'structured-data'])
+@pytest.mark.parametrize('file_format', ['parquet', 'orc'])
+def test_cached_resolving_file_io(tmp_path, file_format, whitelist):
+    path = tmp_path / ('data.' + file_format)
+    table = pa.table({'v': pa.array([1, 2, 3], type=pa.int32())})
+    (pq if file_format == 'parquet' else orc).write_table(table, path)
+    opts = Options({'resolving-file-io.enabled': 'true', 'local-cache.enabled': 'true',
+                    'local-cache.whitelist': whitelist, 'file-format.metadata-cache.max-size': '0 b'})
+    resolver = FileIO.get(path.as_uri(), opts)
+    file_io = CachingFileIO.wrap_with_caching_if_needed(
+        resolver, opts, CachingFileIO.create_cache_manager(opts))
+    delegate = resolver._get_fileio(path.as_uri())
+    with patch.object(delegate, 'new_input_stream', wraps=delegate.new_input_stream) as opens:
+        assert _read(file_io, path.as_uri(), file_format, None) == [1, 2, 3]
+        assert opens.called == (whitelist == 'structured-data')
+    if whitelist == 'structured-data':
+        with patch.object(delegate, 'new_input_stream',
+                          side_effect=AssertionError('source read')):
+            assert _read(file_io, path.as_uri(), file_format, None) == [1, 2, 3]
+
+
+def test_resolved_cache_views_are_local_to_the_worker(tmp_path):
+    path = str(tmp_path / 'data.parquet')
+    opts = Options({'resolving-file-io.enabled': 'true', 'local-cache.enabled': 'true',
+                    'local-cache.whitelist': 'structured-data'})
+    file_io = CachingFileIO.wrap_with_caching_if_needed(
+        FileIO.get(path, opts), opts, CachingFileIO.create_cache_manager(opts))
+    file_io._resolve_for_path(path)
+    assert '_resolved' not in file_io.__getstate__()
+    restored = pickle.loads(pickle.dumps(file_io))
+    assert not restored._resolved
+    assert restored._resolve_for_path(path) is restored._resolve_for_path(path)
+    restored.close()
+
+
+def test_concurrent_cached_resolution_closes_all_delegates():
+    opts = Options({'resolving-file-io.enabled': 'true', 'local-cache.enabled': 'true',
+                    'local-cache.whitelist': 'structured-data'})
+    path = 's3://bucket/data.parquet'
+    resolver = FileIO.get(path, opts)
+    file_io = CachingFileIO.wrap_with_caching_if_needed(
+        resolver, opts, CachingFileIO.create_cache_manager(opts))
+    barrier = Barrier(2)
+    delegates = []
+
+    def create_backend(*args):
+        backend = Mock(spec=FileIO)
+        delegates.append(backend)
+        barrier.wait(timeout=10)
+        return backend
+
+    with patch.object(FileIO, 'get', side_effect=create_backend), ThreadPoolExecutor(2) as pool:
+        first, second = pool.map(file_io._resolve_for_path, [path, path])
+    assert first is second
+    file_io.close()
+    assert not file_io._resolved
+    for delegate in delegates:
+        delegate.close.assert_called_once_with()
 
 
 def test_known_parquet_size_avoids_source_stat(tmp_path):

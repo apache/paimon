@@ -51,8 +51,9 @@ frames = conn.create_table(
 )
 frames.add_video("/data/example.mp4")
 frames.add_video("oss://source-bucket/episode-42.mp4", metadata={"episode_id": 42})
-# Raw HEVC: explicitly supply a fixed frame rate.
+# Raw H.264 / H.265: explicitly supply a fixed frame rate.
 frames.add_video("oss://source-bucket/episode-42.h265", source_fps=30)
+frames.add_video("oss://source-bucket/episode-43.h264", source_fps=30)
 ```
 
 Generates zero-based `frame_index` and `timestamp` in seconds from the first
@@ -60,9 +61,10 @@ frame. `metadata` supplies per-video constants. Containerized videos retain
 original bytes and variable frame timing; require one decodable video stream
 with strictly increasing PTS.
 
-Set `source_fps` only for raw HEVC to generate fixed-rate timestamps.
-PyPaimon remuxes the stream to a temporary MP4 without re-encoding.
-Some frame rates also require a temporary local copy of the input.
+Set `source_fps` only for raw H.264/H.265 to generate fixed-rate timestamps.
+PyPaimon remuxes raw H.264/H.265 streams to a temporary MP4 without re-encoding
+to build `moov`. Some frame rates also require a temporary local copy of the
+input.
 
 Configure remote credentials on the connection and keep the source unchanged
 during import. To supply frame metadata yourself, pass `frames` as shown below.
@@ -212,6 +214,39 @@ frames.replace_video(
 The generic `update()` API rejects assignments to the configured
 `video-frame-field`; use `replace_video()` so Paimon can preserve the complete
 video payload and its embedded row-to-frame mapping.
+
+### Decode frames from a video clip
+
+Install `pypaimon[video]` to read MP4 frames through the table's FileIO.
+`VideoClip.iter_frames()` yields PyAV `VideoFrame` objects in presentation
+order. Frames retain their source timestamps and time base. No temporary
+object, signed URL, or PyTorch installation is required.
+
+```python
+store = table.videos(column="content", key_column="id")
+with store.get_object(key="video_001", range="frames=49-58") as clip:
+    for frame in clip.iter_frames():
+        print(frame.pts, frame.time_base)
+
+    # Clip-relative indices 0, 5 and 9 select source frames 49, 54 and 58.
+    for frame in clip.iter_frames(indices=[0, 5, 9]):
+        rgb = frame.to_ndarray(format="rgb24")
+```
+
+Indices start at zero within the clip. The iterator preserves request order
+and repetitions. Negative or out-of-range indices raise `IndexError` when
+consumed. For efficient sequential access, use ascending indices. Each call
+creates a new iterator. Use the clip context manager to close any active
+readers when stopping early.
+
+The reader uses the sample table of a non-fragmented MP4 and seeks to a
+preceding keyframe. It can decode a clip starting between keyframes, even
+when the clip cannot be copied as a standalone MP4. The decoder may read
+additional bytes for dependencies, but yields only the requested frames.
+If it cannot verify the frame positions, iteration fails. For MPEG-4 Part 2,
+a sample can produce no frame. The iterator checks presentation timestamps
+from the beginning of the payload up to the requested position, so a late
+selection may require decoding most of the payload.
 
 ### Create a temporary URL for a video clip
 

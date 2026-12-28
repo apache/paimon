@@ -44,6 +44,7 @@ backend, see [Running Daft on Ray](./daft#running-daft-on-ray).
 | Task | Guide |
 | --- | --- |
 | Read a table into a Dataset | [Read](#read) |
+| Read one row per LeRobot Episode | [Read LeRobot Episodes](#read-lerobot-episodes) |
 | Write a Dataset and publish its results | [Write](#write) |
 | Match rows across tables | [Joins and merge](./ray-joins) |
 | Fetch selected payloads or backfill features | [Row IDs and backfills](./ray-row-ids) |
@@ -145,6 +146,36 @@ ray_dataset = read_paimon(
 - `concurrency`: optional max number of Ray tasks to run concurrently.
 - `**read_args`: additional kwargs forwarded to `ray.data.read_datasource`
   (e.g. `per_task_row_limit` in Ray 2.52.0+).
+
+### Read LeRobot Episodes
+
+Use a [LeRobot Episode scan](./lerobot#scan-lerobot-episodes) to get one row
+per Episode. Pass the same group prefix that you used for import. Workers
+need access to the catalog and storage.
+
+```python
+from pypaimon.multimodal import connect
+
+conn = connect(options=catalog_options)
+views = ["observation.images.overhead", "observation.images.wrist"]
+scan = conn.scan_lerobot_episodes(
+    "robotics.robot",
+    dataset_name="pick_place",
+    video_columns=views,
+).select(["dataset_id", "episode_index", "tasks"])
+
+episodes = scan.to_ray(concurrency=4)
+```
+
+The scan shares the Arrow reader's snapshots, projection, and video lookup.
+Ray reads the projected Episode metadata using `TableRead.to_ray()`. Each
+worker resolves the requested views for its own rows without shuffling frame
+data between workers. Omit `video_columns` to read only the metadata. Row
+order is unspecified.
+
+With an explicit `episodes` list the driver checks the selected Episode IDs
+for missing or duplicate entries. A full distributed scan assumes unique
+Episode IDs within each source and does not check across workers.
 
 ### `TableRead.to_ray()` (lower-level)
 
