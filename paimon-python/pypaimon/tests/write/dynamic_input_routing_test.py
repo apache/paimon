@@ -313,7 +313,7 @@ def test_missing_native_environment_requires_explicit_python(tmp_path, operation
         return (create_dynamic_bucket_assigner_router(table, 1, 1) if operation == 'route' else
                 create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=0))
 
-    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table', return_value=None):
+    with patch.object(table.catalog_environment, 'table_query_auth', create=True):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             create(table)
         execution = create(python_table(table))

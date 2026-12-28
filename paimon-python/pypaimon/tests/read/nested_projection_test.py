@@ -437,7 +437,7 @@ def test_map_projection_preserves_masked_key_nullability(rest_catalog):
     # A logical NOT NULL key becomes nullable after masking. Test the captured
     # batch schema independently of the core's conservative read nullability.
     with patch('pypaimon.read.table_read.read_arrow_schema', PyarrowFieldParser.from_paimon_schema), \
-            patch('pypaimon.read.read_support.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
+            patch('pypaimon.execution.python.read.projection.read_arrow_schema', PyarrowFieldParser.from_paimon_schema):
         splits = builder.new_scan().plan().splits()
         result = builder.new_read().to_arrow_batch_reader(splits).read_all()
     assert result.num_rows == 3

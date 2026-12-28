@@ -339,8 +339,6 @@ class RustTable(Table):
 
     def _copy_read_state(self, view):
         view._read_snapshot = self._read_snapshot
-        if '_native_read_snapshot' in vars(self):
-            view._native_read_snapshot = self._native_read_snapshot
         view._read_full_scan = getattr(self, '_read_full_scan', False)
 
     def _copy_with_snapshot(self, snapshot):

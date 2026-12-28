@@ -261,6 +261,28 @@ class PythonPostponeBucketPlanner:
     def current_plan(self) -> PostponeBucketPlan:
         return PostponeBucketPlan(self._known_num_buckets)
 
+    def partition_statistics(self, batch):
+        import pickle
+        import pyarrow as pa
+
+        stats = self.input_partition_stats(batch)
+        return pa.table({
+            "partition": pa.array([pickle.dumps(key) for key in stats], type=pa.binary()),
+            "rows": pa.array([value[0] for value in stats.values()], type=pa.int64()),
+            "size": pa.array([value[1] for value in stats.values()], type=pa.int64()),
+        })
+
+    @staticmethod
+    def combine_statistics(batches):
+        import pickle
+        combined = {}
+        for batch in batches:
+            for partition, rows, size in zip(*(column.to_pylist() for column in batch.columns)):
+                key = pickle.loads(partition)
+                count, total = combined.get(key, (0, 0))
+                combined[key] = count + rows, total + size
+        return combined
+
     def input_partition_stats(self, data) -> Dict[Tuple, Tuple[int, int]]:
         if self._partition_keys:
             columns = [data.column(key) for key in self._partition_keys]

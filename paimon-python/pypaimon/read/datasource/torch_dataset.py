@@ -385,13 +385,7 @@ class TorchDataset(Dataset):
         else:
             batch = batch.select([path[0] for _, path in projection.columns])
             batch = batch.rename_columns([alias for alias, _ in projection.columns])
-        requested = pa.array(row_ids, type=pa.int64())
-        positions = pc.index_in(requested, value_set=batch_row_ids)
-        if positions.null_count:
-            missing = requested.filter(positions.is_null()).unique().sort()
-            raise RuntimeError(
-                "Paimon rows disappeared while reading TorchDataset: %s" % missing.to_pylist()
-            )
+        positions = self._row_id_index.take_indices(batch_row_ids, row_ids)
         return batch.take(positions).to_pylist()
 
     def _normalize_index(self, index) -> int:

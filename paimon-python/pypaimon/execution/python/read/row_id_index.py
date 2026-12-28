@@ -116,6 +116,21 @@ class PythonRowIdReadIndex:
         if sum(r.count() for r in ranges) == sum(r.count() for r in merged):
             return _RowIdRangeIndex(ranges)
 
+    @staticmethod
+    def take_indices(found, requested):
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        if found.null_count:
+            raise RuntimeError("Null row id in row selection")
+        if pc.count_distinct(found).as_py() != len(found):
+            raise RuntimeError("Duplicate row id in row selection")
+        requested = pa.array(requested, type=pa.int64())
+        indices = pc.index_in(requested, value_set=found)
+        if indices.null_count:
+            missing = requested.filter(indices.is_null()).to_pylist()
+            raise RuntimeError("Row ids %s disappeared from the read result" % missing)
+        return indices
+
     def select(self, row_ids):
         ranges = Range.to_ranges([int(value) for value in row_ids])
         return select_indexed_splits(self.splits, self.ranges, self.index, ranges)

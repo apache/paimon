@@ -104,6 +104,30 @@ def _read(table, descriptors=False, predicate=None):
 
 
 @native_required
+def test_cached_reads_reuse_handles_and_keep_split_files_lazy(source):
+    from pypaimon.execution.native import table as native_table
+    from pypaimon.execution.native.metadata import _native_snapshot
+    from pypaimon.execution.native.read.split_adapter import plan_split
+
+    first = source._native_table()
+    with patch.object(native_table, '_catalog_options', side_effect=AssertionError('Rebuilt catalog options')):
+        assert source._native_table() is first
+        snapshot = source.resolve_snapshot()
+        split = source.new_read_builder().new_scan().plan().splits()[0]
+    with patch('pypaimon.execution.native.metadata.JSON.to_json',
+               side_effect=AssertionError('Re-encoded a captured snapshot')):
+        assert _native_snapshot(snapshot).id() == snapshot.id
+    # The value file and BLOB file cover the same logical row.
+    assert split.row_count == 2
+    assert split.file_size > 0
+    assert split.merged_row_count() == 1
+    assert '_files' not in vars(split)
+    assert plan_split(split) is split._native_split
+    snapshot.id += 1
+    assert _native_snapshot(snapshot).id() == snapshot.id
+
+
+@native_required
 @pytest.mark.parametrize('predicate', [None, 'id = 1'])
 @pytest.mark.parametrize('source', [True, False], indirect=True)
 def test_ordinary_read_copies_reuse_one_resolved_native_table(source, predicate):

@@ -56,7 +56,7 @@ class PostponeFixedBucketBatchTableWrite(BatchTableWrite):
                          fixed_bucket=True, bucket_plan=bucket_plan)
 
     def write_arrow(self, table: pa.Table, bucket=None):
-        return self._execution.write_arrow(table, bucket)
+        return super().write_arrow(table, bucket)
 
     def _distributed_write_options(self, *, overwrite=False):
         return self._execution._distributed_write_options(overwrite=overwrite)

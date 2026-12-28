@@ -17,8 +17,27 @@
 
 """Field identity validation and structured row-ID conflicts shared by both backends."""
 
+from typing import TYPE_CHECKING, List, NamedTuple
+
 from pypaimon.schema.data_types import RowType, collect_field_ids
 from pypaimon.table.special_fields import SpecialFields
+
+
+if TYPE_CHECKING:
+    from pypaimon.read.plan import Plan
+    from pypaimon.write.commit_message import CommitMessage
+
+
+class RowIdRewriteGroup(NamedTuple):
+    columns: List[str]
+    staged: 'Plan'
+    current: 'Plan'
+
+
+class RowIdRewritePlan(NamedTuple):
+    remaining_messages: List['CommitMessage']
+    rewritten_file_count: int
+    groups: List[RowIdRewriteGroup]
 
 
 def resolve_write_fields(schema, write_cols):

@@ -929,27 +929,7 @@ class _RowIdFetcher:
         requested = np.asarray(row_ids, dtype=np.int64)
         selected_splits = self._row_id_index.select(requested)
         arrow = self._project_fetch(self._read.to_arrow(selected_splits))
-        found = arrow[self._row_id_name]
-        if found.null_count:
-            raise RuntimeError("Null row id in aligned scan.")
-        found = found.to_numpy()
-        order = None
-        if len(found) > 1 and not np.all(found[1:] > found[:-1]):
-            order = np.argsort(found)
-            found = found[order]
-            if np.any(found[1:] == found[:-1]):
-                raise RuntimeError("Duplicate row id in aligned scan.")
-        positions = np.searchsorted(found, requested)
-        present = positions < len(found)
-        if len(found):
-            present &= found[np.minimum(positions, len(found) - 1)] == requested
-        if not np.all(present):
-            raise RuntimeError(
-                "Aligned row ids disappeared from pinned snapshot: %r."
-                % requested[~present].tolist()
-            )
-        take = pa.array(
-            positions if order is None else order[positions], type=pa.int64())
+        take = self._row_id_index.take_indices(arrow[self._row_id_name], requested)
         visible = pa.Table.from_arrays(
             [arrow.column(index) for index in range(len(self._schema))],
             schema=self._schema,

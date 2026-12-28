@@ -112,13 +112,22 @@ class NativeTableScan:
 
     @classmethod
     def prepare(cls, scan):
-        if scan._has_scanner_hooks():
-            unsupported_native('custom Python scanner hooks')
         if scan.table.options.options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
             unsupported_native('incremental-to-auto-tag')
         return cls(scan)
 
-    def plan(self, *, base=False):
+    def _has_scanner_hooks(self):
+        from pypaimon.read.file_scanner import FileScanner
+        scanner = vars(self._scan).get('_file_scanner')
+        return scanner is not None and (
+            type(scanner) is not FileScanner or not FileScanner._EXECUTION_HOOKS.isdisjoint(vars(scanner)))
+
+    def _scan_request(self):
+        if self._has_scanner_hooks():
+            unsupported_native('custom Python scanner hooks')
+        return self._scan._scan_request()
+
+    def plan(self):
         # Core requests and captures query authorization with its own plan.
         return require_native(self._plan(), 'scan planning')
 
@@ -127,7 +136,7 @@ class NativeTableScan:
 
     def _file_scan(self, filters=None):
         # File and partition metadata share the same selectors, before projection and LIMIT.
-        request = self._scan._scan_request()
+        request = self._scan_request()
         builder = native_builder._configure_native_read_builder(
             native_builder._native_read_builder(self._scan.table),
             request.predicate, None, None)
@@ -150,20 +159,25 @@ class NativeTableScan:
             runtime._raise_if_native_fork_safety_error(error)
             raise
 
-    def scan_files(self, scanner, *, base=False):
+    def file_scanner_call(self, scanner, method):
+        if method == 'plan_files':
+            return self.scan_files(scanner)
+        return self.plan() if method == 'scan' else self.scan_with_stats()
+
+    def scan_files(self, scanner):
         entries, snapshot_id = require_native(
             self.plan_files(scanner.skip_level0, scanner.only_read_real_buckets), 'file planning')
         scanner._scanned_snapshot = None
         scanner._scanned_snapshot_id = snapshot_id
         return entries
 
-    def scan_with_stats(self, *, base=False):
+    def scan_with_stats(self):
         # Core records counters in the same planning pass.
         plan = self.plan()
         return plan, plan.stats()
 
     def _request(self) -> ScanRequest:
-        request = self._scan._scan_request()
+        request = self._scan_request()
         if request.chunk_shuffle is not None:
             request.validate_chunk_shuffle_compat()
         if not self._native_global_index_result_supported(request):

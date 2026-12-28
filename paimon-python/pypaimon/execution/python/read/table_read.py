@@ -22,6 +22,7 @@ from typing import Dict, Iterator, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate_json_parser import (
@@ -94,6 +95,7 @@ class PythonTableRead:
     @staticmethod
     def configure(read):
         from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
+        file_projection.configure(read)
         validate_read(read)
         read._parquet_row_group_cache = None
         # Output positions in ``read_type``, not ``_scan_read_type``. Predicate
@@ -208,7 +210,7 @@ class PythonTableRead:
                 if read.output_projection is not None or not read._adapter_read_type:
                     from pypaimon.execution.python.read.reader.outer_projection_record_reader import (
                         OuterProjectionRecordReader)
-                    _, paths = read._reader_adapter()
+                    paths = read._adapter_paths
                     outputs = adapter_output_paths(read.output_projection, read._adapter_read_type, paths)
                     reader = OuterProjectionRecordReader(
                         reader, [field.name for field in read._adapter_read_type],
@@ -252,7 +254,7 @@ class PythonTableRead:
                             batch = batch.slice(0, remaining)
                         batch = self._serialize_blob_views_as_descriptors(
                             batch, reader)
-                        batch = read._project_batch_to_output(batch)
+                        batch = file_projection.project_batch_to_output(read, batch)
                         if read.include_row_kind:
                             if "_row_kind" not in batch.schema.names:
                                 batch = read._add_row_kind_column_to_batch(batch, "+I")
@@ -390,7 +392,7 @@ class PythonTableRead:
                         batch = batch.slice(0, allowed)
                     batch = self._serialize_blob_views_as_descriptors(
                         batch, reader)
-                    batch = read._project_batch_to_output(batch)
+                    batch = file_projection.project_batch_to_output(read, batch)
                     if read.include_row_kind:
                         if "_row_kind" not in batch.schema.names:
                             batch = read._add_row_kind_column_to_batch(batch, "+I")
@@ -449,7 +451,7 @@ class PythonTableRead:
         for batch in self._convert_rows_to_arrow_batches_with_row_kind(
                 row_tuples, row_kinds, physical_schema):
             yield read._try_to_pad_batch_by_schema(
-                read._project_batch_to_output(batch), schema, allow_type_cast=True)
+                file_projection.project_batch_to_output(read, batch), schema, allow_type_cast=True)
 
     def _convert_rows_to_arrow_batches_with_row_kind(
         self,
@@ -517,10 +519,11 @@ class PythonTableRead:
             read.limit if limit is None else limit
         ) if push_down_limit else None
         effective_read_type = read_type if read_type is not None else read._adapter_read_type
-        scan_read_type = read._with_predicate_extra_fields(read_type) if read_type is not None else read._scan_read_type
+        scan_read_type = (file_projection.with_predicate_extra_fields(read, read_type)
+                          if read_type is not None else read._scan_read_type)
         # the columns authorization widens the read with are plain top-level ones, so each
         # gets a one-segment path; without them the outer extraction sees fewer paths than fields
-        nested_name_paths = read.nested_name_paths
+        nested_name_paths = file_projection.nested_name_paths(read)
         if nested_name_paths and len(nested_name_paths) < len(effective_read_type):
             nested_name_paths = list(nested_name_paths) + [
                 [f.name] for f in effective_read_type[len(nested_name_paths):]]
@@ -533,8 +536,8 @@ class PythonTableRead:
                     len(p) > 1 for p in nested_name_paths):
                 # Inner: full ROW for the merge function. Outer: extract
                 # the requested sub-paths back to the user's flat schema.
-                inner_read_type = read._with_predicate_extra_fields(
-                    self._widen_to_top_level_for_merge(nested_name_paths))
+                inner_read_type = file_projection.with_predicate_extra_fields(
+                    read, self._widen_to_top_level_for_merge(nested_name_paths))
                 outer_extract_name_paths = nested_name_paths
 
             # When the user's projection drops a ``sequence.field``, the merge
@@ -562,8 +565,8 @@ class PythonTableRead:
                         # user's requested (flat) columns in order.
                         outer_extract_name_paths = [
                             [f.name] for f in effective_read_type]
-            if read_type is None and outer_extract_name_paths is None and read._needs_output_projection():
-                outer_extract_name_paths = read._output_extract_name_paths()
+            if read_type is None and outer_extract_name_paths is None and file_projection.needs_output_projection(read):
+                outer_extract_name_paths = file_projection.output_extract_name_paths(read)
             return MergeFileSplitRead(
                 table=read.table,
                 predicate=predicate,
@@ -582,15 +585,15 @@ class PythonTableRead:
                     raise NotImplementedError(
                         "ROW nested-field projection on data-evolution tables "
                         "is not yet supported")
-                scan_read_type = read._with_predicate_extra_fields(
-                    self._widen_to_top_level_for_merge(nested_name_paths))
+                scan_read_type = file_projection.with_predicate_extra_fields(
+                    read, self._widen_to_top_level_for_merge(nested_name_paths))
                 outer_extract_name_paths = nested_name_paths
             else:
                 outer_extract_name_paths = None
             if (outer_extract_name_paths is None
                     and read_type is None
-                    and read._needs_output_projection()):
-                outer_extract_name_paths = read._output_extract_name_paths()
+                    and file_projection.needs_output_projection(read)):
+                outer_extract_name_paths = file_projection.output_extract_name_paths(read)
             return DataEvolutionSplitRead(
                 table=read.table,
                 predicate=predicate,
@@ -619,11 +622,11 @@ class PythonTableRead:
                 # only valid against the latest schema, not each file's own
                 # names/types), then extract the requested sub-paths back to
                 # the user's flat schema.
-                inner_read_type = read._with_predicate_extra_fields(
-                    self._widen_to_top_level_for_merge(nested_name_paths))
+                inner_read_type = file_projection.with_predicate_extra_fields(
+                    read, self._widen_to_top_level_for_merge(nested_name_paths))
                 outer_extract_name_paths = nested_name_paths
-            if read_type is None and outer_extract_name_paths is None and read._needs_output_projection():
-                outer_extract_name_paths = read._output_extract_name_paths()
+            if read_type is None and outer_extract_name_paths is None and file_projection.needs_output_projection(read):
+                outer_extract_name_paths = file_projection.output_extract_name_paths(read)
             return RawFileSplitRead(
                 table=read.table,
                 predicate=predicate,
@@ -675,8 +678,8 @@ class PythonTableRead:
     def _widen_to_top_level_for_merge(self, name_paths=None) -> List[DataField]:
         """Unique top-level fields from ``name_paths``, in path order."""
         read = self._read
-        paths = read.nested_name_paths if name_paths is None else name_paths
-        table_fields_by_name = {f.name: f for f in read._table_read_fields()}
+        paths = file_projection.nested_name_paths(read) if name_paths is None else name_paths
+        table_fields_by_name = {f.name: f for f in file_projection.table_read_fields(read)}
         paths_by_top = {}
         for path in paths or []:
             paths_by_top.setdefault(path[0], []).append(path)
@@ -713,7 +716,7 @@ class PythonTableRead:
     def _only_map_key_nested_paths(self) -> bool:
         read = self._read
         table_fields = {field.name: field for field in read.table.fields}
-        for path in read.nested_name_paths or []:
+        for path in file_projection.nested_name_paths(read) or []:
             if len(path) == 1:
                 continue
             field = table_fields.get(path[0])
@@ -725,7 +728,7 @@ class PythonTableRead:
     def _has_map_key_projection(self) -> bool:
         read = self._read
         table_fields = {field.name: field for field in read.table.fields}
-        for path in read.nested_name_paths or []:
+        for path in file_projection.nested_name_paths(read) or []:
             field = table_fields.get(path[0])
             if len(path) == 2 and field is not None \
                     and isinstance(field.type, MapType):
@@ -775,7 +778,8 @@ class PythonTableRead:
         masked_fields = set(masks)
         # Split reads may filter loosely (merged rows, nested leaves), so filter exactly before LIMIT.
         post_filter = read.predicate
-        filter_read_fields = read._with_predicate_extra_fields(read_fields) if post_filter is not None else read_fields
+        filter_read_fields = (file_projection.with_predicate_extra_fields(read, read_fields)
+                              if post_filter is not None else read_fields)
         from pypaimon.read.auth_support import latest_auth_fields, validate_auth_rules
         # a split can carry rules without having been planned by a validating scan
         snapshot = getattr(read, "_auth_schema", None)
@@ -784,7 +788,7 @@ class PythonTableRead:
         latest_fields = validate_auth_rules(read.table, auth_result, snapshot)
         # bind to the latest schema: a generated alias may since have become a real column
         auth_result.validate_read_type(
-            latest_fields, filter_read_fields, read.nested_name_paths, table_fields)
+            latest_fields, filter_read_fields, file_projection.nested_name_paths(read), table_fields)
 
         extra_fields = auth_result.get_extra_fields(filter_read_fields, table_fields)
         effective_read_type = filter_read_fields + extra_fields

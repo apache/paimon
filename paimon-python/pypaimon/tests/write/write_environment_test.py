@@ -183,9 +183,12 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
             with pytest.raises(RuntimeError, match='requested branch'):
                 create_native_write_table(table)
             return
-        result = create_native_write_table(table)
+        if invalid is not None:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                create_native_write_table(table)
+        else:
+            assert create_native_write_table(table) is target
     module.PaimonCatalog.return_value.get_table.assert_not_called()
-    assert result is (target if invalid is None else None)
     source.copy.assert_called_once_with({'branch': 'dev'})
     target.copy_with_resolved_schema.assert_called_once()
     schema = json.loads(target.copy_with_resolved_schema.call_args[0][0])
