@@ -43,6 +43,7 @@ import org.apache.paimon.utils.Pair;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -597,6 +598,34 @@ public class CsvFileFormatTest extends FormatReadWriteTest {
         assertThat(result.get(3).getString(1).toString()).isEqualTo("Normal");
         assertThat(result.get(3).getDouble(2)).isEqualTo(400.0);
         assertThat(result.get(3).isNullAt(3)).isTrue();
+    }
+
+    @ParameterizedTest
+    @EnumSource(CsvOptions.Mode.class)
+    void testDecimalOverflow(CsvOptions.Mode mode) throws IOException {
+        RowType type = DataTypes.ROW(DataTypes.DECIMAL(5, 2), DataTypes.INT());
+        Options options = new Options();
+        options.set(CsvOptions.MODE, mode);
+        FileFormat format =
+                new CsvFileFormatFactory().create(new FormatContext(options, 1024, 1024));
+        Path file = new Path(parent, "decimal.csv");
+        fileIO.writeFile(file, ",1\n999.99,2\n1000.00,3\n", false);
+
+        if (mode == CsvOptions.Mode.FAILFAST) {
+            assertThatThrownBy(() -> read(format, type, type, file))
+                    .isInstanceOf(NumberFormatException.class)
+                    .hasMessageContaining("1000.00");
+            return;
+        }
+
+        List<InternalRow> rows = read(format, type, type, file);
+        assertThat(rows).hasSize(mode == CsvOptions.Mode.PERMISSIVE ? 3 : 2);
+        assertThat(rows.get(0).isNullAt(0)).isTrue();
+        assertThat(rows.get(1).getDecimal(0, 5, 2).toBigDecimal()).isEqualByComparingTo("999.99");
+        if (mode == CsvOptions.Mode.PERMISSIVE) {
+            assertThat(rows.get(2).isNullAt(0)).isTrue();
+            assertThat(rows.get(2).getInt(1)).isEqualTo(3);
+        }
     }
 
     @Test
