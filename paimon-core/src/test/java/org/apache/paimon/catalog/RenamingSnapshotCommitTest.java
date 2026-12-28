@@ -47,7 +47,7 @@ import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import javax.annotation.Nullable;
 
@@ -72,11 +72,17 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
  */
 public class RenamingSnapshotCommitTest {
 
-    @ParameterizedTest(name = "expire={0}, delayedLatestHint={1}")
-    @CsvSource({"false, false", "true, false", "true, true"})
+    private enum Expiration {
+        NONE,
+        BEFORE_PUBLISH,
+        WITH_DELAYED_HINT,
+        DURING_RETRY
+    }
+
+    @ParameterizedTest
+    @EnumSource(Expiration.class)
     public void testConcurrentPublishDuringManifestPreparation(
-            boolean expire, boolean delayedLatestHint, @TempDir java.nio.file.Path tmp)
-            throws Exception {
+            Expiration expiration, @TempDir java.nio.file.Path tmp) throws Exception {
         Path tablePath = new Path(tmp.toUri());
         FileIO plain = new LocalFileIO();
         new FileSystemSchemaManager(plain, tablePath)
@@ -85,27 +91,38 @@ public class RenamingSnapshotCommitTest {
         commitRow(fast, 1);
         SnapshotManager manager = fast.snapshotManager();
         AtomicBoolean paused = new AtomicBoolean();
+        boolean expireBeforePublish =
+                expiration == Expiration.BEFORE_PUBLISH
+                        || expiration == Expiration.WITH_DELAYED_HINT;
         FileIO delayed =
                 new LocalFileIO() {
                     @Override
                     public PositionOutputStream newOutputStream(Path path, boolean overwrite)
                             throws IOException {
-                        // The slow writer has chosen id 2 but is still preparing its manifests.
                         if (path.getName().startsWith(FileStorePathFactory.MANIFEST_LIST_PREFIX)
                                 && paused.compareAndSet(false, true)) {
                             for (int id = 2; id <= 12; id++) {
                                 commitRow(fast, id);
                             }
-                            if (expire) {
+                            if (expireBeforePublish) {
                                 expireWithDefaultRetention(fast);
-                                if (delayedLatestHint) {
-                                    // Writer 1 completes its delayed LATEST write.
+                                if (expiration == Expiration.WITH_DELAYED_HINT) {
                                     manager.commitLatestHint(1L);
                                 }
                             }
-                            assertThat(manager.snapshotExists(2)).isEqualTo(!expire);
+                            assertThat(manager.snapshotExists(2)).isEqualTo(!expireBeforePublish);
                         }
                         return super.newOutputStream(path, overwrite);
+                    }
+
+                    @Override
+                    public String readFileUtf8(Path path) throws IOException {
+                        if (expiration == Expiration.DURING_RETRY
+                                && path.equals(manager.snapshotPath(2L))
+                                && manager.snapshotExists(2L)) {
+                            expireWithDefaultRetention(fast);
+                        }
+                        return super.readFileUtf8(path);
                     }
                 };
         commitRow(FileStoreTableFactory.create(delayed, tablePath), 13);
@@ -113,7 +130,7 @@ public class RenamingSnapshotCommitTest {
         assertThat(readIds(FileStoreTableFactory.create(plain, tablePath)))
                 .containsExactlyInAnyOrder(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
         assertThat(manager.latestSnapshotId()).isEqualTo(13L);
-        assertThat(manager.snapshotExists(2)).isEqualTo(!expire);
+        assertThat(manager.snapshotExists(2)).isEqualTo(expiration == Expiration.NONE);
         assertThat(HintFileUtils.readHint(plain, HintFileUtils.LATEST, manager.snapshotDirectory()))
                 .isEqualTo(13L);
     }
@@ -121,7 +138,6 @@ public class RenamingSnapshotCommitTest {
     private static void expireWithDefaultRetention(FileStoreTable table) {
         ExpireSnapshotsImpl expiration = (ExpireSnapshotsImpl) table.newExpireSnapshots();
         expiration.config(table.coreOptions().expireConfig());
-        // Advance only the expiration clock. The ten newest snapshots (3 through 12) survive.
         long now =
                 table.snapshotManager().snapshot(12L).timeMillis()
                         + Duration.ofMinutes(65).toMillis();
@@ -145,7 +161,6 @@ public class RenamingSnapshotCommitTest {
                     public boolean rename(Path src, Path dst) throws IOException {
                         boolean renamed = super.rename(src, dst);
                         if (renamed && dst.equals(fast.snapshotManager().snapshotPath(2))) {
-                            // Snapshot 2 was published but disappeared before we got the response.
                             commitRow(fast, 3);
                             expireAllButLatest(fast);
                             throw new IOException("Lost rename response");

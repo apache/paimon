@@ -46,7 +46,6 @@ public class HintFileUtils {
         Long snapshotId = readHint(fileIO, LATEST, dir);
         if (snapshotId != null && snapshotId > 0) {
             long nextSnapshot = snapshotId + 1;
-            // A delayed hint can point into an expired range where the next file is gone too.
             if (!fileIO.exists(file.apply(nextSnapshot)) && fileIO.exists(file.apply(snapshotId))) {
                 return snapshotId;
             }

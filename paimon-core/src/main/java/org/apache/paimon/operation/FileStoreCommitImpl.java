@@ -105,6 +105,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -1408,21 +1409,24 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                         commitFailRetry.latestSnapshot.id(), commitFailRetry.latestSnapshot);
                 startCheckSnapshot = commitFailRetry.latestSnapshot.id() + 1;
             }
-            // Only a rejected filesystem publication is known not to have committed. An
-            // exception or a catalog returning false can still mean success, so those retries
-            // must not skip missing history when checking the commit identity.
-            if (snapshotCommit instanceof RenamingSnapshotCommit
-                    && commitFailRetry.exception == null
-                    && startCheckSnapshot < latestSnapshot.id()) {
-                Long earliest = snapshotManager.earliestSnapshotId();
-                if (earliest != null && earliest > startCheckSnapshot) {
-                    startCheckSnapshot = earliest;
-                    // Missing deltas invalidate the previous attempt's incremental conflict scan.
-                    retryResult = null;
-                }
-            }
             for (long i = startCheckSnapshot; i <= latestSnapshot.id(); i++) {
-                Snapshot snapshot = snapshotCache.computeIfAbsent(i, snapshotManager::snapshot);
+                Snapshot snapshot;
+                try {
+                    snapshot = snapshotCache.computeIfAbsent(i, snapshotManager::snapshot);
+                } catch (RuntimeException e) {
+                    if (!(e.getCause() instanceof FileNotFoundException)
+                            || !(snapshotCommit instanceof RenamingSnapshotCommit)
+                            || commitFailRetry.exception != null) {
+                        throw e;
+                    }
+                    Long earliest = snapshotManager.earliestSnapshotId();
+                    if (earliest == null || earliest <= i || earliest > latestSnapshot.id()) {
+                        throw e;
+                    }
+                    retryResult = null;
+                    i = earliest - 1;
+                    continue;
+                }
                 hasOverwriteSinceLastAttempt |= snapshot.commitKind() == CommitKind.OVERWRITE;
                 if (snapshot.commitUser().equals(commitUser)
                         && snapshot.commitIdentifier() == identifier
