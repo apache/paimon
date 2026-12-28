@@ -20,11 +20,12 @@ package org.apache.paimon.spark;
 
 import org.apache.paimon.bucket.BucketFunction;
 import org.apache.paimon.bucket.BucketFunctionFactory;
+import org.apache.paimon.bucket.StaticBucketFunctionFactory;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 
 import java.util.Collections;
-import java.util.Optional;
 
 /** A schema-sensitive, non-default bucket function for Spark integration tests. */
 public class ShiftedBucketFunctionFactory implements BucketFunctionFactory {
@@ -32,11 +33,6 @@ public class ShiftedBucketFunctionFactory implements BucketFunctionFactory {
     @Override
     public String identifier() {
         return "spark-test-shifted";
-    }
-
-    @Override
-    public Optional<String> bucketGroupingId(RowType bucketKeyType, Options tableOptions) {
-        return Optional.ofNullable(tableOptions.toMap().get("test.bucket-shift"));
     }
 
     @Override
@@ -48,17 +44,29 @@ public class ShiftedBucketFunctionFactory implements BucketFunctionFactory {
         return (row, numBuckets) -> Math.floorMod(row.getInt(0) + shift, numBuckets);
     }
 
-    /** A different provider can use the same grouping ID for a different mapping. */
-    public static class Reverse extends ShiftedBucketFunctionFactory {
+    /** A constant shift, independent of table and read options. */
+    public static class Fixed extends StaticBucketFunctionFactory {
+        @Override
+        public String identifier() {
+            return "spark-test-fixed";
+        }
+
+        @Override
+        public BucketFunction create(DataType keyType) {
+            return (row, numBuckets) -> Math.floorMod(row.getInt(0) + 1, numBuckets);
+        }
+    }
+
+    /** Another immutable provider with a different mapping. */
+    public static class Reverse extends StaticBucketFunctionFactory {
         @Override
         public String identifier() {
             return "spark-test-reverse";
         }
 
         @Override
-        public BucketFunction create(RowType bucketKeyType, Options tableOptions) {
-            int shift = Integer.parseInt(tableOptions.toMap().get("test.bucket-shift"));
-            return (row, numBuckets) -> Math.floorMod(row.getInt(0) - shift, numBuckets);
+        public BucketFunction create(DataType keyType) {
+            return (row, numBuckets) -> Math.floorMod(row.getInt(0) - 1, numBuckets);
         }
     }
 }

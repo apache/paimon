@@ -124,17 +124,17 @@ Grouped mode requires Spark 3.3 or later and a supported fixed-bucket layout. If
 bucketing is disabled, or the scan cannot report a supported bucket layout, Paimon uses regular
 split packing. Grouping does not guarantee that every join can avoid a shuffle.
 
-For a table with a custom `bucket-function.provider`, the provider can opt in by implementing
-`BucketFunctionFactory.bucketGroupingId`. Return a stable, nonempty ID for layouts where equal
-keys always land in the same bucket. For example, a provider that uses different hash seeds
-must distinguish those seeds in its ID. The ID can appear in query plans. The default
-`Optional.empty()` keeps regular split packing.
+For a custom `bucket-function.provider`, extend `StaticBucketFunctionFactory` to opt in.
+Implement `create(DataType keyType)` using only the single key's type. The provider identifier
+must fix all hash parameters across tables and releases. For example, use a new identifier for
+each hash seed. Providers that depend on table options should keep implementing
+`BucketFunctionFactory` directly. They use regular split packing because read options and table
+properties can change without rewriting existing files.
 
-Spark can avoid shuffling two such tables when the provider, grouping ID, single bucket key
-type and physical bucket count match. Paimon does not report sort order for these scans. On
-Spark 4, leave `spark.sql.sources.v2.bucketing.shuffle.enabled` disabled. Enabling one-sided
-shuffles requires an executable transform, so Paimon falls back to regular scans for custom
-providers.
+Spark can avoid shuffling two inputs when the provider, key type and physical bucket count
+match. Spark 4 can also use the same bucket function to shuffle one input to match the other.
+Paimon reports no sort order for custom buckets. Fallback branch reads use regular split
+packing, as do Spark 3.3 custom bucket scans that expose partition keys for runtime filtering.
 
 **Migration:** Enabling Spark V2 bucketing alone, including its default of `true` in Spark 4.1,
 no longer opts Paimon into grouped scans. Workloads that depend on bucket distribution to avoid

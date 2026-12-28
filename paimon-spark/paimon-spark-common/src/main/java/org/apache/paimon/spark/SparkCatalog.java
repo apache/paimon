@@ -965,8 +965,11 @@ public class SparkCatalog extends SparkBaseCatalog
     @Override
     public UnboundFunction loadFunction(Identifier ident) throws NoSuchFunctionException {
         String[] namespace = ident.namespace();
-        if (namespace.length == 0 && CustomBucketTransform.isCustomBucket(ident.name())) {
-            return CustomBucketTransform.function(ident.name());
+        if (namespace.length == 0) {
+            UnboundFunction transform = CustomBucketTransform.load(ident.name());
+            if (transform != null) {
+                return transform;
+            }
         }
         if (isSystemFunctionNamespace(namespace)) {
             UnboundFunction func = PaimonFunctions.load(ident.name(), catalogName);

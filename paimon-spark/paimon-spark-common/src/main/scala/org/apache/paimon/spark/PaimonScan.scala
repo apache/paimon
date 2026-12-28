@@ -25,6 +25,7 @@ import org.apache.paimon.spark.catalog.functions.{BucketFunction, CustomBucketTr
 import org.apache.paimon.spark.commands.BucketExpression.quote
 import org.apache.paimon.spark.read.{BinPackingSplits, VariantExtractionInfo}
 import org.apache.paimon.table.{BucketMode, FileStoreTable, InnerTable}
+import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackSplit
 import org.apache.paimon.table.source.{DataSplit, Split}
 import org.apache.paimon.types.DataTypeChecks
 
@@ -104,7 +105,8 @@ case class PaimonScan(
   /** Extract the bucket number from the splits only if all splits have the same totalBuckets number. */
   private def extractBucketNumber(): Option[Int] = {
     val splits = inputSplits
-    if (splits.exists(!_.isInstanceOf[DataSplit])) {
+    // A fallback split may use a different branch's bucket mapping despite an equal bucket count.
+    if (splits.exists(s => !s.isInstanceOf[DataSplit] || s.isInstanceOf[FallbackSplit])) {
       None
     } else {
       val deduplicated =

@@ -20,6 +20,8 @@ package org.apache.paimon.bucket;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.factories.FactoryException;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
@@ -27,10 +29,36 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for bucket function provider discovery. */
 class BucketFunctionProviderTest {
+
+    @Test
+    void staticProviderReceivesOnlyTheNormalizedKeyType() {
+        BucketFunctionFactory factory =
+                new StaticBucketFunctionFactory() {
+                    @Override
+                    public String identifier() {
+                        return "static-test";
+                    }
+
+                    @Override
+                    public BucketFunction create(DataType keyType) {
+                        assertThat(keyType).isEqualTo(DataTypes.INT());
+                        return (row, count) -> 0;
+                    }
+                };
+        Options options = new Options();
+        options.setString("test.bucket-shift", "2");
+        RowType key = DataTypes.ROW(DataTypes.FIELD(7, "renamed", DataTypes.INT().notNull()));
+        assertThat(factory.create(key, options)).isNotNull();
+        assertThatThrownBy(
+                        () -> factory.create(RowType.of(DataTypes.INT(), DataTypes.INT()), options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("single bucket key");
+    }
 
     @Test
     void missingProviderDoesNotFallBackToDefault() {
