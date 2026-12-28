@@ -47,6 +47,8 @@ resolve in the view's database. Qualify a source name when it is in another data
 ```sql
 CREATE MATERIALIZED VIEW [IF NOT EXISTS] view_name
   [PARTITIONED BY (column_name [, ...])]
+  [COMMENT 'table_comment']
+  [TBLPROPERTIES ('property_key' = 'property_value' [, ...])]
 AS query;
 ```
 
@@ -54,7 +56,11 @@ The statement creates a Data Evolution backing table with `type=materialized-tab
 deletion vectors, then populates it synchronously. Use `PARTITIONED BY` with columns from
 the query output, including aliases, to partition the backing table. The default is unpartitioned.
 The backing table inherits the catalog's file format. It supports Parquet, ROW, ORC,
-and Avro. Paimon uses Parquet by default.
+and Avro. Paimon uses Parquet by default, or you can specify another format with
+`file.format` in `TBLPROPERTIES`. You can also use `TBLPROPERTIES` to set other backing
+table storage options such as `file.compression`, `parquet.*`, and `orc.*`. Options
+maintained by the materialized view itself cannot be overridden, such as
+`row-tracking.enabled`, `data-evolution.enabled`, and `deletion-vectors.enabled`.
 In Spark, the view exposes the columns of the `SELECT`. Output names beginning with
 `_paimon_mv_` are reserved for internal refresh columns, including `_paimon_mv_source_row_id`
 for explicit source row mappings and `_paimon_mv_state_*` for aggregate state.
@@ -81,7 +87,12 @@ INSERT INTO paimon.default.events VALUES
   (2, parse_json('{"pose":[20.5]}'), true),
   (3, parse_json('{"pose":[30.5]}'), false);
 
-CREATE MATERIALIZED VIEW paimon.default.pose_mv AS
+CREATE MATERIALIZED VIEW paimon.default.pose_mv
+COMMENT 'this is a comment'
+TBLPROPERTIES (
+  'file.format' = 'parquet',
+  'file.compression' = 'zstd'
+) AS
 SELECT id, try_variant_get(payload, '$.pose', 'array<float>') AS pose
 FROM events
 WHERE enabled;
