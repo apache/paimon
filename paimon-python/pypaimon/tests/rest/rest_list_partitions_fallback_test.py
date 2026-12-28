@@ -93,14 +93,14 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         result = self.rest_catalog.list_partitions_paged(identifier)
         self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
 
-    def test_python_format_table_still_raises(self):
-        # The Python manifest fallback cannot list a Format Table's directories.
+    def test_python_format_table_lists_directories(self):
         from pypaimon.catalog.rest.rest_catalog import RESTCatalog
         identifier = self._create_format_table('default.parts_fallback_format')
         self._make_endpoint_not_implemented()
         catalog = RESTCatalog(self.rest_catalog.context, config_required=False)
-        with self.assertRaises(NotImplementedException):
-            catalog.list_partitions_paged(identifier)
+        parts = catalog.list_partitions_paged(identifier).elements
+        self.assertEqual(sorted(p.spec['dt'] for p in parts), ['p1', 'p2'])
+        self.assertTrue(all(p.file_count == -1 for p in parts))
 
     def test_managed_format_partitions_require_server_listing(self):
         identifier = Identifier.from_string('default.managed_format')

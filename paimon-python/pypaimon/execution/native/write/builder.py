@@ -17,13 +17,21 @@
 
 """Construct writers and mutation operations for RustTable."""
 
-from pypaimon.common.native_support import prepare_native, require_native, unsupported_native
+from pypaimon.common.native_support import propagate_fork_safety_error, require_native, unsupported_native
 from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class NativeBatchWriteBuilder(BatchWriteBuilder):
     def validate_input_columns(self, names):
         self.table.validate_write_columns(names)
+
+
+def prepare_native(operation, factory, *args, **kwargs):
+    try:
+        return require_native(factory(*args, **kwargs), operation)
+    except Exception as error:
+        propagate_fork_safety_error(error)
+        raise
 
 
 def new_writer(table, commit_user, static_partition=None, stream=False, *,
@@ -41,7 +49,6 @@ def initialize_write(owner, table, commit_user, static_partition, stream,
     owner._execution = new_writer(table, commit_user, static_partition, stream,
                                   restore_snapshot_id=restore_snapshot_id,
                                   fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
-    owner._execution._public_writer = owner
 
 
 def prepare_commit(owner, messages):
@@ -114,44 +121,60 @@ def upsert(request, data, upsert_keys, update_cols, rows):
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):
-    from pypaimon.execution.native.write.postpone_bucket import create_native_postpone_bucket_planner
-    return prepare_native(
-        'postpone bucket planning', create_native_postpone_bucket_planner, table, known_num_buckets)
+    from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
+    return NativePostponeBucketPlanner(table, known_num_buckets)
 
 
 def create_input_router(table, bucket_plan=None):
-    from pypaimon.execution.native.write.input_routing import create_native_input_router
-    return prepare_native('fixed bucket routing', create_native_input_router, table, bucket_plan)
+    from pypaimon.execution.native.write.input_routing import NativeInputRouter
+    router = NativeInputRouter(table, bucket_plan)
+    router._prepare()
+    return router
 
 
 def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
-    from pypaimon.execution.native.write.input_routing import create_native_dynamic_bucket_assigner_router
-    return require_native(create_native_dynamic_bucket_assigner_router(
-        table, num_channels, num_assigners), 'dynamic bucket routing')
+    from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssignerRouter
+    router = NativeDynamicBucketAssignerRouter(table, num_channels, num_assigners)
+    router._prepare()
+    return router
 
 
 def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
                                    ignore_existing=False, base_snapshot_id=None):
-    from pypaimon.execution.native.write.input_routing import create_native_dynamic_bucket_assigner
-    native = create_native_dynamic_bucket_assigner(
+    from pypaimon.execution.native.write.input_routing import NativeDynamicBucketAssigner
+    assigner = NativeDynamicBucketAssigner(
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
-    return require_native(native, 'dynamic bucket assignment')
-
-
-def load_postpone_bucket_metadata(table):
-    return create_postpone_bucket_planner(table).current_plan().as_dict()
+    assigner._prepare()
+    return assigner
 
 
 def create_row_id_plan_execution(table, plan):
     from pypaimon.execution.native.write.row_id_plan import create_native_row_id_plan, NativeRowIdPlan
-    native = create_native_row_id_plan(table, plan)
-    return NativeRowIdPlan(table, plan, native=require_native(native, 'row ID planning'))
+    return NativeRowIdPlan(table, plan, native=create_native_row_id_plan(table, plan))
+
+
+def plan_row_id_rewrite(table, messages, snapshot):
+    from contextlib import closing
+    from pypaimon.execution.native.metadata import _native_snapshot
+    from pypaimon.execution.native.read.plan import _from_native_plan
+    from pypaimon.execution.native.write.native_commit import (
+        from_native_commit_messages, prepare_native_row_id_conflict_check)
+    from pypaimon.write.row_id_conflict import RowIdRewriteGroup, RowIdRewritePlan
+
+    commit, converted = prepare_native_row_id_conflict_check(table, messages)
+    with closing(commit):
+        plan = commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
+    if plan is None:
+        return None
+    groups = [RowIdRewriteGroup(group.columns, _from_native_plan(table, group.staged),
+                                _from_native_plan(table, group.current)) for group in plan.groups]
+    return RowIdRewritePlan(from_native_commit_messages(table, plan.remaining_messages),
+                            plan.rewritten_file_count, groups)
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
     from pypaimon.execution.native.write.native_commit import prepare_native_row_id_conflict_check
-    commit, native_messages = require_native(
-        prepare_native_row_id_conflict_check(table, messages), 'row ID conflict check')
+    commit, native_messages = prepare_native_row_id_conflict_check(table, messages)
     failure = None
     try:
         commit.check_row_id_conflicts(native_messages, latest_snapshot_id, check_from_snapshot)

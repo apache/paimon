@@ -184,6 +184,16 @@ public class RESTTokenFileIO implements FileIO {
     }
 
     @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        fileIO().overwriteFileUtf8(path, content);
+    }
+
+    @Override
+    public void overwriteHintFile(Path path, String content) throws IOException {
+        fileIO().overwriteHintFile(path, content);
+    }
+
+    @Override
     public boolean tryToWriteAtomic(Path path, String content) throws IOException {
         // the interface default (temp file + rename) would bypass the inner FileIO's atomic
         // override

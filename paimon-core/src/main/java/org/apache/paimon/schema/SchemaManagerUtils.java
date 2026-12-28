@@ -751,6 +751,20 @@ final class SchemaManagerUtils {
                         fieldName ->
                                 FIELDS_PREFIX + "." + fieldName + "." + PRODUCT_FAIL_ON_OVERFLOW,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + DISTINCT,
+                        fieldName ->
+                                FIELDS_PREFIX + "." + fieldName + "." + CoreOptions.COUNT_LIMIT,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + CoreOptions.NESTED_SEQUENCE_FIELD,
+                        fieldName ->
+                                FIELDS_PREFIX
+                                        + "."
+                                        + fieldName
+                                        + "."
+                                        + CoreOptions.NESTED_KEY_NULL_STRATEGY,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + LIST_AGG_DELIMITER,
                         fieldName -> FIELDS_PREFIX + "." + fieldName + "." + MERGE_MAP_TS_FIELD,
                         fieldName ->
@@ -992,7 +1006,7 @@ final class SchemaManagerUtils {
                     continue;
                 }
                 List<DataField> nestedFields = new ArrayList<>();
-                int newDepth = depth + extractRowDataFields(field.type(), nestedFields);
+                int newDepth = extractRowDataFields(field.type(), nestedFields, depth + 1);
                 updateIntermediateColumn(nestedFields, newFields, newDepth, depth);
                 field = newFields.get(i);
                 newFields.set(
@@ -1017,18 +1031,25 @@ final class SchemaManagerUtils {
             updateIntermediateColumn(newFields, newFields, depth, depth);
         }
 
-        private int extractRowDataFields(DataType type, List<DataField> nestedFields) {
+        private int extractRowDataFields(DataType type, List<DataField> nestedFields, int depth) {
             switch (type.getTypeRoot()) {
                 case ROW:
                     nestedFields.addAll(((RowType) type).getFields());
-                    return 1;
+                    return depth;
                 case ARRAY:
-                    return extractRowDataFields(((ArrayType) type).getElementType(), nestedFields)
-                            + 1;
+                    return extractRowDataFields(
+                            ((ArrayType) type).getElementType(), nestedFields, depth + 1);
                 case MAP:
-                    return extractRowDataFields(((MapType) type).getValueType(), nestedFields) + 1;
+                    // Some clients use placeholders other than "value" for map values.
+                    checkArgument(
+                            depth >= updateFieldNames.length
+                                    || !"key".equalsIgnoreCase(updateFieldNames[depth]),
+                            "Cannot alter a map key in column path '%s'.",
+                            String.join(".", updateFieldNames));
+                    return extractRowDataFields(
+                            ((MapType) type).getValueType(), nestedFields, depth + 1);
                 default:
-                    return 1;
+                    return depth;
             }
         }
 

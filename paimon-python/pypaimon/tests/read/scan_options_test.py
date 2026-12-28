@@ -309,7 +309,7 @@ class PlanCapabilitiesTest(unittest.TestCase):
         vector.delete(3)
         # Python's delete API is DE-only. Use its production bitmap writer to
         # create the same index payload for this compacted primary-key fixture.
-        index_entry = PythonTableDeleteByRowId().initialize(table)._write_deletion_vector_index(
+        index_entry = PythonTableDeleteByRowId(table)._write_deletion_vector_index(
             GenericRow([], []), 0, {data_file.file_name: vector})
         commit = table.new_batch_write_builder().new_commit()
         try:

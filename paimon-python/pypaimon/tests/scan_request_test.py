@@ -89,7 +89,8 @@ def test_request_recaptures_external_configuration_and_authorization_changes():
 
 def test_prepare_observes_the_latest_public_scanner_configuration():
     scan = _scan()
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
+    with patch.object(NativeTableScan, '_has_scanner_hooks', return_value=False), \
+            patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         assert NativeTableScan(scan).plan().snapshot_id == 7
         assert native.call_args[0][1].row_ranges == ((1, 3),)
         scan.file_scanner._row_ranges = []
@@ -102,6 +103,7 @@ def test_prepare_observes_the_latest_public_scanner_configuration():
 
 def test_planner_receives_limit_with_shard_and_keeps_the_result():
     class Scan:
+        _file_scanner = None
         table = SimpleNamespace(options=CoreOptions(Options({})))
 
         @property

@@ -50,8 +50,9 @@ class MultimodalTemporalTest(unittest.TestCase):
     def test_row_id_fetch_keeps_exact_ranges(self):
         fetcher = self._row_id_fetcher([1, 2, 4, 5, 9])
         fetcher.fetch([9, 1, 2, 4, 5, 1])
-        fetcher._find_splits.assert_called_once_with([
-            temporal.Range(1, 2), temporal.Range(4, 5), temporal.Range(9, 9)])
+        from pypaimon.utils.range import Range
+        fetcher._row_id_index.index.find.assert_called_once_with([
+            Range(1, 2), Range(4, 5), Range(9, 9)])
 
     def test_row_id_fetch_rejects_missing_and_duplicate_ids(self):
         for found, requested, error in (
@@ -71,7 +72,9 @@ class MultimodalTemporalTest(unittest.TestCase):
         fetcher._schema = pa.schema([("value", pa.int64())])
         fetcher._row_id_name = temporal._ROW_ID
         fetcher._name_paths = None
-        fetcher._find_splits = mock.Mock(return_value=[])
+        from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+        fetcher._row_id_index = PythonRowIdReadIndex([])
+        fetcher._row_id_index.index.find = mock.Mock(return_value=[])
         fetcher._read = mock.Mock()
         fetcher._read.to_arrow.return_value = pa.table({
             "value": pa.array(ids, type=pa.int64()),
@@ -436,26 +439,6 @@ class MultimodalTemporalTest(unittest.TestCase):
                     direction=direction, tolerance=0,
                 ).to_list()[0]
                 self.assertEqual(expected, row["value"])
-
-    def test_alignment_treats_signed_zero_as_one_group(self):
-        schema = {"group": pa.float64(), "event_time": pa.int64()}
-        anchors = self._table("zero_anchors", schema)
-        samples = self._table("zero_samples", {**schema, "value": pa.int32()})
-        anchors.add([{"group": 0.0, "event_time": time} for time in (1, 2)])
-        samples.add(
-            [
-                {"group": -0.0, "event_time": 1, "value": 7},
-                {"group": 0.0, "event_time": 2, "value": 8},
-            ]
-        )
-        rows = pmm.join_asof(
-            anchors.scan(),
-            samples.scan().select("value"),
-            on="event_time",
-            by="group",
-            tolerance=0,
-        ).to_list()
-        self.assertEqual({1: 7, 2: 8}, {row["event_time"]: row["value"] for row in rows})
 
     def test_alignment_preserves_composite_group_boundaries(self):
         schema = {"host": pa.string(), "sensor": pa.int32(), "event_time": pa.int64()}

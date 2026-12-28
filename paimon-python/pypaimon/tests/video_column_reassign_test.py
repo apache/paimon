@@ -92,7 +92,7 @@ def test_video_backfill_reassign_interleavings(tmp_path, monkeypatch, phase, con
             _publish_reassigned_partition(raw, 'a' if concurrent_change == 'same_partition' else 'b')
         injected.append(raw.snapshot_manager().get_latest_snapshot().id)
 
-    real_init = PythonTableUpdateByRowId.initialize
+    real_init = PythonTableUpdateByRowId.__init__
     real_commit = RenamingSnapshotCommit.commit
 
     def init_after_reassign(updater, *args, **kwargs):
@@ -109,7 +109,7 @@ def test_video_backfill_reassign_interleavings(tmp_path, monkeypatch, phase, con
 
     with monkeypatch.context() as patch:
         if phase == 'after_mapping':
-            patch.setattr(PythonTableUpdateByRowId, 'initialize', init_after_reassign)
+            patch.setattr(PythonTableUpdateByRowId, '__init__', init_after_reassign)
         else:
             patch.setattr(RenamingSnapshotCommit, 'commit', commit_after_reassign)
         if concurrent_change == 'same_partition':

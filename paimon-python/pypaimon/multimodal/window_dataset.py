@@ -36,18 +36,12 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.blob_read import fetch_blob_bodies
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
-from pypaimon.read.datasource.torch_dataset import (
-    SplitRangeIndex,
-    row_ranges_for_split,
-    select_indexed_splits,
-)
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.schema.data_types import (
     is_array_blob_type, is_blob_file_type, is_map_blob_type,
 )
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
 
 
 class ContiguousWindowDataset(Dataset):
@@ -590,21 +584,16 @@ class ContiguousWindowDataset(Dataset):
             are decoded to frames.
         """
         columns = self.columns if columns is None else columns
-        rows = self._plan_for(columns).read(row_ids)
+        if not len(row_ids):
+            return []
+        rows, positions = self._plan_for(columns).read(row_ids)
         for name in columns:
             collator = self._video_collators.get(name)
             if collator is not None:
                 rows = collator(rows)
-        row_id_column = SpecialFields.ROW_ID.name
-        by_row_id = {}
         for row in rows:
-            by_row_id[int(row.pop(row_id_column))] = row
-        missing = [row_id for row_id in row_ids if row_id not in by_row_id]
-        if missing:
-            raise RuntimeError(
-                "Pinned snapshot %s did not return indexed row IDs %s."
-                % (self.snapshot_id, missing))
-        return [by_row_id[row_id] for row_id in row_ids]
+            row.pop(SpecialFields.ROW_ID.name)
+        return [rows[i] for i in positions]
 
     def _plan_for(self, columns):
         key = tuple(columns)
@@ -681,29 +670,18 @@ class _PinnedRowIdPlan:
             table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
             if self._blob_columns else table
         )
-        self._splits = splits
-        self._split_ranges = [
-            row_ranges_for_split(split) for split in self._splits
-        ]
-        self._split_range_index = SplitRangeIndex(self._split_ranges)
+        self._row_id_index = table._read_builder_type.row_id_index(splits)
 
     def read(self, row_ids):
-        """Return raw row dictionaries, including ``_ROW_ID``, for ``row_ids``."""
-        requested = list(dict.fromkeys(row_ids))
-        ranges = Range.to_ranges(requested)
-        splits = select_indexed_splits(
-            self._splits, self._split_ranges, self._split_range_index, ranges)
-        if not splits:
-            return []
-        # IndexedSplit already pushes the row ranges into the readers. Avoid
-        # running a second predicate scanner over the same selected rows.
+        """Decode each selected body once, even when several windows share a row."""
+        splits = self._row_id_index.select(row_ids)
         arrow = self._new_read_builder().new_read().to_arrow(splits)
-        # Row ranges are merged per split, so a read can still return rows
-        # between requested IDs; drop them before BLOB bodies are fetched.
-        row_id_column = arrow.column(SpecialFields.ROW_ID.name)
-        arrow = arrow.filter(pc.is_in(
-            row_id_column,
-            value_set=pa.array(requested, type=row_id_column.type)))
+        take = self._row_id_index.take_indices(arrow.column(SpecialFields.ROW_ID.name), row_ids)
+        selection = take.dictionary_encode()
+        arrow = arrow.take(selection.dictionary)
+        return self._decode(arrow), selection.indices.to_pylist()
+
+    def _decode(self, arrow):
         if not self._body_blob_columns:
             return arrow.to_pylist()
 

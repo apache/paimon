@@ -40,7 +40,8 @@ from pypaimon.data.map_shared_shredding import (
 )
 from pypaimon.globalindex import Range
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.blob_read_support import deferred_blob_field_names
+from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
+from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
 from pypaimon.read.partition_info import PartitionInfo
 from pypaimon.read.push_down_utils import (
@@ -109,19 +110,6 @@ NULL_FIELD_INDEX = -1
 ROW_SIDECAR_FORMAT = CoreOptions.FILE_FORMAT_ROW
 
 _RangeItem = TypeVar("_RangeItem")
-
-_COMPRESS_EXTENSIONS = frozenset(['gz', 'bz2', 'deflate', 'snappy', 'lz4', 'zst'])
-
-
-def format_identifier(file_name):
-    idx = file_name.rfind('.')
-    assert idx != -1, "%s is not a legal file name." % file_name
-    ext = file_name[idx + 1:]
-    if ext.lower() in _COMPRESS_EXTENSIONS:
-        second_idx = file_name.rfind('.', 0, idx)
-        assert second_idx != -1, "%s is not a legal file name." % file_name
-        return file_name[second_idx + 1:idx]
-    return ext
 
 
 class _PreloadedDeletionVectorSplit(DataSplit):

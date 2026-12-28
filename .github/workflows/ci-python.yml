@@ -113,6 +113,22 @@ jobs:
             be5d1a87f3eeb262e8834cceb98035ccfbdbcbc7  # paimon-rust #1871
             4e8d361eb96f10d45ac9cd0f370e42725f6194e6  # paimon-rust #1872
             6984b3d303da34614fb4ed0e602eb0b60a787b62  # paimon-rust #1874
+            3746b623f19bd36a2fa020359dc999ba8882afb9  # paimon-rust #1875
+            7e297e0893fd1975a3aa8ac7ca4b01290fa7fa62  # paimon-rust #1876
+            a6c99013f508ba46fbd8c2b5f6ee302ab4038c38  # paimon-rust #1876
+            6efd80332c49d894752e453cdaeb86880cebe774  # paimon-rust #1877
+            88b71624f2f7be2899a08269ed5845ae681e1b7a  # paimon-rust #1880
+            742902aff544d0bdea8e976ab3748707a91eb31b  # paimon-rust #1881
+            206558d662c4821428f65145318f0fc712caa0aa  # paimon-rust #1881
+            1476641008bf2ca11846b206e959900b7d7bb95c  # paimon-rust #1883
+            07a7715d2ae7d8ceb93cd320560bf5d65bad3c88  # paimon-rust #1884
+            cf0506b38259e4c88aa2df2cf9706549715d162f  # paimon-rust #1885
+            630bbe132580f8921d05259ddfa2796bea585aec  # paimon-rust #1885
+            86120f6fb935e141986a7e112e86138af1f94dca  # paimon-rust #1885
+            d589658c72fd61b417299e640f451bc77c0ef333  # paimon-rust #1885
+            de265149966221f9ea113a7b0b5e4f79d434065b  # paimon-rust #1886
+            f3f1b235b9df300176a83c6c127f461c82c21684  # paimon-rust #1886
+            2af328279274d57cace8eee4f1c7d01e3704abfb  # paimon-rust #1888
           )
           # The container runs as a different user from the checkout owner.
           git config --global --add safe.directory "$PWD"
@@ -373,7 +389,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0']
+        pyarrow: ['16.1.0', '20.0.0', '21.0.0', '22.0.0', '24.0.0', '25.0.0']
     steps:
       - uses: actions/checkout@v6
       - *download-backend
@@ -394,6 +410,9 @@ jobs:
             pypaimon/tests/s3_client_compatibility_test.py pypaimon/tests/oss_legacy_mode_test.py \
             pypaimon/tests/file_io_test.py pypaimon/tests/filesystem_catalog_test.py \
             pypaimon/tests/table_update_arrow_compatibility_test.py
+          PYPAIMON_TEST_EXECUTION=python python -m pytest -q \
+            pypaimon/tests/format_write_execution_test.py::test_format_task_casts_map_after_take \
+            pypaimon/tests/write/upsert_layout_test.py::test_upsert_large_strings_in_keys_partitions_and_nested_values
 
   native-timezones:
     needs: rust-backend
@@ -599,7 +618,9 @@ jobs:
           python -c 'import av; assert av.__version__ == "14.2.0"'
       - name: Test Episode remux
         working-directory: paimon-python
-        run: python -m pytest -q pypaimon/tests/video_remux_test.py
+        run: |
+          python -m pytest -q pypaimon/tests/video_remux_test.py
+          python -m pytest -q pypaimon/tests/multimodal_table_test.py -k "test_auto_video_raw_h264_ or test_add_video_raw_"
 
   torch:
     needs: rust-backend

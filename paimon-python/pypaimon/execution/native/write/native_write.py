@@ -20,6 +20,7 @@ from typing import List
 
 import pyarrow as pa
 
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.table import sink
 from pypaimon.write.commit_message import CommitMessage
@@ -36,8 +37,6 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
                         *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None):
     """Wrap the selected Rust writer once, keeping the public batch and stream signatures."""
     native_table = create_native_write_table(table)
-    if native_table is None:
-        return None
     if fixed_bucket:
         builder = native_table.new_postpone_fixed_bucket_write_builder().with_commit_user(commit_user)
         if bucket_plan is not None:
@@ -65,7 +64,6 @@ class NativeTableWrite:
         self.table = table
         self.commit_user = commit_user
         self.static_partition = static_partition
-        self._public_writer = None
         self._native_writer = native_writer
         from pypaimon_rust import TableType
         if table.table_type is TableType.FORMAT_TABLE:
@@ -136,16 +134,16 @@ class NativeTableWrite:
                 raise RuntimeError(message) from error
             raise
 
-    def write_arrow(self, data, bucket=None):
-        writer = self._public_writer if self._public_writer is not None else self
+    def write_arrow(self, data, bucket=None, *, write_batch=None):
+        write_batch = write_batch or self.write_arrow_batch
         if isinstance(data, pa.RecordBatch):
-            return writer.write_arrow_batch(data, bucket)
+            return write_batch(data, bucket)
         # Cast a complete format table before writing its first batch.
         from pypaimon_rust import TableType
         if self.table.table_type is TableType.FORMAT_TABLE or not data.num_rows:
             data = self._prepare_native_arrow_data(data)
         for batch in data.to_batches():
-            writer.write_arrow_batch(batch, bucket)
+            write_batch(batch, bucket)
 
     def write_arrow_batch(self, data, bucket=None):
         self._native_writer.write_arrow(self._prepare_native_arrow_data(data), bucket)
@@ -161,7 +159,7 @@ class NativeTableWrite:
             if data.schema.equals(self._table_schema, check_metadata=True):
                 return data
             self.table.validate_write_columns(names)
-            return data.select(self._table_schema.names).cast(self._table_schema, safe=True)
+            return cast_arrow(data.select(self._table_schema.names), self._table_schema)
         if len(set(names)) == len(names) and all(name in self._table_schema.names for name in names):
             expected = pa.schema([self._table_schema.field(name) for name in names])
             if arrow_schemas_compatible(data.schema, expected, **compatible):
@@ -173,10 +171,10 @@ class NativeTableWrite:
             f"Input schema is: {data.schema} Table schema is: {self._schema} "
             f"Write cols is: {self._write_cols}")
 
-    def write_pandas(self, dataframe):
+    def write_pandas(self, dataframe, *, write_batch=None):
         from pypaimon.write.input_adapter import _pandas_write_batch
-        self.write_arrow(_pandas_write_batch(
-            self.table, dataframe, self._schema, self._table_schema))
+        batch = _pandas_write_batch(self.table, dataframe, self._schema, self._table_schema)
+        return (write_batch or self.write_arrow_batch)(batch)
 
     def write_ray(self, dataset, overwrite=False, concurrency=None, ray_remote_args=None,
                   hash_fixed_precluster='auto', static_partition=None):

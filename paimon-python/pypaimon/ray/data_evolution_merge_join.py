@@ -602,7 +602,7 @@ def distributed_update_apply(
     # Recovery can reuse a partition-pruned plan with complete file groups.
     # capture_row_id_plan validates it against the pinned snapshot.
     planner = capture_row_id_plan(scan_table, scan_plan)
-    sorted_first_row_ids = list(planner.first_row_ids)
+    sorted_first_row_ids = planner.first_row_ids
     if not sorted_first_row_ids:
         return [], 0, []
 
@@ -750,7 +750,7 @@ def distributed_read_by_row_id(
     # The caller pinned the resolved snapshot, including any retained tag metadata.
     from pypaimon.write.row_id_plan import capture_row_id_plan
     planner = capture_row_id_plan(table)
-    sorted_first_row_ids = list(planner.first_row_ids)
+    sorted_first_row_ids = planner.first_row_ids
     if not sorted_first_row_ids:
         return None
 
@@ -817,7 +817,8 @@ def distributed_delete_apply(
 
     from pypaimon.write.row_id_plan import capture_row_id_plan
     anchor_info = capture_row_id_plan(scan_table)
-    if not anchor_info.anchors:
+    first_row_ids = anchor_info.first_row_ids
+    if not first_row_ids:
         return [], 0, []
 
     if materialize_before_routing:
@@ -826,7 +827,7 @@ def distributed_delete_apply(
 
     precomputed_info_ref = ray.put(anchor_info)
 
-    bucket_owners = anchor_info.route_by_bucket(pa.array(anchor_info.first_row_ids, type=pa.int64()))
+    bucket_owners = anchor_info.route_by_bucket(pa.array(first_row_ids, type=pa.int64()))
     unique_group_count = len(set(bucket_owners.to_pylist()))
     group_col = "_DELETE_GROUP_KEY"
 

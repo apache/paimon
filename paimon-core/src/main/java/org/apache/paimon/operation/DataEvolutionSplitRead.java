@@ -24,6 +24,7 @@ import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.append.ForceSingleBatchReader;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.casting.CastFieldGetter;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.PartitionInfo;
@@ -37,6 +38,8 @@ import org.apache.paimon.fileindex.bitmap.BitmapIndexResult;
 import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.format.FormatKey;
 import org.apache.paimon.format.FormatReaderContext;
+import org.apache.paimon.format.FormatReaderFactory;
+import org.apache.paimon.format.blob.BlobFileFormat;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.IndexedSplit;
@@ -148,6 +151,7 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
     private final CoreOptions coreOptions;
     private final boolean fileIndexReadEnabled;
     private final boolean statsPushDownEnabled;
+    @Nullable private final Identifier blobAccessLogIdentifier;
 
     protected RowType readRowType;
     @Nullable private List<Predicate> filters;
@@ -162,7 +166,19 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
             RowType rowType,
             CoreOptions coreOptions,
             FileStorePathFactory pathFactory) {
+        this(fileIO, schemaManager, schema, rowType, coreOptions, pathFactory, null);
+    }
+
+    public DataEvolutionSplitRead(
+            FileIO fileIO,
+            SchemaManager schemaManager,
+            TableSchema schema,
+            RowType rowType,
+            CoreOptions coreOptions,
+            FileStorePathFactory pathFactory,
+            @Nullable Identifier blobAccessLogIdentifier) {
         this.fileIO = fileIO;
+        this.blobAccessLogIdentifier = blobAccessLogIdentifier;
         final Map<Long, TableSchema> cache = new HashMap<>();
         this.schemaFetcher =
                 schemaId -> cache.computeIfAbsent(schemaId, key -> schemaManager.schema(schemaId));
@@ -994,10 +1010,16 @@ public class DataEvolutionSplitRead implements SplitRead<InternalRow> {
         if (file.firstRowId() != null) {
             formatReaderContext.withFallbackFields(SpecialFields.ROW_TRACKING_FIELD_NAMES);
         }
+        FormatReaderFactory readerFactory = formatReaderMapping.getReaderFactory();
+        if (blobAccessLogIdentifier != null && file.firstRowId() != null) {
+            readerFactory =
+                    BlobFileFormat.withAccessLog(
+                            readerFactory, blobAccessLogIdentifier, file.firstRowId());
+        }
         FileRecordReader<InternalRow> fileRecordReader =
                 new DataFileRecordReader(
                         readRowType,
-                        formatReaderMapping.getReaderFactory(),
+                        readerFactory,
                         formatReaderContext,
                         coreOptions.scanIgnoreCorruptFile(),
                         coreOptions.scanIgnoreLostFile(),

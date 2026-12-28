@@ -340,15 +340,15 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     captured.copy_with_resolved_schema.return_value = captured
     with patch('pypaimon.execution.native.table._table_catalog', side_effect=AssertionError('reopen')), \
             patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
-        result = create_native_write_table(table)
-    if invalid is not None:
-        assert result is None
-        captured.copy_with_resolved_schema.assert_not_called()
-        restore.assert_called_once_with(table, for_write=True)
-        return
-    assert result is captured
+        if invalid is not None:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                create_native_write_table(table)
+        else:
+            assert create_native_write_table(table) is captured
     restore.assert_called_once_with(table, for_write=True)
     captured.copy_with_resolved_schema.assert_not_called()
+    if invalid is not None:
+        return
     from pypaimon.execution.native.table import _native_table
     assert _native_table(table, for_write=True).schema().options()['query-auth.enabled'] == 'true'
 

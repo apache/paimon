@@ -19,7 +19,7 @@
 
 import io
 import wave
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -45,21 +45,17 @@ def images(tmp_path):
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_scan_fetches_blobs_through_native_table(images, stream):
-    from pypaimon.execution.native.read.blob_batch import read_descriptors
     with patch.object(type(images.raw_table.file_io), "read_ranges_coalesced",
-                      side_effect=AssertionError("Python range read")), patch(
-            "pypaimon.execution.native.read.blob_batch.read_descriptors", wraps=read_descriptors) as read:
+                      side_effect=AssertionError("Python range read")), patch.object(
+            BlobDescriptorSerde, "deserialize", side_effect=AssertionError("Python descriptor decoding")):
         query = images.scan()
         batches = query.stream_blobs(parallelism=2) if stream else [query.read_blobs(parallelism=2)]
         rows = {key: body for data, bodies in batches
                 for key, body in zip(data["key"].to_pylist(), bodies["payload"])}
     assert rows == {"one": b"first", "two": b"second"}
-    assert read.called
-    assert all(call[0][2:] == (2, stream) for call in read.call_args_list)
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path, stream):
+def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path):
     path = tmp_path / "data.bin"
     path.write_bytes(b"abcdef")
     left = BlobDescriptor(path.as_uri(), 1, 2).serialize()
@@ -67,29 +63,43 @@ def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path, stream
     cells = {"a": [right, None, b""], "b": [None, [], [left, None, b"raw"]],
              "c": [[("k", left), ("k", right)], None, []]}
     with patch.object(BlobDescriptorSerde, "deserialize", side_effect=AssertionError("Python decoding")):
-        result = fetch_blob_bodies(images.raw_table, cells, ["a", "b", "c"], 2, ["c"], ["b"], stream=stream)
+        result = fetch_blob_bodies(images.raw_table, cells, ["a", "b", "c"], 2, ["c"], ["b"])
     assert result == {"a": [b"ef", None, b""], "b": [None, [], [b"bc", None, b"raw"]],
                       "c": [[("k", b"bc"), ("k", b"ef")], None, []]}
 
 
-def test_blob_stream_failure_closes_reader_without_retry(images):
+def test_stream_completion_order_is_independent_of_column_order(images):
+    first = BlobDescriptor("memory:/first", 0, 1).serialize()
+    second = BlobDescriptor("memory:/second", 0, 1).serialize()
+    cells = {"a": [first, None], "b": [[second, b"raw"], []], "c": [[("k", first), ("k", second)], None]}
+    reader = MagicMock()
+    reader.__iter__.return_value = iter([([3, 1], [b"B", b"B"]), ([2, 0], [b"A", b"A"])])
+    with patch.object(images.raw_table, "_native_table") as handle:
+        handle.return_value.stream_blobs.return_value = reader
+        values = fetch_blob_bodies(images.raw_table, cells, list(cells), 2, ["c"], ["b"])
+        handle.return_value.stream_blobs.assert_called_once_with([first, second, first, second], parallelism=2)
+    assert values == {"a": [b"A", None], "b": [[b"B", b"raw"], []], "c": [[("k", b"A"), ("k", b"B")], None]}
+    reader.close.assert_called_once_with()
+
+
+def test_blob_column_failure_is_not_retried(images):
     descriptor = BlobDescriptor("memory:/file", 0, 1).serialize()
     source = images.raw_table
     native = Mock()
 
-    def batches():
-        yield [1], [b"y"]
+    def fail_after_one_batch():
+        yield [1], [b"second"]
         raise OSError("failed batch")
 
-    reader = Mock()
-    reader.__iter__ = lambda self: batches()
+    reader = MagicMock()
+    reader.__iter__.return_value = fail_after_one_batch()
     native.stream_blobs.return_value = reader
+    cells = {"x": [descriptor, None, descriptor]}
     with patch.object(source, "_native_table", return_value=native), patch.object(
             source.file_io, "read_ranges_coalesced", side_effect=AssertionError("Python retry")):
         with pytest.raises(OSError, match="failed batch"):
-            fetch_blob_bodies(source, {"x": [descriptor, None, descriptor]}, ["x"], 3, stream=True)
+            fetch_blob_bodies(source, cells, ["x"], 3)
     native.stream_blobs.assert_called_once_with([descriptor, descriptor], parallelism=3)
-    native.read_blobs.assert_not_called()
     reader.close.assert_called_once_with()
 
 

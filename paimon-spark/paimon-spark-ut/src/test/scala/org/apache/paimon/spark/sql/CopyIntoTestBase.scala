@@ -18,6 +18,8 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.schema.SchemaChange
 import org.apache.paimon.spark.PaimonSparkTestBase
 
 import org.apache.spark.sql.Row
@@ -563,6 +565,68 @@ class CopyIntoTestBase extends PaimonSparkTestBase {
     }
 
     spark.sql(s"DROP TABLE IF EXISTS $dbName0.copy_default")
+  }
+
+  test("COPY INTO: complex default value with strings") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      sql("""CREATE TABLE t (
+            |  id INT,
+            |  a ARRAY<STRING> DEFAULT ARRAY('say "hi"', NULL),
+            |  legacy ARRAY<STRING>)
+            |""".stripMargin)
+      // the SQL text as earlier versions stored it
+      paimonCatalog.alterTable(
+        Identifier.create(dbName0, "t"),
+        SchemaChange.updateColumnDefaultValue(Array("legacy"), "ARRAY('say \"hi\"', NULL)"),
+        false)
+      withSparkSQLConf(
+        "spark.sql.ansi.enabled" -> "true",
+        "spark.sql.ansi.doubleQuotedIdentifiers" -> "true") {
+        withCsvDir {
+          dir =>
+            createCsvFile(dir, "data.csv", "1\n")
+            sql(s"""COPY INTO $dbName0.t (id)
+                   |FROM '${dir.getAbsolutePath}'
+                   |FILE_FORMAT = (TYPE = CSV)
+                   |""".stripMargin)
+        }
+      }
+      val expected = Seq("say \"hi\"", null)
+      checkAnswer(sql("SELECT * FROM t"), Row(1, expected, expected))
+    }
+  }
+
+  test("COPY INTO: complex default value after the string literal mode changes") {
+    assume(gteqSpark3_4)
+    withTable("t") {
+      withSparkSQLConf("spark.sql.parser.escapedStringLiterals" -> "false") {
+        sql("""CREATE TABLE t (
+              |  id INT,
+              |  a ARRAY<STRING> DEFAULT ARRAY('end\\', 'it\'s "x"', 'a\nb', NULL),
+              |  s STRUCT<x: STRING, y: INT> DEFAULT STRUCT('end\\', 1),
+              |  m MAP<STRING, ARRAY<STRING>> DEFAULT MAP('k\\', ARRAY('v\\', NULL)))
+              |""".stripMargin)
+        sql("INSERT INTO t (id) VALUES (1)")
+      }
+      withSparkSQLConf("spark.sql.parser.escapedStringLiterals" -> "true") {
+        withCsvDir {
+          dir =>
+            createCsvFile(dir, "data.csv", "2\n")
+            sql(s"""COPY INTO $dbName0.t (id)
+                   |FROM '${dir.getAbsolutePath}'
+                   |FILE_FORMAT = (TYPE = CSV)
+                   |""".stripMargin)
+        }
+      }
+      val values = Seq(
+        Seq("end\\", "it's \"x\"", "a\nb", null),
+        Row("end\\", 1),
+        Map("k\\" -> Seq("v\\", null)))
+      checkAnswer(
+        sql("SELECT * FROM t ORDER BY id"),
+        Seq(Row(1 +: values: _*), Row(2 +: values: _*)))
+    }
   }
 
   test("COPY INTO: too many CSV columns fails") {

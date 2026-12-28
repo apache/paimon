@@ -259,7 +259,7 @@ class SystemReadPipelineTest(unittest.TestCase):
                 from pypaimon.execution.python.file_store_table import PythonReadBuilder
                 table = SimpleNamespace(
                     base_table=SimpleNamespace(_read_builder_type=PythonReadBuilder),
-                    _with_scan_filter=lambda predicate: table,
+                    system_table_name=lambda: "dummy",
                     row_type=lambda: RowType(False, fields),
                     _build_arrow_table=lambda: pa.table({
                         'name': ['first', 'second', 'third'], 'id': [1, 2, 3],

@@ -2664,6 +2664,18 @@ class VectorSearchPartitionedFilterTest(unittest.TestCase):
                     ["vec-pt2.index"],
                     [f.file_name for f in splits[0].vector_index_files])
 
+    def test_none_keeps_full_text_and_hybrid_partition_filters(self):
+        from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+        from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+
+        predicate = PredicateBuilder(self.table.fields).equal("pt", 2)
+        for builder_class in (FullTextSearchBuilderImpl, HybridSearchBuilderImpl):
+            builder = builder_class(self.table).with_partition_filter(predicate)
+            previous = builder._partition_filter
+            self.assertIsNotNone(previous)
+            self.assertIs(builder, builder.with_partition_filter(None))
+            self.assertIs(previous, builder._partition_filter)
+
     def test_with_partition_filter_rejects_non_partition_field(self):
         """Non-partition conjuncts would be silently dropped by the splitter,
         producing wrong results; the API must refuse them up front."""

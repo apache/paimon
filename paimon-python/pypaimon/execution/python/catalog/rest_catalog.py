@@ -414,16 +414,16 @@ class RESTCatalog(Catalog):
             raise TableNotExistException(identifier) from e
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
-        except NotImplementedException as unsupported:
-            # The local fallback reads manifests. Preserve the server error for
-            # tables without this metadata and propagate actual storage errors.
+        except NotImplementedException:
             from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
 
             table = self.get_table(identifier)
-            try:
-                table.metadata_reader()
-            except NotImplementedError:
-                raise unsupported from None
+            if isinstance(table, (ObjectTable, IcebergTable)):
+                raise
+            # Only the catalog knows which managed partitions are registered.
+            if (isinstance(table, FormatTable)
+                    and table.options().get('metastore.partitioned-table', 'false').lower() == 'true'):
+                raise
             return list_partitions_from_file_system(table)
 
     def alter_table(

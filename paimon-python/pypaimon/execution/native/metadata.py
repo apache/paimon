@@ -32,7 +32,14 @@ from pypaimon.tag.tag_manager import TagManager
 
 
 def _snapshot(value):
-    return None if value is None else JSON.from_json(value._to_json(), Snapshot)
+    if value is None:
+        return None
+    from copy import deepcopy
+    snapshot = JSON.from_json(value._to_json(), Snapshot)
+    # Public snapshots are mutable. Only reuse the original handle while the
+    # fields still describe the same snapshot, including after worker transport.
+    snapshot._source = (value, deepcopy(snapshot))
+    return snapshot
 
 
 def _schema(value):
@@ -127,6 +134,12 @@ class RustSnapshotManager(SnapshotManager):
 
 
 def _native_snapshot(snapshot):
+    if snapshot is None:
+        return None
+    if '_source' in vars(snapshot):
+        native, original = snapshot._source
+        if original == snapshot:
+            return native
     from pypaimon_rust.datafusion import Snapshot
     return Snapshot._from_json(JSON.to_json(snapshot))
 

@@ -104,7 +104,11 @@ def rewrite_predicate_indices(
     """
     if input_predicate is None:
         return None
-    name_to_pos = {f.name: i for i, f in enumerate(read_fields)}
+    return bind_predicate_indices(input_predicate, {f.name: i for i, f in enumerate(read_fields)})
+
+
+def bind_predicate_indices(input_predicate: Predicate, name_to_pos: Dict[str, int]) -> Predicate:
+    """Bind by name, preserving constants and the original predicate tree."""
     result = []
     pending = [(input_predicate, result)]
     while pending:

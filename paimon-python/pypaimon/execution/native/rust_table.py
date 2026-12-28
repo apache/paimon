@@ -32,6 +32,11 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
+    @staticmethod
+    def row_id_index(splits):
+        from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
+        return NativeRowIdReadIndex(splits)
+
     def plan_for_merge(self):
         from pypaimon.execution.native.read.plan import plan_for_merge
         return plan_for_merge(self)
@@ -49,7 +54,7 @@ class NativeReadBuilder(ReadBuilder):
     @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.native.read.system_table import read_system_table
-        return read_system_table(read) if splits else read._empty_table()
+        return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
     def frame_locator(table, snapshot, splits):
@@ -250,11 +255,24 @@ class RustTable(Table):
     def _open_blob(self, descriptor):
         return self._native_table().open_blob(descriptor.serialize())
 
+    def _read_blob_descriptors(self, descriptors, parallelism):
+        from contextlib import closing
+        result = [None] * len(descriptors)
+        with closing(self._native_table().stream_blobs(descriptors, parallelism=parallelism)) as batches:
+            for indices, values in batches:
+                for index, value in zip(indices, values):
+                    result[index] = value
+        return result
+
     def _read_blob_ranges(self, ranges, parallelism):
-        from pypaimon.execution.native.read.blob_batch import read_descriptors
         from pypaimon.table.row.blob import BlobDescriptor
-        descriptors = [None if r is None or None in r else BlobDescriptor(*r).serialize() for r in ranges]
-        return read_descriptors(self, descriptors, parallelism)
+        positions = [i for i, r in enumerate(ranges) if r is not None and None not in r]
+        result = [None] * len(ranges)
+        if positions:
+            descriptors = [BlobDescriptor(*ranges[i]).serialize() for i in positions]
+            for i, value in zip(positions, self._read_blob_descriptors(descriptors, parallelism)):
+                result[i] = value
+        return result
 
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()
@@ -321,8 +339,6 @@ class RustTable(Table):
 
     def _copy_read_state(self, view):
         view._read_snapshot = self._read_snapshot
-        if '_native_read_snapshot' in vars(self):
-            view._native_read_snapshot = self._native_read_snapshot
         view._read_full_scan = getattr(self, '_read_full_scan', False)
 
     def _copy_with_snapshot(self, snapshot):

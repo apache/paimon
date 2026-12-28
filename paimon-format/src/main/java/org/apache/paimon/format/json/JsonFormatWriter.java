@@ -20,11 +20,11 @@ package org.apache.paimon.format.json;
 
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
-import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.InternalVector;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.format.text.AbstractTextFileWriter;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.types.ArrayType;
@@ -32,6 +32,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
@@ -41,6 +42,8 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonProcessingException;
 
 import java.io.IOException;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -51,6 +54,16 @@ import java.util.Map;
 public class JsonFormatWriter extends AbstractTextFileWriter {
 
     private static final Base64.Encoder BASE64_ENCODER = Base64.getEncoder();
+
+    // At the range bounds, converting to UTC can require a signed year.
+    private static final DateTimeFormatter[] LTZ_FORMATTERS =
+            new DateTimeFormatter[LocalZonedTimestampType.MAX_PRECISION + 1];
+
+    static {
+        for (int p = 0; p < LTZ_FORMATTERS.length; p++) {
+            LTZ_FORMATTERS[p] = new DateTimeFormatterBuilder().appendInstant(p).toFormatter();
+        }
+    }
 
     private final String lineDelimiter;
     private final JsonOptions.MapNullKeyMode mapNullKeyMode;
@@ -114,6 +127,8 @@ public class JsonFormatWriter extends AbstractTextFileWriter {
             case CHAR:
             case VARCHAR:
                 return value.toString();
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return convertToString(value, dataType);
             case BINARY:
             case VARBINARY:
                 return BASE64_ENCODER.encodeToString((byte[]) value);
@@ -206,9 +221,9 @@ public class JsonFormatWriter extends AbstractTextFileWriter {
             return null;
         }
 
-        DataTypeRoot typeRoot = dataType.getTypeRoot();
-        if (typeRoot == DataTypeRoot.CHAR || typeRoot == DataTypeRoot.VARCHAR) {
-            return ((BinaryString) value).toString();
+        if (dataType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)) {
+            int precision = ((LocalZonedTimestampType) dataType).getPrecision();
+            return LTZ_FORMATTERS[precision].format(((Timestamp) value).toInstant());
         }
         return value.toString();
     }

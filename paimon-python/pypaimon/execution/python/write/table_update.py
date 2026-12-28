@@ -50,8 +50,8 @@ from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.update_validation import predicate_fields
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
-from pypaimon.write.table_delete import TableDeleteByRowId
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
+from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 
 from pypaimon.write.update_validation import _authorize_update
 
@@ -145,10 +145,10 @@ class PythonTableUpdate:
         return self._execute_predicate_delete(self._predicate, self._commit_identifier)
 
     def _new_row_id_updater(self, commit_identifier, _precomputed_files_info=None):
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
         context = self._context
         _authorize_update(context.table)
-        return TableUpdateByRowId._from_python(
+        return PythonTableUpdateByRowId(
             context.table, context.commit_user, commit_identifier,
             _precomputed_files_info=_precomputed_files_info)
 
@@ -291,13 +291,7 @@ class PythonTableUpdate:
         if array.type != data_type:
             PythonTableUpdate._validate_assignment_struct_fields(
                 array.type, data_type)
-            if isinstance(array, pa.ChunkedArray):
-                array = pa.chunked_array(
-                    [chunk.cast(data_type) for chunk in array.chunks],
-                    type=data_type,
-                )
-            else:
-                array = array.cast(data_type)
+            array = cast_arrow(array, data_type)
         return array
 
     @staticmethod
@@ -491,7 +485,7 @@ class PythonTableUpdate:
 
     def _delete_rows_with_python(self, row_ids):
         context = self._context
-        return TableDeleteByRowId._from_python(context.table).delete(row_ids)
+        return PythonTableDeleteByRowId(context.table).delete(row_ids)
 
 
 class _ShardBatchIterator:
@@ -680,8 +674,8 @@ class ShardTableUpdator:
 
     def _init_writer(self):
         if self.writer is None:
-            from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-            self.writer = TableUpdateByRowId._from_python(
+            from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
+            self.writer = PythonTableUpdateByRowId(
                 self.table, self.commit_user, BATCH_COMMIT_IDENTIFIER,
                 _precomputed_files_info=self._files_info)
 

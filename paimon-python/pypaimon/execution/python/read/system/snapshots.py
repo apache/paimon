@@ -25,7 +25,7 @@ from pypaimon.execution.python.read.system.timestamps import metadata_local_mill
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
 
 
-def build_snapshots(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     snapshots = table.metadata_reader().list_snapshots()
 
     snapshot_ids: List[int] = []

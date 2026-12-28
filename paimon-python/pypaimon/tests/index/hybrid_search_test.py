@@ -523,7 +523,7 @@ def test_multimodal_search_and_row_lookup_share_resolved_metadata(rest_catalog, 
     assert indexes._ids(table) == list(range(12))
 
 
-def test_unsupported_literal_qualifies_before_core_execution(rest_catalog):
+def test_unsupported_literal_propagates_rust_error_without_python_retry(rest_catalog):
     from pypaimon.execution.python.read.search import hybrid_search
     catalog, _ = rest_catalog
     table = _table(catalog)
@@ -531,7 +531,7 @@ def test_unsupported_literal_qualifies_before_core_execution(rest_catalog):
     classic = python_table(table)
     expected = _scores(_builder(classic, predicate=predicate).execute_local())
     with patch.object(hybrid_search, 'route_builders', wraps=hybrid_search.route_builders) as fallback:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        with pytest.raises(ValueError, match='expected an int literal'):
             _builder(table, predicate=predicate).execute_local()
     fallback.assert_not_called()
     assert set(expected) == {1}

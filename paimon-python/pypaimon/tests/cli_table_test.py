@@ -1269,7 +1269,7 @@ class CliTableTest(unittest.TestCase):
                 self.assertEqual(current_min, latest['files'][0]['min_value_stats'])
 
     def test_cli_table_list_files_arrow6_compatibility(self):
-        from pypaimon.table.system.files_table import FilesTable
+        from pypaimon.execution.python.read.system import files
 
         class Arrow6Table:
             """Expose the Arrow 6 Table interface, which has no to_pylist method."""
@@ -1286,8 +1286,8 @@ class CliTableTest(unittest.TestCase):
                 return getattr(self.table, name)
 
         identifier, _, _ = self._create_manifest_table()
-        build = FilesTable._build_arrow_table
-        with patch.object(FilesTable, '_build_arrow_table', lambda view: Arrow6Table(build(view))):
+        build = files.build_rows
+        with patch.object(files, 'build_rows', lambda *args: Arrow6Table(build(*args))):
             result = json.loads(self._run_table_command_success(
                 'list-files', identifier, '--snapshot-id', '1', '-f', 'json'))
         self.assertEqual(1, len(result['files']))
@@ -1437,7 +1437,7 @@ class CliTableTest(unittest.TestCase):
                 self.assertEqual(('', 1), (out, code))
                 self.assertIn('data-new.index', err)
                 if content is not None:
-                    self.assertIn('Truncated file index metadata', err)
+                    self.assertIn('truncated file index', err.lower())
 
     def test_cli_table_list_file_key_ranges(self):
         identifier, table, entry = self._create_manifest_table(primary_keys=['id'], options={'bucket': '1'})
@@ -1500,10 +1500,47 @@ class CliTableTest(unittest.TestCase):
                     row, = result['file_key_ranges']
                     self.assertEqual(expected, Path(row['file_path']))
 
+    def test_cli_table_list_row_ranges(self):
+        identifier, table, entry = self._create_manifest_table(
+            options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+        start = 9007199254740993
+        first = replace(entry, file=replace(entry.file, first_row_id=start))
+        second = replace(entry, file=replace(entry.file, file_name='data-next.parquet', first_row_id=start + 2))
+        update = replace(first, file=replace(first.file, file_name='data-update.parquet', file_size=512))
+        self._replace_manifest(table, 'manifest-base', [first, second])
+        self._replace_manifest(table, 'manifest-delta', [update])
+
+        latest = json.loads(self._run_table_command_success('list-row-ranges', identifier, '-f', 'json'))
+        self.assertEqual((identifier, 2), (latest['table'], latest['snapshot_id']))
+        self.assertEqual([
+            dict(snapshot_id=2, partition='{}', start_row_id=start, end_row_id=start + 1,
+                 file_count=2, file_size_in_bytes=1536),
+            dict(snapshot_id=2, partition='{}', start_row_id=start + 2, end_row_id=start + 3,
+                 file_count=1, file_size_in_bytes=1024),
+        ], latest['row_ranges'])
+        history = json.loads(self._run_table_command_success(
+            'list-row-ranges', identifier, '--snapshot-id', '1', '-l', '1', '--format', 'json'))
+        self.assertEqual(1, history['snapshot_id'])
+        self.assertEqual([dict(snapshot_id=1, partition='{}', start_row_id=start, end_row_id=start + 1,
+                               file_count=1, file_size_in_bytes=1024)], history['row_ranges'])
+        output = self._run_table_command_success('list-row-ranges', identifier, '--limit', '1')
+        header, line = output.splitlines()
+        self.assertEqual(['snapshot_id', 'partition', 'start_row_id', 'end_row_id', 'file_count', 'file_size_in_bytes'],
+                         header.split())
+        self.assertEqual(['2', '{}', str(start), str(start + 1), '2', '1536'], line.split())
+
+    def test_cli_table_list_row_ranges_requires_data_evolution(self):
+        out, err, code = self._run_table_command('list-row-ranges', 'test_db.users')
+        self.assertEqual(('', 1), (out, code))
+        self.assertIn('requires a Data Evolution table', err)
+
     def test_cli_table_index_inspection_empty_and_invalid_arguments(self):
-        identifier, _ = self._create_snapshot_table(snapshots=[])
-        for command, key in (('list-indexes', 'indexes'), ('list-file-indexes', 'indexes'),
-                             ('list-file-key-ranges', 'file_key_ranges')):
+        empty, _ = self._create_snapshot_table(snapshots=[])
+        evolution, _ = self._create_snapshot_table(
+            snapshots=[], options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, suffix='rows')
+        for command, key, identifier in (('list-indexes', 'indexes', empty), ('list-file-indexes', 'indexes', empty),
+                                         ('list-file-key-ranges', 'file_key_ranges', empty),
+                                         ('list-row-ranges', 'row_ranges', evolution)):
             with self.subTest(command=command):
                 with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=[None, AssertionError()]):
                     result = json.loads(self._run_table_command_success(command, identifier, '-f', 'json'))
@@ -1542,7 +1579,7 @@ class CliTableTest(unittest.TestCase):
         result = json.loads(self._run_table_command_success('list-indexes', identifier, '-f', 'json'))
         self.assertEqual([], result['indexes'])
         with patch.object(type(table), 'snapshot_manager', side_effect=AssertionError('snapshot accessed')) as manager:
-            for command in ('list-file-indexes', 'list-file-key-ranges'):
+            for command in ('list-file-indexes', 'list-file-key-ranges', 'list-row-ranges'):
                 for selector in ((), ('--snapshot-id', '1')):
                     with self.subTest(command=command, selector=selector):
                         out, err, code = self._run_table_command(command, identifier, *selector)

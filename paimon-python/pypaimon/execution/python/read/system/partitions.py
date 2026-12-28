@@ -30,7 +30,7 @@ from pypaimon.utils.file_store_path_factory import _is_null_or_whitespace_only
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
 
 
-def build_partitions(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     snapshot = table.resolve_snapshot()
     if snapshot is None:
         return _empty_table()

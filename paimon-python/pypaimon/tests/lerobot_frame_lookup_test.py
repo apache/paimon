@@ -202,10 +202,8 @@ def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
     current = reader(frames)
     try:
         assert is_rust_table(current._table)
-        with patch("pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported",
-                   return_value=False), \
-                patch("pypaimon.execution.native.read.plan.native_plan",
-                      side_effect=AssertionError("unsupported native plan")), \
+        with patch("pypaimon.execution.native.read.plan.native_plan",
+                   side_effect=NotImplementedError("native.enabled=false")), \
                 patch.object(DataEvolutionGlobalIndexScanner, "create",
                              wraps=DataEvolutionGlobalIndexScanner.create) as create:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
@@ -293,8 +291,8 @@ def test_pickled_reader_rejects_unsupported_native_plan(tmp_path):
     try:
         assert restored._locator is None
         with patch.object(TableScan, "__init__", init_with_auth), \
-                patch("pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported",
-                      return_value=False):
+                patch("pypaimon.execution.native.read.plan.native_plan",
+                      side_effect=NotImplementedError("native.enabled=false")):
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 restored.read_indices([20], ["value"])
         assert all("secret" not in columns for columns in selected)

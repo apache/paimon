@@ -103,6 +103,13 @@ into a single read is at most the mean positive payload size in the batch,
 capped at 1 MiB. This can transfer fewer unused bytes at the expense of
 more requests. Set `file-io.read-coalesce.max-gap` to use a fixed gap.
 
+For automatic OSS batches with multiple images totaling at most 8 MiB
+and more than one available lane, the reader limits merged ranges to
+1 MiB so adjacent images can be read in parallel. A larger individual
+image stays intact. This can increase the request count. An explicit
+`file-io.read-coalesce.max-block` takes precedence, even when set to
+the default of 8 MiB.
+
 For aligned Python Data Evolution batches, each Dataset can reuse range
 workers and BLOB input streams across requests. Concurrent first reads of
 the same Dataset share one session. Call `dataset.close()` after the last

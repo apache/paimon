@@ -295,10 +295,7 @@ class RaySinkTest(unittest.TestCase):
             writer.abort.assert_called_once()
 
     def test_postpone_worker_uses_driver_bucket_plan_without_manifest_scan(self):
-        from pypaimon.write.postpone_bucket import (
-            PostponeBucketPlan,
-            PostponeBucketPlanner,
-        )
+        from pypaimon.write.postpone_bucket import PostponeBucketPlan
 
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
@@ -326,8 +323,8 @@ class RaySinkTest(unittest.TestCase):
         }, schema=pa_schema)
 
         with patch.object(
-            PostponeBucketPlanner,
-            '_load_bucket_metadata',
+            table._write,
+            'create_postpone_bucket_planner',
             side_effect=AssertionError("worker must not scan manifests"),
         ) as load:
             messages = datasink.write([data], Mock(spec=TaskContext))

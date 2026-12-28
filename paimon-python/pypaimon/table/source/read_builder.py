@@ -35,6 +35,10 @@ class TableScan(ABC):
     def plan(self) -> "Plan":
         """Plan the splits to pass to the corresponding reader."""
 
+    def list_partition_entries(self):
+        """Return physical file statistics for each selected partition."""
+        raise NotImplementedError("This scan does not support partition listing")
+
     def plan_all(self) -> "Plan":
         """Plan a full read. Scans with access policies must authorize all columns."""
         return self.plan()

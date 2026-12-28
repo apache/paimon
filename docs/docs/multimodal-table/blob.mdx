@@ -503,6 +503,26 @@ CREATE TABLE image_table (
 );
 ```
 
+## BLOB Access Logging
+
+Set `org.apache.paimon.data.BlobAccessLogger` to `TRACE` before initializing the Java reader.
+If you enable `TRACE` later, recreate the reader to log direct reads of managed `.blob` files.
+The setting applies to all tables in the same logging context, including compaction reads.
+
+Each event identifies the source table, BLOB field ID, and row ID:
+
+- `DESCRIPTOR_ACCESS` records descriptor retrieval, including during BLOB view resolution.
+- `CONTENT_ACCESS` records a successful inline read or stream open. For a `BlobRef`, opening
+  the stream counts once, including inside `toData()`, even if no bytes are read or a later read fails.
+
+Access logs reflect reader activity, not query results. A BLOB may be logged even if its row
+is filtered out later.
+
+For chained views (`v2` references `v1`, which references `assets`), reading `v2` logs
+`CONTENT_ACCESS` for the directly referenced row in `v1`, not the underlying row in `assets`.
+Collection elements in the same field and row share a log identity. Reads outside the Java
+reader and reads through detached descriptors are not logged.
+
 ## MERGE INTO Support
 
 Partial-column BLOB updates differ by engine:

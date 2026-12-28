@@ -176,10 +176,10 @@ def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
 
 
 @pytest.mark.parametrize('mode', ['full', 'detail'])
-def test_pk_fast_only_contract_is_unchanged(source, mode):
+def test_pk_full_text_rejects_non_fast_modes(source, mode):
     table, _ = source
     selected = table.copy({'full-text-index.search-mode': mode})
-    with pytest.raises(NotImplementedError, match='FAST'):
+    with pytest.raises(ValueError, match='FAST'):
         _builder(selected).execute_local()
 
 

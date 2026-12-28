@@ -21,9 +21,12 @@ package org.apache.paimon.flink.procedure;
 import org.apache.paimon.flink.CatalogITCaseBase;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.SnapshotNotExistException;
+import org.apache.paimon.utils.TagManager;
 
 import org.apache.flink.types.Row;
 import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatException;
@@ -163,5 +166,21 @@ public class CreateTagFromTimestampProcedureITCase extends CatalogITCaseBase {
                                 .map(Row::toString))
                 .containsExactlyInAnyOrder(
                         String.format("+I[tag3, 2, %s, %s]", earliestCommitTime, Long.MIN_VALUE));
+    }
+
+    @Test
+    public void testCreateTagUsesDefaultRetention() throws Exception {
+        sql("CREATE TABLE T (id INT) WITH ('tag.default-time-retained' = '1d')");
+        sql("INSERT INTO T VALUES (1)");
+        long commitTime = paimonTable("T").snapshotManager().latestSnapshot().timeMillis();
+
+        sql("CALL sys.create_tag_from_timestamp('default.T', 'inherited', %s)", commitTime);
+        sql("CALL sys.create_tag_from_timestamp('default.T', 'override', %s, '1h')", commitTime);
+
+        TagManager tagManager = paimonTable("T").tagManager();
+        assertThat(tagManager.getOrThrow("inherited").getTagTimeRetained())
+                .isEqualTo(Duration.ofDays(1));
+        assertThat(tagManager.getOrThrow("override").getTagTimeRetained())
+                .isEqualTo(Duration.ofHours(1));
     }
 }

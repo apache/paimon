@@ -186,7 +186,7 @@ def test_predicate_preserves_deletion_vector_positions(tmp_path, mode, batch_siz
         commit.close()
     vector = BitmapDeletionVector()
     vector.delete(1)
-    entry = PythonTableDeleteByRowId().initialize(table)._write_deletion_vector_index(
+    entry = PythonTableDeleteByRowId(table)._write_deletion_vector_index(
         GenericRow([], []), messages[0].bucket, {messages[0].new_files[0].file_name: vector})
     commit = builder.new_commit()
     try:

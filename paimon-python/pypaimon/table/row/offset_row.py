@@ -27,7 +27,7 @@ class OffsetRow(InternalRow):
                  file_io=None, blob_field_indices: Optional[Iterable[int]] = None,
                  vector_field_indices: Optional[Iterable[int]] = None,
                  descriptor_field_indices: Optional[Iterable[int]] = None,
-                 blob_view_lookup=None):
+                 blob_view_lookup=None, blob_decoder=None):
         self.row_tuple = row_tuple
         self.offset = offset
         self.arity = arity
@@ -41,6 +41,7 @@ class OffsetRow(InternalRow):
             if descriptor_field_indices is not None else frozenset()
         )
         self._blob_view_lookup = blob_view_lookup
+        self._blob_decoder = blob_decoder
         self._vector_field_indices: FrozenSet[int] = (
             frozenset(vector_field_indices) if vector_field_indices is not None else frozenset()
         )
@@ -107,6 +108,8 @@ class OffsetRow(InternalRow):
         raw = self._normalize_blob_bytes(value)
         if raw is not None and BlobViewStruct.is_blob_view_struct(raw):
             return self._resolve_blob_view_struct(BlobViewStruct.deserialize(raw))
+        if self._blob_decoder is not None:
+            return self._blob_decoder(raw, pos in self._descriptor_field_indices)
         if pos in self._descriptor_field_indices:
             return self._blob_from_descriptor_field_bytes(raw)
         return Blob.from_bytes(

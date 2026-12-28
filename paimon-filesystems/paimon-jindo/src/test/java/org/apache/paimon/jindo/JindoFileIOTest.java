@@ -29,6 +29,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.utils.Pair;
 
 import com.aliyun.jindodata.common.JindoHadoopSystem;
+import com.aliyun.jindodata.store.JindoMpuStore;
 import com.aliyun.jindodata.types.JindoHadoopFileStatus;
 import com.aliyun.oss.ClientConfiguration;
 import com.aliyun.oss.HttpMethod;
@@ -44,10 +45,13 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
@@ -62,9 +66,11 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -342,6 +348,74 @@ public class JindoFileIOTest {
 
         fileIO.close();
         verify(client).shutdown();
+    }
+
+    @Test
+    public void testOverwriteFileUtf8PreservesTagOnFailure(@TempDir java.nio.file.Path dir)
+            throws IOException {
+        JindoHadoopSystem fs = mock(JindoHadoopSystem.class);
+        JindoMpuStore store = mock(JindoMpuStore.class);
+        Path path = new Path("oss://bucket/table/tag/tag-release");
+        org.apache.hadoop.fs.Path target = new org.apache.hadoop.fs.Path(path.toUri());
+        when(fs.getMpuStore(target)).thenReturn(store);
+        JindoFileIO io = new TestingJindoFileIO(fs, target);
+        java.nio.file.Path tag =
+                Files.write(dir.resolve("tag-release"), "old".getBytes(StandardCharsets.UTF_8));
+        IOException failure = new IOException("Injected write failure");
+
+        // The stream accepts one byte before failing and publishes it on close.
+        OutputStream stream =
+                new OutputStream() {
+                    private byte first;
+
+                    @Override
+                    public void write(int b) throws IOException {
+                        first = (byte) b;
+                        throw failure;
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        Files.write(tag, new byte[] {first});
+                    }
+                };
+        when(fs.create(target, true)).thenReturn(new FSDataOutputStream(stream, null));
+        doThrow(failure)
+                .doAnswer(
+                        call -> {
+                            ByteBuffer buffer = call.getArgument(1);
+                            assertThat(buffer.isDirect()).isTrue();
+                            byte[] bytes = new byte[buffer.remaining()];
+                            buffer.get(bytes);
+                            Files.write(tag, bytes);
+                            return null;
+                        })
+                .when(store)
+                .putObject(eq(target), any(ByteBuffer.class));
+
+        String content = "release-✓";
+        assertThatThrownBy(() -> io.overwriteFileUtf8(path, content)).isSameAs(failure);
+        assertThat(Files.readAllBytes(tag)).isEqualTo("old".getBytes(StandardCharsets.UTF_8));
+
+        io.overwriteFileUtf8(path, content);
+        assertThat(Files.readAllBytes(tag)).isEqualTo(content.getBytes(StandardCharsets.UTF_8));
+        verify(store, times(2)).putObject(eq(target), any(ByteBuffer.class));
+        verify(fs, never()).create(any(), eq(true));
+    }
+
+    @Test
+    public void testOverwriteFileUtf8WithoutMpuStore() throws IOException {
+        JindoHadoopSystem fs = mock(JindoHadoopSystem.class);
+        Path path = new Path("dls://bucket/table/snapshot/LATEST");
+        org.apache.hadoop.fs.Path target = new org.apache.hadoop.fs.Path(path.toUri());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        FSDataOutputStream stream = spy(new FSDataOutputStream(bytes, null));
+        when(fs.create(target, true)).thenReturn(stream);
+
+        new TestingJindoFileIO(fs, target).overwriteFileUtf8(path, "42");
+
+        assertThat(bytes.toByteArray()).isEqualTo("42".getBytes(StandardCharsets.UTF_8));
+        verify(stream).close();
     }
 
     @Test

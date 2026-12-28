@@ -50,7 +50,8 @@ public class NotStartsWith extends LeafBinaryFunction {
             Object max,
             Long nullCount,
             Object patternLiteral) {
-        return true;
+        // Strings with the same prefix form a contiguous range in lexicographic order.
+        return test(type, min, patternLiteral) || test(type, max, patternLiteral);
     }
 
     @Override

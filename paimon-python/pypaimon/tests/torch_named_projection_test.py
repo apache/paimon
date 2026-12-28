@@ -35,7 +35,8 @@ from pypaimon.api.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.datasource.torch_dataset import TorchDataset, row_ranges_for_split
+from pypaimon.execution.python.read.row_id_index import row_ranges_for_split
+from pypaimon.read.datasource.torch_dataset import TorchDataset
 from pypaimon.read.table_read import TableRead
 from pypaimon.utils.range import Range
 
@@ -146,8 +147,13 @@ def test_lazy_named_columns_preserve_output_projection(projected_table):
         assert dataset.__getitems__([3, 1, 3]) == [expected[i] for i in [3, 1, 3]]
     fetch.assert_called_once()
     selected = fetch.call_args[0][1]
-    assert all(isinstance(split, IndexedSplit) for split in selected)
-    assert sum(row_range.count() for split in selected for row_range in split.row_ranges()) == 2
+    if read._reader_type is PythonTableRead:
+        assert all(isinstance(split, IndexedSplit) for split in selected)
+        assert sum(r.count() for split in selected for r in split.row_ranges()) == 2
+    else:
+        from pypaimon_rust import Split
+        assert all(isinstance(split, Split) for split in selected)
+        assert sum(end - start + 1 for split in selected for start, end in split.row_ranges()) == 2
 
 
 @pytest.mark.parametrize('projection', [
