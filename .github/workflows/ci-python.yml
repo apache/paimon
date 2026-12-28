@@ -117,7 +117,6 @@ jobs:
             7e297e0893fd1975a3aa8ac7ca4b01290fa7fa62  # paimon-rust #1876
             a6c99013f508ba46fbd8c2b5f6ee302ab4038c38  # paimon-rust #1876
             6efd80332c49d894752e453cdaeb86880cebe774  # paimon-rust #1877
-            181c1bda482ddbf93bc649375edc3d7497f4d239  # paimon-rust #1878
             88b71624f2f7be2899a08269ed5845ae681e1b7a  # paimon-rust #1880
             742902aff544d0bdea8e976ab3748707a91eb31b  # paimon-rust #1881
           )

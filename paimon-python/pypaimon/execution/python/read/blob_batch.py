@@ -17,81 +17,9 @@
 
 """Materialize BLOB columns using a Python FileIO."""
 
-from pypaimon.multimodal.blob_read import _map_entries
+from pypaimon.table.row.blob import BlobDescriptorSerde
 
 
-def read_blob_columns(file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols):
-    from pypaimon.table.row.blob import (
-        BlobDescriptorSerde,
-        BlobViewStruct,
-    )
-
-    descriptors = []
-    inline = {}
-    targets = []
-    bodies = {col: [] for col in blob_cols}
-    scalar_offsets = {}
-    map_blob_cols = set(map_blob_cols)
-    array_blob_cols = set(array_blob_cols)
-
-    def queue_blob_fetch(value):
-        index = len(descriptors)
-        if value is None:
-            descriptors.append(None)
-        else:
-            raw = bytes(value)
-            if BlobViewStruct.is_blob_view_struct(raw):
-                raise ValueError(
-                    "read_blobs does not support unresolved blob-view columns; "
-                    "read such a column on its own, or enable blob-view resolution.")
-            if BlobDescriptorSerde.is_descriptor(raw):
-                descriptors.append(raw)
-            else:
-                descriptors.append(None)
-                inline[index] = raw
-        return index
-
-    for col in blob_cols:
-        is_map = col in map_blob_cols
-        if not is_map and col not in array_blob_cols:
-            start = len(descriptors)
-            for value in data[col]:
-                queue_blob_fetch(value)
-            scalar_offsets[col] = (start, len(descriptors))
-            continue
-
-        for value in data[col]:
-            if value is None:
-                bodies[col].append(None)
-                continue
-
-            entries = _map_entries(value) if is_map else enumerate(value)
-            row_index = len(bodies[col])
-            row = []
-            bodies[col].append(row)
-            for key, item in entries:
-                entry_index = len(row)
-                row.append((key, None) if is_map else None)
-                range_index = queue_blob_fetch(item)
-                targets.append((col, row_index, entry_index, range_index))
-
-    ranges = []
-    for raw in descriptors:
-        if raw is None:
-            ranges.append(None)
-        else:
-            descriptor = BlobDescriptorSerde.deserialize(raw)
-            ranges.append((descriptor.uri, descriptor.offset, descriptor.length))
-    fetched = file_io.read_ranges_coalesced(ranges, parallelism) if ranges else []
-    for index, raw in inline.items():
-        fetched[index] = raw
-
-    for col, (start, end) in scalar_offsets.items():
-        bodies[col] = fetched[start:end]
-    for col, row_index, entry_index, index in targets:
-        value = fetched[index]
-        if col in map_blob_cols:
-            key = bodies[col][row_index][entry_index][0]
-            value = (key, value)
-        bodies[col][row_index][entry_index] = value
-    return bodies
+def read_descriptors(file_io, descriptors, parallelism):
+    ranges = [(d.uri, d.offset, d.length) for d in map(BlobDescriptorSerde.deserialize, descriptors)]
+    return file_io.read_ranges_coalesced(ranges, parallelism)

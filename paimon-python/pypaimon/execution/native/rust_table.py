@@ -255,15 +255,24 @@ class RustTable(Table):
     def _open_blob(self, descriptor):
         return self._native_table().open_blob(descriptor.serialize())
 
-    def _read_blob_columns(self, data, columns, parallelism, map_columns, array_columns):
-        return self._native_table().read_blob_columns(
-            {name: data[name] for name in columns}, map_columns=list(map_columns), parallelism=parallelism)
+    def _read_blob_descriptors(self, descriptors, parallelism):
+        from contextlib import closing
+        result = [None] * len(descriptors)
+        with closing(self._native_table().stream_blobs(descriptors, parallelism=parallelism)) as batches:
+            for indices, values in batches:
+                for index, value in zip(indices, values):
+                    result[index] = value
+        return result
 
     def _read_blob_ranges(self, ranges, parallelism):
         from pypaimon.table.row.blob import BlobDescriptor
-        descriptors = [None if r is None or None in r else BlobDescriptor(*r).serialize() for r in ranges]
-        return self._native_table().read_blob_columns(
-            {'payload': descriptors}, parallelism=parallelism)['payload']
+        positions = [i for i, r in enumerate(ranges) if r is not None and None not in r]
+        result = [None] * len(ranges)
+        if positions:
+            descriptors = [BlobDescriptor(*ranges[i]).serialize() for i in positions]
+            for i, value in zip(positions, self._read_blob_descriptors(descriptors, parallelism)):
+                result[i] = value
+        return result
 
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()

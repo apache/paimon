@@ -3401,7 +3401,7 @@ class MultimodalTableTest(unittest.TestCase):
         batch = pa.table({"assets": pa.array([None, [], entries],
                                              type=pa.list_(pa.list_(pa.string())))})
         file_io = Mock()
-        file_io.read_ranges_coalesced.return_value = [b"body", None, None, None, b"body"]
+        file_io.read_ranges_coalesced.return_value = [b"body", b"body"]
         actual = _map_blob_batch(
             batch, file_io, ["assets"], ["assets"], 2, lambda scalar, blobs: blobs, {},
             map_blob_cols=["assets"])
@@ -3410,7 +3410,7 @@ class MultimodalTableTest(unittest.TestCase):
             ("empty", b""), ("missing", None), ("blob", b"body"),
         ]]}, actual)
         file_io.read_ranges_coalesced.assert_called_once_with(
-            [("test://blob", 0, 4), None, None, None, ("test://blob", 0, 4)], 2)
+            [("test://blob", 0, 4), ("test://blob", 0, 4)], 2)
 
     @unittest.skipIf(ray is None, "ray is not installed")
     def test_ray_filter_preserves_map_blob_bytes(self):

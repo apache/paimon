@@ -105,9 +105,9 @@ class FileStoreTable(Table):
         reader = self.file_io.uri_reader_factory.create(descriptor.uri)
         return Blob.from_descriptor(reader, descriptor).new_input_stream()
 
-    def _read_blob_columns(self, data, columns, parallelism, map_columns, array_columns):
-        from pypaimon.execution.python.read.blob_batch import read_blob_columns
-        return read_blob_columns(self.file_io, data, columns, parallelism, map_columns, array_columns)
+    def _read_blob_descriptors(self, descriptors, parallelism):
+        from pypaimon.execution.python.read.blob_batch import read_descriptors
+        return read_descriptors(self.file_io, descriptors, parallelism)
 
     def _require_file_store(self, operation):
         """File-store operations are available on this table."""
