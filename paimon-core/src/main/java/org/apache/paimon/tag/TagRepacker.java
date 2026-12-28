@@ -175,6 +175,9 @@ public final class TagRepacker {
                     Tag.FIELD_ORIGINAL_MTIME_MILLIS,
                     table.fileIO().getFileStatus(path).getModificationTime());
         }
+        long removedRows =
+                obsolete.stream().map(active::get).mapToLong(ManifestEntry::rowCount).sum();
+        tag.put("totalRecordCount", snapshot.totalRecordCount() - removedRows);
         tag.put("baseManifestList", list.getLeft());
         tag.put("baseManifestListSize", list.getRight());
         table.fileIO().overwriteFileUtf8(path, JsonSerdeUtil.toJson(tag));

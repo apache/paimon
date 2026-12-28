@@ -945,6 +945,8 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         assertThat(repacker.repack("release", false)).isEqualTo(1);
         Tag after = table.tagManager().getOrThrow("release");
         assertThat(after.id()).isEqualTo(before.id());
+        assertThat(after.totalRecordCount()).isEqualTo(before.totalRecordCount() - ROW_COUNT);
+        assertThat(after.deltaRecordCount()).isEqualTo(before.deltaRecordCount());
         assertThat(after.baseManifestList()).isNotEqualTo(before.baseManifestList());
         assertThat(after.deltaManifestList()).isEqualTo(before.deltaManifestList());
         assertThat(after.getTagCreateTime()).isEqualTo(before.getTagCreateTime());
@@ -961,6 +963,9 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         assertThat(read(tagged)).containsExactlyInAnyOrderElementsOf(expected);
         assertThat(read(table)).containsExactlyInAnyOrderElementsOf(current);
         assertThat(repacker.repack(null, false)).isZero();
+        table.rollbackTo("release");
+        assertThat(table.snapshotManager().latestSnapshot().totalRecordCount())
+                .isEqualTo(3L * ROW_COUNT);
     }
 
     @ParameterizedTest
