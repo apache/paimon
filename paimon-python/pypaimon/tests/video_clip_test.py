@@ -857,6 +857,35 @@ def oss_clip(monkeypatch):
     return clip, bucket
 
 
+@pytest.mark.parametrize("endpoint", [
+    "oss-cn-hangzhou-internal.aliyuncs.com",
+    "https://download.example.com",
+])
+def test_clip_endpoint_only_changes_the_signed_get(oss_clip, endpoint):
+    import oss2
+
+    clip, bucket = oss_clip
+    bucket.auth = oss2.AuthV4("example", "example")
+    bucket.region = "cn-hangzhou"
+    with clip:
+        url = urlsplit(clip.to_presigned_url(endpoint=endpoint))
+        assert url.scheme == "https"
+        assert url.hostname == "bucket." + endpoint.split("://")[-1]
+        assert url.query
+        bucket.sign_url.assert_not_called()
+        bucket.upload_part_copy.assert_called_once()
+        assert bucket.endpoint == "https://oss-cn-hangzhou.aliyuncs.com"
+    bucket.delete_object.assert_called_once_with(
+        url.path.lstrip("/"), params={"versionId": "created-version"})
+
+
+def test_invalid_clip_endpoint_rejected_before_copy(oss_clip):
+    clip, bucket = oss_clip
+    with pytest.raises(ValueError, match="HTTPS endpoint"):
+        clip.to_presigned_url(endpoint="http://download.example.com")
+    bucket.init_multipart_upload.assert_not_called()
+
+
 def test_cleanup_uses_uploaded_version_when_verification_fails(oss_clip):
     clip, bucket = oss_clip
     bucket.head_object.side_effect = [
@@ -951,7 +980,7 @@ def test_generic_signed_urls_and_cleanup(monkeypatch):
         assert root == "oss://test/table"
         assert descriptor.uri == "oss://test/table/f.video"
         assert (descriptor.offset, descriptor.length) == (61, 40)
-        assert options == dict(header=b"header", content_type="video/mp4", staging_prefix=None)
+        assert options == dict(header=b"header", content_type="video/mp4", staging_prefix=None, endpoint=None)
         url = "https://mock/{}.mp4".format(len(live))
         live.append(url)
         return SimpleNamespace(url=url, close=lambda: live.remove(url))

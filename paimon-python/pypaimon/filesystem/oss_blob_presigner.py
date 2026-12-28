@@ -283,7 +283,7 @@ class PresignedBlob:
 
 def create_temporary_presigned_blob(file_io, table_root, descriptor, validity, *, has_security_token,
                                     header=b"", content_type=_BLOB_CONTENT_TYPE, staging_prefix=None,
-                                    cleanup_file_io=None):
+                                    endpoint=None, cleanup_file_io=None):
     """Give each reader its own temporary object so cleanup cannot invalidate other URLs."""
     import oss2
 
@@ -299,6 +299,13 @@ def create_temporary_presigned_blob(file_io, table_root, descriptor, validity, *
     try:
         src = file_io._create_oss_bucket(session, source_bucket)
         dest = src if bucket_name == source_bucket else file_io._create_oss_bucket(session, bucket_name)
+        signer = dest
+        if endpoint is not None:
+            match = re.fullmatch(r"(?:https://)?([a-zA-Z0-9.-]+)/*", endpoint)
+            if not match:
+                raise ValueError("OSS presigning requires an HTTPS endpoint.")
+            signer = oss2.Bucket(dest.auth, "https://" + match.group(1), bucket_name,
+                                 session=session, region=dest.region)
         head = src.head_object(source_key)
         _validate_range(descriptor, head.content_length)
         etag = head.headers.get("ETag")
@@ -314,7 +321,7 @@ def create_temporary_presigned_blob(file_io, table_root, descriptor, validity, *
             result = dest.head_object(key)
             if result.content_length != len(header) + descriptor.length or result.content_type != content_type:
                 raise OSError("Temporary blob size or type mismatch.")
-            return PresignedBlob(_signed_get(dest, key, seconds), cleanup)
+            return PresignedBlob(_signed_get(signer, key, seconds), cleanup)
         except BaseException:
             cleanup()
             raise

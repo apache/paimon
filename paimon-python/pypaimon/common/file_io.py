@@ -616,11 +616,12 @@ class FileIO(ABC):
 
     def create_temporary_presigned_blob(self, table_root, descriptor, validity, *,
                                         header=b"", content_type="application/octet-stream",
-                                        staging_prefix=None):
+                                        staging_prefix=None, endpoint=None):
         """Return a private copy with a GET URL. Call close() to remove the copy.
 
         The optional header precedes the descriptor range. For OSS it forms
         the first multipart part and must meet the minimum size if data follows.
+        The optional endpoint overrides only the signed GET address.
         """
         raise NotImplementedError(
             "{} does not support temporary presigned blobs.".format(type(self).__name__))

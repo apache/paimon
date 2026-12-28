@@ -228,12 +228,13 @@ class VideoClip:
             return build_plan(view, d, self.frame_count, width, height)
 
     def to_presigned_url(self, validity=timedelta(minutes=15), *,
-                         staging_prefix=None, width=None, height=None):
+                         staging_prefix=None, endpoint=None, width=None, height=None):
         """Create a GET URL for this clip. An incompatible boundary raises VideoClipError.
 
         The temporary MP4 is private. By default it is placed beside the source
         object. Use a private same-region staging prefix to override the location.
-        The URL uses the table's configured OSS endpoint.
+        The URL uses the table's configured OSS endpoint unless overridden
+        with a same-region hostname or HTTPS endpoint for the consumer.
         URL expiration does not delete the object. Call close() or use with.
         """
         if self._closed:
@@ -248,7 +249,7 @@ class VideoClip:
             raise ValueError("Copy plan is outside the video payload.")
         blob = self.file_io.create_temporary_presigned_blob(
             self.table_root, BlobDescriptor(source.uri, plan.offset, plan.length), validity,
-            header=plan.header, content_type="video/mp4", staging_prefix=staging_prefix)
+            header=plan.header, content_type="video/mp4", staging_prefix=staging_prefix, endpoint=endpoint)
         self._cleanup.callback(blob.close)
         self.last_plan = plan
         return blob.url
