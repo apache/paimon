@@ -62,6 +62,17 @@ public class TagManager {
 
     public static final String TAG_PREFIX = "tag-";
 
+    /**
+     * Name prefix of the permanent protection tags created by {@code rollback_to_as_latest}. They
+     * pin the data files restored by a rollback so that snapshot expiration cannot delete them.
+     */
+    public static final String ROLLBACK_TO_AS_LATEST_TAG_PREFIX = "rollback-to-as-latest-";
+
+    /** Whether the given tag name is a {@code rollback_to_as_latest} protection tag. */
+    public static boolean isRollbackToAsLatestTag(String tagName) {
+        return tagName.startsWith(ROLLBACK_TO_AS_LATEST_TAG_PREFIX);
+    }
+
     private final FileIO fileIO;
     private final Path tablePath;
     private final String branch;
@@ -194,6 +205,10 @@ public class TagManager {
         checkArgument(
                 !StringUtils.isNullOrWhitespaceOnly(tagName),
                 "Original tag name shouldn't be blank.");
+        checkArgument(
+                !isRollbackToAsLatestTag(tagName),
+                "Tag '%s' is a protection tag created by rollback_to_as_latest and cannot be renamed.",
+                tagName);
         checkArgument(tagExists(tagName), "Tag '%s' doesn't exist.", tagName);
 
         checkArgument(
@@ -222,10 +237,15 @@ public class TagManager {
 
     /**
      * Delete only the tag file, leaving referenced files to orphan file cleanup. Ignore errors if
-     * the tag doesn't exist.
+     * the tag doesn't exist. Protection tags created by {@code rollback_to_as_latest} cannot be
+     * deleted; use {@link #deleteAllTagsOfOneSnapshot} for internal cleanup.
      */
     public void deleteTag(String tagName, List<TagCallback> callbacks) {
         checkArgument(!StringUtils.isNullOrWhitespaceOnly(tagName), "Tag name shouldn't be blank.");
+        checkArgument(
+                !isRollbackToAsLatestTag(tagName),
+                "Tag '%s' is a protection tag created by rollback_to_as_latest and cannot be deleted.",
+                tagName);
         Optional<Tag> tag = get(tagName);
         if (!tag.isPresent()) {
             LOG.warn("Tag '{}' doesn't exist.", tagName);

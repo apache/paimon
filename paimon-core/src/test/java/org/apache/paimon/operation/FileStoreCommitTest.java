@@ -85,6 +85,7 @@ import org.apache.paimon.utils.FileOperationThreadPool;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SlowFileIO;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.TagManager;
 import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.Test;
@@ -2031,6 +2032,44 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         List<KeyValue> actual = store.readKvsFromSnapshot(rolledBack.id());
         assertThat(store.toKvMap(actual))
                 .isEqualTo(store.toKvMap(Collections.singletonList(original)));
+    }
+
+    @Test
+    public void testRollbackToAsLatestRemovesProtectionTagWhenNotCommitted() throws Exception {
+        TestFileStore store = createStore(false, 1, CoreOptions.ChangelogProducer.NONE);
+        KeyValue original = gen.nextInsert("20201110", 10, 1L, new int[] {1, 1}, "original");
+        KeyValue replacement = gen.nextInsert("20201111", 11, 2L, new int[] {2, 2}, "replacement");
+        Snapshot target =
+                store.commitData(Collections.singletonList(original), gen::getPartition, kv -> 0)
+                        .get(0);
+        store.commitData(Collections.singletonList(replacement), gen::getPartition, kv -> 0);
+
+        // A SnapshotCommit that refuses the commit makes rollbackToAsLatest return false.
+        TestingSnapshotCommit refusing =
+                new TestingSnapshotCommit(Lock.empty()) {
+                    @Override
+                    public boolean commitImpl(
+                            @Nullable String baseSnapshotUuid,
+                            Snapshot snapshot,
+                            String branch,
+                            List<org.apache.paimon.partition.PartitionStatistics> statistics) {
+                        return false;
+                    }
+                };
+        try (FileStoreCommitImpl commit =
+                newCommitWithSnapshotCommit(store, "rollback-not-committed", refusing)) {
+            assertThat(commit.rollbackToAsLatest(target)).isFalse();
+        }
+
+        // The protection tag created for the attempt is cleaned up when nothing was committed.
+        assertThat(
+                        store.newTagManager()
+                                .tagNames(
+                                        name ->
+                                                name.startsWith(
+                                                        TagManager
+                                                                .ROLLBACK_TO_AS_LATEST_TAG_PREFIX)))
+                .isEmpty();
     }
 
     @Test

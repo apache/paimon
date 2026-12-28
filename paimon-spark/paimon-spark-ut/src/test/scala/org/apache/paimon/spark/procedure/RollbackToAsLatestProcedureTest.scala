@@ -27,6 +27,8 @@ import org.apache.paimon.table.sink.CommitCallback
 import org.apache.spark.sql.Row
 import org.assertj.core.api.Assertions.assertThatThrownBy
 
+import scala.collection.JavaConverters._
+
 class RollbackToAsLatestProcedureTest extends PaimonSparkTestBase {
 
   test("Paimon Procedure: rollback to a snapshot as the latest snapshot") {
@@ -51,6 +53,29 @@ class RollbackToAsLatestProcedureTest extends PaimonSparkTestBase {
       spark.sql("CALL paimon.sys.rollback_to_as_latest(table => 'test.T', snapshot_id => 3)"),
       Row(4L, 3L, 5L) :: Nil)
     checkAnswer(spark.sql("SELECT * FROM T"), Row(1, "a") :: Row(2, "b") :: Row(3, "c") :: Nil)
+  }
+
+  test("Paimon Procedure: rollback to a tag creates a permanent protection tag") {
+    withTable("T") {
+      spark.sql("CREATE TABLE T (id INT, name STRING)")
+      spark.sql("INSERT INTO T VALUES (1, 'a')")
+      spark.sql("INSERT INTO T VALUES (2, 'b')")
+      spark.sql("CALL paimon.sys.create_tag(table => 'test.T', tag => 'tag-1', snapshot => 1)")
+      spark.sql("INSERT INTO T VALUES (3, 'c')")
+
+      checkAnswer(
+        spark.sql("CALL paimon.sys.rollback_to_as_latest(table => 'test.T', tag => 'tag-1')"),
+        Row(3L, 1L, 4L) :: Nil)
+      checkAnswer(spark.sql("SELECT * FROM T"), Row(1, "a") :: Nil)
+
+      // The tag path also creates a permanent protection tag for the restored files.
+      val tagManager = loadTable("T").tagManager()
+      val names = tagManager.allTagNames().asScala
+      assert(names.contains("tag-1"))
+      val protectionTags = names.filter(_.startsWith("rollback-to-as-latest-1-"))
+      assert(protectionTags.size == 1)
+      assert(tagManager.getOrThrow(protectionTags.head).getTagTimeRetained() == null)
+    }
   }
 
   test("Paimon Procedure: rollback keeps the protection tag after a post-commit failure") {

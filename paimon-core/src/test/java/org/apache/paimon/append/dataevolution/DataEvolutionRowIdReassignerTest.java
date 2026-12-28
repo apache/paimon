@@ -84,6 +84,7 @@ import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.SegmentsCache;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.TagManager;
 import org.apache.paimon.utils.ThrowingConsumer;
 import org.apache.paimon.utils.UriReader;
 
@@ -298,6 +299,18 @@ public class DataEvolutionRowIdReassignerTest extends TableTestBase {
                         readPlan(table.fileIO(), table.store().pathFactory(), planFile(reassigned))
                                 .snapshotId())
                 .isEqualTo(reassigned.id());
+
+        // The rollback created a permanent protection tag pinning the reassigned snapshot, which
+        // would retain its reassign-plan file through expiration. Remove it to exercise the
+        // unprotected plan-cleanup path this test is about.
+        List<String> protectionTags =
+                table.tagManager()
+                        .tagNames(
+                                name ->
+                                        name.startsWith(
+                                                TagManager.ROLLBACK_TO_AS_LATEST_TAG_PREFIX));
+        assertThat(protectionTags).hasSize(1);
+        table.tagManager().deleteAllTagsOfOneSnapshot(protectionTags);
 
         Path plan = table.store().pathFactory().toManifestFilePath(planFile(reassigned));
         table.newExpireSnapshots()

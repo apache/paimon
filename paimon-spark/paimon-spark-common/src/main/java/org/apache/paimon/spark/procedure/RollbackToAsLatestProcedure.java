@@ -36,7 +36,6 @@ import org.apache.spark.sql.types.Metadata;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
@@ -51,8 +50,6 @@ import static org.apache.spark.sql.types.DataTypes.StringType;
  * rollback_to_as_latest} procedure.
  */
 public class RollbackToAsLatestProcedure extends BaseProcedure {
-
-    private static final String ROLLBACK_TO_AS_LATEST_TAG_PREFIX = "rollback-to-as-latest-";
 
     private static final ProcedureParameter[] PARAMETERS =
             new ProcedureParameter[] {
@@ -120,40 +117,22 @@ public class RollbackToAsLatestProcedure extends BaseProcedure {
                         targetTag = tagManager.getOrThrow(tagName);
                         targetSnapshot = targetTag.trimToSnapshot();
                     } else {
-                        targetTag = null;
                         targetSnapshot = findSnapshot(store, tagManager, snapshotId);
+                        // The core commit only reads the snapshot; wrap it as a Tag without
+                        // writing a tag file. The core commit creates the permanent protection
+                        // tag itself.
+                        targetTag = Tag.fromSnapshotAndTagTtl(targetSnapshot, null, null);
                     }
 
-                    String createdRollbackTag = null;
-                    boolean canDeleteCreatedTag = true;
-                    String commitUser = ROLLBACK_TO_AS_LATEST_TAG_PREFIX + UUID.randomUUID();
-                    try {
-                        if (!hasTag) {
-                            createdRollbackTag =
-                                    createRollbackToAsLatestTag(tagManager, targetSnapshot);
-                            targetTag = tagManager.getOrThrow(createdRollbackTag);
-                        }
-                        try (TableCommitImpl commit = fileStoreTable.newCommit(commitUser)) {
-                            // The core rollback reads latest again, so another writer may change
-                            // the rollback snapshot ID. An exception may also come after a
-                            // successful commit (for example, from a callback). Keep the
-                            // protection tag unless the commit returns false.
-                            canDeleteCreatedTag = false;
-                            boolean success = commit.rollbackToAsLatest(targetTag);
-                            canDeleteCreatedTag = !success;
-                            Preconditions.checkState(
-                                    success,
-                                    "Failed to roll back to snapshot %s as latest.",
-                                    targetSnapshot.id());
-                        }
+                    String commitUser =
+                            TagManager.ROLLBACK_TO_AS_LATEST_TAG_PREFIX + UUID.randomUUID();
+                    try (TableCommitImpl commit = fileStoreTable.newCommit(commitUser)) {
+                        boolean success = commit.rollbackToAsLatest(targetTag);
+                        Preconditions.checkState(
+                                success,
+                                "Failed to roll back to snapshot %s as latest.",
+                                targetSnapshot.id());
                     } catch (Exception e) {
-                        try {
-                            if (createdRollbackTag != null && canDeleteCreatedTag) {
-                                tagManager.deleteTag(createdRollbackTag, Collections.emptyList());
-                            }
-                        } catch (Exception cleanupException) {
-                            e.addSuppressed(cleanupException);
-                        }
                         throw new RuntimeException(
                                 String.format(
                                         "Failed to roll back to snapshot %s as latest.",
@@ -168,13 +147,6 @@ public class RollbackToAsLatestProcedure extends BaseProcedure {
                                     store.snapshotManager().latestSnapshotId());
                     return new InternalRow[] {outputRow};
                 });
-    }
-
-    private String createRollbackToAsLatestTag(TagManager tagManager, Snapshot targetSnapshot) {
-        String tagName =
-                ROLLBACK_TO_AS_LATEST_TAG_PREFIX + targetSnapshot.id() + "-" + UUID.randomUUID();
-        tagManager.createTag(targetSnapshot, tagName, null, Collections.emptyList(), false);
-        return tagName;
     }
 
     private Snapshot findSnapshot(FileStore<?> store, TagManager tagManager, long snapshotId) {

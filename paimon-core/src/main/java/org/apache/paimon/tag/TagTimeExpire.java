@@ -58,6 +58,11 @@ public class TagTimeExpire {
         for (Pair<Tag, String> pair : tags) {
             Tag tag = pair.getLeft();
             String tagName = pair.getRight();
+            if (TagManager.isRollbackToAsLatestTag(tagName)) {
+                // Protection tags created by rollback_to_as_latest pin restored data files and
+                // must never expire, neither by TTL nor by older_than.
+                continue;
+            }
             LocalDateTime createTime = tag.getTagCreateTime();
             Duration timeRetained = tag.getTagTimeRetained();
             if (createTime == null || timeRetained == null) {

@@ -250,7 +250,11 @@ CALL sys.rollback_to(`table` => 'default.T', snapshot_id => 10);
 
 ## rollback_to_as_latest
 
-To roll a table back to a specific version and materialize it as the latest snapshot, without deleting later snapshots or tags. Batch and time-travel reads are correct; for deletion-vector tables, a rollback whose only difference is a deletion-vector change is not guaranteed to be observed by streaming overwrite readers. Argument:
+To roll a table back to a specific version and materialize it as the latest snapshot, without deleting later snapshots or tags. Batch and time-travel reads are correct; for deletion-vector tables, a rollback whose only difference is a deletion-vector change is not guaranteed to be observed by streaming overwrite readers.
+
+When rolling back, the procedure creates a permanent tag named `rollback-to-as-latest-<snapshot_id>-<uuid>` that protects the restored data files from snapshot expiration. This protection tag is not removed by tag TTL, `expire_tags`, or `delete_tag`.
+
+Argument:
 
 - `table`: the target table identifier. Cannot be empty.
 

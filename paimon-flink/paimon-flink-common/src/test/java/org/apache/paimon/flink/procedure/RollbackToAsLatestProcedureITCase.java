@@ -121,9 +121,15 @@ public class RollbackToAsLatestProcedureITCase extends CatalogITCaseBase {
         assertTrue(snapshotManager.snapshotExists(2));
         assertTrue(snapshotManager.snapshotExists(3));
         assertThat(sql("SELECT * FROM T")).containsExactly(Row.of(1, "a"));
-        assertThat(tagsOfSnapshot(table.tagManager(), 1))
-                .extracting(Pair::getRight)
-                .containsExactly("tag-1");
+        // The tag path also creates a permanent protection tag for the restored files.
+        List<Pair<Tag, String>> targetTags = tagsOfSnapshot(table.tagManager(), 1);
+        assertThat(targetTags).hasSize(2);
+        assertThat(targetTags).anyMatch(p -> p.getRight().equals("tag-1"));
+        assertThat(targetTags)
+                .anyMatch(
+                        p ->
+                                p.getRight().startsWith("rollback-to-as-latest-1-")
+                                        && p.getLeft().getTagTimeRetained() == null);
     }
 
     @Test

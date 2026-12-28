@@ -98,6 +98,7 @@ import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.RetryWaiter;
 import org.apache.paimon.utils.RowRangeIndex;
 import org.apache.paimon.utils.SnapshotManager;
+import org.apache.paimon.utils.TagManager;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -116,6 +117,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -1997,11 +2000,50 @@ public class FileStoreCommitImpl implements FileStoreCommit {
 
     @Override
     public boolean rollbackToAsLatest(Snapshot targetSnapshot) {
+        // A rollback re-ADDs data files that a later snapshot had DELETEd, breaking the invariant
+        // expiration relies on ("a file DELETEd in snapshot N is never referenced by snapshots
+        // > N"). Expiration only skips files via tags, so the restored files must be pinned by a
+        // permanent protection tag. The caller's tag is not safe to rely on: a user tag may carry
+        // a TTL, and any tag can be removed by expire_tags or delete_tag.
+        TagManager tagManager = new TagManager(fileIO, options.path(), options.branch());
+        String createdTag = createProtectionTag(tagManager, targetSnapshot);
+
+        // If the commit throws, the protection tag is kept: the commit may have succeeded before
+        // the exception (for example a post-commit callback failed). Only a commit that returns
+        // false (nothing committed) removes the tag we just created.
         Pair<Boolean, CommitCallback.Context> result = rollbackToAsLatestOnce(targetSnapshot);
+        if (!result.getLeft() && createdTag != null) {
+            // Internal cleanup of our own freshly created tag; deleteTag rejects protection tags.
+            tagManager.deleteAllTagsOfOneSnapshot(Collections.singletonList(createdTag));
+        }
         if (result.getRight() != null) {
             commitCallbacks.forEach(callback -> callback.call(result.getRight()));
         }
         return result.getLeft();
+    }
+
+    /**
+     * Creates a permanent protection tag for the rollback target, or returns {@code null} if one
+     * already exists for the same snapshot. Reusing an existing tag keeps repeated rollbacks from
+     * accumulating protection tags; a snapshot id uniquely identifies immutable content.
+     */
+    @Nullable
+    private String createProtectionTag(TagManager tagManager, Snapshot targetSnapshot) {
+        SortedMap<Snapshot, List<String>> existing =
+                tagManager.tags(
+                        name -> name.startsWith(TagManager.ROLLBACK_TO_AS_LATEST_TAG_PREFIX));
+        for (Snapshot snapshot : existing.keySet()) {
+            if (snapshot.id() == targetSnapshot.id()) {
+                return null;
+            }
+        }
+        String tagName =
+                TagManager.ROLLBACK_TO_AS_LATEST_TAG_PREFIX
+                        + targetSnapshot.id()
+                        + "-"
+                        + UUID.randomUUID();
+        tagManager.createTag(targetSnapshot, tagName, null, emptyList(), false);
+        return tagName;
     }
 
     private Pair<Boolean, CommitCallback.Context> rollbackToAsLatestOnce(Snapshot targetSnapshot) {

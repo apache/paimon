@@ -217,11 +217,12 @@ public class ExpireSnapshotsImpl implements ExpireSnapshots {
 
         // tags to create data file skipper
         List<Snapshot> taggedSnapshots = collectTaggedSnapshots();
+        List<Snapshot> protectionTags = collectProtectionTagSnapshots();
 
         // delete merge tree files
         // deleted merge tree files in a snapshot are not used by the next snapshot, so the range of
         // id should be (beginInclusiveId, endExclusiveId]
-        cleanDataFiles(snapshotsIncludingEnd, taggedSnapshots, beginInclusiveId);
+        cleanDataFiles(snapshotsIncludingEnd, taggedSnapshots, protectionTags, beginInclusiveId);
 
         // delete changelog files
         if (!expireConfig.isChangelogDecoupled()) {
@@ -278,10 +279,12 @@ public class ExpireSnapshotsImpl implements ExpireSnapshots {
     private void cleanDataFiles(
             List<Snapshot> snapshotsIncludingEnd,
             List<Snapshot> taggedSnapshots,
+            List<Snapshot> protectionTags,
             long beginInclusiveId)
             throws ExecutionException, InterruptedException {
         Map<Long, Snapshot> tagBySnapshotId = new HashMap<>();
         int tagIndex = -1;
+        List<Snapshot> expiring = new ArrayList<>();
         for (Snapshot snapshot : snapshotsIncludingEnd) {
             long id = snapshot.id();
             if (id == beginInclusiveId) {
@@ -293,31 +296,39 @@ public class ExpireSnapshotsImpl implements ExpireSnapshots {
                 Snapshot tag = taggedSnapshots.get(tagIndex);
                 tagBySnapshotId.put(id, tag);
             }
+            expiring.add(snapshot);
         }
-
-        List<Snapshot> batch = new ArrayList<>(snapshotExpireBatchSize);
-        for (Snapshot snapshot : snapshotsIncludingEnd) {
-            long id = snapshot.id();
-            if (id == beginInclusiveId) {
-                continue;
-            }
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("Ready to delete merge tree files not used by snapshot #{}", id);
-            }
-            batch.add(snapshot);
-            if (batch.size() >= snapshotExpireBatchSize) {
-                cleanDataFileBatch(batch, tagBySnapshotId);
-            }
-        }
-        cleanDataFileBatch(batch, tagBySnapshotId);
-    }
-
-    private void cleanDataFileBatch(List<Snapshot> snapshots, Map<Long, Snapshot> tagBySnapshotId)
-            throws ExecutionException, InterruptedException {
-        if (snapshots.isEmpty()) {
+        if (expiring.isEmpty()) {
             return;
         }
 
+        // Plan the deletions once so the protection skipper can be built from all candidates a
+        // single time, instead of re-reading the protection tags for every batch.
+        List<DataFileDeletionPlan> plans = planDeletedInDeltaManifests(expiring);
+        Predicate<ExpireFileEntry> protectionSkipper =
+                createProtectionSkipper(protectionTags, plans);
+
+        List<Snapshot> batch = new ArrayList<>(snapshotExpireBatchSize);
+        List<DataFileDeletionPlan> batchPlans = new ArrayList<>(snapshotExpireBatchSize);
+        for (int i = 0; i < expiring.size(); i++) {
+            Snapshot snapshot = expiring.get(i);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug(
+                        "Ready to delete merge tree files not used by snapshot #{}", snapshot.id());
+            }
+            batch.add(snapshot);
+            batchPlans.add(plans.get(i));
+            if (batch.size() >= snapshotExpireBatchSize) {
+                cleanDataFileBatch(batch, batchPlans, tagBySnapshotId, protectionSkipper);
+                batch = new ArrayList<>(snapshotExpireBatchSize);
+                batchPlans = new ArrayList<>(snapshotExpireBatchSize);
+            }
+        }
+        cleanDataFileBatch(batch, batchPlans, tagBySnapshotId, protectionSkipper);
+    }
+
+    private List<DataFileDeletionPlan> planDeletedInDeltaManifests(List<Snapshot> snapshots)
+            throws ExecutionException, InterruptedException {
         List<CompletableFuture<DataFileDeletionPlan>> planFutures = new ArrayList<>();
         for (Snapshot snapshot : snapshots) {
             planFutures.add(
@@ -325,7 +336,18 @@ public class ExpireSnapshotsImpl implements ExpireSnapshots {
                             () -> snapshotDeletion.planDeletedInDeltaManifest(snapshot),
                             fileExecutor));
         }
-        List<DataFileDeletionPlan> plans = getAll(planFutures);
+        return getAll(planFutures);
+    }
+
+    private void cleanDataFileBatch(
+            List<Snapshot> snapshots,
+            List<DataFileDeletionPlan> plans,
+            Map<Long, Snapshot> tagBySnapshotId,
+            Predicate<ExpireFileEntry> protectionSkipper)
+            throws ExecutionException, InterruptedException {
+        if (snapshots.isEmpty()) {
+            return;
+        }
 
         Map<Long, Snapshot> tags = new HashMap<>();
         Map<Long, List<DataFileDeletionPlan>> plansByTag = new HashMap<>();
@@ -354,10 +376,41 @@ public class ExpireSnapshotsImpl implements ExpireSnapshots {
                         snapshot.id());
                 continue;
             }
-            paths.addAll(snapshotDeletion.dataFilesToDelete(plans.get(i), skipper.get()));
+            Predicate<ExpireFileEntry> base = skipper.get();
+            Predicate<ExpireFileEntry> combined =
+                    entry -> base.test(entry) || protectionSkipper.test(entry);
+            paths.addAll(snapshotDeletion.dataFilesToDelete(plans.get(i), combined));
         }
         snapshotDeletion.cleanDataFiles(paths);
-        snapshots.clear();
+    }
+
+    /**
+     * Builds a skipper covering the data files of all protection tags. A rollback re-ADDs files
+     * that are not referenced by the intermediate snapshots, so the nearest-previous-tag skipper
+     * alone can be shadowed by a nearer tag and miss them; unioning every protection tag's files
+     * keeps them protected regardless of nearer tags. If any protection tag cannot be read, returns
+     * a skipper that retains everything, because deleting a file a protection tag still references
+     * would lose data.
+     */
+    private Predicate<ExpireFileEntry> createProtectionSkipper(
+            List<Snapshot> protectionTags, List<DataFileDeletionPlan> plans) {
+        if (protectionTags.isEmpty()) {
+            return entry -> false;
+        }
+        List<Predicate<ExpireFileEntry>> skippers = new ArrayList<>();
+        for (Snapshot tag : protectionTags) {
+            try {
+                skippers.add(snapshotDeletion.createDataFileSkipperForTag(tag, plans));
+            } catch (Exception e) {
+                LOG.info(
+                        "Failed to build data file skipping set for protection tag snapshot '{}';"
+                                + " skip cleaning to be safe.",
+                        tag.id(),
+                        e);
+                return entry -> true;
+            }
+        }
+        return entry -> skippers.stream().anyMatch(skipper -> skipper.test(entry));
     }
 
     private Map<Long, Optional<Predicate<ExpireFileEntry>>> collectTagSkippers(
@@ -510,6 +563,14 @@ public class ExpireSnapshotsImpl implements ExpireSnapshots {
         }
         snapshots.sort(Comparator.comparingLong(Snapshot::id));
         return snapshots;
+    }
+
+    /** Collect the snapshots pinned by {@code rollback_to_as_latest} protection tags. */
+    private List<Snapshot> collectProtectionTagSnapshots() {
+        return new ArrayList<>(
+                tagManager
+                        .tags(name -> name.startsWith(TagManager.ROLLBACK_TO_AS_LATEST_TAG_PREFIX))
+                        .keySet());
     }
 
     private static int advancePreviousSnapshot(

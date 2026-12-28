@@ -268,9 +268,9 @@ later snapshots or tags. Specify exactly one of `snapshot_id` or `tag`. Batch an
 are correct; for deletion-vector tables, a rollback whose only difference is a deletion-vector
 change is not guaranteed to be observed by streaming overwrite readers.
 
-When rolling back to a snapshot, the procedure creates a tag named
+When rolling back, the procedure creates a permanent tag named
 `rollback-to-as-latest-<snapshot_id>-<uuid>` that protects the restored data files from snapshot
-expiration.
+expiration. This protection tag is not removed by tag TTL, `expire_tags`, or `delete_tag`.
 
 **Arguments**
 
