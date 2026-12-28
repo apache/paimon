@@ -35,9 +35,6 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * Metadata for one published version of a {@link Resource}. The version number identifies the
  * version within the resource. Its optional alias and file location reflect the time of lookup.
  *
- * <p>Publishing different content requires a new version. The same content may move to a new
- * location without changing the version number.
- *
  * @since 2.2.0
  */
 @Experimental

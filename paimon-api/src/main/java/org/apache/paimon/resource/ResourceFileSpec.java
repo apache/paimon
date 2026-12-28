@@ -72,7 +72,18 @@ public final class ResourceFileSpec implements Serializable {
      */
     public static ResourceFileSpec fromPath(Path path, long size, long lastModifiedTime) {
         checkArgument(path != null, "Resource path must not be null.");
-        return new ResourceFileSpec(path.toUri().toString(), size, lastModifiedTime);
+        URI uri = path.toUri();
+        String encoded = uri.toString();
+        if (uri.getScheme() == null && uri.getRawAuthority() == null) {
+            // URI.relativize can leave a colon in the first segment. Keep it from becoming a
+            // scheme when the URI reference is parsed again (RFC 3986, section 4.2).
+            String rawPath = uri.getRawPath();
+            int colon = rawPath.indexOf(':');
+            if (colon >= 0 && rawPath.lastIndexOf('/', colon) < 0) {
+                encoded = "./" + encoded;
+            }
+        }
+        return new ResourceFileSpec(encoded, size, lastModifiedTime);
     }
 
     /**
@@ -168,7 +179,12 @@ public final class ResourceFileSpec implements Serializable {
                 uri.textValue(), size.longValue(), lastModifiedTime.longValue());
     }
 
-    /** Returns the percent-encoded URI or URI reference. */
+    /**
+     * Returns the percent-encoded URI or URI reference.
+     *
+     * <p>To construct a Paimon {@link Path}, use {@code new Path(URI.create(spec.uri()))}. The
+     * {@link Path#Path(String)} constructor expects unescaped path text.
+     */
     @JsonGetter("uri")
     public String uri() {
         return uri;

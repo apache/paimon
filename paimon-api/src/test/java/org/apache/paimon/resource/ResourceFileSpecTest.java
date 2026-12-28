@@ -73,6 +73,21 @@ class ResourceFileSpecTest {
     }
 
     @Test
+    void testFromPathPreservesRelativePathsWithColons() {
+        URI base = URI.create("file:/root/");
+        for (String name :
+                new String[] {"file:/weights", "tag-demo:old", "tag%3Aold", "dir/tag:old"}) {
+            URI target = URI.create("file:/root/" + name);
+            Path path = new Path(base.relativize(target));
+            ResourceFileSpec spec = ResourceFileSpec.fromPath(path, 1L, 2L);
+
+            URI restored = new Path(URI.create(spec.uri())).toUri();
+            assertThat(restored.getScheme()).isNull();
+            assertThat(base.resolve(restored)).isEqualTo(target);
+        }
+    }
+
+    @Test
     void testNonAsciiEncodingPreservesOriginalCodePoints() {
         String[][] cases = {
             {"cafe\u0301", "cafe%CC%81"},
