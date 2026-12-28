@@ -368,6 +368,51 @@ public class IncrementalTableTest extends TableTestBase {
         assertThat(catalog.getTable(identifier).options()).doesNotContainKey(ignoreFields);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"price,USD", " quote", "quote "})
+    public void testRenameRowDeduplicateIgnoreFieldToUnsupportedName(String newName)
+            throws Exception {
+        String ignoreFields = "changelog-producer.row-deduplicate-ignore-fields";
+        Identifier identifier = identifier("T");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("quote", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("changelog-producer", "lookup")
+                        .option("changelog-producer.row-deduplicate", "true")
+                        .option(ignoreFields, "quote")
+                        .build(),
+                false);
+
+        // the option would be read as other column names
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        identifier,
+                                        SchemaChange.renameColumn("quote", newName),
+                                        false))
+                .hasMessageContaining(ignoreFields);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.options()).containsEntry(ignoreFields, "quote");
+        assertThat(table.rowType().getFieldNames()).containsExactly("k", "quote", "price");
+
+        // the name is fine for a column that is not ignored
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.removeOption(ignoreFields),
+                        SchemaChange.renameColumn("quote", newName),
+                        SchemaChange.setOption(ignoreFields, "price")),
+                false);
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.options()).containsEntry(ignoreFields, "price");
+        assertThat(table.rowType().getFieldNames()).containsExactly("k", newName, "price");
+    }
+
     private void writeAndFullCompact(Table table, GenericRow row) throws Exception {
         write(table, ioManager, row);
         compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);

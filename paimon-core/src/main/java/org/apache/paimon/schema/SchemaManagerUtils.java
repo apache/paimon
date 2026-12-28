@@ -721,17 +721,26 @@ final class SchemaManagerUtils {
             return;
         }
 
-        // reading this option trims the names
-        options.put(
-                key,
+        // reading this option splits at commas and trims the names
+        List<String> fields =
                 Arrays.stream(ignoreFields.split(","))
                         .map(String::trim)
-                        .map(
-                                field ->
-                                        field.equals(rename.fieldNames()[0])
-                                                ? rename.newName()
-                                                : field)
-                        .collect(Collectors.joining(",")));
+                        .collect(Collectors.toList());
+        String oldName = rename.fieldNames()[0];
+        String newName = rename.newName();
+        if (!fields.contains(oldName)) {
+            return;
+        }
+        if (newName.isEmpty() || newName.contains(",") || !newName.equals(newName.trim())) {
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "Cannot rename column '%s' to '%s', because it is listed in '%s', which "
+                                    + "does not support names that are empty, contain a comma, or "
+                                    + "start or end with whitespace.",
+                            oldName, newName, key));
+        }
+        Collections.replaceAll(fields, oldName, newName);
+        options.put(key, String.join(",", fields));
     }
 
     static Map<String, String> applyRenameColumnsToOptions(
