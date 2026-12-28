@@ -139,8 +139,10 @@ class MultimodalTable:
         ``first_frame``. Omit it to generate ``frame_index`` (int64) and
         ``timestamp`` (float64 seconds relative to the first frame).
         ``metadata`` supplies constant fields. Auto import requires PyAV
-        and one video stream. For raw HEVC, ``source_fps`` sets fixed-rate
-        timing and remuxes to MP4 without re-encoding.
+        and one video stream. For raw H.264/AVC or H.265/HEVC, ``source_fps``
+        sets fixed-rate timing and remuxes to MP4 without re-encoding; when
+        ``frames`` is supplied, raw H.264/H.265 streams are also remuxed to
+        MP4 to build ``moov``.
         """
         if frames is None:
             import os
@@ -297,37 +299,51 @@ class MultimodalTable:
         Keeping one writer open lets a single ``.video`` object pack multiple
         complete encoded videos up to the configured rolling target.
         """
+        from pypaimon.multimodal.video import _RawVideoRemuxSession
+
         column = self._resolve_video_frame_column(video_column)
         target_schema = _target_schema(self.raw_table)
+        non_video_schema = pa.schema([
+            field for field in target_schema if field.name != column
+        ])
 
-        def frame_batches():
-            for item in videos:
-                try:
-                    item = tuple(item)
-                except TypeError as error:
-                    raise ValueError(
-                        "Each videos item must be (video, frames) or "
-                        "(video, frames, first_frame)."
-                    ) from error
-                if len(item) == 2:
-                    video, frames = item
-                    first_frame = 0
-                elif len(item) == 3:
-                    video, frames, first_frame = item
-                else:
-                    raise ValueError(
-                        "Each videos item must be (video, frames) or "
-                        "(video, frames, first_frame)."
+        with _RawVideoRemuxSession(self.raw_table) as remux_session:
+            def frame_batches():
+                for item in videos:
+                    try:
+                        item = tuple(item)
+                    except TypeError as error:
+                        raise ValueError(
+                            "Each videos item must be (video, frames) or "
+                            "(video, frames, first_frame)."
+                        ) from error
+                    if len(item) == 2:
+                        video, frames = item
+                        first_frame = 0
+                    elif len(item) == 3:
+                        video, frames, first_frame = item
+                    else:
+                        raise ValueError(
+                            "Each videos item must be (video, frames) or "
+                            "(video, frames, first_frame)."
+                        )
+                    payload, first_frame = _video_payload(video, first_frame)
+                    frame_table = _to_arrow_table(frames, non_video_schema)
+                    if frame_table.num_rows > 0:
+                        payload = remux_session.prepare(
+                            payload,
+                            first_frame=first_frame,
+                            row_count=frame_table.num_rows,
+                        )
+                    yield _video_frame_table_from_prepared(
+                        payload,
+                        frame_table,
+                        column,
+                        first_frame,
+                        target_schema,
                     )
-                yield _video_frame_table(
-                    video,
-                    frames,
-                    column,
-                    first_frame,
-                    target_schema,
-                )
 
-        return self.add_batches(frame_batches())
+            return self.add_batches(frame_batches())
 
     def _resolve_video_frame_column(self, requested):
         configured = self.raw_table.options.video_frame_fields()
@@ -466,6 +482,8 @@ class MultimodalTable:
         column is updated; ordinary columns and the normal data files remain
         untouched.
         """
+        from pypaimon.multimodal.video import _RawVideoRemuxSession
+
         column = self._resolve_video_frame_column(video_column)
         target_schema = _target_schema(self.raw_table)
         payload, first_frame = _video_payload(
@@ -483,24 +501,28 @@ class MultimodalTable:
         if not row_ids:
             return self
 
-        descriptors = _video_frame_descriptors(
-            payload, len(row_ids), first_frame)
-        update_data = pa.Table.from_arrays(
-            [
-                pa.array(row_ids, type=pa.int64()),
-                pa.array(descriptors, type=target_schema.field(column).type),
-            ],
-            names=[SpecialFields.ROW_ID.name, column],
-        )
+        with _RawVideoRemuxSession(self.raw_table) as remux_session:
+            payload = remux_session.prepare(
+                payload, first_frame=first_frame, row_count=len(row_ids)
+            )
+            descriptors = _video_frame_descriptors(
+                payload, len(row_ids), first_frame)
+            update_data = pa.Table.from_arrays(
+                [
+                    pa.array(row_ids, type=pa.int64()),
+                    pa.array(descriptors, type=target_schema.field(column).type),
+                ],
+                names=[SpecialFields.ROW_ID.name, column],
+            )
 
-        write_builder = self.raw_table.new_batch_write_builder()
-        table_update = write_builder.new_update().with_update_type([column])
-        table_commit = write_builder.new_commit()
-        try:
-            messages = table_update.update_by_arrow_with_row_id(update_data)
-            table_commit.commit(messages)
-        finally:
-            table_commit.close()
+            write_builder = self.raw_table.new_batch_write_builder()
+            table_update = write_builder.new_update().with_update_type([column])
+            table_commit = write_builder.new_commit()
+            try:
+                messages = table_update.update_by_arrow_with_row_id(update_data)
+                table_commit.commit(messages)
+            finally:
+                table_commit.close()
         return self
 
     def delete(self, where):
@@ -1135,13 +1157,8 @@ def _video_frame_descriptors(payload, count, first_frame):
     ]
 
 
-def _video_frame_table(video, frames, video_column, first_frame, target_schema):
-    payload, first_frame = _video_payload(video, first_frame)
-
-    non_video_schema = pa.schema([
-        field for field in target_schema if field.name != video_column
-    ])
-    frame_table = _to_arrow_table(frames, non_video_schema)
+def _video_frame_table_from_prepared(
+        payload, frame_table, video_column, first_frame, target_schema):
     descriptor_values = _video_frame_descriptors(
         payload, frame_table.num_rows, first_frame)
     arrays = []
@@ -1151,6 +1168,17 @@ def _video_frame_table(video, frames, video_column, first_frame, target_schema):
         else:
             arrays.append(frame_table[field.name])
     return pa.Table.from_arrays(arrays, schema=target_schema)
+
+
+def _video_frame_table(video, frames, video_column, first_frame, target_schema):
+    payload, first_frame = _video_payload(video, first_frame)
+
+    non_video_schema = pa.schema([
+        field for field in target_schema if field.name != video_column
+    ])
+    frame_table = _to_arrow_table(frames, non_video_schema)
+    return _video_frame_table_from_prepared(
+        payload, frame_table, video_column, first_frame, target_schema)
 
 
 def _align_to_schema(

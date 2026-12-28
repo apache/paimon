@@ -142,6 +142,83 @@ def _raw_video_time_base(fps):
     return 1 / rate
 
 
+_MP4_TOP_LEVEL_BOXES = (
+    b"ftyp", b"moov", b"mdat", b"free", b"skip",
+    b"wide", b"styp", b"meta", b"pdin", b"uuid",
+)
+_CONTAINER_VIDEO_EXTENSIONS = frozenset({
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ts", ".flv",
+})
+_RAW_VIDEO_FORMATS = ("h264", "hevc")
+
+
+class _PrefixedStream:
+    """Prepend already-peeked header bytes to an underlying binary stream."""
+
+    def __init__(self, prefix, stream):
+        self._prefix = bytes(prefix)
+        self._offset = 0
+        self._stream = stream
+
+    def read(self, size=-1):
+        if self._offset >= len(self._prefix):
+            return self._stream.read(size)
+        if size is None or size < 0:
+            head = self._prefix[self._offset:]
+            self._offset = len(self._prefix)
+            return head + self._stream.read()
+        available = len(self._prefix) - self._offset
+        if size <= available:
+            chunk = self._prefix[self._offset:self._offset + size]
+            self._offset += size
+            return chunk
+        head = self._prefix[self._offset:]
+        self._offset = len(self._prefix)
+        return head + self._stream.read(size - available)
+
+
+def _should_probe_raw_video(uri):
+    """Avoid extra I/O for known containerized video extensions such as .mp4."""
+    from urllib.parse import urlparse
+
+    if not uri:
+        return False
+    path = urlparse(uri).path
+    ext = os.path.splitext(path)[1].lower()
+    return ext not in _CONTAINER_VIDEO_EXTENSIONS
+
+
+def _is_raw_annexb_prefix(head):
+    """Return True if leading bytes look like a raw Annex-B H.264/H.265 stream."""
+    if not head or len(head) < 4:
+        return False
+    if len(head) >= 8 and bytes(head[4:8]) in _MP4_TOP_LEVEL_BOXES:
+        return False
+    idx = 0
+    limit = min(len(head), 64)
+    while idx < limit and head[idx] == 0:
+        idx += 1
+    return idx >= 2 and idx + 1 < len(head) and head[idx] == 1
+
+
+def _extract_stream_fps(stream):
+    candidates = []
+    codec_ctx = getattr(stream, "codec_context", None)
+    if codec_ctx is not None:
+        candidates.append(getattr(codec_ctx, "framerate", None))
+    candidates.append(getattr(stream, "guessed_rate", None))
+    candidates.append(getattr(stream, "average_rate", None))
+    for rate in candidates:
+        if rate is not None:
+            try:
+                frac = Fraction(rate)
+                if frac > 0 and max(frac.numerator, frac.denominator) <= 2147483647:
+                    return frac
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+    return None
+
+
 class _SequentialVideoInput:
     """Expose only read so FFmpeg cannot seek during probing or demuxing."""
 
@@ -161,7 +238,7 @@ _LEGACY_CTTS_LIMIT = 1 << 28
 # Allow headroom for decoder buffering beyond frame reordering, but bound
 # the queue if a missing frame prevents packets from being emitted.
 _MAX_PENDING_HEVC_PACKETS = 64
-# HEVC Annex A.4.2 allows up to 16 decoded pictures, including the current one.
+# H.264/HEVC Annex A allow up to 16 decoded pictures, including the current one.
 _MAX_HEVC_DELAY = 15
 
 
@@ -182,7 +259,7 @@ def _hevc_packets(container, time_base):
         for frame in packet.decode():
             identity = frame.pts
             if frame.is_corrupt or identity not in pending or identity in ordinals:
-                raise ValueError("Cannot determine raw HEVC frame order.")
+                raise ValueError("Cannot determine raw video frame order.")
             ordinals[identity] = presented
             presented += 1
         while emitted in ordinals:
@@ -192,7 +269,7 @@ def _hevc_packets(container, time_base):
         if len(pending) > _MAX_PENDING_HEVC_PACKETS:
             raise ValueError("Too many pending raw HEVC packets.")
     if not emitted or pending:
-        raise ValueError("Raw HEVC must contain one decodable frame per packet.")
+        raise ValueError("Raw video must contain one decodable frame per packet.")
 
 
 def _timed_hevc_packets(container, time_base, replay):
@@ -211,79 +288,184 @@ def _timed_hevc_packets(container, time_base, replay):
         delay = max(delay, len(ordinals) - pts)
         ordinals.append(pts)
     replay.seek(0)
-    with _require_video_av().open(replay, "r", format="hevc") as saved:
+    with _require_video_av().open(replay, "r", format=container.format.name) as saved:
         index = 0
         for packet in saved.demux(video=0):
             if packet.size:
                 if index >= len(ordinals):
-                    raise ValueError("Raw HEVC packet count changed during remux.")
+                    raise ValueError("Raw video packet count changed during remux.")
                 yield packet, ordinals[index], index - delay
                 index += 1
         if index != len(ordinals):
-            raise ValueError("Raw HEVC packet count changed during remux.")
+            raise ValueError("Raw video packet count changed during remux.")
 
 
-def _remux_raw_hevc(source, output_path, time_base):
-    """Read the source once and preserve HEVC packets at a constant frame rate."""
+def _remux_raw_video(source, output_path, time_base=None):
+    """Read the source once and preserve H.264/HEVC packets at a constant frame rate."""
     av = _require_video_av()
     with ExitStack() as stack:
         # Large tick counts can overflow the composition offset with a fixed
         # lead. Cache only these inputs for local replay without a second decode.
         replay = None
-        # PTS may advance by the pending window in addition to the DTS lead.
-        max_offset = (_MAX_PENDING_HEVC_PACKETS + _MAX_HEVC_DELAY) * time_base.numerator
-        if max_offset > _LEGACY_CTTS_LIMIT:
-            import tempfile
-            replay = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
+        if time_base is not None:
+            # PTS may advance by the pending window in addition to the DTS lead.
+            max_offset = (_MAX_PENDING_HEVC_PACKETS + _MAX_HEVC_DELAY) * time_base.numerator
+            if max_offset > _LEGACY_CTTS_LIMIT:
+                import tempfile
+                replay = stack.enter_context(tempfile.SpooledTemporaryFile(max_size=1024 * 1024))
         # Each PyArrow S3 read can issue a range GET. Keep the previous 1 MiB read size.
         raw = _SequentialVideoInput(source, replay)
         container = stack.enter_context(av.open(raw, buffer_size=1024 * 1024))
-        if container.format.name != "hevc" or len(container.streams) != 1:
-            raise ValueError("source_fps is only supported for a raw H.265/HEVC stream.")
+        fmt_name = container.format.name
+        if fmt_name not in _RAW_VIDEO_FORMATS or len(container.streams) != 1:
+            raise ValueError(
+                "source_fps is only supported for a raw H.264/AVC or raw H.265/HEVC stream."
+            )
+        effective_tb = time_base
+        if effective_tb is None:
+            stream_fps = _extract_stream_fps(container.streams.video[0])
+            if stream_fps is None:
+                raise ValueError(
+                    "Cannot determine frame rate for raw %s stream." % fmt_name.upper()
+                )
+            effective_tb = 1 / stream_fps
         # Represent the edit list duration exactly even at fractional frame rates.
-        scale = str(time_base.denominator)
+        scale = str(effective_tb.denominator)
         options = {"movie_timescale": scale, "video_track_timescale": scale}
-        packets = _timed_hevc_packets(container, time_base, replay)
+        packets = _timed_hevc_packets(container, effective_tb, replay)
         with av.open(output_path, "w", format="mp4", options=options) as output, closing(packets):
             if hasattr(output, "add_stream_from_template"):
                 stream = output.add_stream_from_template(container.streams.video[0], opaque=True)
             else:
                 stream = output.add_stream(template=container.streams.video[0])
             output.start_encoding()
-            ticks = time_base / stream.time_base
+            ticks = effective_tb / stream.time_base
             if ticks.denominator != 1:
                 raise ValueError("MP4 cannot represent source_fps exactly.")
             last_duration = None
             count = 0
             for packet, pts, dts in packets:
                 if dts > pts:
-                    raise ValueError("Raw HEVC reorder delay exceeds the available DTS lead.")
+                    raise ValueError("Raw video reorder delay exceeds the available DTS lead.")
+                if (pts - dts) * ticks.numerator > _LEGACY_CTTS_LIMIT:
+                    raise ValueError("Video composition offset exceeds the limit supported by older FFmpeg readers.")
                 # Keep PyAV 12's read-only duration; bound the AVRational denominator.
                 duration = packet.duration
                 if duration is None or duration <= 0:
-                    raise ValueError("Raw HEVC packet has no duration.")
-                if duration != last_duration:
-                    exact = time_base / duration
-                    bounded = exact.limit_denominator(2147483647)
-                    error = abs(bounded - exact) * duration
-                    last_duration = duration
-                # Every PTS/DTS and duration must round to the same MP4 tick.
-                if (bounded <= 0 or bounded.numerator > 2147483647
-                        or (error and error * max(pts + 1, abs(dts)) >= stream.time_base / 2)):
-                    raise ValueError("Cannot represent raw HEVC timestamps exactly in MP4.")
-                if (pts - dts) * ticks.numerator > _LEGACY_CTTS_LIMIT:
-                    raise ValueError("HEVC composition offset exceeds the limit supported by older FFmpeg readers.")
-                packet.pts = pts * duration
-                packet.dts = dts * duration
-                packet.time_base = bounded
+                    if fmt_name == "hevc":
+                        raise ValueError("Raw HEVC packet has no duration.")
+                    try:
+                        packet.duration = ticks.numerator
+                    except AttributeError:
+                        pass
+                    packet.pts = pts * ticks.numerator
+                    packet.dts = dts * ticks.numerator
+                    packet.time_base = stream.time_base
+                else:
+                    if duration != last_duration:
+                        exact = effective_tb / duration
+                        bounded = exact.limit_denominator(2147483647)
+                        error = abs(bounded - exact) * duration
+                        last_duration = duration
+                    # Every PTS/DTS and duration must round to the same MP4 tick.
+                    if (bounded <= 0 or bounded.numerator > 2147483647
+                            or (error and error * max(pts + 1, abs(dts)) >= stream.time_base / 2)):
+                        raise ValueError("Cannot represent raw video timestamps exactly in MP4.")
+                    packet.pts = pts * duration
+                    packet.dts = dts * duration
+                    packet.time_base = bounded
                 packet.stream = stream
                 output.mux(packet)
                 count += 1
     # Read the finalized MP4 sample count without decoding the video again.
     with av.open(output_path) as mp4:
         if mp4.streams.video[0].frames != count:
-            raise ValueError("HEVC frame count changed during remux.")
+            raise ValueError("Video frame count changed during remux.")
     return count
+
+
+def _remux_raw_hevc(source, output_path, time_base):
+    """Read the source once and preserve H.264/HEVC packets at a constant frame rate."""
+    return _remux_raw_video(source, output_path, time_base)
+
+
+class _RawVideoRemuxSession:
+    """Manage temporary MP4 remux outputs for raw H.264/H.265 writes.
+
+    Reuses the active remuxed payload for consecutive slices of the same raw
+    source so VideoFormatWriter deduplicates physical payloads, and releases
+    the previous temporary MP4 as soon as the writer moves to a different
+    source.
+    """
+
+    def __init__(self, raw_table):
+        self._raw_table = raw_table
+        self._active_dir = None
+        self._active_source = None
+        self._active_remuxed = None
+        self._active_frame_count = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def close(self):
+        self._release_active()
+
+    def _release_active(self):
+        directory = self._active_dir
+        self._active_dir = None
+        self._active_source = None
+        self._active_remuxed = None
+        self._active_frame_count = 0
+        if directory is not None:
+            directory.cleanup()
+
+    def prepare(self, payload, *, first_frame=0, row_count=None):
+        """Remux raw H.264/H.265 into MP4 with moov; leave MP4 untouched."""
+        import tempfile
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        if not _should_probe_raw_video(payload.uri):
+            self._release_active()
+            return payload
+
+        if self._active_source == payload:
+            if row_count is not None and first_frame + row_count > self._active_frame_count:
+                raise ValueError(
+                    "Frame range [%d, %d) is out of bounds for raw video with %d frames."
+                    % (first_frame, first_frame + row_count, self._active_frame_count)
+                )
+            return self._active_remuxed
+
+        self._release_active()
+
+        reader = self._raw_table.file_io.uri_reader_factory.create(payload.uri)
+        with Blob.from_descriptor(reader, payload).new_input_stream() as stream:
+            head = stream.read(64)
+            if not _is_raw_annexb_prefix(head):
+                return payload
+            directory = tempfile.TemporaryDirectory(prefix="paimon_raw_video_")
+            try:
+                path = os.path.join(directory.name, "video.mp4")
+                frame_count = _remux_raw_video(_PrefixedStream(head, stream), path)
+                if row_count is not None and first_frame + row_count > frame_count:
+                    raise ValueError(
+                        "Frame range [%d, %d) is out of bounds for raw video with %d frames."
+                        % (first_frame, first_frame + row_count, frame_count)
+                    )
+                remuxed = BlobDescriptor(path, 0, os.path.getsize(path))
+            except BaseException:
+                directory.cleanup()
+                raise
+            self._active_dir = directory
+            self._active_source = payload
+            self._active_remuxed = remuxed
+            self._active_frame_count = frame_count
+            return remuxed
 
 
 def _inspect_video_frames(source):
