@@ -130,7 +130,9 @@ class TorchDataset(Dataset):
     """
 
     def __init__(self, table_read: TableRead, splits: List[Split], *,
-                 blob_parallelism: Optional[int] = None):
+                 blob_parallelism: Optional[int] = None,
+                 cache_blob_descriptors: bool = False,
+                 descriptor_cache_max_bytes: Optional[int] = None):
         """
         Initialize TorchDataset.
 
@@ -138,7 +140,15 @@ class TorchDataset(Dataset):
             table_read: TableRead instance for reading data
             splits: List of splits to read
             blob_parallelism: Optional BLOB I/O concurrency within each split.
+            cache_blob_descriptors: Preload scalar values and BLOB locations.
+            descriptor_cache_max_bytes: Retained metadata budget (default 64 MiB).
         """
+        if not isinstance(cache_blob_descriptors, bool):
+            raise ValueError("cache_blob_descriptors must be a bool")
+        if descriptor_cache_max_bytes is not None and (
+                not cache_blob_descriptors or type(descriptor_cache_max_bytes) is not int
+                or descriptor_cache_max_bytes < 1):
+            raise ValueError("descriptor_cache_max_bytes requires caching and a positive integer")
         if blob_parallelism is not None and (
                 isinstance(blob_parallelism, bool)
                 or not isinstance(blob_parallelism, int)
@@ -151,10 +161,19 @@ class TorchDataset(Dataset):
         self._data = None
         self._row_ids = None
         self._row_id_index = None
-        if self._supports_lazy_row_id_read():
+        lazy = self._supports_lazy_row_id_read()
+        if cache_blob_descriptors and not lazy:
+            raise ValueError("cache_blob_descriptors requires a lazy Data Evolution read")
+        if lazy:
             self._row_id_index = table_read.table._read_builder_type.row_id_index(splits)
             self._row_ids = self._compact_row_id_index()
-            if self._row_ids is None:
+            if cache_blob_descriptors:
+                if self._row_ids is None:
+                    raise ValueError("cache_blob_descriptors requires disjoint ranges without deletions")
+                self._data, self._paths, self._blob_name, self.descriptor_cache_bytes = (
+                    table_read._reader_type.preload_torch_descriptors(
+                        self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
+            elif self._row_ids is None:
                 row_id_read = TableRead(
                     table_read.table,
                     table_read.predicate,
@@ -313,12 +332,33 @@ class TorchDataset(Dataset):
             return self._data.take(pa.array(
                 normalized, type=pa.int64())).to_pylist()
 
+        if self._data is not None:
+            return self._read_cached_positions(normalized)
         if not isinstance(self._row_ids, pa.Array):
             row_ids = self._row_ids.take(normalized)
         else:
             row_ids = self._row_ids.take(pa.array(
                 normalized, type=pa.int64())).to_pylist()
         return self._read_row_ids(row_ids)
+
+    def _read_cached_positions(self, positions):
+        from pypaimon.common.file_io import FileIO
+
+        rows = self._data.take(positions).to_pylist()
+        ranges = []
+        for row in rows:
+            ref = row[self._blob_name]
+            ranges.append(None if ref is None else (self._paths[ref['file']], ref['offset'], ref['length']))
+        session = self._range_session()
+        limit = session.capacity if session.auto_oss else min(session.capacity, self._blob_parallelism or 1)
+        fetch = self.table_read.table.file_io.read_ranges_coalesced
+        if getattr(fetch, '__func__', None) is FileIO.read_ranges_coalesced:
+            payloads = fetch(ranges, limit, _session=session)
+        else:
+            payloads = fetch(ranges, limit)
+        for row, value in zip(rows, payloads):
+            row[self._blob_name] = value
+        return rows
 
     def get_by_row_ids(self, row_ids) -> List[dict]:
         """Return rows by Paimon ``_ROW_ID``, preserving order and repeats.

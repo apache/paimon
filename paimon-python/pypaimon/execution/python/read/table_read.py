@@ -119,6 +119,11 @@ class PythonTableRead:
         )
 
     @staticmethod
+    def preload_torch_descriptors(dataset, max_bytes):
+        from pypaimon.execution.python.read.torch_blob_batch import preload_torch_descriptors
+        return preload_torch_descriptors(dataset, max_bytes)
+
+    @staticmethod
     def read_torch_rows(dataset, splits, row_ids):
         from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
         if isinstance(dataset._row_ids, _RowIdRangeIndex):

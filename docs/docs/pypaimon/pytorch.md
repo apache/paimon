@@ -124,6 +124,36 @@ Set it to `0` to disable stream reuse while keeping the range workers.
 Each Dataset keeps its own streams and never waits for an idle slot.
 Idle streams are drained before a fork where Python supports fork hooks.
 
+### Reusing BLOB descriptors for repeated sampling
+
+A map-style Dataset normally looks up the requested rows on demand. If you
+sample the same snapshot over many batches, you can trade extra startup time
+and memory for fewer metadata and scalar reads.
+
+```python
+dataset = table_read.to_torch(
+    splits, cache_blob_descriptors=True, descriptor_cache_max_bytes=32 * 1024 * 1024
+)
+try:
+    rows = dataset.__getitems__([2, 0, 2])
+finally:
+    dataset.close()
+```
+
+Construction scans the projected scalar columns and the locations of the
+BLOBs. It stores each file path once and keeps the file number, offset and
+length for each sample in Arrow. Position reads fetch the selected payloads
+on demand. Row ID lookups still use the regular snapshot reader.
+
+This option requires the Python reader, unfiltered Data Evolution splits
+with disjoint row IDs, one managed BLOB column and optional scalar columns.
+It rejects deletions, query authorization, limits and streaming reads.
+The default cache budget is 64 MiB. Exceeding the budget raises `MemoryError`
+during construction. The limit counts Arrow data and encoded paths, excluding
+temporary buffers and Python object overhead. Each spawned worker may hold
+its own copy. For short jobs or large snapshots, keep the default on-demand
+behavior.
+
 ### Named nested projections
 
 Map-style datasets support named ROW fields and literal MAP-key projections,
