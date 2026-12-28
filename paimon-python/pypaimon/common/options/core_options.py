@@ -797,6 +797,15 @@ class CoreOptions:
         .with_description("Whether to ignore delete records.")
     )
 
+    AGGREGATION_REMOVE_RECORD_ON_DELETE: ConfigOption[bool] = (
+        ConfigOptions.key("aggregation.remove-record-on-delete")
+        .boolean_type()
+        .default_value(False)
+        .with_description(
+            "Whether to remove the whole row in aggregation engine when -D records are received."
+        )
+    )
+
     SEQUENCE_FIELD: ConfigOption[str] = (
         ConfigOptions.key("sequence.field")
         .string_type()
@@ -2156,6 +2165,9 @@ class CoreOptions:
             .boolean_type()
             .default_value(False)
         )
+
+    def aggregation_remove_record_on_delete(self) -> bool:
+        return self.options.get(CoreOptions.AGGREGATION_REMOVE_RECORD_ON_DELETE)
 
     def field_product_fail_on_overflow(self, field_name: str) -> bool:
         return self.options.get(

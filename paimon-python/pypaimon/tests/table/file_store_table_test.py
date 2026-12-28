@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 import pyarrow as pa
+import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
@@ -93,6 +94,34 @@ class FileStoreTableTest(unittest.TestCase):
         # (table, values that change it, values that keep it)
         for table, changed, unchanged in [
             (self.table, ["true", "TRUE", True], ["false", False, None]),
+            (enabled, ["false", False, None], ["true", "TRUE", True]),
+        ]:
+            for copy in [table.copy, table.copy_without_time_travel]:
+                for value in changed:
+                    with self.subTest(table=table.identifier, value=value, copy=copy.__name__):
+                        with self.assertRaises(ValueError) as context:
+                            copy({key: value})
+                        self.assertEqual(message, str(context.exception))
+                for value in unchanged:
+                    with self.subTest(table=table.identifier, value=value, copy=copy.__name__):
+                        copy({key: value})
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_copy_rejects_changing_aggregation_remove_record_on_delete(self):
+        key = "aggregation.remove-record-on-delete"
+        message = f"Option '{key}' cannot be changed by dynamic options, please use ALTER TABLE instead."
+        disabled_schema = Schema.from_pyarrow_schema(
+            self.pa_schema, primary_keys=['user_id', 'dt'], partition_keys=['dt'],
+            options={'bucket': '1', 'merge-engine': 'aggregation'})
+        enabled_schema = Schema.from_pyarrow_schema(
+            self.pa_schema, primary_keys=['user_id', 'dt'], partition_keys=['dt'],
+            options={'bucket': '1', 'merge-engine': 'aggregation', key: 'true'})
+        self.catalog.create_table('default.test_copy_agg_rrod_disabled', disabled_schema, False)
+        self.catalog.create_table('default.test_copy_agg_rrod_enabled', enabled_schema, False)
+        disabled = self.catalog.get_table('default.test_copy_agg_rrod_disabled')
+        enabled = self.catalog.get_table('default.test_copy_agg_rrod_enabled')
+        for table, changed, unchanged in [
+            (disabled, ["true", "TRUE", True], ["false", False, None]),
             (enabled, ["false", False, None], ["true", "TRUE", True]),
         ]:
             for copy in [table.copy, table.copy_without_time_travel]:

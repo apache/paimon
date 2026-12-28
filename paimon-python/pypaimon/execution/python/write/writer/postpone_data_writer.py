@@ -30,7 +30,7 @@ class PostponeDataWriter(KeyValueDataWriter):
         kwargs['max_seq_number'] = -1
         kwargs['changelog_producer'] = ChangelogProducer.NONE
         super().__init__(**kwargs)
-        self._retract_validated = False
+        self._validated_retract_kinds = set()
         self._failed = False
         self._writing_stats = None
 
@@ -52,10 +52,10 @@ class PostponeDataWriter(KeyValueDataWriter):
         return pa.Table.from_batches([enhanced])
 
     def _validate_retract(self, data, kinds):
-        if self._retract_validated:
+        if len(self._validated_retract_kinds) == 2:
             return
         for index, kind in enumerate(kinds):
-            if kind not in (1, 3):
+            if kind not in (1, 3) or kind in self._validated_retract_kinds:
                 continue
             row = tuple(column[index].as_py() for column in data.columns)
             key_arity = len(self.trimmed_primary_keys)
@@ -63,8 +63,9 @@ class PostponeDataWriter(KeyValueDataWriter):
             self._merge_function.reset()
             self._merge_function.add(kv)
             self._merge_function.get_result()
-            self._retract_validated = True
-            break
+            self._validated_retract_kinds.add(kind)
+            if len(self._validated_retract_kinds) == 2:
+                break
 
     def _check_and_roll_if_needed(self):
         if self._buffer.num_rows and (

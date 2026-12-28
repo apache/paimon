@@ -27,7 +27,7 @@ behaviour when no aggregator is configured is ``last_non_null_value``.
 
 The second half of the file exercises the merge-engine-support guard:
 tables that configure aggregation with options pypaimon does not yet
-implement (remove-record-on-delete, sequence-group, out-of-scope aggregator
+implement (sequence-group, out-of-scope aggregator
 identifiers) must raise ``NotImplementedError`` at TableRead
 construction rather than silently fall back to a wrong answer.
 """
@@ -254,20 +254,95 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         self.assertIn(expected_substring, msg)
 
     @pytest.mark.usefixtures("python_catalog")
-    def test_remove_record_on_delete_rejected(self):
-        self._create_and_expect_unsupported(
-            'agg_reject_remove_on_delete',
-            {'aggregation.remove-record-on-delete': 'true'},
-            'aggregation.remove-record-on-delete',
+    def test_remove_record_on_delete_e2e(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('max_score', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_remove_on_delete', pa_schema, {
+            'fields.total.aggregate-function': 'sum',
+            'fields.max_score.aggregate-function': 'max',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'max_score': 100, 'op': '+I'},
+            {'id': 2, 'total': 20, 'max_score': 50, 'op': '+I'},
+        ])
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'max_score': 100, 'op': '-D'},
+            {'id': 2, 'total': 20, 'max_score': 50, 'op': '-D'},
+            {'id': 3, 'total': 5, 'max_score': 5, 'op': '+I'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total', 'max_score']),
+            [{'id': 3, 'total': 5, 'max_score': 5}],
+        )
+        # Re-inserting key 1 starts a fresh aggregate instead of keeping old values.
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 3, 'max_score': 7, 'op': '+I'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total', 'max_score']),
+            [
+                {'id': 1, 'total': 3, 'max_score': 7},
+                {'id': 3, 'total': 5, 'max_score': 5},
+            ],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_update_before_still_retracts(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_rrod_update_before', pa_schema, {
+            'fields.total.aggregate-function': 'sum',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'op': '+I'},
+        ])
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 4, 'op': '-U'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total']),
+            [{'id': 1, 'total': 6}],
+        )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_raw_single_file_and_projection(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('max_score', pa.int64()),
+            ('op', pa.string()),
+        ])
+        table = self._create_rowkind_table('agg_rrod_single_file', pa_schema, {
+            'fields.total.aggregate-function': 'sum',
+            'fields.max_score.aggregate-function': 'max',
+            'aggregation.remove-record-on-delete': 'true',
+        })
+        self._write_rows(table, pa_schema, [
+            {'id': 1, 'total': 10, 'max_score': 100, 'op': '+I'},
+            {'id': 1, 'total': 10, 'max_score': 100, 'op': '-D'},
+            {'id': 2, 'total': 7, 'max_score': 9, 'op': '+I'},
+        ])
+        self.assertEqual(
+            self._read_without_op(table, ['id', 'total']),
+            [{'id': 2, 'total': 7}],
         )
 
     @pytest.mark.usefixtures("python_catalog")
     def test_unsupported_stream_write_rejected_at_construction(self):
         table = self._create_pk_table(
             'agg_stream_reject', field_aggs={'total': 'sum'},
-            extra_options={'aggregation.remove-record-on-delete': 'true'})
+            extra_options={'fields.total.aggregate-function': 'rbm64'})
         with self.assertRaisesRegex(
-                NotImplementedError, 'aggregation.remove-record-on-delete'):
+                NotImplementedError, 'rbm64'):
             table.new_stream_write_builder().new_write()
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
         self.assertEqual(glob.glob(
@@ -281,7 +356,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             table = self._create_pk_table(
                 'agg_dynamic_reject_{}'.format(streaming), extra_options={
                     'bucket': '-1',
-                    'aggregation.remove-record-on-delete': 'true',
+                    'fields.total.aggregate-function': 'rbm64',
                 })
             builder = (table.new_stream_write_builder() if streaming
                        else table.new_batch_write_builder())
@@ -292,7 +367,7 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
                 for create in (builder.new_write, lambda: writer_class(table, 'test')):
                     with self.subTest(streaming=streaming, create=create):
                         with self.assertRaisesRegex(
-                                NotImplementedError, 'aggregation.remove-record-on-delete'):
+                                NotImplementedError, 'rbm64'):
                             create()
                 extractor.assert_not_called()
             self.assertIsNone(table.snapshot_manager().get_latest_snapshot())

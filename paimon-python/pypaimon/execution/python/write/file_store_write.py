@@ -397,7 +397,11 @@ class FileStoreWrite:
                 key_arity=len(self.table.trimmed_primary_keys),
                 value_arity=len(fields),
                 field_aggregators=build_field_aggregators(
-                    fields, self.table.primary_keys, self.options))
+                    fields, self.table.primary_keys, self.options),
+                nullables=[f.type.nullable for f in fields],
+                value_field_names=[f.name for f in fields],
+                remove_record_on_delete=self.options.aggregation_remove_record_on_delete(),
+            )
 
         all_value_fields = self.table.table_schema.fields
         return build_merge_function(
