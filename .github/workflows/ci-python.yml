@@ -45,6 +45,17 @@ jobs:
           repository: apache/paimon-rust
           ref: 88a5f18f9e22cac58457d25c1a2629104e6bb570  # paimon-rust #1919
           persist-credentials: false
+      - name: Apply pending paimon-rust changes
+        shell: bash
+        run: |
+          commits=(
+            5327bb38729ae0156b28599327dec4c19526f625  # paimon-rust #1928
+            73ebfc4327878c719b64a80877d7589f19cb9a8e  # paimon-rust #1929
+            86cb0aae648723dc39e65e5dbcae6d3cacb6b76d  # paimon-rust #1930
+            0fa760a0540fe19c55cd0599744961cd1e282001  # paimon-rust #1932
+          )
+          git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
+          git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |

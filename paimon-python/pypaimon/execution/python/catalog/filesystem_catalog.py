@@ -553,9 +553,9 @@ class FileSystemCatalog(Catalog):
             identifier: Union[str, Identifier],
             branch_name: str,
     ) -> None:
-        from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+        from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
         from pypaimon.execution.python.snapshot_manager import SnapshotManager
-        from pypaimon.tag.tag_manager import TagManager
+        from pypaimon.execution.python.tag_manager import PythonTagManager
 
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
@@ -572,7 +572,7 @@ class FileSystemCatalog(Catalog):
             self.file_io,
             table_path,
             SnapshotManager(self.file_io, table_path, current_branch),
-            TagManager(self.file_io, table_path, current_branch),
+            PythonTagManager(self.file_io, table_path, current_branch),
             schema_manager,
             current_branch,
         )

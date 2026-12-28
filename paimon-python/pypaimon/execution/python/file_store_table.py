@@ -179,7 +179,7 @@ class FileStoreTable(Table):
                 self.identifier
             )
         # Otherwise, use FileSystemBranchManager
-        from pypaimon.branch.filesystem_branch_manager import \
+        from pypaimon.execution.python.filesystem_branch_manager import \
             FileSystemBranchManager
         current_branch = self.current_branch() or "main"
         return FileSystemBranchManager(
@@ -637,8 +637,8 @@ class FileStoreTableMetadata(TableMetadataReader):
         return (entry.file for entry in entries)
 
     def consumer_manager(self):
-        from pypaimon.consumer.consumer_manager import ConsumerManager
-        return ConsumerManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+        from pypaimon.execution.python.consumer_manager import PythonConsumerManager
+        return PythonConsumerManager(self._table.file_io, self._table.table_path, self._table.current_branch())
 
     def snapshot_manager(self):
         """Get the snapshot manager for this table."""
@@ -652,13 +652,13 @@ class FileStoreTableMetadata(TableMetadataReader):
 
     def tag_manager(self):
         """Get the tag manager for this table."""
-        from pypaimon import TagManager
-        return TagManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+        from pypaimon.execution.python.tag_manager import PythonTagManager
+        return PythonTagManager(self._table.file_io, self._table.table_path, self._table.current_branch())
 
     def changelog_manager(self):
         """Get the changelog manager for this table."""
-        from pypaimon.changelog.changelog_manager import ChangelogManager
-        return ChangelogManager(self._table.file_io, self._table.table_path, self._table.current_branch())
+        from pypaimon.execution.python.changelog_manager import PythonChangelogManager
+        return PythonChangelogManager(self._table.file_io, self._table.table_path, self._table.current_branch())
 
 
 def _parse_boolean(value) -> bool:

@@ -160,8 +160,9 @@ def test_routing_is_arrow_transport_and_never_replays_python(captured, operation
     captured = replace(captured, _execution=execution)
     source = pa.chunked_array([pa.array([12], type=pa.int32()), pa.array([20], type=pa.int32())])
     with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')), \
-            patch('pypaimon.execution.native.read.plan._from_native_plan', return_value=expected) as decode:
+            patch('pypaimon.execution.native.read.plan._NativeSplits.__call__', return_value=[]) as decode:
         actual = getattr(captured, operation)(source)
+        decode.assert_not_called()
         if operation == 'select':
             assert actual == expected
             assert actual._scan_stats is not captured.plan._scan_stats

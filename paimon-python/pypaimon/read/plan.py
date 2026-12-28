@@ -16,23 +16,29 @@
 # under the License.
 
 from dataclasses import dataclass, field, replace
-from typing import Any, List, Optional
-
+from typing import Any, Callable, List, Optional, Union
 
 from pypaimon.read.split import Split
 from pypaimon.read.scan_stats import ScanStats
 
 
-@dataclass
+@dataclass(eq=False)
 class Plan:
-    """Implementation of Plan for native Python reading."""
-    _splits: List[Split]
+    """A scan result whose public splits may be materialized on first access."""
+    _splits: Union[List[Split], Callable[[], List[Split]]]
     snapshot_id: Optional[int] = field(default=None)
     _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
     _native_stats: Any = field(default=None, repr=False, compare=False)
     _splits_replaced: bool = field(default=False, repr=False, compare=False)
 
+    def __eq__(self, other):
+        if type(self) is not type(other):
+            return NotImplemented
+        return self.snapshot_id == other.snapshot_id and self.splits() == other.splits()
+
     def splits(self) -> List[Split]:
+        if callable(self._splits):
+            self._splits = self._splits()
         return self._splits
 
     def stats(self) -> Optional[ScanStats]:
@@ -40,10 +46,10 @@ class Plan:
         native_stats = self._native_stats
         if native_stats is not None:
             self._scan_stats = ScanStats.from_native(native_stats)
-            # Rust already counted the final files after partition pruning and LIMIT.
-            if self._splits_replaced:
-                self._update_split_counters()
             self._native_stats = None
+        if self._splits_replaced:
+            self._update_split_counters()
+            self._splits_replaced = False
         return self._scan_stats
 
     def _update_split_counters(self):
@@ -51,12 +57,13 @@ class Plan:
         if self._scan_stats is None or self._scan_stats.planning_counters is None:
             return
         files, data_bytes = 0, 0
-        for split in self._splits:
+        splits = self.splits()
+        for split in splits:
             for file in split.files:
                 files += 1
                 data_bytes += max(0, file.file_size)
         counters = self._scan_stats.planning_counters
-        counters.update(final_splits=len(self._splits), splits_after_limit=len(self._splits),
+        counters.update(final_splits=len(splits), splits_after_limit=len(splits),
                         final_files=files, planned_data_file_bytes=min(data_bytes, 2 ** 64 - 1))
 
     def _with_splits(self, splits):
@@ -64,11 +71,10 @@ class Plan:
         if stats is not None:
             counters = stats.planning_counters
             stats = replace(stats, planning_counters=None if counters is None else dict(counters))
-        selected = replace(self, _splits=list(splits), _scan_stats=stats, _splits_replaced=True)
-        selected._update_split_counters()
-        return selected
+        return replace(self, _splits=splits if callable(splits) else list(splits),
+                       _scan_stats=stats, _splits_replaced=True)
 
     def __getstate__(self):
         # Native handles are process-local. Serialize counters as Python scalars.
         self.stats()
-        return self.__dict__.copy()
+        return dict(self.__dict__, _splits=self.splits())

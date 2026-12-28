@@ -107,6 +107,10 @@ def _mutation_routing_split(split):
     return split
 
 
+def _mutation_plan(plan):
+    return replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
+
+
 def capture_row_id_plan(table, plan=None):
     """Resolve one read view before planning, then retain it across Ray tasks."""
     snapshot = table.resolve_snapshot()
@@ -115,7 +119,6 @@ def capture_row_id_plan(table, plan=None):
     table = table.copy_with_snapshot(snapshot)
     if plan is None:
         plan = table.new_read_builder().new_scan().plan_all()
-    plan = replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
     return CapturedRowIdPlan(table, create_row_id_plan_execution(table, plan))
 
 

@@ -66,7 +66,7 @@ class NativeTableRead:
         return dataset._read_selected_rows(splits, row_ids)
 
     @staticmethod
-    def requires_batch_iterator_cleanup(read, splits, effective):
+    def requires_batch_iterator_cleanup(read, splits, parallelism):
         # A serial Rust stream also needs to be closed when iteration stops early.
         return True
 

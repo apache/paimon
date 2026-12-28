@@ -29,6 +29,7 @@ from pypaimon.read.read_type import output_schema
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
 
+from pypaimon.read import read_support
 from pypaimon.read.constants import ROW_KIND_COLUMN
 
 
@@ -98,8 +99,7 @@ class TableRead(source.TableRead):
         serial. ``blob_parallelism`` follows the backend-specific defaults
         and total worker budget described in :meth:`to_arrow`.
         """
-        from pypaimon.read.read_support import to_arrow_batch_reader
-        return to_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
+        return read_support.to_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
@@ -112,8 +112,7 @@ class TableRead(source.TableRead):
         ``from_batches``. Retain it explicitly so native reads release their
         resources when a caller ends the read early, including serial reads.
         """
-        from pypaimon.read.read_support import _to_managed_arrow_batch_reader
-        return _to_managed_arrow_batch_reader(self, splits, blob_parallelism, parallelism)
+        return read_support.to_arrow_batch_reader(self, splits, blob_parallelism, parallelism, managed=True)
 
     def _new_arrow_batch_reader(
             self,
@@ -130,26 +129,11 @@ class TableRead(source.TableRead):
         schema = self._output_arrow_schema(splits)
         return self._add_row_kind_to_schema(schema) if self.include_row_kind else schema
 
-    @staticmethod
-    def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
-        """Prepend the row-kind transport column, normally named _row_kind."""
-        from pypaimon.read.read_support import _add_row_kind_to_schema
-        return _add_row_kind_to_schema(schema, column_name)
+    _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
 
     @staticmethod
-    def _try_to_pad_batch_by_schema(
-            batch: pyarrow.RecordBatch,
-            target_schema,
-            allow_type_cast: bool = False):
-        """Align a batch with the requested schema.
-
-        Native batches stay strict so an outdated Rust BLOB representation
-        cannot be silently converted. Python query-auth masking is allowed
-        to cast internal dependency columns because masking intentionally may
-        change their logical type.
-        """
-        from pypaimon.read.read_support import _try_to_pad_batch_by_schema
-        return _try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast)
+    def _try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast=False):
+        return read_support._try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast)
 
     def to_arrow(
         self,
@@ -221,43 +205,9 @@ class TableRead(source.TableRead):
     def _apply_output_projection_to_schema(schema, projection):
         return output_schema(schema, projection)
 
-    def _resolve_parallelism(self, runtime: Optional[int], num_splits: int) -> int:
-        """Pick the effective parallelism and reject illegal values.
-
-        Priority: explicit ``parallelism`` argument > ``read.parallelism``
-        table option > auto. When neither the argument nor the option is set
-        the read auto-scales to ``min(num_splits, CPU count)``. A value >= 1
-        caps the thread pool; ``1`` forces serial reads. The validation
-        message names whichever source produced the offending value.
-        """
-        from pypaimon.read.read_support import _resolve_parallelism
-        return _resolve_parallelism(self, runtime, num_splits)
-
-    def _effective_parallelism(
-            self, runtime: Optional[int], num_splits: int) -> int:
-        """Resolve parallelism and bound speculative unfiltered LIMIT reads."""
-        from pypaimon.read.read_support import _effective_parallelism
-        return _effective_parallelism(self, runtime, num_splits)
-
-    @staticmethod
-    def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
-        from pypaimon.read.read_support import _resolve_blob_parallelism
-        return _resolve_blob_parallelism(runtime)
-
-    @classmethod
-    def _cap_blob_parallelism(cls, workers: int, blob_parallelism: int) -> int:
-        """Reduce per-split concurrency toward the budget, keeping at least one."""
-        from pypaimon.read.read_support import _cap_blob_parallelism
-        return _cap_blob_parallelism(cls, workers, blob_parallelism)
-
-    def _add_row_kind_column_to_batch(
-        self,
-        batch: pyarrow.RecordBatch,
-        default_row_kind: str = "+I"
-    ) -> pyarrow.RecordBatch:
-        """Add a _row_kind column to an existing batch."""
-        from pypaimon.read.read_support import _add_row_kind_column_to_batch
-        return _add_row_kind_column_to_batch(self, batch, default_row_kind)
+    _resolve_parallelism = read_support._resolve_parallelism
+    _resolve_blob_parallelism = staticmethod(read_support._resolve_blob_parallelism)
+    _cap_blob_parallelism = classmethod(read_support._cap_blob_parallelism)
 
     def to_pandas(
         self,
@@ -496,10 +446,7 @@ class TableRead(source.TableRead):
             dataset = TorchDataset(self, splits, blob_parallelism=blob_parallelism)
             return dataset
 
-    @staticmethod
-    def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:
-        from pypaimon.read.read_support import convert_rows_to_arrow_batch
-        return convert_rows_to_arrow_batch(row_tuples, schema)
+    convert_rows_to_arrow_batch = staticmethod(read_support.convert_rows_to_arrow_batch)
 
 
 __all__ = ["TableRead", "ROW_KIND_COLUMN"]

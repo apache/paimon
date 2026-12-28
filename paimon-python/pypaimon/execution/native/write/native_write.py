@@ -136,7 +136,9 @@ class NativeTableWrite:
 
     def write_arrow(self, data, bucket=None, *, write_batch=None):
         write_batch = write_batch or self.write_arrow_batch
-        if isinstance(data, pa.RecordBatch):
+        # Preserve per-batch callbacks only for user overrides.
+        if (isinstance(data, pa.RecordBatch)
+                or getattr(write_batch, '__func__', None) is NativeTableWrite.write_arrow_batch):
             return write_batch(data, bucket)
         # Cast a complete format table before writing its first batch.
         from pypaimon_rust import TableType

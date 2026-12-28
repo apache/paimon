@@ -49,6 +49,23 @@ def table(tmp_path):
     return table
 
 
+def test_manifest_stats_are_optional_on_both_entry_paths(table):
+    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+    from pypaimon.manifest.schema.simple_stats import SimpleStats
+
+    snapshot = table.snapshot_manager().get_latest_snapshot()
+    manifest = table.manifest_list_reader().read_all(snapshot)[0]
+    reader = table.manifest_file_reader()
+    for read, source in ((reader.read, manifest.file_name), (reader.read_snapshot, snapshot)):
+        with patch.object(DataFileMeta, 'copy_without_stats', side_effect=AssertionError('extra metadata copy')):
+            stripped = read(source)[0].file
+        assert stripped.value_stats is SimpleStats.empty_stats()
+        assert stripped.value_stats_cols == []
+        full = read(source, drop_stats=False)[0].file
+        assert full.file_name == stripped.file_name
+        assert [field.name for field in full.value_stats.min_values.fields] == ['id']
+
+
 def test_managers_share_native_storage(table):
     with ExitStack() as stack:
         for method in ("exists", "list_status", "read_file_utf8", "write_file", "overwrite_file_utf8"):

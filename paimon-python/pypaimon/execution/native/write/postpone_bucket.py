@@ -21,7 +21,6 @@ from functools import cached_property
 
 import pyarrow as pa
 
-from pypaimon.execution.native.write.input_routing import input_batches
 from pypaimon.execution.native.write.native_commit import create_native_write_table
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.write.bucket_plan import PostponeBucketPlan
@@ -89,8 +88,7 @@ class NativePostponeBucketPlanner:
         return self._plan
 
     def partition_statistics(self, data):
-        planner = self._ensure_planner()
-        stats = pa.Table.from_batches([planner.input_statistics(batch) for batch in input_batches(data)])
+        stats = pa.Table.from_batches([self._ensure_planner().input_statistics(data)])
         # Ray needs unique names even when a partition key is called row_count.
         return stats.rename_columns([str(i) for i in range(stats.num_columns)])
 
@@ -105,13 +103,8 @@ class NativePostponeBucketPlanner:
     def input_partition_stats(self, data):
         # Only the standalone mapping API needs Python keys. Ray passes the
         # positional batches directly to Core, which combines worker totals.
-        stats = self.partition_statistics(data)
-        if not stats.num_rows:
-            return {}
-        keys = stats.column_names[:-2]
-        sums = [(name, 'sum') for name in stats.column_names[-2:]]
-        totals = stats.group_by(keys, use_threads=False).aggregate(sums)
-        return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in totals.columns))}
+        stats = self._ensure_planner().input_statistics(data)
+        return {tuple(row[:-2]): row[-2:] for row in zip(*(column.to_pylist() for column in stats.columns))}
 
     def _statistics_schema(self):
         fields = [self.table.field_dict[name] for name in self.table.partition_keys]

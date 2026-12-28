@@ -37,10 +37,11 @@ def _table(tmp_path, options=None, *, native=False):
     return catalog.get_table('default.data')
 
 
+@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('input_method', ['write_arrow', 'write_pandas'])
 @pytest.mark.parametrize('override', ['subclass', 'instance'])
-def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, override):
-    table = _table(tmp_path)
+def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, override, native):
+    table = _table(tmp_path, native=native)
     builder = table.new_batch_write_builder()
     batches = []
 
@@ -63,6 +64,7 @@ def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, overrid
     data = pa.table({'id': pa.array([1, 2], pa.int32()), 'value': ['one', 'two']})
     getattr(writer, input_method)(data if input_method == 'write_arrow' else data.to_pandas())
     assert len(batches) == 1
+    assert isinstance(batches[0], pa.RecordBatch)
     assert batches[0].to_pydict() == data.to_pydict()
     commit = builder.new_commit()
     try:
@@ -72,6 +74,28 @@ def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, overrid
         commit.close()
     read = table.new_read_builder()
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == data.to_pylist()
+
+
+@pytest.mark.parametrize('direct', [False, True])
+def test_chunked_table_crosses_the_native_writer_boundary_once(tmp_path, direct):
+    table = _table(tmp_path, native=True)
+    builder = table.new_batch_write_builder()
+    writer = BatchTableWrite(table, builder.commit_user) if direct else builder.new_write()
+    execution = writer._execution if direct else writer
+    data = pa.table({'id': pa.array([1], pa.int32()), 'value': ['one']})
+    data = pa.concat_tables([data] * 8)
+    core = execution._native_writer
+    commit = builder.new_commit()
+    try:
+        execution._native_writer = Mock(wraps=core)
+        writer.write_arrow(data)
+        execution._native_writer.write_arrow.assert_called_once_with(data, None)
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    read = table.new_read_builder()
+    assert read.new_read().to_arrow(read.new_scan().plan().splits()).equals(data)
 
 
 def test_adapter_owns_only_one_backend(tmp_path):

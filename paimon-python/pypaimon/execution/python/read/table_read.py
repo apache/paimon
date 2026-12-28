@@ -129,7 +129,8 @@ class PythonTableRead:
         return dataset._read_selected_rows(splits, row_ids)
 
     @staticmethod
-    def requires_batch_iterator_cleanup(read, splits, effective):
+    def requires_batch_iterator_cleanup(read, splits, parallelism):
+        effective = read._resolve_parallelism(parallelism, len(splits))
         return (effective >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits)
 
     def __init__(self, read):
@@ -257,7 +258,7 @@ class PythonTableRead:
                         batch = file_projection.project_batch_to_output(read, batch)
                         if read.include_row_kind:
                             if "_row_kind" not in batch.schema.names:
-                                batch = read._add_row_kind_column_to_batch(batch, "+I")
+                                batch = _add_row_kind_column_to_batch(read, batch)
                         # Auth masks may change types. Align Python results
                         # before Arrow exposes them through its fixed schema.
                         yield read._try_to_pad_batch_by_schema(
@@ -395,7 +396,7 @@ class PythonTableRead:
                     batch = file_projection.project_batch_to_output(read, batch)
                     if read.include_row_kind:
                         if "_row_kind" not in batch.schema.names:
-                            batch = read._add_row_kind_column_to_batch(batch, "+I")
+                            batch = _add_row_kind_column_to_batch(read, batch)
                     out.append(batch)
                     if remaining_state.exhausted():
                         break
@@ -897,7 +898,7 @@ class PythonTableRead:
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
-        effective = read._effective_parallelism(parallelism, len(splits))
+        effective = _effective_parallelism(read, parallelism, len(splits))
         if _should_run_parallel(read, splits, effective):
             return self._to_arrow_parallel(splits, schema, effective, blob_parallelism)
 
@@ -915,12 +916,33 @@ class PythonTableRead:
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
-        effective = read._effective_parallelism(parallelism, len(splits))
+        effective = _effective_parallelism(read, parallelism, len(splits))
         if _should_run_parallel(read, splits, effective):
             blob_parallelism = read._cap_blob_parallelism(
                 min(effective, len(splits)), blob_parallelism)
         return self._arrow_batch_generator(
             splits, schema, blob_parallelism)
+
+
+def _effective_parallelism(
+        read, runtime: Optional[int], num_splits: int) -> int:
+    """Resolve parallelism and bound speculative unfiltered LIMIT reads."""
+    effective = read._resolve_parallelism(runtime, num_splits)
+    if read.limit is None or (read.limit > 0 and read.predicate is not None):
+        return effective
+    return min(effective, max(1, read.limit))
+
+
+def _add_row_kind_column_to_batch(
+    read,
+    batch: pyarrow.RecordBatch,
+    default_row_kind: str = "+I"
+) -> pyarrow.RecordBatch:
+    """Add a _row_kind column to an existing batch."""
+    row_kind_array = pyarrow.array([default_row_kind] * batch.num_rows, type=pyarrow.string())
+    new_schema = read._add_row_kind_to_schema(batch.schema)
+    columns = [row_kind_array] + batch.columns
+    return pyarrow.RecordBatch.from_arrays(columns, schema=new_schema)
 
 
 def _should_run_parallel(read, splits, effective):

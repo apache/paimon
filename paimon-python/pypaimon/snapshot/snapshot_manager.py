@@ -28,9 +28,6 @@ class SnapshotPaths:
         branch: Optional[str] = None,
         snapshot_loader: Optional[SnapshotLoader] = None,
     ):
-        # Lazy import to avoid a cycle: pypaimon.branch.__init__
-        # eagerly loads FileSystemBranchManager, which imports
-        # SnapshotManager.
         from pypaimon.branch.branch_manager import BranchManager
 
         self.file_io: FileIO = file_io

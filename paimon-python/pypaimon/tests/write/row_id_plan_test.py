@@ -51,6 +51,28 @@ def _append(table, ids):
     writer.close()
 
 
+@pytest.mark.execution_defaults
+def test_routing_keeps_uninspected_scan_in_rust(table):
+    _append(table, [1, 2])
+    _append(table, [3])
+    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+               side_effect=AssertionError('unexpected split materialization')):
+        plan = table.new_read_builder().new_scan().plan_all()
+        assert plan.snapshot_id == 2
+        assert plan.stats() is not None
+        routing = capture_row_id_plan(table, plan)
+        assert routing.route(pa.array([0, 2])).to_pylist() == [0, 2]
+        restored = pickle.loads(pickle.dumps(routing))
+        assert len(restored) == len(routing)
+        selected = restored.select(pa.array([0]))
+    assert selected.snapshot_id == plan.snapshot_id
+    assert selected.stats().planning_counters['final_splits'] == len(selected.splits())
+    assert plan.splits() is plan.splits()
+    assert pickle.loads(pickle.dumps(plan)).splits()[0].row_count == plan.splits()[0].row_count
+    plan.splits().clear()
+    assert len(capture_row_id_plan(table, plan)) == 0
+
+
 def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table):
     _append(table, [1, 2])
     captured = pickle.loads(pickle.dumps(capture_row_id_plan(table)))
@@ -147,10 +169,14 @@ def test_captured_plan_does_not_construct_python_index(table):
         captured = capture_row_id_plan(table, plan)
         restored = pickle.loads(pickle.dumps(captured))
         assert len(restored) == restored.bucket_count == 1
-        from pypaimon.execution.native.read.plan import _from_native_plan as _convert_plan
-        with patch('pypaimon.execution.native.read.plan._from_native_plan', wraps=_convert_plan) as convert:
-            assert len(restored.select(pa.array([0])).splits()) == 1
-            assert convert.call_count == 1
+        from pypaimon.execution.native.read.split_adapter import from_native_split
+        with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+                   wraps=from_native_split) as convert:
+            selection = restored.select(pa.array([0]))
+            convert.assert_not_called()
+            assert len(selection.splits()) == 1
+            assert selection.splits() is selection.splits()
+            convert.assert_called_once()
         assert restored.route(pa.array([0, 1])) == captured.route(pa.array([0, 1]))
     selected, = captured.for_split(split).plan.splits()
     assert [file.file_name for file in selected.files] == [file.file_name for file in split.files]

@@ -22,9 +22,9 @@ from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 
-def manifest_entry(table, entry):
+def manifest_entry(table, entry, *, drop_stats=False):
     partition = GenericRowDeserializer.from_bytes(entry.partition, table.partition_keys_fields)
-    file = data_file(entry.file, table.trimmed_primary_keys_fields)
+    file = data_file(entry.file, table.trimmed_primary_keys_fields, drop_stats=drop_stats)
     if not file.external_path:
         file.file_path = canonical_data_file_path(table, partition.values, entry.bucket, file.file_name)
     return ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file)
