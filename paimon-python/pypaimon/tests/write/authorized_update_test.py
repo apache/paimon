@@ -359,10 +359,9 @@ def test_guarded_native_update_resolves_the_rest_table_instead_of_switching_to_p
     catalog, _ = rest_catalog
     table = _table(catalog)
     resolved = object()
-    with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
-            patch(
-                'pypaimon.execution.native.write.native_update.create_native_write_table',
-                return_value=resolved) as create:
+    with patch(
+            'pypaimon.execution.native.write.native_update.create_native_write_table',
+            return_value=resolved) as create:
         assert _native_row_id_table(table) is resolved
     create.assert_called_once_with(table)
 

@@ -32,8 +32,6 @@ from pypaimon.read.split import Split
 
 def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
     """Apply the public read configuration once and stream from Rust."""
-    if not runtime.native_runtime_available():
-        raise RuntimeError("native.enabled needs the pypaimon-rust extension")
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
         read_type=read.read_type, include_row_kind=read.include_row_kind)
@@ -45,6 +43,15 @@ def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=
 
 class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
+
+    @staticmethod
+    def read_torch_rows(dataset, splits, row_ids):
+        return dataset._read_selected_rows(splits, row_ids)
+
+    @staticmethod
+    def requires_batch_iterator_cleanup(read, splits, effective):
+        # A serial Rust stream also needs to be closed when iteration stops early.
+        return True
 
     def __init__(self, read):
         self._read = read

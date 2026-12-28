@@ -55,9 +55,11 @@ from pypaimon.utils.range import Range
 
 
 def _search_table(schema):
+    from pypaimon.execution.python.read.search import factories
     return SimpleNamespace(
+        _search=factories,
         fields=schema.fields, primary_keys=schema.primary_keys, partition_keys=schema.partition_keys,
-        options=CoreOptions(Options(schema.options), native_execution=False), table_schema=schema)
+        options=CoreOptions(Options(schema.options)), table_schema=schema)
 
 
 class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):

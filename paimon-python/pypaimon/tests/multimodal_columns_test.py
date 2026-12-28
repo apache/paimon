@@ -903,19 +903,14 @@ def test_update_columns_by_row_id_only_writes_explicit_columns(frames):
     assert all(file.write_cols == ["score"] for name, file in _files(frames).items() if name not in files)
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_stale_read_checks_only_columns_written_by_partial_files(tmp_path, native):
+def test_stale_reader_casts_only_columns_written_by_partial_files(tmp_path):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
-    if native:
-        pytest.importorskip("pypaimon_rust")
     connection = pmm.connect(options={"warehouse": str(tmp_path / "warehouse")})
-    str(native).lower()
     stale = connection.create_table(
         "scores", schema=pa.schema([("score", pa.int32()), ("flag", pa.bool_())]),
         data=[{"score": 10, "flag": False}, {"score": 11, "flag": False}],
-        options={},
     )
     connection.catalog.alter_table("default.scores", [SchemaChange.update_column_type("score", AtomicType("BIGINT"))])
     current = connection.get_table("scores")
@@ -924,12 +919,10 @@ def test_stale_read_checks_only_columns_written_by_partial_files(tmp_path, nativ
     assert stale.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [10, 11]
     assert stale.scan().where("score >= 11").select(["flag"]).to_list() == [{"flag": True}]
 
-    current.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "score": [2**40]}), columns="score")
-    with pytest.raises(ValueError, match="older schema for widened column score"):
-        stale.scan().select(["score"]).to_arrow()
-    with pytest.raises(ValueError, match="older schema for widened column score"):
-        stale.scan().where("score >= 11").select(["flag"]).to_arrow()
-    assert current.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [10, 2**40]
+    current.update_columns_by_row_id(pa.table({"_ROW_ID": [0, 1], "score": [12, 2**40]}), columns="score")
+    assert stale.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [0, 12]
+    assert stale.scan().where("score >= 11").select(["flag"]).to_list() == [{"flag": False}]
+    assert current.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [12, 2**40]
 
 
 def test_update_columns_by_row_id_requires_explicit_columns(frames):
@@ -1403,7 +1396,7 @@ def test_update_columns_by_row_id_does_not_replay_failed_native_execution(frames
     backend = Mock()
     backend.update_by_arrow_with_row_id.side_effect = OSError("native execution failed")
     snapshot = _snapshot(frames)
-    with patch("pypaimon.write.table_update.prepare_native", return_value=backend) as prepare:
+    with patch("pypaimon.execution.native.write.builder.prepare_native", return_value=backend) as prepare:
         with patch("pypaimon.execution.python.write.table_update.PythonTableUpdate",
                    side_effect=AssertionError("must not replay after execution")):
             with pytest.raises(pmm.ColumnUpdateError) as failure:

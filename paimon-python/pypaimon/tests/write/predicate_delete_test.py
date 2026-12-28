@@ -24,7 +24,7 @@ import pytest
 from pypaimon import Schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -226,7 +226,7 @@ def test_partition_delete_rejects_empty_and_inside_or(rest_client):
 
 
 def test_partition_delete_includes_pending_pk_files(rest_client):
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
+    from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 
     table = _table(rest_client, {'bucket': '-2'}, mode='pk')

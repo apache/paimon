@@ -22,6 +22,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write.commit import NativeTableCommit
@@ -421,7 +422,7 @@ def test_branch_lifecycle_preserves_histories(tmp_path, rest_client, rest):
     _assert_rows(branch, [seed, added])
     assert catalog.list_branches(main.identifier) == [name]
     assert catalog.get_tag(main.identifier, 'base').snapshot.id == 1
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(catalog, TableNotExistException, 404):
         catalog.get_table('default.t')
     third = {'id': 3, 'value': 30, 'p': 'b'}
     _write(branch, [third])

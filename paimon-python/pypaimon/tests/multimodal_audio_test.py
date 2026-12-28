@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.table.table_factory import is_rust_table
 
 
 class _CountingStream(io.RawIOBase):
@@ -163,7 +164,7 @@ def test_audio_blob_table(tmp_path):
         batch_reader.read_batch(blobs, start_frame=1, frame_count=2)
         with patch.object(file_io, "read_ranges_coalesced", wraps=file_io.read_ranges_coalesced) as read_ranges:
             results = batch_reader.read_batch(blobs, start_frame=1, frame_count=2)
-            if table.raw_table.options.native_read_enabled():
+            if is_rust_table(table.raw_table):
                 read_ranges.assert_not_called()
             else:
                 read_ranges.assert_called_once()

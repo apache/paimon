@@ -401,7 +401,6 @@ class GlobalIndexBuildTest(
                 native.build.return_value = []
                 proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
                 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                        patch.object(native_index_build, 'native_runtime_available', return_value=True), \
                         patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                         patch.object(native_index_build, 'from_native_commit_messages', return_value=[]):
                     self.assertEqual([], request.build())
@@ -466,7 +465,6 @@ class GlobalIndexBuildTest(
         sdk.GlobalIndexBuildBuilder = types.SimpleNamespace(supports_index_type=lambda kind: True)
         proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
         with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                patch.object(native_index_build, 'native_runtime_available', return_value=True), \
                 patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                 patch.object(native_index_build, 'from_native_commit_messages',
                              side_effect=lambda table, messages: messages):

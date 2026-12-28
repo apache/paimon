@@ -248,7 +248,7 @@ def test_timestamp_row_and_sliced_arrow_writes_agree_with_precomputed_java_bucke
         with ExitStack() as guards:
             if isinstance(table, RustTable):
                 guards.enter_context(patch(
-                    'pypaimon.write.table_write.create_python_write',
+                    'pypaimon.execution.python.write.builder.new_writer',
                     side_effect=AssertionError('fallback')))
                 guards.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                            'FileStoreCommit.commit',

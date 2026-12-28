@@ -82,8 +82,9 @@ def test_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl,
     if not catalogless:
         context = table.catalog_environment.catalog_loader.context()
         table.catalog_environment.catalog_loader = RustCatalogLoader(context, config_required=False)
+    read_handle = Mock() if catalogless and impl in ('jindo', 'cpp') else None
     table = RustTable(ResolvingFileIO(options), table.identifier, 'oss://bucket/t',
-                      table.table_schema, None if catalogless else table.catalog_environment)
+                      table.table_schema, None if catalogless else table.catalog_environment, native=read_handle)
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
@@ -124,12 +125,10 @@ def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
 
     catalog, server = rest_catalog
     original = _table(catalog, 'data-evolution', guarded=guarded)
-    response = catalog.rest_api.get_table(original.identifier)
     # OpenDAL prepends the bucket to the endpoint, forming 127.0.0.1.
-    response.path = 'oss://127/segment'
+    server.table_path_overrides[original.identifier.get_full_name()] = 'oss://127/segment'
     options = dict(catalog.context.options.to_map(), **{'data-token.enabled': 'true'})
     with ThreadingHTTPServer(('127.0.0.1', 0), Store) as store, \
-            patch.object(server, 'mock_table', return_value=response), \
             patch('pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True), \
             patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
                   side_effect=AssertionError('Python commit')):
@@ -179,7 +178,7 @@ def test_write_ray_reuses_coordination_without_switching_local_writer(tmp_path, 
     module.write_paimon_dataset = Mock()
     dataset = object()
     with patch.dict('sys.modules', {'pypaimon.write.ray_datasink': module}), \
-            patch('pypaimon.write.table_write.create_python_write', side_effect=AssertionError('Python writer')):
+            patch('pypaimon.execution.python.write.builder.new_writer', side_effect=AssertionError('Python writer')):
         assert writer.write_ray(dataset, overwrite=True, concurrency=3,
                                 ray_remote_args={'num_cpus': 2}, hash_fixed_precluster='map_groups',
                                 static_partition=partition) is None
@@ -323,7 +322,7 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
 
 
 @pytest.mark.parametrize('query_auth', ['true', 'on'])
-@pytest.mark.parametrize('invalid', [None, 'fresh-uuid', 'captured-uuid', 'captured-path', 'captured-branch'])
+@pytest.mark.parametrize('invalid', [None, 'captured-uuid', 'captured-path', 'captured-branch'])
 @pytest.mark.execution_defaults
 def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_catalog, query_auth, invalid):
     from pypaimon.schema.data_types import AtomicType
@@ -333,32 +332,19 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     table = _table(catalog, guarded=True).copy({'query-auth.enabled': query_auth})
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
-    native_catalog = Mock()
-    resolved = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
-    native_catalog.get_table.return_value = resolved
-    resolved.location.return_value = table.table_path
-    resolved.uuid.return_value = (
-        'replacement-uuid' if invalid == 'fresh-uuid' else table.catalog_environment.uuid)
-    resolved.branch.return_value = 'main'
-    resolved.copy_with_resolved_schema.return_value = resolved
     captured = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
     captured.location.return_value = '/different' if invalid == 'captured-path' else table.table_path
     captured.uuid.return_value = (
         'replacement-uuid' if invalid == 'captured-uuid' else table.catalog_environment.uuid)
     captured.branch.return_value = 'dev' if invalid == 'captured-branch' else 'main'
     captured.copy_with_resolved_schema.return_value = captured
-    with patch('pypaimon.execution.native.table._table_catalog', return_value=native_catalog), \
+    with patch('pypaimon.execution.native.table._table_catalog', side_effect=AssertionError('reopen')), \
             patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
         result = create_native_write_table(table)
-    native_catalog.get_table.assert_called_once_with(('default', 't'))
-    resolved.copy_with_resolved_schema.assert_not_called()
     if invalid is not None:
         assert result is None
         captured.copy_with_resolved_schema.assert_not_called()
-        if invalid == 'fresh-uuid':
-            restore.assert_not_called()
-        else:
-            restore.assert_called_once_with(table, for_write=True)
+        restore.assert_called_once_with(table, for_write=True)
         return
     assert result is captured
     restore.assert_called_once_with(table, for_write=True)
@@ -373,8 +359,7 @@ def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_ca
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
-    with patch('pypaimon.execution.native.write.native_update.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
+    with patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
         assert _native_row_id_table(table) is create.return_value
     create.assert_called_once_with(table)
 

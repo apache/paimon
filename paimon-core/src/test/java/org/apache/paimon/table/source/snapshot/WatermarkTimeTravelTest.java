@@ -20,8 +20,10 @@ package org.apache.paimon.table.source.snapshot;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
@@ -31,14 +33,18 @@ import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.paimon.CoreOptions.SCAN_VERSION;
 import static org.apache.paimon.CoreOptions.SCAN_WATERMARK;
 import static org.apache.paimon.testutils.assertj.PaimonAssertions.anyCauseMatches;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -51,6 +57,43 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * {@link StaticFromWatermarkStartingScanner} &rarr; {@code SnapshotManager.laterOrEqualWatermark}).
  */
 public class WatermarkTimeTravelTest extends ScannerTestBase {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testInvalidWatermarkVersion(boolean primaryKey) throws Exception {
+        createTableWithWatermarks(primaryKey);
+        assertThat(scan(atVersion("1"))).containsExactly("+I 1|0|0");
+        assertThat(scan(atVersion("watermark-100"))).containsExactly("+I 1|0|0");
+        for (String version :
+                Arrays.asList("watermark-abc", "watermark-", "watermark-9223372036854775808")) {
+            assertInvalidVersion(atVersion(version), SCAN_WATERMARK.key());
+        }
+        assertInvalidVersion(atVersion("missing"), "Tag 'missing' doesn't exist");
+
+        // An existing tag takes precedence even when its name looks like an invalid watermark.
+        table.createTag("watermark-abc", 1);
+        assertThat(scan(atVersion("watermark-abc"))).containsExactly("+I 1|0|0");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReplaceSnapshotWithInvalidVersion(boolean primaryKey) throws Exception {
+        createTableWithWatermarks(primaryKey);
+        FileStoreTable historical =
+                table.copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        assertThat(scan(historical)).containsExactly("+I 1|0|0");
+
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), null);
+        options.put(CoreOptions.SCAN_MODE.key(), null);
+        assertThat(scan(historical.copy(options)))
+                .containsExactlyInAnyOrder("+I 1|0|0", "+I 1|1|100");
+
+        options.put(SCAN_VERSION.key(), "watermark-abc");
+        assertInvalidVersion(historical.copy(options), SCAN_WATERMARK.key());
+        options.put(SCAN_VERSION.key(), "missing");
+        assertInvalidVersion(historical.copy(options), "Tag 'missing' doesn't exist");
+    }
 
     @Test
     public void testScanWatermarkWithDenseWatermarks() throws Exception {
@@ -223,6 +266,34 @@ public class WatermarkTimeTravelTest extends ScannerTestBase {
             messages.forEach(committable::addFileCommittable);
             ((TableCommitImpl) commit).commit(committable);
         }
+    }
+
+    private void createTableWithWatermarks(boolean primaryKey) throws Exception {
+        Options conf = new Options();
+        conf.set(CoreOptions.WRITE_ONLY, true);
+        if (primaryKey) {
+            conf.set(CoreOptions.MERGE_ENGINE, CoreOptions.MergeEngine.PARTIAL_UPDATE);
+        }
+        table = createFileStoreTable(primaryKey, conf, new Path(tablePath, "versions"));
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            commitRow(write, commit, 0, 100L, 0);
+            commitRow(write, commit, 1, 200L, 1);
+        }
+    }
+
+    private FileStoreTable atVersion(String version) {
+        return table.copy(Collections.singletonMap(SCAN_VERSION.key(), version));
+    }
+
+    private static void assertInvalidVersion(FileStoreTable invalid, String message) {
+        assertThatThrownBy(() -> invalid.newScan().plan())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(message);
+    }
+
+    private List<String> scan(FileStoreTable selected) throws Exception {
+        return getResult(selected.newRead(), selected.newScan().plan().splits());
     }
 
     private List<String> scanFromWatermark(long watermark) throws Exception {

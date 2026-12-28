@@ -25,6 +25,7 @@ import unittest
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.system.manifests_table import ManifestsTable
 
@@ -167,7 +168,7 @@ class ManifestsTableTest(unittest.TestCase):
         rows = _read(system)
         self.assertEqual(1, rows.num_rows)
         # Only the Rust reader renders this partition type in manifest statistics.
-        native = system.base_table.options.native_read_enabled()
+        native = is_rust_table(system.base_table)
         self.assertEqual(["{1.5}" if native else None], rows.column("min_partition_stats").to_pylist())
         self.assertEqual(["{2.5}" if native else None], rows.column("max_partition_stats").to_pylist())
 
@@ -178,7 +179,7 @@ class ManifestsTableTest(unittest.TestCase):
         rows = _read(system)
         self.assertEqual(1, rows.num_rows)
         # Only the Rust reader renders this partition type in manifest statistics.
-        native = system.base_table.options.native_read_enabled()
+        native = is_rust_table(system.base_table)
         self.assertEqual(["{a}" if native else None], rows.column("min_partition_stats").to_pylist())
         self.assertEqual(["{b}" if native else None], rows.column("max_partition_stats").to_pylist())
 

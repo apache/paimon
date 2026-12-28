@@ -28,6 +28,7 @@ import org.apache.paimon.utils.RoaringNavigableMap64;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.paimon.utils.Preconditions.checkState;
@@ -101,16 +102,35 @@ final class BTreePostingList {
     }
 
     static long[] deserialize(MemorySlice slice, int maxRowIds) throws IOException {
+        return deserialize(slice, maxRowIds, null);
+    }
+
+    static long[] deserialize(
+            MemorySlice slice, int maxRowIds, @Nullable RoaringNavigableMap64 rowIdFilter)
+            throws IOException {
         checkArgument(maxRowIds >= 0, "Max row id count must not be negative.");
         MemorySliceInput input = slice.toInput();
         int type = input.readUnsignedByte();
         switch (type) {
             case SINGLE:
-                return maxRowIds == 0 ? new long[0] : new long[] {input.readVarLenLong()};
+                if (maxRowIds == 0) {
+                    return new long[0];
+                }
+                long rowId = input.readVarLenLong();
+                return rowIdFilter == null || rowIdFilter.contains(rowId)
+                        ? new long[] {rowId}
+                        : new long[0];
             case DELTA_LIST:
-                return deserializeDeltaList(input, maxRowIds);
+                return deserializeDeltaList(input, maxRowIds, rowIdFilter);
             case ROARING:
-                return first(readRoaring(input), maxRowIds);
+                if (maxRowIds == 0) {
+                    return new long[0];
+                }
+                RoaringNavigableMap64 bitmap = readRoaring(input);
+                if (rowIdFilter != null) {
+                    bitmap.and(rowIdFilter);
+                }
+                return first(bitmap, maxRowIds);
             default:
                 throw new IllegalStateException("Unknown BTree posting list type: " + type);
         }
@@ -240,7 +260,8 @@ final class BTreePostingList {
         }
     }
 
-    private static long[] deserializeDeltaList(MemorySliceInput input, int maxRowIds) {
+    private static long[] deserializeDeltaList(
+            MemorySliceInput input, int maxRowIds, @Nullable RoaringNavigableMap64 rowIdFilter) {
         int count = readDeltaCount(input);
         int resultLength = Math.min(count, maxRowIds);
         if (resultLength == 0) {
@@ -248,11 +269,18 @@ final class BTreePostingList {
         }
 
         long[] result = new long[resultLength];
-        result[0] = input.readVarLenLong();
-        for (int i = 1; i < resultLength; i++) {
-            result[i] = result[i - 1] + readPositiveDelta(input);
+        long rowId = input.readVarLenLong();
+        int matched = 0;
+        if (rowIdFilter == null || rowIdFilter.contains(rowId)) {
+            result[matched++] = rowId;
         }
-        return result;
+        for (int i = 1; i < count && matched < resultLength; i++) {
+            rowId += readPositiveDelta(input);
+            if (rowIdFilter == null || rowIdFilter.contains(rowId)) {
+                result[matched++] = rowId;
+            }
+        }
+        return matched == result.length ? result : Arrays.copyOf(result, matched);
     }
 
     private static int readDeltaCount(MemorySliceInput input) {

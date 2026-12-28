@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
 from pypaimon.schema.data_types import AtomicType, DataField
 

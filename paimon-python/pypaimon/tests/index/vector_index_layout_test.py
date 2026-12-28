@@ -97,10 +97,10 @@ def test_authorized_vector_build_uses_native_grant(rest_catalog, monkeypatch, ex
     server.table_query_auth_store[name] = AuthTableQueryResponse(column_masking={'status': '{"name":"NULL"}'})
     with pytest.raises(RuntimeError, match='unrestricted'):
         table.create_global_index('embedding', 'ivf-flat', options=RANGE, execution=execution)
-    assert not indexes._files(table)
+    assert not table.latest_snapshot().index_manifest
     server.table_query_auth_store[name] = AuthTableQueryResponse()
     assert table.create_global_index('embedding', 'ivf-flat', options=RANGE, execution=execution)
-    assert indexes._files(table)
+    assert table.latest_snapshot().index_manifest
 
 
 def test_centroid_hybrid_string_filter_without_python_text_reader(catalog):

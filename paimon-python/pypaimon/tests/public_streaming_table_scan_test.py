@@ -74,8 +74,6 @@ def test_all_streaming_entrypoints_select_native_without_python_resources(table,
     core = Mock()
     expected = Plan([], 7)
     with ExitStack() as stack:
-        stack.enter_context(patch(
-            'pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
         for resource in ('FileScanner', 'ManifestListManager', 'ManifestFileManager'):
             target = 'pypaimon.execution.python.read.streaming_table_scan.' + resource
             stack.enter_context(patch(target, side_effect=AssertionError(target)))

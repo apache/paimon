@@ -28,6 +28,7 @@ import org.apache.paimon.format.FormatReaderContext;
 import org.apache.paimon.format.FormatReaderFactory;
 import org.apache.paimon.format.FormatWriter;
 import org.apache.paimon.format.SupportsDirectWrite;
+import org.apache.paimon.format.lance.jni.LanceReader;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -37,19 +38,140 @@ import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 
+import com.lancedb.lance.file.LanceFileReader;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /** Test read write for lance file format. */
 public class LanceReaderWriterTest {
+
+    @Test
+    void testSchemaFailureClosesFileAndAllocator() throws Exception {
+        LanceFileReader file = mock(LanceFileReader.class);
+        IllegalStateException failure = new IllegalStateException("schema unavailable");
+        when(file.schema()).thenThrow(failure);
+        IOException closeFailure = new IOException("file close failed");
+        doThrow(closeFailure).when(file).close();
+        ArgumentCaptor<BufferAllocator> allocator = ArgumentCaptor.forClass(BufferAllocator.class);
+        try (MockedStatic<LanceFileReader> files = mockStatic(LanceFileReader.class)) {
+            files.when(() -> LanceFileReader.open(any(), any(), allocator.capture()))
+                    .thenReturn(file);
+            assertThatThrownBy(
+                            () ->
+                                    new LanceReader(
+                                            "test.lance",
+                                            RowType.of(DataTypes.INT()),
+                                            null,
+                                            16,
+                                            Collections.emptyMap()))
+                    .isSameAs(failure);
+            verify(file).close();
+            assertThat(failure.getSuppressed()).containsExactly(closeFailure);
+            assertThatThrownBy(allocator.getValue()::assertOpen)
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void testCloseContinuesAfterArrowFailure() throws Exception {
+        LanceFileReader file = mock(LanceFileReader.class);
+        ArrowReader batches = mock(ArrowReader.class);
+        RowType type = RowType.of(DataTypes.INT());
+        Field field = Field.nullable(type.getFieldNames().get(0), new ArrowType.Int(32, true));
+        when(file.schema()).thenReturn(new Schema(Collections.singletonList(field)));
+        when(file.readAll(any(), isNull(), anyInt())).thenReturn(batches);
+        IOException failure = new IOException("batch close failed");
+        IOException closeFailure = new IOException("file close failed");
+        doThrow(failure).when(batches).close();
+        doThrow(closeFailure).when(file).close();
+        ArgumentCaptor<BufferAllocator> allocator = ArgumentCaptor.forClass(BufferAllocator.class);
+        try (MockedStatic<LanceFileReader> files = mockStatic(LanceFileReader.class)) {
+            files.when(() -> LanceFileReader.open(any(), any(), allocator.capture()))
+                    .thenReturn(file);
+            LanceReader reader =
+                    new LanceReader("test.lance", type, null, 16, Collections.emptyMap());
+            assertThatThrownBy(reader::close).isSameAs(failure);
+            assertThat(failure.getSuppressed()).containsExactly(closeFailure);
+            assertThatThrownBy(allocator.getValue()::assertOpen)
+                    .isInstanceOf(IllegalStateException.class);
+            reader.close();
+            verify(file).close();
+            verify(batches).close();
+        }
+    }
+
+    @Test
+    void testReadAllFailureClosesFileAndAllocator() throws Exception {
+        LanceFileReader file = mock(LanceFileReader.class);
+        RowType type = RowType.of(DataTypes.INT());
+        Field field = Field.nullable(type.getFieldNames().get(0), new ArrowType.Int(32, true));
+        when(file.schema()).thenReturn(new Schema(Collections.singletonList(field)));
+        IOException failure = new IOException("stream initialization failed");
+        when(file.readAll(any(), isNull(), anyInt())).thenThrow(failure);
+        ArgumentCaptor<BufferAllocator> allocator = ArgumentCaptor.forClass(BufferAllocator.class);
+        try (MockedStatic<LanceFileReader> files = mockStatic(LanceFileReader.class)) {
+            files.when(() -> LanceFileReader.open(any(), any(), allocator.capture()))
+                    .thenReturn(file);
+            assertThatThrownBy(
+                            () ->
+                                    new LanceReader(
+                                            "test.lance", type, null, 16, Collections.emptyMap()))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessage("Failed to open Lance file: test.lance")
+                    .hasCause(failure);
+            verify(file).close();
+            assertThatThrownBy(allocator.getValue()::assertOpen)
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void testOpenFailureClosesAllocator() throws Exception {
+        IOException failure = new IOException("file open failed");
+        ArgumentCaptor<BufferAllocator> allocator = ArgumentCaptor.forClass(BufferAllocator.class);
+        try (MockedStatic<LanceFileReader> files = mockStatic(LanceFileReader.class)) {
+            files.when(() -> LanceFileReader.open(any(), any(), allocator.capture()))
+                    .thenThrow(failure);
+            assertThatThrownBy(
+                            () ->
+                                    new LanceReader(
+                                            "test.lance",
+                                            RowType.of(DataTypes.INT()),
+                                            null,
+                                            16,
+                                            Collections.emptyMap()))
+                    .hasCause(failure);
+            assertThatThrownBy(allocator.getValue()::assertOpen)
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
 
     @Test
     public void testWriteAndRead(@TempDir java.nio.file.Path tempDir) throws Exception {

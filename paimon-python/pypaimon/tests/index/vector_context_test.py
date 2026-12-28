@@ -64,7 +64,6 @@ def test_unused_context_attributes_preserve_native_vector_execution(option, batc
     queries = [[1.0, 0.0], [0.0, 1.0]] if batch else [1.0, 0.0]
     with patch.object(loader, 'load', side_effect=AssertionError('Python catalog was reconstructed')), \
             patch.object(native_vector_search, 'is_rust_table', return_value=True), \
-            patch.object(native_vector_search, 'native_runtime_available', return_value=True), \
             patch.object(native_vector_search, '_native_table', return_value=native_table) as resolve:
         result = native_vector_search.try_native_vector_search(builder, queries, batch=batch)
     assert result is not None

@@ -18,7 +18,6 @@
 """Public file scans dispatch without constructing the other backend."""
 
 from contextlib import ExitStack
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -27,14 +26,11 @@ import pytest
 from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.execution.native.read.file_scan import from_native_file_plan
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.read.plan import Plan
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_message_serializer import serialize_commit_message
 
 
 SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string())])
@@ -70,7 +66,6 @@ def test_public_file_scanner_does_not_initialize_python(table, method):
         for target in ('FileScanner', 'ManifestListManager'):
             stack.enter_context(patch('pypaimon.execution.python.read.table_scan.' + target,
                                       side_effect=AssertionError('Python execution constructed')))
-        stack.enter_context(patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
         scan = table.new_read_builder().new_scan()
         facade = scan.file_scanner
         assert facade is scan.file_scanner
@@ -355,17 +350,11 @@ def test_raw_file_planning_preserves_all_files_before_limit_and_shard(table):
 def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
     messages = _append(table, [{'id': 1, 'pt': '甲🙂'}])
     entry_message = messages[0]
-    payload = serialize_commit_message(CommitMessage(
-        entry_message.partition, entry_message.bucket, [entry_message.new_files[0]]),
-        table.partition_keys_fields)
-    entry = SimpleNamespace(kind=0, bucket=entry_message.bucket, total_buckets=7,
-                            _to_commit_message=lambda: SimpleNamespace(serialize=lambda: payload))
-    plan = SimpleNamespace(files=lambda: [entry], snapshot_id=lambda: 3)
-    entries, snapshot = from_native_file_plan(table, plan)
-    assert snapshot == 3 and len(entries) == 1
-    decoded = entries[0]
-    assert decoded.partition.values == ['甲🙂'] and decoded.total_buckets == 7
-    assert decoded.file.file_path == entry_message.new_files[0].file_path
+    decoded, = table.new_read_builder().new_scan().file_scanner.plan_files()
+    assert decoded.partition.values == ['甲🙂'] and decoded.total_buckets == table.total_buckets
+    assert decoded.file.file_name == entry_message.new_files[0].file_name
+    if isinstance(table, RustTable):
+        assert decoded.file.file_path == entry_message.new_files[0].file_path
     assert decoded.file.max_sequence_number == entry_message.new_files[0].max_sequence_number
     assert decoded.file.schema_id == entry_message.new_files[0].schema_id
 

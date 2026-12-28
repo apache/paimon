@@ -34,8 +34,8 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.cli.cli import main
 from pypaimon.common.json_util import JSON
 from pypaimon.data.timestamp import Timestamp
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
@@ -195,6 +195,17 @@ class CliTableTest(unittest.TestCase):
                             ('base-2', [metas[0]]), ('delta-2', [metas[1]]), ('change-2', [metas[2]])):
             manager.write(name, files)
         return identifier, table, entry
+
+    @staticmethod
+    def _replace_manifest(table, name, entries):
+        manager = ManifestFileManager(table)
+        manager.write(name, entries)
+        size = os.path.getsize(os.path.join(manager.manifest_path, name))
+        lists = ManifestListManager(table)
+        for manifest_list in (('base-1', 'base-2') if name == 'manifest-base' else ('delta-2',)):
+            metas = lists.read(manifest_list)
+            lists.write(manifest_list, [replace(meta, file_size=size) if meta.file_name == name else meta
+                                        for meta in metas])
 
     def _use_python_metadata(self):
         # Fault injection into Python storage managers needs a Python catalog.
@@ -1196,7 +1207,7 @@ class CliTableTest(unittest.TestCase):
         added = replace(entry, file=replace(entry.file, file_name='data-added.parquet',
                                             delete_row_count=0, first_row_id=9007199254740993))
         bucket = replace(added, bucket=1, file=replace(added.file, file_name='data-bucket.parquet', first_row_id=None))
-        ManifestFileManager(table).write('manifest-delta', [replace(entry, kind=1), added, bucket])
+        self._replace_manifest(table, 'manifest-delta', [replace(entry, kind=1), added, bucket])
         latest = table.snapshot_manager().get_latest_snapshot()
         with patch.object(SnapshotManager, 'get_latest_snapshot',
                           side_effect=[latest, AssertionError('resolved twice')]):
@@ -1304,7 +1315,7 @@ class CliTableTest(unittest.TestCase):
         from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
         from pypaimon.index.index_file_meta import IndexFileMeta
         from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange
 
@@ -1369,9 +1380,8 @@ class CliTableTest(unittest.TestCase):
         embedded = replace(entry, file=replace(entry.file, embedded_index=V1))
         external = replace(entry, file=replace(entry.file, file_name='data-new.parquet',
                                                extra_files=['data-new.index']))
-        manifests = ManifestFileManager(table)
-        manifests.write('manifest-base', [embedded])
-        manifests.write('manifest-delta', [replace(embedded, kind=1), external])
+        self._replace_manifest(table, 'manifest-base', [embedded])
+        self._replace_manifest(table, 'manifest-delta', [replace(embedded, kind=1), external])
         bucket = Path(table.table_path) / 'bucket-0'
         bucket.mkdir()
         (bucket / 'data-new.index').write_bytes(V2)
@@ -1416,7 +1426,7 @@ class CliTableTest(unittest.TestCase):
 
         indexed = replace(entry, file=replace(entry.file, file_name='data-new.parquet',
                                               extra_files=['data-new.index']))
-        ManifestFileManager(table).write('manifest-delta', [indexed])
+        self._replace_manifest(table, 'manifest-delta', [indexed])
         index = Path(table.table_path) / 'bucket-0' / 'data-new.index'
         index.parent.mkdir()
         for content in (None, b'broken'):
@@ -1433,7 +1443,7 @@ class CliTableTest(unittest.TestCase):
         identifier, table, entry = self._create_manifest_table(primary_keys=['id'], options={'bucket': '1'})
         replacement = replace(entry, file=replace(entry.file, file_name='data-new.parquet'))
         additional = replace(entry, file=replace(entry.file, file_name='data-other.parquet'))
-        ManifestFileManager(table).write('manifest-delta', [replace(entry, kind=1), replacement, additional])
+        self._replace_manifest(table, 'manifest-delta', [replace(entry, kind=1), replacement, additional])
         snapshot = table.snapshot_manager().get_latest_snapshot()
         with patch.object(SnapshotManager, 'get_latest_snapshot',
                           side_effect=[snapshot, AssertionError('resolved twice')]):
@@ -1457,7 +1467,7 @@ class CliTableTest(unittest.TestCase):
         identifier, table, entry = self._create_manifest_table(options={'row-tracking.enabled': 'true'}, suffix='rows')
         start = 9007199254740993
         tracked = replace(entry, file=replace(entry.file, first_row_id=start))
-        ManifestFileManager(table).write('manifest-base', [tracked])
+        self._replace_manifest(table, 'manifest-base', [tracked])
         result = json.loads(self._run_table_command_success('list-file-key-ranges', identifier, '--snapshot-id', '1',
                                                             '-f', 'json'))
         row, = result['file_key_ranges']
@@ -2536,6 +2546,18 @@ class CliTableTest(unittest.TestCase):
                 self.assertNotIn('Alice', output)
                 self.assertNotIn('Bob', output)
 
+    def test_cli_table_read_with_where_timestamp(self):
+        identifier = 'test_db.where_timestamp'
+        pa_schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('ts', pa.timestamp('us'))])
+        schema = Schema.from_pyarrow_schema(pa_schema, primary_keys=['id'], options={'bucket': '1'})
+        self.catalog.create_table(identifier, schema, False)
+        self._append_table_row(identifier, id=1, ts=datetime(2020, 1, 1, microsecond=123456))
+
+        output = self._run_table_command_success(
+            'read', identifier, '--snapshot-id', '1', '--select', 'id', '--format', 'json',
+            '--where', "ts = '2020-01-01 00:00:00.123456'")
+        self.assertEqual([{'id': 1}], json.loads(output))
+
     def test_cli_table_read_with_where_and(self):
         """Test table read with --where AND condition via CLI."""
         with patch('sys.argv',
@@ -2829,23 +2851,15 @@ class CliTableTest(unittest.TestCase):
                 self.assertIn('dt=2024-01-01,region=us', output)
                 self.assertIn('dt=2024-01-02,region=eu', output)
 
-    def test_cli_table_list_partitions_with_pattern(self):
-        """Test list-partitions command with --pattern filter."""
-        self._create_partitioned_table()
-
-        with patch('sys.argv',
-                   ['paimon', '-c', self.config_file,
-                    'table', 'list-partitions', 'test_db.partitioned',
-                    '--pattern', 'dt=2024-01-01*']):
-            with patch('sys.stdout', new_callable=StringIO) as mock_stdout:
-                try:
+    def test_cli_filesystem_list_partitions_rejects_pattern(self):
+        with patch('sys.argv', ['paimon', '-c', self.config_file,
+                                'table', 'list-partitions', 'test_db.partitioned',
+                                '--pattern', 'dt=2024-01-01*']):
+            with patch('sys.stderr', new_callable=StringIO) as stderr:
+                with self.assertRaises(SystemExit) as error:
                     main()
-                except SystemExit:
-                    pass
-
-                output = mock_stdout.getvalue()
-                self.assertIn('dt=2024-01-01,region=us', output)
-                self.assertNotIn('dt=2024-01-02', output)
+                self.assertEqual(error.exception.code, 1)
+                self.assertIn('does not support partition name patterns', stderr.getvalue())
 
     def test_cli_table_read_format_json(self):
         """Test table read with --format json output."""

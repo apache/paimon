@@ -26,6 +26,7 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
@@ -279,7 +280,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         ]
         for column, value in rejected:
             with self.subTest(column=column, value=value):
-                with self.assertRaisesRegex(RuntimeError, 'Unsupported default value'):
+                with self.assertRaisesRegex((RuntimeError, ValueError), 'Unsupported default value'):
                     self.catalog.alter_table(table_name, [
                         SchemaChange.update_column_default_value([column], value)])
         self.assertEqual(0, self.catalog.get_table(table_name).table_schema.id)
@@ -865,7 +866,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.assertGreater(len(rows_new), 0,
                            "after DROP_PARTITION_INDEX, new value should read")
 
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         snap = table_after.snapshot_manager().get_latest_snapshot()
         entries = (IndexManifestFile(table_after).read(snap.index_manifest)
                    if snap.index_manifest else [])
@@ -1046,7 +1047,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()
         reader = read_builder.new_read()
-        if not table.options.native_enabled():
+        if not is_rust_table(table):
             with self.assertRaisesRegex(NotImplementedError, f"Reading '{file_format}' format is not yet supported"):
                 reader.to_arrow(splits)
             return

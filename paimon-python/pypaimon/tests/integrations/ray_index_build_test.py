@@ -104,8 +104,7 @@ def native_protocol(monkeypatch):
     # which leaves stale package attributes for Python 3.10's mock resolver.
     monkeypatch.setattr(sdk, 'GlobalIndexBuildBuilder', SimpleNamespace(supports_index_type=lambda kind: True))
     monkeypatch.setitem(sys.modules, 'ray', scheduler)
-    with patch(module + '.native_runtime_available', return_value=True), \
-            patch(module + '._native_table', return_value=native_table), \
+    with patch(module + '._native_table', return_value=native_table), \
             patch(module + '.from_native_commit_messages', side_effect=lambda table, messages: messages), \
             patch('pypaimon.execution.python.globalindex.create_global_index.PythonGlobalIndexBuilder',
                   side_effect=AssertionError('Python index execution')):

@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.tests.write.commit_semantics_test import _publication
 
 

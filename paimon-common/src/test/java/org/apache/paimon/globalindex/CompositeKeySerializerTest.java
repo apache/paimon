@@ -90,6 +90,25 @@ class CompositeKeySerializerTest {
                         GenericRow.of(BinaryString.fromString("b"), -1)));
     }
 
+    @Test
+    void testSliceComparisonDoesNotDeserializeStrings() {
+        KeySerializer serializer =
+                new KeySerializer.StringSerializer() {
+                    @Override
+                    public Object deserialize(MemorySlice data) {
+                        throw new AssertionError("Slice comparison must not deserialize a string.");
+                    }
+                };
+        assertOrdering(
+                serializer,
+                Arrays.asList(
+                        BinaryString.fromString(""),
+                        BinaryString.fromString("a"),
+                        BinaryString.fromString("aa"),
+                        BinaryString.fromString("b"),
+                        BinaryString.fromString("中文")));
+    }
+
     private void assertOrdering(KeySerializer serializer, List<?> keys) {
         Comparator<MemorySlice> comparator = serializer.createSliceComparator();
         List<MemorySlice> left = new ArrayList<>();

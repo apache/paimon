@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema, Table
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
 from pypaimon.read.datasource.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
@@ -177,11 +178,12 @@ def test_pin_validates_before_replacing_selectors(catalog, options):
     table = catalog.get_table("db.events")
     _write(table)
     view = table.copy(options)
-    with pytest.raises(ValueError):
+    error = (ValueError, NotImplementedError) if options.get("scan.mode") == "compacted-full" else ValueError
+    with pytest.raises(error):
         view.new_read_builder().new_scan().plan()
-    with pytest.raises(ValueError):
+    with pytest.raises(error):
         view.pin_read_view()
-    with pytest.raises(ValueError):
+    with pytest.raises(error):
         view.copy_with_snapshot(table.latest_snapshot())
 
 
@@ -212,8 +214,7 @@ def test_restored_incremental_tag_scan_respects_captured_snapshot(catalog):
         "incremental-between-tag-to-snapshot": "true",
     })
     pinned = selected.copy_with_snapshot(head)
-    view = pickle.loads(pickle.dumps(pinned.metadata_reader().pinned_view()))
-    restored = view.restore(catalog.get_table("db.events"))
+    restored = pickle.loads(pickle.dumps(pinned))
     for source, count in [(selected, 2), (pinned, 1), (restored, 1)]:
         builder = source.new_read_builder()
         plan = builder.new_scan().plan()
@@ -251,7 +252,7 @@ def test_format_table_as_merge_source(catalog, tmp_path):
     source = FormatTable(base.file_io, base.identifier, base.schema(), str(tmp_path / "source"), Format.PARQUET)
     _write(source)
     # A manually constructed FormatTable is a Python source.
-    if target.options.native_write_enabled():
+    if is_rust_table(target):
         with pytest.raises(ValueError, match="same execution backend"):
             target.new_batch_write_builder().new_update().merge_into(
                 source, on=["id"], when_not_matched=[WhenNotMatched(insert="*")])

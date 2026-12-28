@@ -27,6 +27,7 @@ from pypaimon.catalog.catalog_exception import DatabaseAlreadyExistException, Ta
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.bucket_mode import BucketMode
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 if sys.version_info[:2] == (3, 6):
@@ -699,62 +700,30 @@ class RESTSimpleTest(RESTBaseTest):
         self.assertEqual(expected, actual)
 
     def test_create_drop_database_table(self):
-        # test create database
-        self.rest_catalog.create_database("db1", False)
+        catalog = self.rest_catalog
+        catalog.create_database("db1", False)
+        with raises_catalog_error(catalog, DatabaseAlreadyExistException, 409, match="db1"):
+            catalog.create_database("db1", False)
+        catalog.create_database("db1", True)
 
-        with self.assertRaises(DatabaseAlreadyExistException) as context:
-            self.rest_catalog.create_database("db1", False)
+        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
+        catalog.create_table("db1.tbl1", schema, False)
+        with raises_catalog_error(catalog, TableAlreadyExistException, 409, match=r"db1\.tbl1"):
+            catalog.create_table("db1.tbl1", schema, False)
+        catalog.create_table("db1.tbl1", schema, True)
 
-        self.assertEqual("db1", context.exception.database)
-
-        try:
-            self.rest_catalog.create_database("db1", True)
-        except DatabaseAlreadyExistException:
-            self.fail("create_database with ignore_if_exists=True should not raise DatabaseAlreadyExistException")
-
-        # test create table
-        self.rest_catalog.create_table("db1.tbl1",
-                                       Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt']),
-                                       False)
-        with self.assertRaises(TableAlreadyExistException) as context:
-            self.rest_catalog.create_table("db1.tbl1",
-                                           Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt']),
-                                           False)
-        self.assertEqual("db1.tbl1", context.exception.identifier.get_full_name())
-
-        try:
-            self.rest_catalog.create_table("db1.tbl1",
-                                           Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt']),
-                                           True)
-        except TableAlreadyExistException:
-            self.fail("create_table with ignore_if_exists=True should not raise TableAlreadyExistException")
-
-        # test drop database cascade false
-        with self.assertRaises(ValueError) as context:
+        with self.assertRaisesRegex(ValueError, "Database db1 is not empty"):
             self.rest_catalog.drop_database("db1", False, False)
-        self.assertIn("Database db1 is not empty", str(context.exception))
 
-        # test drop table
-        self.rest_catalog.drop_table("db1.tbl1", False)
-        with self.assertRaises(TableNotExistException) as context:
-            self.rest_catalog.drop_table("db1.tbl1", False)
-        self.assertEqual("db1.tbl1", context.exception.identifier.get_full_name())
+        catalog.drop_table("db1.tbl1", False)
+        with raises_catalog_error(catalog, TableNotExistException, 404, match=r"db1\.tbl1"):
+            catalog.drop_table("db1.tbl1", False)
+        catalog.drop_table("db1.tbl1", True)
 
-        try:
-            self.rest_catalog.drop_table("db1.tbl1", True)
-        except TableNotExistException:
-            self.fail("drop_table with ignore_if_not_exists=True should not raise TableNotExistException")
-
-        # test drop database
-        self.rest_catalog.drop_database("db1", False)
-        with self.assertRaises(DatabaseNotExistException) as context:
-            self.rest_catalog.drop_database("db1", False)
-        self.assertEqual("db1", context.exception.database)
-
-        try:
-            self.rest_catalog.drop_database("db1", True)
-        except DatabaseNotExistException:
-            self.fail("drop_database with ignore_if_not_exists=True should not raise DatabaseNotExistException")
+        catalog.drop_database("db1", False)
+        with raises_catalog_error(catalog, DatabaseNotExistException, 404, match="db1"):
+            catalog.drop_database("db1", False)
+        catalog.drop_database("db1", True)
 
         # test drop database cascade
         self.rest_catalog.create_database("db2", False)
@@ -762,9 +731,9 @@ class RESTSimpleTest(RESTBaseTest):
                                        Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt']),
                                        False)
         self.rest_catalog.drop_database("db2", False, True)
-        with self.assertRaises(DatabaseNotExistException) as context:
+        with raises_catalog_error(self.rest_catalog, DatabaseNotExistException, 404) as context:
             self.rest_catalog.get_database("db2")
-        self.assertEqual("Database db2 does not exist", str(context.exception))
+        self.assertIn("db2", str(context.value))
 
     def test_alter_table(self):
         catalog = self.rest_catalog
@@ -842,7 +811,7 @@ class RESTSimpleTest(RESTBaseTest):
         table = catalog.get_table(identifier)
         self.assertNotIn("write-buffer-size", table.table_schema.options)
 
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.rest_catalog, TableNotExistException, 404):
             catalog.alter_table(
                 "test_db_alter.non_existing_table",
                 [SchemaChange.add_column("col2", AtomicType("INT"))],

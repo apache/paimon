@@ -163,7 +163,7 @@ def test_rename_ignores_trailing_sequence_separator(tmp_path):
 def test_rename_sequence_field_rejects_empty_name(tmp_path):
     catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
     before = _read_sequence_field_table(options, "ts")
-    with pytest.raises(RuntimeError, match="non-whitespace character"):
+    with pytest.raises(ValueError, match="non-whitespace character"):
         catalog.alter_table("db.t", [
             SchemaChange.rename_column("ts", " ts"),
             SchemaChange.rename_column(" ts", ""),
@@ -228,7 +228,7 @@ def test_rename_control_character_column_preserves_python_sequence_order(tmp_pat
 
 def test_rename_sequence_field_rejects_unrepresentable_control_character(tmp_path):
     catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
-    with pytest.raises(RuntimeError, match="Cannot represent column"):
+    with pytest.raises(ValueError, match="Cannot represent column"):
         catalog.alter_table("db.t", [
             SchemaChange.rename_column("ts", " ts"),
             SchemaChange.rename_column(" ts", "\x1cstamp"),

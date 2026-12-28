@@ -41,6 +41,7 @@ Keep this boundary when adding or moving code:
 
 ```text
 pypaimon/
+  catalog/                      Public factory, shared catalog contracts and models
   common/
     arrow_predicate.py          Standalone Arrow predicate and transform helpers
     external_path_provider.py   Shared external file placement strategies
@@ -56,29 +57,36 @@ pypaimon/
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
   index/                        Shared index metadata, definitions and input routing
+  manifest/                     Reader contracts, manifest entries and schemas
   table/source/
-  table/system/                 SystemSplit metadata and common Arrow output
+  table/system/                 System table schemas, SystemSplit and Arrow output
   ray/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     python/
+      catalog/                  Filesystem and REST catalog implementations
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
+      manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners/readers and merge execution
-        search/                 Vector/text/hybrid search and Python factories
+        search/                 Vector/text/hybrid search, hit selection and batch lookup
+        system/                 System table materialization, filtering and projection
+        temporal.py             As-of, interpolation and window matching
         blob_view_lookup.py     Upstream Blob descriptor planning, loading and resolution
         interval_partition.py   Primary-key sorted-run grouping
         map_shared_shredding.py Physical MAP decoding and selected-column pruning
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
-      write/                    File writers, committers and update execution
+      write/                    Row-kind filtering, file writers, commits and updates
       globalindex/              Index file codecs, readers, writers and build algorithms
       index/                    Primary-key index source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
+      catalog/                  Rust catalog handles, loaders and REST adapter
       runtime.py                Lazy SDK discovery and process safety
       table.py                  Rust table/configuration bridge
-      read/                     Rust scan/read/search and system metadata adapters
+      manifest.py               Rust manifest readers
+      read/                     Rust scan/read/search, temporal and system metadata adapters
       write/                    Rust write/commit/update/index adapters
 ```
 
@@ -89,6 +97,13 @@ they do not inherit either backend. Documented public method signatures, default
 paths and supported subclass/instance hooks remain stable. Shared input/result
 contracts include schemas, predicates, plans, splits and commit messages.
 
+The factory selects the built-in filesystem or REST catalog before importing
+its concrete implementation. Both backends share filesystem paths, system
+table routing, REST response conversion and error mapping. Each backend owns
+its table construction, partition operations and external schema resolution.
+Explicit imports of the existing catalog classes remain available. JDBC and
+custom catalog registrations keep their own constructors.
+
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK
 just because it is installed. The factory selects the table implementation once
@@ -96,9 +111,8 @@ using `native.enabled`. The table and its copies retain that choice across
 planning, reading, writing and committing. When a native factory declines an
 operation, the adapter raises `NotImplementedError` with the option for selecting
 Python. Setup and execution failures propagate to the caller. A captured
-row-ID plan and its
-table must use the same backend, as must the source and target of a table
-MERGE. Shared plans and commit messages keep their public representations.
+row-ID plan and its table must use the same backend, as must the source and
+target of a table MERGE. Shared plans and commit messages keep their public representations.
 The public `TableScan.file_scanner`, `AsyncStreamingTableScan` and
 `StreamTableScan` are backend-neutral facades, including direct construction.
 Accessing file configuration does not construct a Python scanner. File plans
@@ -204,10 +218,11 @@ Python readers use the shared evaluator; Native reads pass the original rules to
 
 Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.
-Local and Native MERGE use shared `write` helpers without importing the public
-Ray package. Public Ray helper entry points delegate to those same helpers.
-System-table output applies common Arrow filtering/projection to `SystemSplit`
-results from either metadata provider without creating a Python file reader.
+Local and Ray MERGE take their executors from the target table. Ray prepares
+the update, delete and insert transforms before sending work to workers.
+Both backends plan a single lightweight `SystemSplit`. Its row count of one
+represents a task. The reader materializes the metadata and applies filters
+before projection and limit. Native readers pass these operations to Rust.
 
 Search readers accept an optional `SearchTaskExecutor` when executing a complete
 plan. `SearchTask` and its dependency/context transport contract stay in
@@ -225,8 +240,10 @@ raw and primary-key splits keep their own fields and index metadata. The Native
 adapter translates ordinary Python plans into these values, including plans
 made by Python scans or sent to another process. Existing snapshot and index
 metadata codecs are private adapters, rather than a public JSON plan protocol.
-Native primary-key result conversion also stays in the Native adapter; shared
-scored results keep only their metadata, validation and ownership contract.
+Native search results carry the Rust selection through pickle. Workers reuse
+the snapshot, scores and physical positions with their own table scan. Accessing
+mutable splits or row IDs transfers the selection to the caller, whose edits
+must be reflected by the next scan.
 Readers own the table, schema, query and filter. Native selection is retained
 after transport, and source subsets never add missing indexes or raw ranges.
 For Native, a plan without a captured snapshot must have no sources and never

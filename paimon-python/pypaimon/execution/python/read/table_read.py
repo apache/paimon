@@ -44,7 +44,7 @@ from pypaimon.read.read_type import adapter_output_paths
 from pypaimon.read.read_support import _batches_to_arrow, close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
-from pypaimon.schema.data_types import DataField, MapType, is_map_blob_type
+from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
 from pypaimon.table.row.offset_row import OffsetRow
 
 from pypaimon.read.constants import ROW_KIND_COLUMN, _DEFAULT_PREDICATE
@@ -90,6 +90,20 @@ class _RemainingRows:
 
 class PythonTableRead:
     """Read splits through Python readers with the facade's live configuration."""
+
+    @staticmethod
+    def read_torch_rows(dataset, splits, row_ids):
+        from pypaimon.read.datasource.torch_dataset import _RowIdRangeIndex
+        if isinstance(dataset._row_ids, _RowIdRangeIndex):
+            from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
+            rows = try_read_blob_batch(dataset, splits, row_ids)
+            if rows is not None:
+                return rows
+        return dataset._read_selected_rows(splits, row_ids)
+
+    @staticmethod
+    def requires_batch_iterator_cleanup(read, splits, effective):
+        return (effective >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits)
 
     def __init__(self, read):
         from pypaimon.read.variant_read_type import has_variant_extractions
@@ -151,6 +165,11 @@ class PythonTableRead:
 
     def read_rows(self, splits):
         read = self._read
+        _begin_auth_read(read, splits)
+        return self._rows(splits)
+
+    def _rows(self, splits):
+        read = self._read
         validate_read(read)
         limit = read.limit
         count = 0
@@ -187,7 +206,7 @@ class PythonTableRead:
     def _arrow_batch_generator(self, splits: List[Split], schema: pyarrow.Schema,
                                blob_parallelism: int = 1) -> Iterator[pyarrow.RecordBatch]:
         read = self._read
-        read._begin_auth_read(splits)
+        _begin_auth_read(read, splits)
         chunk_size = 65536
         # ``remaining`` tracks how many rows we are still allowed to emit
         # across all splits. ``None`` means unlimited.
@@ -277,7 +296,7 @@ class PythonTableRead:
         input ``splits`` list.
         """
         read = self._read
-        read._begin_auth_read(splits)
+        _begin_auth_read(read, splits)
         remaining_state = _RemainingRows(read.limit)
         results: List[Optional[List[pyarrow.RecordBatch]]] = [None] * len(splits)
         workers = min(effective, len(splits))
@@ -850,7 +869,7 @@ class PythonTableRead:
         read = self._read
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))
-        if read._should_run_parallel(splits, effective):
+        if _should_run_parallel(read, splits, effective):
             return self._to_arrow_parallel(splits, schema, effective, blob_parallelism)
 
         batches = self._arrow_batch_generator(splits, schema, blob_parallelism)
@@ -868,8 +887,58 @@ class PythonTableRead:
         read = self._read
         validate_read(read)
         effective = read._effective_parallelism(parallelism, len(splits))
-        if read._should_run_parallel(splits, effective):
+        if _should_run_parallel(read, splits, effective):
             blob_parallelism = read._cap_blob_parallelism(
                 min(effective, len(splits)), blob_parallelism)
         return self._arrow_batch_generator(
             splits, schema, blob_parallelism)
+
+
+def _should_run_parallel(read, splits, effective):
+    return effective >= 2 and len(splits) >= 2 and not _deferred_blob_limit_may_prune(read, splits)
+
+
+def _deferred_blob_limit_may_prune(read, splits):
+    if read.limit is None or not (read._deferred_blob_fields or _resolved_blob_fields(read)):
+        return False
+    remaining = read.limit
+    for split in splits:
+        count = split.merged_row_count()
+        if count is None or count > remaining:
+            return True
+        remaining -= count
+    return False
+
+
+def _resolved_blob_fields(read) -> set:
+    """Projected BLOB fields materialized before emitting a batch."""
+    options = read.table.options
+    if options.blob_as_descriptor():
+        return set()
+    if read.table.is_primary_key_table:
+        return {field.name for field in read._scan_read_type if is_blob_file_field(field)}
+    inline_fields = (
+        options.blob_descriptor_fields()
+        | options.blob_view_fields()
+    )
+    read_names = {
+        field.name
+        for field in getattr(read, '_scan_read_type', read._adapter_read_type)
+    }
+    return inline_fields & read_names
+
+
+def _begin_auth_read(self, splits):
+    """Refresh the schema the rules are validated against, once for this read.
+
+    Splits are read concurrently and temporal alignment gives each one its own rule object,
+    so a per-split refresh would ask the catalog once per worker; a per-reader one would let
+    a later read reuse a schema fetched for an earlier one.
+    """
+    from pypaimon.read.auth_support import latest_auth_fields
+
+    self._auth_schema = None
+    for split in splits:
+        if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
+            self._auth_schema = latest_auth_fields(self.table)
+            return

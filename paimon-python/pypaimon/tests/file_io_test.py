@@ -774,6 +774,25 @@ class GCSFileIOPathTest(unittest.TestCase):
 
 @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='64')
 class RangeReadSessionTest(unittest.TestCase):
+    def test_automatic_oss_range_budget(self):
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        def capacity(limit, auto=True):
+            session = RangeReadSession(limit, auto_oss=auto)
+            self.addCleanup(session.close)
+            return session.capacity
+
+        with patch('os.sched_getaffinity', return_value={1, 2}, create=True):
+            self.assertEqual(16, capacity(64))
+            self.assertEqual(4, capacity(4))
+            self.assertEqual(64, capacity(64, auto=False))
+        with patch('os.sched_getaffinity', return_value=set(range(24)), create=True):
+            self.assertEqual(64, capacity(64))
+        with patch('os.sched_getaffinity', side_effect=OSError, create=True), \
+                patch('os.cpu_count', side_effect=[3, None]):
+            self.assertEqual(24, capacity(64))
+            self.assertEqual(8, capacity(64))
+
     @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='1')
     def test_lower_idle_limit_is_shared_across_sessions(self):
         from io import BytesIO
@@ -860,6 +879,39 @@ class RangeReadSessionTest(unittest.TestCase):
         session.close()
         self.assertTrue(b.closed)
 
+    def test_auto_oss_gap_uses_positive_payload_lengths(self):
+        from io import BytesIO
+        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        io = LocalFileIO('file:///tmp', Options({}))
+        data = bytes(range(100))
+        # Mean length 3. Merge across a gap of 3 but skip a gap of 4.
+        ranges = [('a', 13, 3), None, ('a', 0, 2), ('a', 5, 4),
+                  ('a', 16, 0), ('a', 99, -1), (None, 0, 100)]
+        expected = [data[13:16], None, data[:2], data[5:9], b'', data[-1:], None]
+
+        def reads(auto=True):
+            session = RangeReadSession(2, auto_oss=auto)
+            self.addCleanup(session.close)
+            sizes = []
+
+            class Stream(BytesIO):
+                def read(self, size=-1):
+                    sizes.append(size)
+                    return super().read(size)
+
+            with patch.object(io, 'new_input_stream', side_effect=lambda path: Stream(data)):
+                self.assertEqual(expected, io.read_ranges_coalesced(ranges, 2, _session=session))
+            return sorted(sizes)
+
+        self.assertEqual([-1, 3, 9], reads())
+        self.assertEqual([-1, 16], reads(auto=False))
+        io.properties = Options({FileIOOptions.READ_COALESCE_MAX_GAP.key(): '1 mb'})
+        self.assertEqual([-1, 16], reads())
+        io.properties = Options({FileIOOptions.READ_COALESCE_MAX_GAP.key(): '0 b'})
+        self.assertEqual([-1, 2, 3, 4], reads())
+
     def test_parallel_batches_reuse_streams_and_preserve_order(self):
         from io import BytesIO
         from pypaimon.common.range_read_session import RangeReadSession
@@ -907,6 +959,33 @@ class RangeReadSessionTest(unittest.TestCase):
             self.assertTrue(incomplete.closed)
             self.assertEqual([b'abc'], io.read_ranges_coalesced([('a', 0, 3)], 2, _session=session))
         session.close()
+
+    def test_auto_oss_hot_file_shares_batch_lanes(self):
+        from io import BytesIO
+        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.common.range_read_session import RangeReadSession
+
+        io = LocalFileIO('file:///tmp', Options({FileIOOptions.READ_COALESCE_MAX_GAP.key(): '0 b'}))
+        hot = [('hot', 2 * i, 1) for i in range(32)]
+
+        def lanes(ranges, auto=True):
+            with patch('os.sched_getaffinity', return_value={0, 1, 2}, create=True):
+                session = RangeReadSession(64, auto_oss=auto)
+            self.addCleanup(session.close)
+            with patch.object(io, 'new_input_stream', side_effect=lambda path: BytesIO(path.encode() * 32)), \
+                    patch.object(session.executor, 'map', wraps=session.executor.map) as mapped:
+                result = io.read_ranges_coalesced(ranges, 24, _session=session)
+            self.assertEqual([(path.encode() * 32)[i:i + 1] for path, i, _ in ranges], result)
+            _, scheduled_lanes = mapped.call_args[0]
+            return len(scheduled_lanes)
+
+        self.assertEqual(24, lanes(hot))
+        self.assertEqual(24, lanes(hot + [('cold', 0, 1)]))
+        self.assertEqual(16, lanes(hot, auto=False))
+        for limit in (3, 16):
+            io.properties = Options({FileIOOptions.READ_COALESCE_MAX_GAP.key(): '0 b',
+                                     FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH.key(): str(limit)})
+            self.assertEqual(limit, lanes(hot))
 
     def test_reuse_and_discard_failed_stream(self):
         from io import BytesIO

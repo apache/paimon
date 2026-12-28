@@ -80,7 +80,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_catalog_supports_version_management(self):
         """Test that RESTCatalog supports version management."""
-        with patch('pypaimon.catalog.rest.rest_catalog.RESTApi') as mock_rest_api:
+        with patch('pypaimon.execution.python.catalog.rest_catalog.RESTApi') as mock_rest_api:
             # Configure mock
             mock_api_instance = Mock()
             mock_api_instance.options = self.test_options
@@ -94,7 +94,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_catalog_commit_snapshot_success(self):
         """Test successful snapshot commit."""
-        with patch('pypaimon.catalog.rest.rest_catalog.RESTApi') as mock_rest_api:
+        with patch('pypaimon.execution.python.catalog.rest_catalog.RESTApi') as mock_rest_api:
             # Configure mock
             mock_api_instance = Mock()
             mock_api_instance.options = self.test_options
@@ -127,7 +127,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_catalog_commit_snapshot_table_not_exist(self):
         """Test snapshot commit when table doesn't exist."""
-        with patch('pypaimon.catalog.rest.rest_catalog.RESTApi') as mock_rest_api:
+        with patch('pypaimon.execution.python.catalog.rest_catalog.RESTApi') as mock_rest_api:
             # Configure mock to raise NoSuchResourceException
             mock_api_instance = Mock()
             mock_api_instance.options = self.test_options
@@ -149,7 +149,7 @@ class TestRESTCatalogCommitSnapshot(unittest.TestCase):
 
     def test_rest_catalog_commit_snapshot_api_error(self):
         """Test snapshot commit with API error."""
-        with patch('pypaimon.catalog.rest.rest_catalog.RESTApi') as mock_rest_api:
+        with patch('pypaimon.execution.python.catalog.rest_catalog.RESTApi') as mock_rest_api:
             # Configure mock to raise generic exception
             mock_api_instance = Mock()
             mock_api_instance.options = self.test_options

@@ -32,6 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.split_read import (SplitRead)
@@ -1418,7 +1419,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.read.split import DataSplit
 
-        native = table.options.native_read_enabled() and native_runtime_available()
+        native = is_rust_table(table) and native_runtime_available()
 
         def read_splits(reader, splits):
             if not native:

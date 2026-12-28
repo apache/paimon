@@ -18,6 +18,7 @@
 from pathlib import Path
 from dataclasses import replace
 
+import pickle
 import pyarrow as pa
 import pytest
 
@@ -403,7 +404,11 @@ class TestTimeTravelSchemaEvolution:
         assert switched.file_io is main.file_io
         assert switched.catalog_environment.identifier == direct.identifier
         assert switched.catalog_environment.uuid is None
-        assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
+        if isinstance(catalog, RustCatalog):
+            assert switched._native.branch() == 'dev'
+            assert switched._native.uuid() == direct._native.uuid()
+        else:
+            assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
 
     def test_branch_copy_rejects_relocated_rest_table(self, rest_client):
         catalog = rest_client
@@ -577,7 +582,7 @@ class TestTimeTravelSchemaEvolution:
         for value in ('payload_v2', None):
             configured = current.copy({'vector-field': value})
             pinned = configured.copy_with_snapshot(current.snapshot(1))
-            worker = pinned.metadata_reader().pinned_view().restore(current)
+            worker = pickle.loads(pickle.dumps(pinned))
             for source in (configured, worker):
                 _, captured = source.metadata_reader().snapshot_view(1)
                 assert captured.table_schema.options.get('vector-field') == value

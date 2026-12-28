@@ -242,34 +242,17 @@ def test_postpone_mode_primary_key_write_preserves_existing_path(catalog):
     assert {entry.bucket for entry in entries} == {-2}
 
 
-def test_group_udfs_reuse_worker_table_metadata(catalog, monkeypatch):
-    table = _create_pk_table(
-        catalog,
-        "worker_table_cache_pk",
-        options={"bucket": "1"},
-    )
-    catalog_options = daft_datasink._extract_catalog_options(table)
-    identifier = daft_datasink._extract_identifier(table)
-    schema_token = (
-        table.table_schema.id,
-        table.table_schema.time_millis,
-    )
-    loader = Mock(wraps=daft_datasink._load_table)
-    monkeypatch.setattr(daft_datasink, "_load_table", loader)
-    daft_datasink._WORKER_TABLE_CACHE.clear()
+def test_worker_keeps_driver_table_and_commit_user(catalog, monkeypatch):
+    import pickle
 
-    first = daft_datasink._load_worker_table(
-        catalog_options, identifier, table.table_path, schema_token
-    )
-    second = daft_datasink._load_worker_table(
-        catalog_options, identifier, table.table_path, schema_token
-    )
-
-    assert first is second
-    loader.assert_called_once_with(
-        catalog_options, identifier, table.table_path
-    )
-    daft_datasink._WORKER_TABLE_CACHE.clear()
+    table = _create_pk_table(catalog, "worker_target_pk", options={"bucket": "1"})
+    sink = PaimonDataSink(table.copy({"read.batch-size": "13"}))
+    payload = pickle.dumps(sink)
+    monkeypatch.setattr(type(catalog), "get_table", Mock(side_effect=AssertionError("reopened table")))
+    worker = pickle.loads(payload)
+    assert worker._commit_user == sink._commit_user
+    assert worker._table.location() == table.location()
+    assert worker._table.options()["read.batch-size"] == "13"
 
 
 def test_hash_dynamic_pk_restores_bucket_mapping_across_commits(catalog):
@@ -323,7 +306,7 @@ def test_grouped_pk_writes_use_native_without_python_fallback(
     def reject_fallback(*args, **kwargs):
         raise AssertionError('Grouped Daft write fell back to Python')
 
-    monkeypatch.setattr('pypaimon.write.table_write.create_python_write', reject_fallback)
+    monkeypatch.setattr('pypaimon.execution.python.write.builder.new_writer', reject_fallback)
     table = _create_pk_table(catalog, 'native_grouped', partitioned=partitioned, options={
         'bucket': bucket, 'dynamic-bucket.target-row-num': '1',
     })

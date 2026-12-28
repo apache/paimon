@@ -64,6 +64,14 @@ def _parse_table_identifier(table_identifier: str, label: str = 'table identifie
     sys.exit(1)
 
 
+def _open_table_catalog(args):
+    """Open the catalog and resolve the table used by branch and tag commands."""
+    from pypaimon.cli.cli import create_catalog, load_catalog_config
+
+    identifier = _parse_table_identifier(args.table)
+    return create_catalog(load_catalog_config(args.config)), identifier
+
+
 def cmd_table_read(args):
     """
     Execute the 'table read' command.
@@ -1792,7 +1800,7 @@ def add_table_subcommands(table_parser):
         '--pattern', '-p',
         type=str,
         default=None,
-        help='Partition name pattern to filter partitions (e.g., "dt=2024*")'
+        help='Partition name pattern for REST catalogs (e.g., "dt=2024*")'
     )
     list_partitions_parser.add_argument(
         '--format', '-f',

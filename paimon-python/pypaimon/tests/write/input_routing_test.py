@@ -93,9 +93,8 @@ def test_router_passes_arrow_without_python_row_hashing(tmp_path, sdk):
     buckets = pa.array([2, 1], type=pa.int32())
     sdk.BucketRouter.return_value.route.return_value = buckets
     native_table = Mock()
-    with patch('pypaimon.execution.native.write.input_routing.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
-                  return_value=native_table), \
+    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+               return_value=native_table), \
             patch.object(FixedBucketInputRouter, '_binary_row_hash_code',
                          side_effect=AssertionError('Python input hashing')):
         router = create_input_router(table)
@@ -182,9 +181,8 @@ def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
         names=['row_count', 'row_count', 'data_size'])
     expected = PostponeBucketPlan({('west',): 2})
     core.plan.return_value = expected.to_arrow(table)
-    with patch('pypaimon.execution.native.write.postpone_bucket.native_runtime_available', return_value=True), \
-            patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
-                  return_value=native_table), \
+    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
+               return_value=native_table), \
             patch.object(PostponeBucketPlanning, 'input_partition_stats',
                          side_effect=AssertionError('Python input statistics')), \
             patch.object(PostponeBucketPlanning, 'plan', side_effect=AssertionError('Python bucket inference')):

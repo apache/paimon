@@ -219,7 +219,7 @@ def test_pending_files_participate_in_partition_metadata_deletes(tmp_path, opera
         commit.close()
     expected = 0 if operation == 'truncate_table' else 1
     assert table.snapshot_manager().get_latest_snapshot().total_record_count == expected
-    from pypaimon.manifest.manifest_list_manager import ManifestListManager
+    from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
     from pypaimon.execution.python.read.scanner.file_scanner import (FileScanner)
     snapshot = table.snapshot_manager().get_latest_snapshot()
     entries = FileScanner(table, lambda: ([], None)).with_all_buckets().read_manifest_entries(

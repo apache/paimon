@@ -51,8 +51,6 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
                 'pypaimon.execution.python.read.table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.scanner.file_scanner.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
         stack.enter_context(patch.object(NativeTableScan, '_native_plan_supported', return_value=True))
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
@@ -156,8 +154,6 @@ def test_stream_scan_does_not_construct_python_executors(table):
                 'pypaimon.execution.python.read.streaming_table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.streaming_table_scan.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
         core = stack.enter_context(patch(
             'pypaimon.execution.native.read.streaming_table_scan.native_stream_scan')).return_value
         expected = Plan([], 7)

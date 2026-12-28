@@ -33,7 +33,6 @@ from pypaimon.catalog.table_rollback import TableRollback
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
-from pypaimon.execution.native.table import (_resolved_rest_table_response)
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.instant import Instant
 from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
@@ -326,11 +325,3 @@ def test_same_branch_copy_and_independent_load_preserve_identity(table, catalog,
     }
     object_name = unquote_plus(urlsplit(transport.requests[0].url).path.split('/')[-2])
     assert object_name == Identifier('db', 'table', branch='dev').get_object_name()
-
-
-def test_python_table_does_not_supply_native_read_metadata(table, monkeypatch):
-    monkeypatch.setattr('pypaimon.execution.native.runtime.native_runtime_available', lambda *args: True)
-
-    assert _resolved_rest_table_response(table) is None
-    assert _resolved_rest_table_response(table.copy({'branch': 'main'})) is None
-    assert _resolved_rest_table_response(table.copy({'branch': 'dev'})) is None

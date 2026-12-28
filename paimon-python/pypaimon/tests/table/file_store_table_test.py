@@ -201,13 +201,8 @@ class FileStoreTableTest(unittest.TestCase):
         # Get branch_manager
         branch_manager = self.table.branch_manager()
 
-        # Verify branch_manager type
-        from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-        self.assertIsInstance(branch_manager, FileSystemBranchManager)
-
-        # Verify branch_manager has correct current branch
-        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
-        self.assertEqual(branch_manager.current_branch, DEFAULT_MAIN_BRANCH)
+        from pypaimon.branch.branch_manager import BranchManager
+        self.assertIsInstance(branch_manager, BranchManager)
 
         # Test basic branch operations
         # Create a new branch

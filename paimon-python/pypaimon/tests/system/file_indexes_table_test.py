@@ -211,8 +211,8 @@ def test_file_filter_is_local_to_the_scan(catalog):
     builder.with_filter(pb.equal('partition', pa.scalar('{a/b}')))
     scan = builder.new_scan()
     all_splits = table.new_read_builder().new_scan().plan().splits()
-    assert all_splits[0].row_count == 8
-    assert scan.plan().splits()[0].row_count == 4
+    assert all_splits[0].row_count == scan.plan().splits()[0].row_count == 1
+    assert table.new_read_builder().new_read().to_arrow(all_splits).num_rows == 8
     assert builder.new_read().to_arrow(all_splits).column('partition').to_pylist() == ['{a/b}'] * 4
 
     # Arrow can compare UTF-8 bytes with strings even though Python considers them unequal.

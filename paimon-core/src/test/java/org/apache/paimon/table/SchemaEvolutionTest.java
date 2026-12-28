@@ -917,6 +917,163 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testRenameColumnPreservesStatsMode() throws Exception {
+        schemaManager.createTable(
+                scoreSchema()
+                        .column("score.raw", DataTypes.INT())
+                        .column("quality.raw", DataTypes.INT())
+                        .option("metadata.stats-mode", "none")
+                        .option("fields.score.raw.stats-mode", "counts")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(SchemaChange.renameColumn("score", "quality"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.score.stats-mode", "fields.quality.raw.stats-mode")
+                .containsEntry("fields.quality.stats-mode", "full")
+                .containsEntry("fields.score.raw.stats-mode", "counts");
+        assertThat(writeAndGetStatsColumns(GenericRow.of(1, 2, 3)))
+                .containsExactly("quality", "score.raw");
+    }
+
+    @Test
+    public void testRenameColumnsKeepsExplicitStatsModes() throws Exception {
+        schemaManager.createTable(
+                scoreSchema()
+                        .column("rating", DataTypes.INT())
+                        .column("id", DataTypes.INT())
+                        .option("fields.rating.stats-mode", "full")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.setOption("fields.quality.stats-mode", "none"),
+                        SchemaChange.renameColumn("score", "quality"),
+                        SchemaChange.renameColumn("rating", "rank"),
+                        SchemaChange.setOption("fields.rank.stats-mode", "none"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.score.stats-mode", "fields.rating.stats-mode")
+                .containsEntry("fields.quality.stats-mode", "none")
+                .containsEntry("fields.rank.stats-mode", "none");
+        assertThat(writeAndGetStatsColumns(GenericRow.of(1, 2, 3))).containsExactly("id");
+    }
+
+    @Test
+    public void testRenameColumnDoesNotInheritDroppedStatsMode() throws Exception {
+        schemaManager.createTable(
+                scoreSchema()
+                        .column("quality", DataTypes.INT())
+                        .option("fields.quality.stats-mode", "none")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.dropColumn("quality"),
+                        SchemaChange.renameColumn("score", "quality"));
+        assertThat(renamed.options())
+                .doesNotContainKey("fields.score.stats-mode")
+                .containsEntry("fields.quality.stats-mode", "full");
+    }
+
+    @Test
+    public void testRenameDottedColumnPreservesStatsMode() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("score", DataTypes.INT())
+                        .column("score.raw", DataTypes.INT())
+                        .option("fields.score.raw.stats-mode", "none")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(SchemaChange.renameColumn("score.raw", "quality.raw"));
+        assertThat(renamed.options())
+                .doesNotContainKey("fields.score.raw.stats-mode")
+                .containsEntry("fields.quality.raw.stats-mode", "none");
+        assertThat(writeAndGetStatsColumns(GenericRow.of(1, 2))).containsExactly("score");
+    }
+
+    @Test
+    public void testRenameColumnRejectsAmbiguousStatsPath() throws Exception {
+        TableSchema original =
+                schemaManager.createTable(
+                        scoreSchema()
+                                .column(
+                                        "data",
+                                        DataTypes.ROW(DataTypes.FIELD(2, "raw", DataTypes.INT())))
+                                .build());
+
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        SchemaChange.renameColumn("score", "data.raw")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Nested-field path is not supported on ROW field 'data'");
+        assertThat(schemaManager.listAllIds()).containsExactly(original.id());
+    }
+
+    @Test
+    public void testRenameColumnAndResetStatsMode() throws Exception {
+        schemaManager.createTable(scoreSchema().build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("score", "quality"),
+                        SchemaChange.removeOption("fields.score.stats-mode"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.score.stats-mode", "fields.quality.stats-mode");
+    }
+
+    @Test
+    public void testRenameColumnAndReuseNameWithSameStatsMode() throws Exception {
+        schemaManager.createTable(scoreSchema().build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("score", "quality"),
+                        SchemaChange.addColumn("score", DataTypes.INT()),
+                        SchemaChange.setOption("fields.score.stats-mode", "full"));
+        assertThat(renamed.options())
+                .containsEntry("fields.score.stats-mode", "full")
+                .containsEntry("fields.quality.stats-mode", "full");
+    }
+
+    @Test
+    public void testResetStatsModeAfterSwappingColumnNames() throws Exception {
+        schemaManager.createTable(
+                scoreSchema()
+                        .column("quality", DataTypes.INT())
+                        .option("fields.quality.stats-mode", "none")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("score", "tmp"),
+                        SchemaChange.renameColumn("quality", "score"),
+                        SchemaChange.renameColumn("tmp", "quality"),
+                        SchemaChange.removeOption("fields.score.stats-mode"));
+        assertThat(renamed.options())
+                .doesNotContainKeys("fields.score.stats-mode", "fields.tmp.stats-mode")
+                .containsEntry("fields.quality.stats-mode", "full");
+    }
+
+    private Schema.Builder scoreSchema() {
+        return Schema.newBuilder()
+                .column("score", DataTypes.INT())
+                .option("fields.score.stats-mode", "full");
+    }
+
+    private List<String> writeAndGetStatsColumns(GenericRow row) throws Exception {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(row);
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+        List<DataSplit> splits = table.newSnapshotReader().read().dataSplits();
+        return splits.get(0).dataFiles().get(0).valueStatsCols();
+    }
+
+    @Test
     public void testRenamePrimaryKeyColumn() throws Exception {
         Schema schema =
                 new Schema(

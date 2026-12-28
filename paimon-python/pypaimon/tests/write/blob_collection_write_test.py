@@ -212,7 +212,7 @@ def test_collection_commit_exception_preserves_files(
         files = _physical_files(tmp_path)
         assert {path.suffix for path in files} >= {'.parquet', '.blob'}
         if isinstance(table, RustTable):
-            prepared = commit._prepare_native_commit(messages)
+            prepared = commit._prepare(messages)
             assert prepared is not None
             native, native_messages = prepared
             proxy = Mock(wraps=native)
@@ -229,7 +229,7 @@ def test_collection_commit_exception_preserves_files(
         if isinstance(table, RustTable):
             proxy.commit.side_effect = fail_commit
             failing_commit = patch.object(
-                commit, '_prepare_native_commit', return_value=(proxy, native_messages))
+                commit, '_prepare', return_value=(proxy, native_messages))
         else:
             failing_commit = patch('pypaimon.execution.python.write.file_store_commit.'
                                    'FileStoreCommit.commit',

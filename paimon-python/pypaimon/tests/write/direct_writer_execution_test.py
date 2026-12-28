@@ -78,8 +78,6 @@ def _native_backend(forbid_python=True):
     builder.new_write.return_value = core
     core.prepare_commit.return_value = ['wire-message']
     with ExitStack() as stack:
-        stack.enter_context(patch(
-            'pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True))
         create = stack.enter_context(patch(
             'pypaimon.execution.native.write.native_write.create_native_write_table', return_value=native_table))
         stack.enter_context(patch(
@@ -352,16 +350,14 @@ from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite, TableW
 
 writer_class = globals()[sys.argv[1]]
 postpone = writer_class is PostponeFixedBucketBatchTableWrite
-catalog = CatalogFactory.create({'warehouse': sys.argv[2], 'native.enabled': False})
+catalog = CatalogFactory.create({'warehouse': sys.argv[2], 'native.enabled': True})
 catalog.create_database('default', True)
 schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
 catalog.create_table('default.direct', Schema.from_pyarrow_schema(
     schema, primary_keys=['id'] if postpone else [], options={
         'bucket': '-2' if postpone else '-1', 'postpone.default-bucket-num': '2',
     }), False)
-from pypaimon.table.rust_table import RustTable
-source = catalog.get_table('default.direct')
-table = RustTable(source.file_io, source.identifier, source.table_path, source.table_schema)
+table = catalog.get_table('default.direct')
 native_table, builder, core = Mock(), Mock(), Mock()
 for name in ('new_batch_write_builder', 'new_stream_write_builder', 'new_postpone_fixed_bucket_write_builder'):
     getattr(native_table, name).return_value = builder
@@ -369,8 +365,7 @@ for name in ('with_commit_user', 'with_bucket_plan'):
     getattr(builder, name).return_value = builder
 builder.new_write.return_value = core
 core.prepare_commit.return_value = []
-with patch('pypaimon.execution.native.write.native_write.native_runtime_available', return_value=True), \
-        patch('pypaimon.execution.native.write.native_write.create_native_write_table', return_value=native_table), \
+with patch('pypaimon.execution.native.write.native_write.create_native_write_table', return_value=native_table), \
         patch('pypaimon.execution.native.write.native_write.from_native_commit_messages', return_value=[]):
     kwargs = {'bucket_plan': PostponeBucketPlan({(): 2})} if postpone else {}
     writer = writer_class(table, 'native-direct', **kwargs)

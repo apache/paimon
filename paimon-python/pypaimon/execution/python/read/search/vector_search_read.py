@@ -130,8 +130,10 @@ class AbstractVectorSearchReadImpl:
 
     def _load_index_metric(self, split, metric_lock=None):
         if split.vector_index_files:
+            # This reader is closed after metric validation and never reused for search.
             _, offset_reader = self._open_offset_reader(
-                split.vector_index_files, split.row_range_start, split.row_range_end, metric_lock)
+                split.vector_index_files, split.row_range_start, split.row_range_end,
+                metric_lock, metric_only=True)
             offset_reader.close()
 
     def _load_raw_search_metrics(self, splits):
@@ -315,7 +317,7 @@ class AbstractVectorSearchReadImpl:
         return raw_ranges, pre_filter
 
     def _open_offset_reader(self, vector_index_files, row_range_start, row_range_end,
-                            metric_lock=None):
+                            metric_lock=None, *, metric_only=False):
         """Open a vector index reader for the split, wrapped with the row-id offset.
 
         The caller must close the returned reader once its future completes.
@@ -339,6 +341,7 @@ class AbstractVectorSearchReadImpl:
             self._table.path_factory().global_index_path_factory().index_path(),
             index_io_meta_list,
             self._resolved_index_options(vector_index_files[0].index_type),
+            metric_only=metric_only,
         )
         try:
             self._record_index_metric(reader, vector_index_files[0].index_type, metric_lock)
@@ -931,7 +934,7 @@ def _merge_index_scores(merged_scores, result):
             merged_scores[row_id] = score_getter(row_id)
 
 
-def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, options=None):
+def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, options=None, *, metric_only=False):
     """Create a global index reader for vector search."""
     from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
         LUMINA_IDENTIFIERS,
@@ -946,7 +949,7 @@ def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, o
         )
     if index_type in VINDEX_IDENTIFIERS:
         return PythonVindexVectorGlobalIndexReader(
-            file_io, index_path, index_io_meta_list, options
+            file_io, index_path, index_io_meta_list, options, metric_only=metric_only
         )
     raise ValueError("Unsupported vector index type: '%s'" % index_type)
 

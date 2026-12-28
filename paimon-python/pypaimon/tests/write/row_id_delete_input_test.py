@@ -134,7 +134,7 @@ def test_empty_delete_keeps_native_execution_selected(table, row_ids):
             assert len(ids) == 0
             return []
 
-    with patch('pypaimon.write.table_update.prepare_native', return_value=EmptyNativeDelete()), \
+    with patch('pypaimon.execution.native.write.builder.prepare_native', return_value=EmptyNativeDelete()), \
             patch('pypaimon.execution.python.write.table_update.PythonTableUpdate',
                   side_effect=AssertionError('Python loaded')):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(row_ids) == []

@@ -23,13 +23,14 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.write.commit import NativeTableCommit
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.manifest_sidecar import read_sidecar, SUFFIX
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_sidecar import read_sidecar, SUFFIX
 from pypaimon.utils.range import Range
 from pypaimon.execution.native.write.native_commit import validate_file_store_messages
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -51,7 +52,7 @@ def _table(catalog, options=None):
 def _prepare(builder, ids, partition='a', identifier=None):
     writer = builder.new_write()
     try:
-        assert isinstance(writer, NativeTableWrite) == builder.table.options.native_write_enabled()
+        assert isinstance(writer, NativeTableWrite) == is_rust_table(builder.table)
         writer.write_arrow(pa.table({'id': ids, 'v': ids, 'w': ids,
                                     'p': [partition] * len(ids)}, schema=_SCHEMA))
         return writer.prepare_commit() if identifier is None else writer.prepare_commit(identifier)

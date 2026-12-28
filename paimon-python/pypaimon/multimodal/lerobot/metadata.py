@@ -28,9 +28,10 @@ from pypaimon import Schema as PaimonSchema
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.catalog.catalog_exception import (
     TableAlreadyExistException,
-    TableNotExistException,
     TagNotExistException,
 )
+from pypaimon.catalog.catalog_utils import get_table_if_exists
+from pypaimon.common.native_support import is_native_catalog_error
 from pypaimon.common.identifier import Identifier
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
 from pypaimon.multimodal.lerobot.loader import _nonnegative_integer, _validate_video_timestamp_range
@@ -328,9 +329,8 @@ def create_lerobot_tag(connection, table_name, tag_name):
     """
     _validate_tag_name(tag_name)
     frames_identifier = connection._identifier(table_name)
-    try:
-        frames = connection.catalog.get_table(frames_identifier)
-    except TableNotExistException:
+    frames = get_table_if_exists(connection.catalog, frames_identifier)
+    if frames is None:
         frames = connection.catalog.get_table(
             _companion_identifier(frames_identifier, "_frames"))
     identifiers = _companion_table_identifiers(frames)
@@ -475,6 +475,10 @@ def _tag_snapshot_id(catalog, identifier, tag_name):
         snapshot = response.snapshot
     except TagNotExistException:
         return None
+    except ValueError as error:
+        if is_native_catalog_error(error, 404, 'TAG'):
+            return None
+        raise
     except NotImplementedError:
         snapshot = catalog.get_table(identifier).get_tag(tag_name)
     return None if snapshot is None else snapshot.id

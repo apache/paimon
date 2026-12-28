@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.table.rust_table import RustTable
 from pypaimon.table.table import Table
 from pypaimon.execution.native.runtime import native_runtime_available
@@ -64,7 +65,7 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
     writer, commit = builder.new_write(), builder.new_commit()
     native = backend == 'native'
     assert isinstance(table, RustTable) == native
-    assert table.options.native_read_enabled() == native
+    assert is_rust_table(table) == native
     try:
         assert isinstance(writer, NativeTableWrite) == native
         writer.write_arrow(data)

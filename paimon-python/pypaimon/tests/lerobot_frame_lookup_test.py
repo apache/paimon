@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pm
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.read.plan import native_plan
@@ -32,7 +33,7 @@ pytest.importorskip("torch")
 
 def _read_in_worker(reader, output):
     try:
-        assert reader._table.options.native_read_enabled()
+        assert is_rust_table(reader._table)
         assert reader._locator is None
         output.put(reader.read_indices([10, 40], ["index"])["index"].to_pylist())
     finally:
@@ -65,7 +66,7 @@ def test_frame_lookup_keeps_residual_and_snapshot(frames):
     # The index covers the original rows, not this append.
     frames.add(pa.table({"index": [40, 50], "value": [4, 5]}))
     current = reader(frames)
-    assert current._table.options.native_read_enabled()
+    assert is_rust_table(current._table)
     frames.add(pa.table({"index": [60], "value": [6]}))
     native_plans = []
 
@@ -133,9 +134,9 @@ def test_explicit_python_keeps_cached_lookup_without_runtime(frames):
         table = Table.from_path(frames.raw_table.location(), {"native.enabled": False})
         current = _PaimonTableFrameReader(table, columns=["index", "value"])
         try:
-            with patch.object(current._locator, "locate", wraps=current._locator.locate) as locate:
+            with patch.object(current._locator, "locate_predicate", wraps=current._locator.locate_predicate) as locate:
                 assert current.read_indices([30], ["value"])["value"].to_pylist() == [3]
-                locate.assert_called_once_with([30])
+                locate.assert_called_once()
         finally:
             current.close()
 
@@ -147,7 +148,7 @@ def test_plan_failure_does_not_restart_python_lookup(frames):
     try:
         with patch("pypaimon.execution.native.read.plan.native_plan",
                    side_effect=RuntimeError("unavailable")), \
-                patch("pypaimon.multimodal.lerobot.reader._FrameLocator") as locate:
+                patch("pypaimon.execution.python.read.lerobot._FrameLocator") as locate:
             with pytest.raises(RuntimeError, match="unavailable"):
                 current.read_indices([20], ["value"])
             locate.assert_not_called()
@@ -168,10 +169,10 @@ def test_explicit_python_lookup_is_preserved(frames, options, scalar_options, ex
     frames.add(pa.table({"index": [40, 50], "value": [4, 5]}))
     current = reader(frames, **options, **scalar_options)
     try:
-        assert not current._table.options.native_read_enabled()
-        with patch.object(current._locator, "locate", wraps=current._locator.locate) as locate:
+        assert not is_rust_table(current._table)
+        with patch.object(current._locator, "locate_predicate", wraps=current._locator.locate_predicate) as locate:
             assert sorted(current.read_indices([20, 40], ["value"])["value"].to_pylist()) == expected
-            locate.assert_called_once_with([20, 40])
+            locate.assert_called_once()
     finally:
         current.close()
 
@@ -183,11 +184,11 @@ def test_indexed_reader_preserves_python_default_and_table_options(frames, avail
     with patch("pypaimon.execution.native.runtime.native_runtime_available", return_value=available):
         current = reader(frames)
     try:
-        assert not current._table.options.native_read_enabled()
+        assert not is_rust_table(current._table)
         assert frames.raw_table.options.options.to_map() == original
-        with patch.object(current._locator, "locate", wraps=current._locator.locate) as locate:
+        with patch.object(current._locator, "locate_predicate", wraps=current._locator.locate_predicate) as locate:
             assert current.read_indices([30], ["value"])["value"].to_pylist() == [3]
-            locate.assert_called_once_with([30])
+            locate.assert_called_once()
     finally:
         current.close()
 
@@ -200,7 +201,7 @@ def test_unsupported_native_plan_does_not_start_python_index_scanner(frames):
     frames.add(pa.table({"index": [40], "value": [4]}))
     current = reader(frames)
     try:
-        assert current._table.options.native_read_enabled()
+        assert is_rust_table(current._table)
         with patch("pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported",
                    return_value=False), \
                 patch("pypaimon.execution.native.read.plan.native_plan",
@@ -224,7 +225,7 @@ def test_lookup_preserves_query_authorization(frames, denied):
         with patch("pypaimon.execution.native.read.plan.native_plan",
                    side_effect=PermissionError("denied") if denied else native_plan) as plan, \
                 patch("pypaimon.read.table_scan.authorize", side_effect=AssertionError("Python authorization")), \
-                patch("pypaimon.multimodal.lerobot.reader._FrameLocator", side_effect=AssertionError("auth bypass")):
+                patch("pypaimon.execution.python.read.lerobot._FrameLocator", side_effect=AssertionError("bypass")):
             if denied:
                 with pytest.raises(PermissionError, match="denied"):
                     current.read_indices([20], ["value"])

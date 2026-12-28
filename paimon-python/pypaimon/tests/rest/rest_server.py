@@ -908,6 +908,7 @@ class RESTCatalogServer:
         # Initialize storage
         self.database_store: Dict[str, GetDatabaseResponse] = {}
         self.table_metadata_store: Dict[str, TableMetadata] = {}
+        self.table_path_overrides: Dict[str, str] = {}
         self.table_latest_snapshot_store: Dict[str, str] = {}
         self.table_partitions_store: Dict[str, List] = {}
         self.function_store: Dict[str, Dict] = {}  # key: "db.func_name", value: GetFunctionResponse-like dict
@@ -2831,7 +2832,7 @@ class RESTCatalogServer:
             id=str(table_metadata.uuid),
             database=identifier.get_database_name(),
             name=identifier.get_object_name(),
-            path=path,
+            path=self.table_path_overrides.get(identifier.get_full_name(), path),
             is_external=table_metadata.is_external,
             schema_id=table_metadata.schema.id,
             schema=schema,

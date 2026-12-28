@@ -58,9 +58,19 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase):
     python_name = ('new_batch_vector_read' if kind == 'batch-vector' and phase == 'read'
                    else 'new_' + family + '_' + phase)
     native_name = 'native_' + family + '_' + phase
-    python_execution, native_execution = Mock(), Mock()
-    with patch('pypaimon.execution.python.read.search.factories.' + python_name,
-               return_value=python_execution) as python_factory, \
+    from copy import copy
+    from pypaimon.execution.python.read.search import factories
+    copies = []
+
+    def capture(value):
+        copied = copy(value)
+        if value is builder:
+            copies.append(copied)
+        return copied
+
+    native_execution = Mock()
+    with patch.object(factories, python_name, wraps=getattr(factories, python_name)) as python_factory, \
+            patch.object(factories, 'copy', side_effect=capture), \
             patch('pypaimon.execution.native.read.native_search_plan.' + native_name,
                   return_value=native_execution) as native_factory:
         if phase == 'scan':
@@ -81,13 +91,14 @@ def test_search_factories_keep_captured_configuration(tmp_path, kind, phase):
         else:
             query[0] = 99.0
             builder.with_option('ivf.nprobe', '9')
-        assert selected is (native_execution if native else python_execution)
-        if not native:
+        if native:
+            assert selected is native_execution
+        else:
             python_factory.assert_called_once()
     if native:
         # The native factory captures its own configuration before returning.
         return
-    captured = python_factory.call_args[0][0]
+    captured, = copies
     assert captured is not builder and captured._limit == 2
     if kind == 'full-text':
         assert captured._query == 'term'
@@ -117,14 +128,13 @@ from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilder
 from pypaimon.execution.native.read import native_search_plan
 from pypaimon.table.rust_table import RustTable
 
-catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': False})
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': True})
 catalog.create_database('default', True)
 catalog.create_table('default.search', Schema.from_pyarrow_schema(
     pa.schema([('embedding', pa.list_(pa.float32())), ('body', pa.string())]),
     options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
-source = catalog.get_table('default.search')
-table = RustTable(source.file_io, source.identifier, source.table_path, source.table_schema,
-                  source.catalog_environment)
+table = catalog.get_table('default.search')
+assert isinstance(table, RustTable)
 vector = (VectorSearchBuilderImpl(table).with_vector_column('embedding')
           .with_query_vector([1., 2.]).with_limit(2))
 batch = (BatchVectorSearchBuilderImpl(table).with_vector_column('embedding')

@@ -29,6 +29,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.ray.indexed_lookup_join import (
     _LookupBatch, _output_schema, _prepare_lookup, indexed_lookup_join,
 )
@@ -219,12 +220,12 @@ def test_string_key_and_nested_payload(lookup, kind):
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])
 def test_lookup_uses_only_rust_index_execution(lookup, kind):
     # pypaimon.ray also exports a function named indexed_lookup_join.
-    lookup_module = import_module("pypaimon.ray.indexed_lookup_join")
+    lookup_module = import_module("pypaimon.execution.python.read.indexed_lookup")
     table, _ = lookup
     table.create_global_index("col0", kind)
     with patch("pypaimon.execution.python.globalindex.index_freshness.key_indexes_are_fresh",
                side_effect=AssertionError("Python index validation ran")), \
-            patch.object(lookup_module, "_LookupIndex", side_effect=AssertionError("Python index scan")):
+            patch.object(lookup_module, "LookupIndex", side_effect=AssertionError("Python index scan")):
         with closing(worker(table)) as actor:
             assert records(actor(SOURCE)) == Counter({
                 (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})
@@ -364,7 +365,7 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
             with patch.object(self.scanner, "scan", record):
                 yield from super().__call__(batch)
 
-    if not table.options.native_read_enabled():
+    if not is_rust_table(table):
         monkeypatch.setattr(module, "_LookupBatch", ObservedLookup)
     source = ray_cluster.data.from_arrow(SOURCE)
     result = indexed_lookup_join(source, "default.A", options,
@@ -375,7 +376,7 @@ def test_ray_join_uses_index_and_pins_snapshot(lookup, ray_cluster, tmp_path, mo
     expected = SOURCE.join(pa.Table.from_pylist(ROWS, schema=SCHEMA),
                            keys="col00", right_keys="col0", join_type="inner")
     assert Counter(tuple(row.values()) for row in result.take_all()) == records([expected])
-    if table.options.native_read_enabled():
+    if is_rust_table(table):
         return
     calls = [json.loads(line) for line in (tmp_path / "index-calls").read_text().splitlines()]
     assert calls
@@ -509,7 +510,7 @@ def test_repeated_lookup_reuses_index_blocks(lookup, kind, shards, key, expected
     import importlib
     from pypaimon.common.file_io import pread
     from pypaimon.utils.file_type import FileType
-    module = importlib.import_module("pypaimon.ray.indexed_lookup_join")
+    module = importlib.import_module("pypaimon.execution.python.read.indexed_lookup")
     monkeypatch.setattr(module, "_INDEX_CACHE_BYTES", cache_bytes)
     table, options = lookup
     catalog = CatalogFactory.create(options)

@@ -17,7 +17,6 @@
 
 """Local and distributed MERGE use the same Python action execution."""
 
-import importlib
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -30,15 +29,10 @@ from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, _Normalize
 pytestmark = pytest.mark.python_only
 
 
-@pytest.mark.parametrize('module', [
-    'pypaimon.execution.python.write.merge_transform',
-    'pypaimon.ray.data_evolution_merge_join',
-])
-def test_matched_actions_consume_first_match_and_preserve_null_fallthrough(module):
+def test_matched_actions_consume_first_match_and_preserve_null_fallthrough():
     pytest.importorskip('datafusion')
-    if '.ray.' in module:
-        pytest.importorskip('ray')
-    execution = importlib.import_module(module)
+    from pypaimon.execution.python.write import merge_transform as execution
+
     batch = pa.table({
         't._ROW_ID': pa.array([0, 1, 2, 3], type=pa.int64()),
         't.value': pa.array([90, 91, 92, 93], type=pa.int32()),
@@ -113,7 +107,7 @@ def test_selected_python_merge_keeps_actions_in_python(tmp_path, action, stream)
     source = pa.table({'id': [1, 3], 'value': [11, 30]}, schema=schema)
     matched = WhenMatched.update({'value': SourceColumnRef('value')}) if action == 'update' else WhenMatched.delete()
     with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into') as select, \
-            patch('pypaimon.write.table_update.prepare_native',
+            patch('pypaimon.execution.native.write.builder.prepare_native',
                   side_effect=AssertionError('Python MERGE tried to select Native update')) as select_update, \
             patch('pypaimon.execution.native.write.native_update.create_native_row_id_delete',
                   side_effect=AssertionError('Python MERGE tried to select Native delete')) as select_delete, \

@@ -112,8 +112,8 @@ def test_unknown_outcome_is_not_a_rewrite_signal(opaque_message, native_availabl
 @pytest.mark.parametrize('refuse', [False, True])
 def test_logical_check_never_constructs_python_commit_or_replays(refuse):
     message = CommitMessage((), 0, [_make_entry('staged.parquet', first_row_id=0).file], check_from_snapshot=1)
-    table = Mock()
-    table.options.native_commit_enabled.return_value = True
+    from pypaimon.execution.native.write import builder
+    table = Mock(_write=builder)
     core = Mock()
     failure = RuntimeError('logical overlap')
     if refuse:
@@ -141,8 +141,8 @@ def test_logical_check_never_constructs_python_commit_or_replays(refuse):
 
 @pytest.mark.parametrize('failure', [PermissionError('grant refused'), ValueError('unknown transport failure')])
 def test_check_preparation_errors_are_never_replayed(failure):
-    table = Mock()
-    table.options.native_commit_enabled.return_value = True
+    from pypaimon.execution.native.write import builder
+    table = Mock(_write=builder)
     message = CommitMessage((), 0, [], check_from_snapshot=1)
     with patch('pypaimon.write.update_validation._authorize_update'), patch(
             'pypaimon.execution.native.write.native_commit.prepare_native_row_id_conflict_check',
@@ -265,25 +265,12 @@ def test_logical_check_does_not_import_python_execution():
 import importlib.abc
 import sys
 from tempfile import TemporaryDirectory
-from types import ModuleType
 from unittest.mock import patch
 class Guard(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         if fullname == 'pypaimon.execution.python' or fullname.startswith('pypaimon.execution.python.'):
             raise AssertionError('Python execution imported: ' + fullname)
 sys.meta_path.insert(0, Guard())
-class NativeMessage:
-    @staticmethod
-    def deserialize(payload, version):
-        assert isinstance(payload, bytes) and payload and version == 14
-        return NativeMessage()
-from pypaimon_rust import TableType
-runtime = ModuleType('pypaimon_rust')
-runtime.TableType = TableType
-runtime.datafusion = ModuleType('pypaimon_rust.datafusion')
-runtime.datafusion.CommitMessage = NativeMessage
-sys.modules['pypaimon_rust'] = runtime
-sys.modules['pypaimon_rust.datafusion'] = runtime.datafusion
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.write import native_commit
@@ -300,14 +287,12 @@ class Core:
     def close(self):
         self.closed = True
 with TemporaryDirectory() as path:
-    catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': False})
+    catalog = CatalogFactory.create({'warehouse': path, 'native.enabled': True})
     catalog.create_database('default', False)
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32())]), options={
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'}), False)
-    from pypaimon.table.rust_table import RustTable
-    base = catalog.get_table('default.t')
-    table = RustTable(base.file_io, base.identifier, base.table_path, base.table_schema)
+    table = catalog.get_table('default.t')
     core = Core()
     with patch.object(native_commit, 'create_native_commit', return_value=core), patch.object(
             table, 'new_snapshot_commit', side_effect=AssertionError('publisher requested')):
