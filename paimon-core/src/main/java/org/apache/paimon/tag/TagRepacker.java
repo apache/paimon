@@ -20,10 +20,7 @@ package org.apache.paimon.tag;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileEntry;
-import org.apache.paimon.manifest.FileKind;
-import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFile;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -44,7 +41,6 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -54,10 +50,7 @@ import java.util.Set;
 import java.util.SortedMap;
 
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
-import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
-import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
-import static org.apache.paimon.utils.Preconditions.checkState;
 
 /** Prunes obsolete column file references from expired Data Evolution snapshots kept by tags. */
 public final class TagRepacker {
@@ -192,7 +185,8 @@ public final class TagRepacker {
         FileEntry.readManifestEntries(manifests, lists.readDeltaManifests(snapshot), null)
                 .forEach(delta::add);
         FileEntry.mergeEntries(delta, active);
-        Set<FileEntry.Identifier> obsolete = obsoleteFiles(active.values());
+        Set<FileEntry.Identifier> obsolete =
+                DataEvolutionUtils.obsoleteColumnFiles(active.values());
         delta.forEach(entry -> obsolete.remove(entry.identifier()));
         obsolete.removeIf(id -> retained.contains(id.fileName));
         obsolete.forEach(id -> names.remove(id.fileName));
@@ -228,58 +222,5 @@ public final class TagRepacker {
         tag.put("baseManifestListSize", list.getRight());
         table.fileIO().overwriteFileUtf8(path, JsonSerdeUtil.toJson(tag));
         return obsolete.size();
-    }
-
-    private static Set<FileEntry.Identifier> obsoleteFiles(Iterable<ManifestEntry> entries) {
-        Map<List<?>, List<ManifestEntry>> ranges = new HashMap<>();
-        for (ManifestEntry entry : entries) {
-            checkState(entry.kind() == FileKind.ADD, "Unmatched delete for %s", entry.fileName());
-            if (entry.firstRowId() != null
-                    && !isBlobFile(entry.fileName())
-                    && !isVectorStoreFile(entry.fileName())) {
-                ranges.computeIfAbsent(
-                                Arrays.asList(
-                                        entry.partition(),
-                                        entry.bucket(),
-                                        entry.firstRowId(),
-                                        entry.rowCount()),
-                                ignored -> new ArrayList<>())
-                        .add(entry);
-            }
-        }
-        Set<FileEntry.Identifier> obsolete = new HashSet<>();
-        for (List<ManifestEntry> range : ranges.values()) {
-            if (range.size() < 2) {
-                continue;
-            }
-            ManifestEntry anchor =
-                    DataEvolutionUtils.retrieveAnchorFile(range, ManifestEntry::file);
-            range.sort(
-                    (a, b) ->
-                            Long.compare(
-                                    b.file().maxSequenceNumber(), a.file().maxSequenceNumber()));
-            Map<List<?>, Long> newest = new HashMap<>();
-            for (ManifestEntry entry : range) {
-                DataFileMeta file = entry.file();
-                // Only exact projections from ordinary partial writes can replace each other.
-                if (!file.fileName().endsWith(".parquet")
-                        || file.fileSource().orElse(null) != FileSource.APPEND
-                        || file.writeCols() == null
-                        || file.writeCols().isEmpty()
-                        || file.writeColsSequences() != null
-                        || !file.extraFiles().isEmpty()
-                        || file.externalPath().isPresent()) {
-                    continue;
-                }
-                Long seq =
-                        newest.putIfAbsent(
-                                Arrays.asList(file.schemaId(), file.writeCols()),
-                                file.maxSequenceNumber());
-                if (entry != anchor && seq != null && seq > file.maxSequenceNumber()) {
-                    obsolete.add(entry.identifier());
-                }
-            }
-        }
-        return obsolete;
     }
 }

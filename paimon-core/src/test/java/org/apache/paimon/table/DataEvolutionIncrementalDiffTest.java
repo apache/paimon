@@ -87,6 +87,7 @@ import org.apache.paimon.table.source.SplitSerializer;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
 import org.apache.paimon.tag.BatchReadTagCreator;
+import org.apache.paimon.tag.TagRepacker;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -854,6 +855,28 @@ class DataEvolutionIncrementalDiffTest extends DataEvolutionTestBase {
                         table.coreOptions().scanPlanAutoTagTimeRetained());
         tags.forEach(creator::deleteReadTag);
         assertThat(table.tagManager().tagCount()).isZero();
+    }
+
+    @Test
+    void testDiffAfterRepackingStartTag() throws Exception {
+        FileStoreTable table = create();
+        write(table, row(0, "a", "base"));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("first")));
+        update(table, new String[] {"f2"}, 0, GenericRow.of(text("second")));
+        table.createTag("start");
+        write(table, row(1, "b", "new"));
+        table.createTag("end");
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1).build())
+                .expire();
+        for (boolean dryRun : new boolean[] {true, false}) {
+            assertThat(new TagRepacker(table).repack("start", dryRun)).isOne();
+            assertThat(
+                            collect(
+                                    diff(authorizedTable(table, "deny"), "start,end")
+                                            .withProjection(new int[] {0})))
+                    .containsExactly(GenericRow.of(1));
+        }
     }
 
     @Test

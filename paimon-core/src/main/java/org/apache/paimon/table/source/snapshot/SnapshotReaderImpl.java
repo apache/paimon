@@ -35,6 +35,7 @@ import org.apache.paimon.index.IndexFileHandler;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.BucketEntry;
+import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
@@ -63,6 +64,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.BiFilter;
 import org.apache.paimon.utils.ChangelogManager;
 import org.apache.paimon.utils.DVMetaCache;
+import org.apache.paimon.utils.DataEvolutionUtils;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.Filter;
 import org.apache.paimon.utils.LazyField;
@@ -840,6 +842,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
         // Removing a partial update can expose an older value in a shared file.
         Set<ManifestEntry> removed = new HashSet<>(oldFiles);
         newFiles.forEach(removed::remove);
+        // Repacking either endpoint can remove a superseded file without changing a value.
+        if (!removed.isEmpty()) {
+            Set<FileEntry.Identifier> obsolete = DataEvolutionUtils.obsoleteColumnFiles(oldFiles);
+            removed.removeIf(entry -> obsolete.contains(entry.identifier()));
+        }
         List<Range> removedRanges = new ArrayList<>();
         List<ManifestEntry> comparisonFiles = new ArrayList<>();
         for (ManifestEntry entry : removed) {
@@ -852,6 +859,7 @@ public class SnapshotReaderImpl implements SnapshotReader {
         List<Range> addedRanges = new ArrayList<>();
         List<List<ManifestEntry>> dependencies = new ArrayList<>();
         for (List<ManifestEntry> group : diff.ranges.mergeOverlappingRanges(newFiles)) {
+            Set<FileEntry.Identifier> obsolete = null;
             int firstAddedRange = addedRanges.size();
             boolean changed = false;
             boolean visibilityChanged = false;
@@ -862,6 +870,12 @@ public class SnapshotReaderImpl implements SnapshotReader {
                         continue;
                     }
                     if (range.from < nextRowId) {
+                        if (obsolete == null) {
+                            obsolete = DataEvolutionUtils.obsoleteColumnFiles(group);
+                        }
+                        if (obsolete.contains(entry.identifier())) {
+                            continue;
+                        }
                         comparisonFiles.add(entry);
                     }
                 } else {

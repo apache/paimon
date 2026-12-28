@@ -20,6 +20,10 @@ package org.apache.paimon.utils;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileEntry;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.FileSource;
+import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.source.DataSplit;
@@ -29,6 +33,7 @@ import org.apache.paimon.types.RowType;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -343,5 +348,59 @@ public class DataEvolutionUtils {
                 "Data evolution compact files",
                 merged);
         return merged.get(0);
+    }
+
+    /** Superseded partial writes with an identical projection, excluding row anchors. */
+    public static Set<FileEntry.Identifier> obsoleteColumnFiles(Iterable<ManifestEntry> entries) {
+        Map<List<?>, List<ManifestEntry>> ranges = new HashMap<>();
+        for (ManifestEntry entry : entries) {
+            checkState(entry.kind() == FileKind.ADD, "Unmatched delete for %s", entry.fileName());
+            if (entry.firstRowId() != null
+                    && !isBlobFile(entry.fileName())
+                    && !isVectorStoreFile(entry.fileName())) {
+                ranges.computeIfAbsent(
+                                Arrays.asList(
+                                        entry.partition(),
+                                        entry.bucket(),
+                                        entry.firstRowId(),
+                                        entry.rowCount()),
+                                ignored -> new ArrayList<>())
+                        .add(entry);
+            }
+        }
+        Set<FileEntry.Identifier> obsolete = new HashSet<>();
+        for (List<ManifestEntry> range : ranges.values()) {
+            if (range.size() < 2) {
+                continue;
+            }
+            ManifestEntry anchor =
+                    DataEvolutionUtils.retrieveAnchorFile(range, ManifestEntry::file);
+            range.sort(
+                    (a, b) ->
+                            Long.compare(
+                                    b.file().maxSequenceNumber(), a.file().maxSequenceNumber()));
+            Map<List<?>, Long> newest = new HashMap<>();
+            for (ManifestEntry entry : range) {
+                DataFileMeta file = entry.file();
+                // Only exact projections from ordinary partial writes can replace each other.
+                if (!file.fileName().endsWith(".parquet")
+                        || file.fileSource().orElse(null) != FileSource.APPEND
+                        || file.writeCols() == null
+                        || file.writeCols().isEmpty()
+                        || file.writeColsSequences() != null
+                        || !file.extraFiles().isEmpty()
+                        || file.externalPath().isPresent()) {
+                    continue;
+                }
+                Long seq =
+                        newest.putIfAbsent(
+                                Arrays.asList(file.schemaId(), file.writeCols()),
+                                file.maxSequenceNumber());
+                if (entry != anchor && seq != null && seq > file.maxSequenceNumber()) {
+                    obsolete.add(entry.identifier());
+                }
+            }
+        }
+        return obsolete;
     }
 }
