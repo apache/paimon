@@ -119,6 +119,27 @@ public class DataEvolutionTableTest extends DataEvolutionTestBase {
     }
 
     @Test
+    public void testVectorNullPruningAfterSwitchToDedicatedFiles() throws Exception {
+        FileStoreTable table = createParquetVectorTable(false, "counts");
+        BinaryVector vector = BinaryVector.fromPrimitiveArray(new float[] {1F, 2F});
+        write(table, GenericRow.of(0, vector));
+        long rowId = table.snapshotManager().latestSnapshot().nextRowId() - 1;
+        Predicate isNull = new PredicateBuilder(table.rowType()).isNull(1);
+        assertThat(plannedFirstRowIds(table, isNull)).isEqualTo(Collections.emptyList());
+
+        catalog.alterTable(
+                identifier(),
+                SchemaChange.setOption(CoreOptions.VECTOR_FILE_FORMAT.key(), "parquet"),
+                false);
+        table = getTableDefault();
+        List<DataFileMeta> updates = updateEmbedding(table, rowId, (BinaryVector) null);
+        assertThat(updates.get(0).fileName()).endsWith(".vector.parquet");
+
+        TableScan.Plan plan = table.newReadBuilder().withFilter(isNull).newScan().plan();
+        assertThat(plan.splits().size()).isEqualTo(1);
+    }
+
+    @Test
     public void testRolledParquetVectorNullCountsAndLegacyUpdate() throws Exception {
         FileStoreTable table = createParquetVectorTable(true, "counts");
         BinaryVector vector = BinaryVector.fromPrimitiveArray(new float[] {1F, 2F});

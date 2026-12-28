@@ -1006,15 +1006,18 @@ public class DataEvolutionFileStoreScanTest {
                 10L);
     }
 
-    @Test
-    public void testVectorStatsFollowLatestNormalFileProvider() {
+    @ParameterizedTest
+    @CsvSource(
+            value = {"1,0,0", "1,null,null", "2,0,null", "3,0,null"},
+            nullValues = "null")
+    public void testVectorStatsFollowLatestNormalFileProvider(
+            long dedicatedSequence, Long inlineCount, Long expectedCount) {
         TableSchema schema = vectorSchema(0, "embedding");
         ManifestEntry older = vectorEntry(schema, "older.parquet", 0L, 0L, 10L, 10L);
-        ManifestEntry vector = vectorEntry(schema, "dedicated.vector.parquet", 2L, 0L, 10L, 10L);
-        for (Long count : Arrays.asList(0L, null)) {
-            ManifestEntry latest = vectorEntry(schema, "latest.parquet", 1L, 0L, 10L, count);
-            assertVectorNullCount(schema, count, vector, older, latest);
-        }
+        ManifestEntry latest = vectorEntry(schema, "latest.parquet", 2L, 0L, 10L, inlineCount);
+        ManifestEntry vector =
+                vectorEntry(schema, "dedicated.vector.parquet", dedicatedSequence, 0L, 10L, 10L);
+        assertVectorNullCount(schema, expectedCount, vector, older, latest);
     }
 
     /** A single-column file for the first vector in the test schema. */

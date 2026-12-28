@@ -53,9 +53,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -443,23 +445,20 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
                         .max()
                         .orElseThrow(() -> new IllegalArgumentException("Empty evolution group."));
         long groupRowCount = groupEnd - groupStart + 1;
-        Set<Integer> excludedFileFieldIds =
-                metas.stream()
-                        .filter(
-                                entry ->
-                                        isBlobFile(entry.file().fileName())
-                                                || isVectorStoreFile(entry.file().fileName()))
-                        .flatMap(
-                                entry ->
-                                        evolutionStatsCache.get(scanTableSchema, entry.file())
-                                                .dataFileSchema().fields().stream()
-                                                .map(DataField::id))
-                        .collect(Collectors.toSet());
-        List<ManifestEntry> normalMetas =
-                metas.stream()
-                        .filter(entry -> !isBlobFile(entry.file().fileName()))
-                        .filter(entry -> !isVectorStoreFile(entry.file().fileName()))
-                        .collect(Collectors.toList());
+        Map<Integer, Long> latestDedicatedSequences = new HashMap<>();
+        List<ManifestEntry> normalMetas = new ArrayList<>();
+        for (ManifestEntry entry : metas) {
+            DataFileMeta file = entry.file();
+            if (!isDedicatedFile(file)) {
+                normalMetas.add(entry);
+                continue;
+            }
+            TableSchema fileSchema =
+                    evolutionStatsCache.get(scanTableSchema, file).dataFileSchema();
+            for (DataField field : fileSchema.fields()) {
+                latestDedicatedSequences.merge(field.id(), file.maxSequenceNumber(), Math::max);
+            }
+        }
 
         int[] allFields = schema.fields().stream().mapToInt(DataField::id).toArray();
         DataType[] targetTypes =
@@ -474,7 +473,8 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         Arrays.fill(latestSequences, Long.MIN_VALUE);
 
         int normalCount = normalMetas.size();
-        boolean hasDedicatedFilter = !Collections.disjoint(excludedFileFieldIds, filterFieldIds);
+        boolean hasDedicatedFilter =
+                !Collections.disjoint(latestDedicatedSequences.keySet(), filterFieldIds);
         int statsRows = normalCount + (hasDedicatedFilter ? 1 : 0);
         DataEvolutionRow min = new DataEvolutionRow(statsRows, rowOffsets, fieldOffsets);
         DataEvolutionRow max = new DataEvolutionRow(statsRows, rowOffsets, fieldOffsets);
@@ -511,8 +511,9 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         long[] vectorCounts = hasDedicatedFilter ? new long[filterFieldIds.size()] : null;
         int vectorOffset = 0;
         for (int j = 0; j < fieldsCount; j++) {
+            Long dedicatedSequence = latestDedicatedSequences.get(allFields[j]);
             if (rowOffsets[j] == -1) {
-                if (!excludedFileFieldIds.contains(allFields[j])) {
+                if (dedicatedSequence == null) {
                     // Missing fields are NULL for every row in the group.
                     continue;
                 }
@@ -531,6 +532,13 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
                         vectorCounts[vectorOffset++] = count;
                     }
                 }
+                continue;
+            }
+            // A dedicated vector file can override inline values for part or all of the group.
+            if (targetTypes[j] instanceof VectorType
+                    && dedicatedSequence != null
+                    && dedicatedSequence >= latestSequences[j]) {
+                rowOffsets[j] = -2;
                 continue;
             }
             int provider = rowOffsets[j];
