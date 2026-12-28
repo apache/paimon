@@ -44,6 +44,12 @@ If you want to **upsert** (update-or-insert) rows by one or more business key co
 - **Key matches** an existing row → update that row in place.
 - **No match** → append as a new row.
 
+`upsert_by_key(rows, upsert_keys)` accepts a PyArrow table or row objects.
+PyPaimon still supports `upsert_by_arrow_with_key(table, upsert_keys)` for
+backward compatibility. Both methods use the same implementation and retain
+their original keyword arguments (`rows=` and `table=`, respectively).
+The lower-level `TableUpsertByKey.upsert_rows()` method also remains available.
+
 **Requirements**
 
 - The table must have `data-evolution.enabled = true` and `row-tracking.enabled = true`.

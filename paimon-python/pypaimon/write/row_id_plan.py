@@ -52,6 +52,10 @@ class CapturedRowIdPlan:
         snapshot_id = self._execution.snapshot_id
         return snapshot_id if snapshot_id is not None else -1
 
+    @property
+    def first_row_ids(self):
+        return [start for start, _, _ in self.groups]
+
     def route(self, row_ids):
         """Return each input row's captured logical file-group owner."""
         return self._execution.route(_row_id_array(row_ids))

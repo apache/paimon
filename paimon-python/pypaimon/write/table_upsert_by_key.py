@@ -35,6 +35,13 @@ class TableUpsertByKey:
 
     def upsert(self, data, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[CommitMessage]:
         """Update all matching rows and append unmatched keys."""
+        return self._upsert(data, upsert_keys, update_cols)
+
+    def upsert_rows(self, rows, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[CommitMessage]:
+        """Backward-compatible row entry point for upsert."""
+        return self._upsert(rows, upsert_keys, update_cols)
+
+    def _upsert(self, data, upsert_keys, update_cols):
         if not isinstance(data, pa.Table):
             from pypaimon.table.row.internal_row import InternalRow
             data = [data] if isinstance(data, InternalRow) else list(data)

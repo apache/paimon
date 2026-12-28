@@ -145,13 +145,13 @@ class BatchTableUpdate(TableUpdate):
         """
         return self._row_update(self.update_cols, BATCH_COMMIT_IDENTIFIER).update_by_arrow_batches_with_row_id(tables)
 
-    def upsert_by_key(
-            self, data, upsert_keys: List[str]
-    ) -> List[CommitMessage]:
+    def upsert_by_key(self, rows, upsert_keys: List[str]) -> List[CommitMessage]:
         """Upsert an Arrow table or rows into an append-only table by key."""
-        return self._upsert_by_key(
-            data, upsert_keys, BATCH_COMMIT_IDENTIFIER
-        )
+        return self._upsert_by_key(rows, upsert_keys, BATCH_COMMIT_IDENTIFIER)
+
+    def upsert_by_arrow_with_key(self, table: pa.Table, upsert_keys: List[str]) -> List[CommitMessage]:
+        """Backward-compatible Arrow entry point for upsert_by_key."""
+        return self.upsert_by_key(table, upsert_keys)
 
     def update_by_predicate(
             self,
@@ -222,17 +222,17 @@ class StreamTableUpdate(TableUpdate):
         return self._update_by_arrow_with_row_id(table, commit_identifier)
 
     def upsert_by_key(
-            self,
-            data,
-            upsert_keys: List[str],
-            commit_identifier: int,
+            self, rows, upsert_keys: List[str], commit_identifier: int,
     ) -> List[CommitMessage]:
-        """Upsert an Arrow table or rows into an append-only table by key,
-        tagging the produced commit messages with ``commit_identifier``."""
+        """Upsert an Arrow table or rows by key for this stream commit."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._upsert_by_key(
-            data, upsert_keys, commit_identifier
-        )
+        return self._upsert_by_key(rows, upsert_keys, commit_identifier)
+
+    def upsert_by_arrow_with_key(
+            self, table: pa.Table, upsert_keys: List[str], commit_identifier: int,
+    ) -> List[CommitMessage]:
+        """Backward-compatible Arrow entry point for upsert_by_key."""
+        return self.upsert_by_key(table, upsert_keys, commit_identifier)
 
     def update_by_predicate(
             self,

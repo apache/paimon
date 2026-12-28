@@ -69,6 +69,22 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
     def _apply_upsert(self, table_update, data, upsert_keys, cid):
         raise NotImplementedError
 
+    def test_upsert_by_arrow_with_key_accepts_original_keywords(self):
+        table = self._create_table()
+        builder = self._make_write_builder(table)
+        cid = self._next_commit_id()
+        kwargs = {} if cid is None else {'commit_identifier': cid}
+        data = pa.Table.from_pydict({
+            'id': [1], 'name': ['Alice'], 'age': [25], 'city': ['NYC'],
+        }, schema=self.pa_schema)
+        messages = builder.new_update().upsert_by_arrow_with_key(table=data, upsert_keys=['id'], **kwargs)
+        commit = builder.new_commit()
+        try:
+            self._apply_commit(commit, messages, cid)
+        finally:
+            commit.close()
+        self.assertEqual(self._read_all(table).to_pylist(), data.to_pylist())
+
     def test_upsert_rejects_column_arrays_in_scalar_cells(self):
         from pypaimon.table.row.generic_row import GenericRow
 
@@ -1423,7 +1439,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         })
         self._expect_upsert_value_error(
             table, data, upsert_keys=['city'],
-            expected_substring='city',
+            expected_substring='not in input data',
         )
 
     def test_empty_data_raises(self):
@@ -1458,7 +1474,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
             wb = self._make_write_builder(table)
             tu = wb.new_update()
             self._apply_upsert(tu, data, ['id'], self._next_commit_id())
-        self.assertIn('region', str(ctx.exception).lower())
+        self.assertIn('partition key', str(ctx.exception).lower())
 
     def test_non_data_evolution_table_raises(self):
         """Upsert on a table without data-evolution enabled is rejected."""
@@ -1469,7 +1485,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         # No data-evolution / row-tracking options
         table = self._create_table(pa_schema=plain, options={})
         data = pa.Table.from_pydict({'id': [1], 'name': ['A']}, schema=plain)
-        with self.assertRaises((ValueError, NotImplementedError)) as ctx:
+        with self.assertRaises(ValueError) as ctx:
             wb = self._make_write_builder(table)
             tu = wb.new_update()
             self._apply_upsert(tu, data, ['id'], self._next_commit_id())
@@ -1482,12 +1498,12 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
 class _BatchModeMixin(BatchModeMixin):
     def _apply_upsert(self, table_update, data, upsert_keys, cid):
-        return table_update.upsert_by_key(data, upsert_keys)
+        return table_update.upsert_by_key(rows=data, upsert_keys=upsert_keys)
 
 
 class _StreamModeMixin(StreamModeMixin):
     def _apply_upsert(self, table_update, data, upsert_keys, cid):
-        return table_update.upsert_by_key(data, upsert_keys, cid)
+        return table_update.upsert_by_key(rows=data, upsert_keys=upsert_keys, commit_identifier=cid)
 
 
 # ======================================================================

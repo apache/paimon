@@ -48,7 +48,7 @@ class SchemaPaths:
 
 
 def __getattr__(name):
-    if name == 'SchemaManager':
-        from pypaimon.execution.python.schema_manager import SchemaManager
-        return SchemaManager
+    if name in ('SchemaManager', 'validate_decimal_formats'):
+        from pypaimon.execution.python import schema_manager
+        return getattr(schema_manager, name)
     raise AttributeError(name)

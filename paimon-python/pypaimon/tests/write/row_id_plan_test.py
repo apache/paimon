@@ -57,6 +57,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
     _append(table, [3])
     assert captured.snapshot_id == 1
     assert captured.table._read_snapshot.id == 1
+    assert captured.first_row_ids == [0]
     assert [(start, end) for start, end, _ in captured.groups] == [(0, 1)]
 
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId

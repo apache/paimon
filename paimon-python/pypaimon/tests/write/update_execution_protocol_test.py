@@ -108,14 +108,26 @@ def test_bound_delete_owns_anchor_routing_and_committable_result(table):
 
 @pytest.mark.parametrize('rows', [False, True])
 def test_prepared_python_upsert_keeps_public_input_methods(table, rows):
-    update = TableUpsertByKey(table, 'upsert', BATCH_COMMIT_IDENTIFIER)
+    visited = []
+
+    class PublicUpsert(TableUpsertByKey):
+        def upsert(self, data, keys, update_cols=None):
+            visited.append(('arrow', data.num_rows))
+            return super().upsert(data, keys, update_cols)
+
+        def upsert_rows(self, row_items, keys, update_cols=None):
+            visited.append(('rows', len(row_items)))
+            return super().upsert_rows(row_items, keys, update_cols)
+
+    update = PublicUpsert(table, 'upsert', BATCH_COMMIT_IDENTIFIER)
     data = [{'id': 1, 'value': 12}, {'id': 3, 'value': 30}]
     if rows:
-        messages = update.upsert(
+        messages = update.upsert_rows(
             [GenericRow([row['id'], row['value']], table.fields) for row in data], ['id'], ['value'])
     else:
         arrow_data = pa.Table.from_pylist(data, schema=pa.schema([('id', pa.int32()), ('value', pa.int32())]))
         messages = update.upsert(arrow_data, ['id'], ['value'])
+    assert visited == [('rows' if rows else 'arrow', 2)]
     _commit(table, messages)
     assert _values(table) == {'id': [1, 2, 3], 'value': [12, 20, 30]}
 

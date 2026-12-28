@@ -1636,7 +1636,7 @@ class DataEvolutionTest(unittest.TestCase):
 
         wb = table.new_batch_write_builder()
         tu = wb.new_update()
-        msgs = tu.upsert_by_key(upsert_data, ['id'])
+        msgs = tu.upsert_by_arrow_with_key(upsert_data, ['id'])
         tc = wb.new_commit()
         tc.commit(msgs)
         tc.close()

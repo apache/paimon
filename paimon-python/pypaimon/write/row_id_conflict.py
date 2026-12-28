@@ -125,3 +125,10 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
     if (not baselines or invalid_baseline or min(baselines) != check_from_snapshot or missing_baseline):
         raise ValueError('Row-ID conflict check baseline must match the commit messages')
     return table._write.check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot)
+
+
+def __getattr__(name):
+    if name in ('resolve_write_fields', 'validate_row_id_update_fields'):
+        from pypaimon.execution.python.write.commit import row_id_fields
+        return getattr(row_id_fields, name)
+    raise AttributeError(name)
