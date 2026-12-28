@@ -1008,10 +1008,19 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
                 }
                 LeafFunction function = leaf.function();
                 if (function instanceof Equal) {
-                    return toWidened(leaf, literalAt(leaf, 0));
+                    Object value = literalAt(leaf, 0);
+                    return value == null
+                            ? WidenResult.NO_UPPER_BOUND
+                            : WidenResult.widened(
+                                    upperBoundPredicate(leaf, value),
+                                    Collections.singletonList(value));
                 }
                 if (function instanceof In) {
-                    return toWidened(leaf, maxInLiteral(leaf));
+                    List<Object> values = nonNullLiterals(leaf);
+                    Object upper = maxLiteral(leaf.transform().outputType(), values);
+                    return upper == null
+                            ? WidenResult.NO_UPPER_BOUND
+                            : WidenResult.widened(upperBoundPredicate(leaf, upper), values);
                 }
                 if (function instanceof Between) {
                     Object lower = literalAt(leaf, 0);
@@ -1023,10 +1032,10 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
                             > 0) {
                         return WidenResult.UNSATISFIABLE;
                     }
-                    return toWidened(leaf, upper);
+                    return WidenResult.widened(upperBoundPredicate(leaf, upper), null);
                 }
                 if (function instanceof LessOrEqual || function instanceof LessThan) {
-                    return WidenResult.widened(leaf);
+                    return WidenResult.widened(leaf, null);
                 }
                 return WidenResult.NO_UPPER_BOUND;
             }
@@ -1049,6 +1058,22 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
             flattenAnd(and, flattened);
             if (isUnsatisfiable(flattened)) {
                 return WidenResult.UNSATISFIABLE;
+            }
+            // Widening each equality or IN set on its own would let the largest value of one set
+            // exceed the joint constraint, so the eligible values are intersected first.
+            List<Object> eligibleValues = eligibleValues(flattened);
+            if (eligibleValues != null) {
+                if (eligibleValues.isEmpty()) {
+                    return WidenResult.UNSATISFIABLE;
+                }
+                LeafPredicate leaf = partitionLeaf(flattened);
+                Object upper =
+                        leaf == null
+                                ? null
+                                : maxLiteral(leaf.transform().outputType(), eligibleValues);
+                return upper == null
+                        ? WidenResult.NO_UPPER_BOUND
+                        : WidenResult.widened(upperBoundPredicate(leaf, upper), eligibleValues);
             }
             List<Predicate> children = new ArrayList<>();
             for (Predicate child : flattened) {
@@ -1085,19 +1110,160 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         }
 
         private WidenResult widenOr(CompoundPredicate or) {
-            List<Predicate> children = new ArrayList<>();
+            List<Object> values = new ArrayList<>();
             for (Predicate child : or.children()) {
                 WidenResult widened = widenPredicate(child);
-                if (widened.status == WidenStatus.WIDENED) {
-                    children.add(widened.predicate);
-                } else if (widened.status == WidenStatus.NO_UPPER_BOUND) {
-                    // This branch can match rows beyond any upper bound; do not fall back.
+                if (widened.status == WidenStatus.UNSATISFIABLE) {
+                    // This branch can never match, so it does not constrain the fallback.
+                    continue;
+                }
+                if (widened.status != WidenStatus.WIDENED || widened.values == null) {
+                    // Without a finite value set this branch can match any larger value.
                     return WidenResult.NO_UPPER_BOUND;
                 }
+                values.addAll(widened.values);
             }
-            return children.isEmpty()
-                    ? WidenResult.UNSATISFIABLE
-                    : WidenResult.widened(new CompoundPredicate(Or.INSTANCE, children));
+            if (values.isEmpty()) {
+                return WidenResult.UNSATISFIABLE;
+            }
+            LeafPredicate leaf = partitionLeaf(or);
+            Object upper = leaf == null ? null : maxLiteral(leaf.transform().outputType(), values);
+            return upper == null
+                    ? WidenResult.NO_UPPER_BOUND
+                    : WidenResult.widened(upperBoundPredicate(leaf, upper), values);
+        }
+
+        /**
+         * Returns the finite set of partition values the conjunction can match, or {@code null}
+         * when a conjunct cannot be safely reduced to a finite set. An empty list means the
+         * conjunction is unsatisfiable. Bounds filter the value set instead of being widened.
+         */
+        @Nullable
+        private List<Object> eligibleValues(List<Predicate> conjuncts) {
+            DataType type = tableSchema.logicalPartitionType().getTypeAt(0);
+            List<Object> values = null;
+            LiteralBound lower = null;
+            LiteralBound upper = null;
+            for (Predicate conjunct : conjuncts) {
+                if (isNotNull(conjunct)) {
+                    continue;
+                }
+                if (conjunct instanceof CompoundPredicate
+                        && ((CompoundPredicate) conjunct).function() instanceof Or) {
+                    WidenResult widened = widenOr((CompoundPredicate) conjunct);
+                    if (widened.status == WidenStatus.UNSATISFIABLE) {
+                        return Collections.emptyList();
+                    }
+                    if (widened.status != WidenStatus.WIDENED || widened.values == null) {
+                        return null;
+                    }
+                    values = intersectValues(type, values, widened.values);
+                } else if (conjunct instanceof LeafPredicate) {
+                    LeafPredicate leaf = (LeafPredicate) conjunct;
+                    if (!(leaf.transform() instanceof FieldTransform)) {
+                        return null;
+                    }
+                    LeafFunction function = leaf.function();
+                    if (function instanceof Equal) {
+                        Object value = literalAt(leaf, 0);
+                        if (value == null) {
+                            return null;
+                        }
+                        values = intersectValues(type, values, Collections.singletonList(value));
+                    } else if (function instanceof In) {
+                        values = intersectValues(type, values, nonNullLiterals(leaf));
+                    } else if (function instanceof Between) {
+                        Object lowerValue = literalAt(leaf, 0);
+                        Object upperValue = literalAt(leaf, 1);
+                        if (lowerValue == null || upperValue == null) {
+                            return null;
+                        }
+                        lower = maxLowerBound(type, lower, lowerValue, true);
+                        upper = minUpperBound(type, upper, upperValue, true);
+                    } else if (function instanceof GreaterOrEqual) {
+                        lower = maxLowerBound(type, lower, literalAt(leaf, 0), true);
+                    } else if (function instanceof GreaterThan) {
+                        lower = maxLowerBound(type, lower, literalAt(leaf, 0), false);
+                    } else if (function instanceof LessOrEqual) {
+                        upper = minUpperBound(type, upper, literalAt(leaf, 0), true);
+                    } else if (function instanceof LessThan) {
+                        upper = minUpperBound(type, upper, literalAt(leaf, 0), false);
+                    } else {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+                if (values != null && values.isEmpty()) {
+                    return values;
+                }
+            }
+            if (values == null) {
+                return null;
+            }
+            List<Object> filtered = new ArrayList<>();
+            for (Object value : values) {
+                if (lower != null && violatesLowerBound(type, value, lower)) {
+                    continue;
+                }
+                if (upper != null && violatesUpperBound(type, value, upper)) {
+                    continue;
+                }
+                filtered.add(value);
+            }
+            return filtered;
+        }
+
+        private List<Object> intersectValues(
+                DataType type, @Nullable List<Object> current, List<Object> values) {
+            return current == null ? new ArrayList<>(values) : intersect(type, current, values);
+        }
+
+        @Nullable
+        private LeafPredicate partitionLeaf(Predicate predicate) {
+            if (predicate instanceof LeafPredicate) {
+                LeafPredicate leaf = (LeafPredicate) predicate;
+                return leaf.transform() instanceof FieldTransform ? leaf : null;
+            }
+            if (predicate instanceof CompoundPredicate) {
+                for (Predicate child : ((CompoundPredicate) predicate).children()) {
+                    LeafPredicate leaf = partitionLeaf(child);
+                    if (leaf != null) {
+                        return leaf;
+                    }
+                }
+            }
+            return null;
+        }
+
+        @Nullable
+        private LeafPredicate partitionLeaf(List<Predicate> predicates) {
+            for (Predicate predicate : predicates) {
+                LeafPredicate leaf = partitionLeaf(predicate);
+                if (leaf != null) {
+                    return leaf;
+                }
+            }
+            return null;
+        }
+
+        private LeafPredicate upperBoundPredicate(LeafPredicate leaf, Object upperBound) {
+            return new LeafPredicate(
+                    leaf.transform(), LessOrEqual.INSTANCE, Collections.singletonList(upperBound));
+        }
+
+        @Nullable
+        private Object maxLiteral(DataType type, List<Object> literals) {
+            Object max = null;
+            for (Object literal : literals) {
+                if (literal == null) {
+                    continue;
+                }
+                if (max == null || CompareUtils.compareLiteral(type, literal, max) > 0) {
+                    max = literal;
+                }
+            }
+            return max;
         }
 
         /**
@@ -1253,39 +1419,10 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
             return literals.stream().filter(Objects::nonNull).collect(Collectors.toList());
         }
 
-        private WidenResult toWidened(LeafPredicate leaf, @Nullable Object upperBound) {
-            return upperBound == null
-                    ? WidenResult.NO_UPPER_BOUND
-                    : WidenResult.widened(
-                            new LeafPredicate(
-                                    leaf.transform(),
-                                    LessOrEqual.INSTANCE,
-                                    Collections.singletonList(upperBound)));
-        }
-
         @Nullable
         private Object literalAt(LeafPredicate leaf, int index) {
             List<Object> literals = leaf.literals();
             return literals == null || literals.size() <= index ? null : literals.get(index);
-        }
-
-        @Nullable
-        private Object maxInLiteral(LeafPredicate leaf) {
-            List<Object> literals = leaf.literals();
-            if (literals == null) {
-                return null;
-            }
-            DataType type = leaf.transform().outputType();
-            Object max = null;
-            for (Object literal : literals) {
-                if (literal == null) {
-                    continue;
-                }
-                if (max == null || CompareUtils.compareLiteral(type, literal, max) > 0) {
-                    max = literal;
-                }
-            }
-            return max;
         }
 
         private boolean isLowerBoundOnly(Predicate predicate) {
@@ -1318,20 +1455,31 @@ public class FallbackReadFileStoreTable extends DelegatedFileStoreTable {
         private static final class WidenResult {
 
             private static final WidenResult NO_UPPER_BOUND =
-                    new WidenResult(WidenStatus.NO_UPPER_BOUND, null);
+                    new WidenResult(WidenStatus.NO_UPPER_BOUND, null, null);
             private static final WidenResult UNSATISFIABLE =
-                    new WidenResult(WidenStatus.UNSATISFIABLE, null);
+                    new WidenResult(WidenStatus.UNSATISFIABLE, null, null);
 
             private final WidenStatus status;
             @Nullable private final Predicate predicate;
 
-            private WidenResult(WidenStatus status, @Nullable Predicate predicate) {
+            /** Finite eligible values when the bound is derived from a value set. */
+            @Nullable private final List<Object> values;
+
+            private WidenResult(
+                    WidenStatus status,
+                    @Nullable Predicate predicate,
+                    @Nullable List<Object> values) {
                 this.status = status;
                 this.predicate = predicate;
+                this.values = values;
             }
 
             private static WidenResult widened(Predicate predicate) {
-                return new WidenResult(WidenStatus.WIDENED, predicate);
+                return new WidenResult(WidenStatus.WIDENED, predicate, null);
+            }
+
+            private static WidenResult widened(Predicate predicate, @Nullable List<Object> values) {
+                return new WidenResult(WidenStatus.WIDENED, predicate, values);
             }
         }
 

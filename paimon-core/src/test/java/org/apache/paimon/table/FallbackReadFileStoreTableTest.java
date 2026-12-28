@@ -1166,6 +1166,59 @@ public class FallbackReadFileStoreTableTest {
     }
 
     @Test
+    public void testFallbackLastIntersectsPartitionPredicates() throws Exception {
+        ChainTableFileStoreTable table =
+                createChainTable(
+                        Collections.emptyMap(), rowData(20250813, 1), rowData(20250818, 2));
+        PredicateBuilder builder = new PredicateBuilder(ROW_TYPE);
+
+        // Two IN lists intersect at 20250817, so the bound is 20250817 and not the largest
+        // value of either list.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan ->
+                                        scan.withFilter(
+                                                PredicateBuilder.and(
+                                                        builder.in(
+                                                                0,
+                                                                Arrays.asList(20250817, 20250820)),
+                                                        builder.in(
+                                                                0,
+                                                                Arrays.asList(
+                                                                        20250817, 20250819))))))
+                .containsExactly(Pair.of(20250813, 1));
+
+        // An equality and a disjunction over other values never match together.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan ->
+                                        scan.withFilter(
+                                                PredicateBuilder.and(
+                                                        builder.equal(0, 20250817),
+                                                        PredicateBuilder.or(
+                                                                builder.equal(0, 20250818),
+                                                                builder.equal(0, 20250819))))))
+                .isEmpty();
+
+        // Values below the upper bound survive, so a long IN list is not rejected as a whole.
+        assertThat(
+                        readAndCollect(
+                                table,
+                                scan ->
+                                        scan.withFilter(
+                                                PredicateBuilder.and(
+                                                        builder.in(
+                                                                0,
+                                                                Arrays.asList(
+                                                                        20250817, 20250820,
+                                                                        20250906)),
+                                                        builder.lessThan(0, 20250818)))))
+                .containsExactly(Pair.of(20250813, 1));
+    }
+
+    @Test
     public void testFallbackLastWithIsNotNull() throws Exception {
         ChainTableFileStoreTable table =
                 createChainTable(Collections.emptyMap(), rowData(20250813, 1));

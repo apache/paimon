@@ -2920,6 +2920,57 @@ public class SparkChainTableITCase {
     }
 
     @Test
+    public void testChainTableFallbackIntersectsInPredicates(@TempDir java.nio.file.Path tempDir)
+            throws IOException {
+        Path warehousePath = new Path("file:" + tempDir.toString());
+        SparkSession.Builder builder = createSparkSessionBuilder(warehousePath);
+        SparkSession spark = builder.getOrCreate();
+        spark.sql("CREATE DATABASE IF NOT EXISTS my_db1");
+        spark.sql("USE spark_catalog.my_db1");
+
+        createFallbackLastTable(spark, "chain_fallback_in");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_in$branch_snapshot` "
+                        + "PARTITION (dt = '20250813') VALUES (1, 1, 's1')");
+        spark.sql(
+                "INSERT INTO TABLE `my_db1`.`chain_fallback_in$branch_snapshot` "
+                        + "PARTITION (dt = '20250818') VALUES (2, 2, 's2')");
+
+        // The equality control reads the latest partition before 20250817.
+        assertThat(fallbackRows(spark, "chain_fallback_in", "dt = '20250817'"))
+                .containsExactly("[1,1,s1,20250813]");
+
+        // Both lists intersect at 20250817, so the largest value of either list is not the bound.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_in",
+                                "dt in ('20250817','20250820') "
+                                        + "and dt in ('20250817','20250819')"))
+                .containsExactly("[1,1,s1,20250813]");
+
+        // A disjunction over other values never matches together with the equality.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_in",
+                                "dt = '20250817' and (dt = '20250818' or dt = '20250819')"))
+                .isEmpty();
+
+        // A long list keeps the values that satisfy the upper bound instead of being rejected.
+        assertThat(
+                        fallbackRows(
+                                spark,
+                                "chain_fallback_in",
+                                "dt in ('20250817','20250820','20250825','20250906') "
+                                        + "and dt < '20250818'"))
+                .containsExactly("[1,1,s1,20250813]");
+
+        spark.sql("DROP TABLE IF EXISTS `my_db1`.`chain_fallback_in`;");
+        spark.close();
+    }
+
+    @Test
     public void testChainTableFallbackWithIsNotNull(@TempDir java.nio.file.Path tempDir)
             throws IOException {
         Path warehousePath = new Path("file:" + tempDir.toString());
