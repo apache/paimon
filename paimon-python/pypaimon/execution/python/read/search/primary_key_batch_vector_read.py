@@ -24,7 +24,9 @@ import pyarrow as pa
 
 from pypaimon.execution.python.read.split_adapter import primary_key_plan
 from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
-from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
+from pypaimon.execution.python.read.search.primary_key_vector_read import (
+    PrimaryKeyVectorRead, _preloaded_bitmaps,
+)
 from pypaimon.execution.python.read.search.primary_key_index_read import (
     _indexed_payloads, _localized_candidates, _top_k,
 )
@@ -92,7 +94,8 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         # Keep each payload open across bounded query blocks.
         block_size = max(1, min(64, (1 << 20) // len(self._query_vectors[0])))
         for split in plan.splits():
-            for payload, source, include in _indexed_payloads(self._table, split):
+            bitmaps = _preloaded_bitmaps(plan, split)
+            for payload, source, include in _indexed_payloads(self._table, split, bitmaps):
                 count = sum(file.row_count for file in source.source_files)
                 reader, offset = self._open_offset_reader([payload], 0, count - 1)
                 try:

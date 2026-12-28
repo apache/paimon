@@ -267,6 +267,325 @@ def test_primary_key_vector_pre_filter_deletion_reads(
     assert split.data_deletion_files == [deletion]
 
 
+@pytest.fixture
+def vector_table_with_deletions(python_catalog, tmp_path):
+    from unittest.mock import patch
+    from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
+    from pypaimon.table.source.deletion_file import DeletionFile
+
+    table = python_catalog.get_table("default.test_pk_vector_golden")
+    source, = table.new_read_builder().new_scan().plan().splits()
+    file, = source.files
+    # The four IDs are in key order. The two sections delete alternate rows.
+    path = tmp_path / "deletions.dv"
+    deletions = []
+    with path.open("wb") as stream:
+        for positions in ((1, 3), (0, 2)):
+            vector = BitmapDeletionVector()
+            for position in positions:
+                vector.delete(position)
+            data = vector.serialize()
+            length = int.from_bytes(data[:4], "big")
+            deletions.append(DeletionFile(str(path), stream.tell(), length, len(positions)))
+            stream.write(data)
+    mapping = {((), source.bucket): {file.file_name: deletions[0]}}
+    with patch.object(FileScanner, "_deletion_files_map", return_value=mapping):
+        yield table, deletions
+
+
+def _filtered_vector_builder(table, lower_bound, batch):
+    queries = [[1., 0., 0., 0.], [0., 1., 0., 0.]]
+    predicate = table.new_read_builder().new_predicate_builder().greater_or_equal("id", lower_bound)
+    if batch:
+        builder = table.new_batch_vector_search_builder().with_query_vectors(queries)
+    else:
+        builder = table.new_vector_search_builder().with_query_vector(queries[0])
+    return builder.with_vector_column("embedding").with_filter(predicate).with_limit(4)
+
+
+def _read_vector_plan(builder, plan, batch):
+    if batch:
+        return builder.new_batch_vector_search_read().read_batch_plan(plan)
+    return [builder.new_vector_search_read().read_plan(plan)]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("cardinality", [2, None])
+@pytest.mark.parametrize("lower_bound,expected", [
+    (1, [[(0, 1.), (2, 0.)], [(2, 1.), (0, 0.)]]),
+    (2, [[(2, 0.)], [(2, 1.)]]),
+    (4, [[], []]),
+])
+def test_primary_key_vector_index_reuses_pre_filter_deletions(
+        vector_table_with_deletions, batch, cardinality, lower_bound, expected):
+    from unittest.mock import patch
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+
+    _require_native("paimon_vindex")
+    table, deletions = vector_table_with_deletions
+    deletions[0].cardinality = cardinality
+    builder = _filtered_vector_builder(table, lower_bound, batch)
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        plan = builder.new_vector_search_scan().scan()
+        read.assert_called_once_with(table.file_io, deletions[0])
+        read.reset_mock()
+        results = _read_vector_plan(builder, plan, batch)
+        read.assert_not_called()
+
+    assert plan.splits()[0].data_split.data_deletion_files == [deletions[0]]
+    assert len(results) == (2 if batch else 1)
+    for result, ranked in zip(results, expected):
+        assert [(p.row_position, p.score) for p in result.positions] == ranked
+        if ranked:
+            assert result.splits[0].data_split().data_deletion_files == [deletions[0]]
+            ids = sorted(position + 1 for position, _ in ranked)
+            assert _read_search_result(table, result).column("id").to_pylist() == ids
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("mode,lower_bound,expected", [
+    ("fast", 1, [(0, 0), (0, 2)]),
+    ("full", 1, [(0, 0), (0, 2), (1, 1), (1, 3)]),
+    ("detail", 4, [(1, 3)]),  # No index hits. Probe the raw file before loading the index metric.
+])
+def test_primary_key_vector_mixed_coverage_reuses_pre_filter_deletions(
+        vector_table_with_deletions, batch, mode, lower_bound, expected):
+    from unittest.mock import call, patch
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
+    from pypaimon.execution.python.read.plan import Plan
+    from pypaimon.table.source.split import DataSplit
+
+    _require_native("paimon_vindex")
+    table, deletions = vector_table_with_deletions
+    table = table.copy({"vector-index.search-mode": mode})
+    indexed, = table.new_read_builder().new_scan().plan().splits()
+    # The second bucket reads the same Parquet file with the other DV and no index.
+    raw = DataSplit(indexed.files, indexed.partition, 1, True, [deletions[1]])
+    builder = _filtered_vector_builder(table, lower_bound, batch)
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        with patch.object(FileScanner, "scan", return_value=Plan([indexed, raw])):
+            plan = builder.new_vector_search_scan().scan()
+        assert read.call_args_list == [call(table.file_io, dv) for dv in deletions]
+        if mode == "full":
+            # Widen the raw range to include deleted positions. The cached DV must still apply.
+            plan.splits()[1].row_ranges_by_file[raw.files[0].file_name] = (Range(0, 3),)
+        read.reset_mock()
+        results = _read_vector_plan(builder, plan, batch)
+        read.assert_not_called()
+    if mode == "fast":
+        assert deletions[1] not in plan.preloaded
+    assert len(results) == (2 if batch else 1)
+    for result in results:
+        assert sorted((p.bucket, p.row_position) for p in result.positions) == expected
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("bitmap64_bucket", [0, 1], ids=["indexed", "exact"])
+def test_primary_key_vector_rereads_only_64_bit_deletions(
+        vector_table_with_deletions, tmp_path, batch, bitmap64_bucket):
+    from unittest.mock import call, patch
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
+    from pypaimon.execution.python.read.plan import Plan
+    from pypaimon.table.source.split import DataSplit
+    from pypaimon.table.source.deletion_file import DeletionFile
+    from pypaimon.tests.deletion_vector_bitmap64_test import _bitmap64_entry
+
+    _require_native("paimon_vindex")
+    pyroaring = pytest.importorskip("pyroaring", minversion="1.0.0")
+    table, deletions = vector_table_with_deletions
+    table = table.copy({"vector-index.search-mode": "full"})
+    # Replace one section with a 64-bit DV deleting the same positions.
+    positions = (1, 3) if bitmap64_bucket == 0 else (0, 2)
+    path = tmp_path / "deletions64.dv"
+    data = _bitmap64_entry(pyroaring.BitMap64(positions).serialize())
+    path.write_bytes(data)
+    dv64 = DeletionFile(str(path), 0, len(data), len(positions))
+    deletions[bitmap64_bucket] = dv64
+    indexed, = table.new_read_builder().new_scan().plan().splits()
+    indexed.data_deletion_files = [deletions[0]]
+    raw = DataSplit(indexed.files, indexed.partition, 1, True, [deletions[1]])
+    builder = _filtered_vector_builder(table, 1, batch)
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        with patch.object(FileScanner, "scan", return_value=Plan([indexed, raw])):
+            plan = builder.new_vector_search_scan().scan()
+        assert read.call_args_list == [call(table.file_io, dv) for dv in deletions]
+        assert set(plan.preloaded) == {deletions[1 - bitmap64_bucket]}
+        read.reset_mock()
+        results = _read_vector_plan(builder, plan, batch)
+        read.assert_called_once_with(table.file_io, dv64)
+    assert len(results) == (2 if batch else 1)
+    for result in results:
+        assert sorted((p.bucket, p.row_position) for p in result.positions) == [(0, 0), (0, 2), (1, 1), (1, 3)]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_primary_key_vector_fast_reserves_cache_for_indexed_files(
+        vector_table_with_deletions, monkeypatch, batch):
+    from unittest.mock import call, patch
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
+    from pypaimon.execution.python.read.search import primary_key_vector_scan
+    from pypaimon.execution.python.read.plan import Plan
+    from pypaimon.table.source.split import DataSplit
+
+    _require_native("paimon_vindex")
+    table, deletions = vector_table_with_deletions
+    table = table.copy({"vector-index.search-mode": "fast"})
+    indexed, = table.new_read_builder().new_scan().plan().splits()
+    raw = DataSplit(indexed.files, indexed.partition, 1, True, [deletions[1]])
+    builder = _filtered_vector_builder(table, 1, batch)
+    # Pre-filter the uncovered bucket first. Only one DV fits in the cache.
+    monkeypatch.setattr(primary_key_vector_scan, "_DV_CACHE_BYTES", 1024)
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        with patch.object(FileScanner, "scan", return_value=Plan([raw, indexed])):
+            plan = builder.new_vector_search_scan().scan()
+        assert read.call_args_list == [call(table.file_io, deletions[1]), call(table.file_io, deletions[0])]
+        read.reset_mock()
+        results = _read_vector_plan(builder, plan, batch)
+        read.assert_not_called()
+    assert set(plan.preloaded) == {deletions[0]}
+    assert len(results) == (2 if batch else 1)
+    for result in results:
+        assert sorted((p.bucket, p.row_position) for p in result.positions) == [(0, 0), (0, 2)]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("budget,cached", [(1023, 0), (1024, 1)])
+def test_primary_key_vector_pre_filter_cache_budget(
+        vector_table_with_deletions, monkeypatch, batch, budget, cached):
+    from unittest.mock import call, patch
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
+    from pypaimon.execution.python.read.search import primary_key_vector_scan
+    from pypaimon.execution.python.read.plan import Plan
+    from pypaimon.table.source.split import DataSplit
+
+    _require_native("paimon_vindex")
+    table, deletions = vector_table_with_deletions
+    table = table.copy({"vector-index.search-mode": "full"})
+    indexed, = table.new_read_builder().new_scan().plan().splits()
+    raw = DataSplit(indexed.files, indexed.partition, 1, True, [deletions[1]])
+    builder = _filtered_vector_builder(table, 1, batch)
+    # Both buckets share the same budget, with a minimum charge of 1 KiB per DV.
+    monkeypatch.setattr(primary_key_vector_scan, "_DV_CACHE_BYTES", budget)
+    with patch.object(FileScanner, "scan", return_value=Plan([indexed, raw])):
+        plan = builder.new_vector_search_scan().scan()
+    expected_reads = [call(table.file_io, dv) for dv in deletions[cached:]]
+    for _ in range(2):
+        with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+            results = _read_vector_plan(builder, plan, batch)
+            assert read.call_args_list == expected_reads
+        assert len(results) == (2 if batch else 1)
+        for result in results:
+            assert sorted((p.bucket, p.row_position) for p in result.positions) == [(0, 0), (0, 2), (1, 1), (1, 3)]
+
+
+@pytest.mark.parametrize("budget,cache_sparse", [(1024, False), (4096, False), (8192, True)])
+def test_primary_key_vector_pre_filter_sparse_dv_budget(
+        vector_table_with_deletions, tmp_path, monkeypatch, budget, cache_sparse):
+    from dataclasses import replace
+    from unittest.mock import patch
+    from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
+    from pypaimon.execution.python.read.search import primary_key_vector_scan
+    from pypaimon.table.source.indexed_split import IndexedSplit
+    from pypaimon.execution.python.read.plan import Plan
+    from pypaimon.table.source.split import DataSplit
+    from pypaimon.table.source.deletion_file import DeletionFile
+
+    table, deletions = vector_table_with_deletions
+    table = table.copy({"vector-index.search-mode": "full"})
+    indexed, = table.new_read_builder().new_scan().plan().splits()
+    # One deletion in each of 100 Roaring containers still fits in 1 KiB on disk.
+    vector = BitmapDeletionVector()
+    for i in range(100):
+        vector.delete(i * 65536 + 1)
+    path = tmp_path / "sparse.dv"
+    data = vector.serialize()
+    path.write_bytes(data)
+    sparse = DeletionFile(str(path), 0, int.from_bytes(data[:4], "big"), 100)
+    assert sparse.length < 1024
+    # Use the golden file for just the first four positions of the simulated large file.
+    file = replace(indexed.files[0], row_count=100 * 65536)
+    raw = DataSplit([file], indexed.partition, 1, True, [sparse])
+    splits = [IndexedSplit(raw, [Range(0, 3)]), indexed]
+    builder = _filtered_vector_builder(table, 2, batch=False)
+    monkeypatch.setattr(primary_key_vector_scan, "_DV_CACHE_BYTES", budget)
+    with patch.object(FileScanner, "scan", return_value=Plan(splits)):
+        plan = builder.new_vector_search_scan().scan()
+    assert plan.splits()[0].row_ranges_by_file[file.file_name] == (Range(2, 3),)
+    # Skipping an oversized bitmap must leave room for the next small one.
+    assert deletions[0] in plan.preloaded
+    assert (sparse in plan.preloaded) == cache_sparse
+
+
+@pytest.mark.parametrize("change", ["unfiltered", "transport", "plan_snapshot", "split_snapshot", "offset", "count"])
+def test_primary_key_vector_index_checks_external_ranges(vector_table_with_deletions, change):
+    import pickle
+    from unittest.mock import patch
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+
+    _require_native("paimon_vindex")
+    table, deletions = vector_table_with_deletions
+    builder = (table.new_vector_search_builder().with_vector_column("embedding")
+               .with_query_vector([1., 0., 0., 0.]).with_limit(4))
+    if change != "unfiltered":
+        builder.with_filter(table.new_read_builder().new_predicate_builder().greater_or_equal("id", 1))
+    plan = builder.new_vector_search_scan().scan()
+    if change == "transport":
+        plan = pickle.loads(pickle.dumps(plan))
+    split, = plan.splits()
+    data = split.data_split
+    split.row_ranges_by_file[data.files[0].file_name] = (Range(0, 3),)
+    if change == "plan_snapshot":
+        plan.snapshot_id += 1
+    elif change == "split_snapshot":
+        data.snapshot_id += 1
+    elif change == "offset":
+        data.data_deletion_files[0].offset = deletions[1].offset
+    elif change == "count":
+        data.data_deletion_files[0].cardinality = None
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        result = builder.new_vector_search_read().read_plan(plan)
+        read.assert_called_once_with(table.file_io, data.data_deletion_files[0])
+    assert [p.row_position for p in result.positions] == ([1, 3] if change == "offset" else [0, 2])
+
+
+def test_primary_key_vector_index_reuses_only_matching_sources(vector_table_with_deletions):
+    from dataclasses import replace
+    from unittest.mock import patch
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.execution.python.read.search.primary_key_index_read import _indexed_payloads
+    from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+    from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+
+    table, deletions = vector_table_with_deletions
+    predicate = table.new_read_builder().new_predicate_builder().greater_or_equal("id", 1)
+    plan = (table.new_vector_search_builder().with_vector_column("embedding")
+            .with_filter(predicate).new_vector_search_scan().scan())
+    split, = plan.splits()
+    # Add a second source to the same index and widen the pre-filtered ranges.
+    # Only the first source has already loaded its DV.
+    data = split.data_split
+    first, = data.files
+    second = replace(first, file_name="second.parquet")
+    data.files.append(second)
+    data.data_deletion_files.append(deletions[1])
+    split.row_ranges_by_file[first.file_name] = (Range(0, 3),)
+    payload, = split.payloads
+    sources = [PrimaryKeyIndexSourceFile(f.file_name, f.row_count) for f in data.files]
+    payload.row_count = data.row_count
+    payload.global_index_meta.row_range_end = data.row_count - 1
+    payload.global_index_meta.source_meta = PrimaryKeyIndexSourceMeta(first.level, sources).serialize()
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+        (_, _, include), = _indexed_payloads(table, split, plan.preloaded)
+        read.assert_called_once_with(table.file_io, deletions[1])
+    assert list(include) == [0, 2, 5, 7]
+
+
 def test_primary_key_vector_integer_pre_filter(python_catalog):
     from unittest.mock import patch
     from pypaimon.execution.python.read.search import primary_key_vector_scan as scan
