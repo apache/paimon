@@ -707,21 +707,47 @@ public class JdbcCatalog extends AbstractCatalog {
             }
             // Rename the file system's table directory before updating catalog metadata, so a
             // failed move leaves the catalog unchanged.
+            boolean movedPath = false;
             try {
                 if (!fileIO.rename(fromPath, toPath)) {
-                    throw new RuntimeException(
-                            "Failed to rename changes of table "
-                                    + toTable.getFullName()
-                                    + " to underlying files.");
+                    RuntimeException failure =
+                            new RuntimeException(
+                                    "Failed to rename changes of table "
+                                            + toTable.getFullName()
+                                            + " to underlying files.");
+                    recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, failure);
+                    throw failure;
                 }
             } catch (IOException e) {
-                throw new RuntimeException(
-                        "Failed to rename changes of table "
-                                + toTable.getFullName()
-                                + " to underlying files.",
-                        e);
+                RuntimeException failure =
+                        new RuntimeException(
+                                "Failed to rename changes of table "
+                                        + toTable.getFullName()
+                                        + " to underlying files.",
+                                e);
+                recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, failure);
+                throw failure;
             }
-            verifyMovedDirectory(fromPath, toPath, sourceSchemaIds, toTable);
+            movedPath = true;
+            try {
+                verifyMovedDirectory(fromPath, toPath, sourceSchemaIds, toTable);
+            } catch (IOException e) {
+                RuntimeException failure =
+                        new RuntimeException(
+                                "Failed to rename changes of table "
+                                        + toTable.getFullName()
+                                        + " to underlying files: post-move verification failed.",
+                                e);
+                if (movedPath) {
+                    recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, failure);
+                }
+                throw failure;
+            } catch (RuntimeException e) {
+                if (movedPath) {
+                    recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, e);
+                }
+                throw e;
+            }
             renamedPath = true;
 
             // Update paimon_tables and paimon_table_properties on one connection so that both
@@ -824,6 +850,78 @@ public class JdbcCatalog extends AbstractCatalog {
                 compensateDirectory(e, fromPath, toPath);
             }
             throw new RuntimeException("Failed to rename table " + fromTable.getFullName(), e);
+        }
+    }
+
+    /**
+     * Best-effort recovery after a rename attempt failed or could not be verified. Re-checks the
+     * actual filesystem state from scratch and restores the moved directory to {@code fromPath}
+     * only when its ownership is clear. Recovery errors are attached to {@code cause} so the
+     * original failure is never masked.
+     */
+    private void recoverMovedDirectory(
+            Path fromPath, Path toPath, List<Long> sourceSchemaIds, Exception cause) {
+        Path nested = new Path(toPath, fromPath.getName());
+        try {
+            if (fileIO.exists(fromPath)) {
+                if (new FileSystemSchemaManager(fileIO, fromPath)
+                        .listAllIds()
+                        .containsAll(sourceSchemaIds)) {
+                    return;
+                }
+                cause.addSuppressed(
+                        new IOException(
+                                "Not restoring table directory to "
+                                        + fromPath
+                                        + ": source path exists without the expected schema"
+                                        + " files."));
+                return;
+            }
+
+            Path ownedDirectory = null;
+            if (fileIO.exists(nested)
+                    && new FileSystemSchemaManager(fileIO, nested)
+                            .listAllIds()
+                            .containsAll(sourceSchemaIds)) {
+                ownedDirectory = nested;
+            } else if (new FileSystemSchemaManager(fileIO, toPath)
+                    .listAllIds()
+                    .containsAll(sourceSchemaIds)) {
+                ownedDirectory = toPath;
+            }
+
+            if (ownedDirectory == null) {
+                cause.addSuppressed(
+                        new IOException(
+                                "Not restoring table directory from "
+                                        + toPath
+                                        + " to "
+                                        + fromPath
+                                        + ": ownership could not be verified."));
+                return;
+            }
+
+            if (fileIO.exists(fromPath)) {
+                cause.addSuppressed(
+                        new IOException(
+                                "Not restoring table directory from "
+                                        + ownedDirectory
+                                        + " to "
+                                        + fromPath
+                                        + ": source path was recreated."));
+                return;
+            }
+
+            if (!fileIO.rename(ownedDirectory, fromPath)) {
+                cause.addSuppressed(
+                        new IOException(
+                                "Failed to restore table directory from "
+                                        + ownedDirectory
+                                        + " to "
+                                        + fromPath));
+            }
+        } catch (Exception recoveryError) {
+            cause.addSuppressed(recoveryError);
         }
     }
 

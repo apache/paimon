@@ -430,6 +430,42 @@ class JdbcCatalogTest(unittest.TestCase):
         self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
         self.assertIsNotNone(catalog.get_table("test_db.test_table"))
 
+    def test_rename_table_restores_directory_when_post_move_verification_fails(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+        source_path = os.path.join(self.warehouse, "test_db.db", "test_table")
+        target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
+
+        original_rename = catalog.file_io.rename
+        original_exists = catalog.file_io.exists
+        moved = [False]
+        failed = [False]
+
+        def rename_tracking(src, dst):
+            result = original_rename(src, dst)
+            if result:
+                moved[0] = True
+            return result
+
+        def flaky_exists(path):
+            if moved[0] and path == source_path and not failed[0]:
+                failed[0] = True
+                raise OSError("transient exists failure")
+            return original_exists(path)
+
+        with patch.object(catalog.file_io, "rename", side_effect=rename_tracking), \
+                patch.object(catalog.file_io, "exists", side_effect=flaky_exists):
+            with self.assertRaisesRegex(OSError, "transient exists failure"):
+                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), ["test_table"])
+        self.assertTrue(os.path.exists(source_path))
+        self.assertTrue(os.path.exists(os.path.join(source_path, "schema")))
+        self.assertFalse(os.path.exists(target_path))
+        self.assertIsNotNone(catalog.get_table("test_db.test_table"))
+
     def test_drop_database_requires_cascade_for_non_empty_database(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
         catalog = CatalogFactory.create(self.options)

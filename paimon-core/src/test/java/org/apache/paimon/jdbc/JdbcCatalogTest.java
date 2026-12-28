@@ -1464,6 +1464,99 @@ public class JdbcCatalogTest extends CatalogTestBase {
     }
 
     @Test
+    public void testRenameTableRestoresDirectoryWhenPostMoveVerificationFailsTransiently()
+            throws Exception {
+        String database = "rename_verify_transient_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        String uri = sharedMemoryUri();
+        Map<String, String> props = Maps.newHashMap();
+        props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+        JdbcCatalog base = initCatalog(props, uri);
+        base.createDatabase(database, false);
+        base.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        Path sourcePath = base.getTableLocation(source);
+        Path targetPath = base.getTableLocation(target);
+        AtomicBoolean moved = new AtomicBoolean();
+        AtomicBoolean failed = new AtomicBoolean();
+        FileIO flakyFileIO =
+                new TraceableFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        boolean result = super.rename(src, dst);
+                        if (result) {
+                            moved.set(true);
+                        }
+                        return result;
+                    }
+
+                    @Override
+                    public boolean exists(Path f) throws IOException {
+                        if (moved.get()
+                                && f.equals(sourcePath)
+                                && failed.compareAndSet(false, true)) {
+                            throw new IOException("transient exists failure");
+                        }
+                        return super.exists(f);
+                    }
+                };
+        JdbcCatalog catalog = initCatalog(props, uri, flakyFileIO);
+
+        Throwable thrown = catchThrowable(() -> catalog.renameTable(source, target, false));
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class);
+        assertThat(rootMessage(thrown)).contains("transient exists failure");
+        assertThat(catalog.listTables(database)).containsExactly("source_table");
+        assertDoesNotThrow(() -> catalog.getTable(source));
+        assertThatThrownBy(() -> catalog.getTable(target))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThat(fileIO.exists(sourcePath)).isTrue();
+        assertThat(fileIO.exists(new Path(sourcePath, "schema"))).isTrue();
+        assertThat(fileIO.exists(targetPath)).isFalse();
+    }
+
+    @Test
+    public void testRenameTableRestoresDirectoryWhenRenameThrowsAfterMoving() throws Exception {
+        String database = "rename_throw_after_move_db";
+        Identifier source = Identifier.create(database, "source_table");
+        Identifier target = Identifier.create(database, "target_table");
+        String uri = sharedMemoryUri();
+        Map<String, String> props = Maps.newHashMap();
+        props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
+        JdbcCatalog base = initCatalog(props, uri);
+        base.createDatabase(database, false);
+        base.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+
+        Path sourcePath = base.getTableLocation(source);
+        Path targetPath = base.getTableLocation(target);
+        AtomicBoolean failed = new AtomicBoolean();
+        FileIO flakyFileIO =
+                new TraceableFileIO() {
+                    @Override
+                    public boolean rename(Path src, Path dst) throws IOException {
+                        boolean result = super.rename(src, dst);
+                        if (result && failed.compareAndSet(false, true)) {
+                            throw new IOException("transient rename failure");
+                        }
+                        return result;
+                    }
+                };
+        JdbcCatalog catalog = initCatalog(props, uri, flakyFileIO);
+
+        Throwable thrown = catchThrowable(() -> catalog.renameTable(source, target, false));
+
+        assertThat(thrown).isInstanceOf(RuntimeException.class);
+        assertThat(rootMessage(thrown)).contains("transient rename failure");
+        assertThat(catalog.listTables(database)).containsExactly("source_table");
+        assertDoesNotThrow(() -> catalog.getTable(source));
+        assertThatThrownBy(() -> catalog.getTable(target))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThat(fileIO.exists(sourcePath)).isTrue();
+        assertThat(fileIO.exists(targetPath)).isFalse();
+    }
+
+    @Test
     public void testRenameTableRejectsMissingTargetDatabase() throws Exception {
         String sourceDatabase = "source_rename_table_db";
         Identifier source = Identifier.create(sourceDatabase, "table_name");

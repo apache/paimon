@@ -518,17 +518,26 @@ class JdbcCatalog(PythonCatalog):
             raise RuntimeError(
                 f"Failed to rename table '{source_identifier.get_full_name()}' "
                 f"to '{target_identifier.get_full_name()}': target path already exists")
-        if not self.file_io.rename(source_path, target_path):
-            raise RuntimeError(
-                f"Failed to rename table '{source_identifier.get_full_name()}' "
-                f"to '{target_identifier.get_full_name()}'")
-        self._verify_moved_directory(
-            source_path,
-            target_path,
-            source_schema_ids,
-            source_identifier,
-            target_identifier
-        )
+        moved_path = False
+        try:
+            if not self.file_io.rename(source_path, target_path):
+                raise RuntimeError(
+                    f"Failed to rename table '{source_identifier.get_full_name()}' "
+                    f"to '{target_identifier.get_full_name()}'")
+            moved_path = True
+            self._verify_moved_directory(
+                source_path,
+                target_path,
+                source_schema_ids,
+                source_identifier,
+                target_identifier
+            )
+        except Exception:
+            logger.debug(
+                "Recovering table directory after rename failure (moved=%s)", moved_path
+            )
+            self._recover_moved_directory(source_path, target_path, source_schema_ids)
+            raise
         renamed_path = True
         try:
             with self.connection.transaction():
@@ -612,6 +621,65 @@ class JdbcCatalog(PythonCatalog):
             f"Failed to rename table '{source_identifier.get_full_name()}' "
             f"to '{target_identifier.get_full_name()}': "
             f"moved directory does not contain the source schema files")
+
+    def _recover_moved_directory(self, source_path, target_path, source_schema_ids):
+        nested_path = os.path.join(target_path, os.path.basename(source_path.rstrip("/")))
+        try:
+            if self.file_io.exists(source_path):
+                source_ids = [
+                    schema.id for schema in SchemaManager(self.file_io, source_path).list_all()
+                ]
+                if all(schema_id in source_ids for schema_id in source_schema_ids):
+                    return
+                logger.warning(
+                    "Not restoring table directory to %s: source path exists without the "
+                    "expected schema files",
+                    source_path
+                )
+                return
+
+            owned_path = None
+            if self.file_io.exists(nested_path):
+                nested_ids = [
+                    schema.id for schema in
+                    SchemaManager(self.file_io, nested_path).list_all()
+                ]
+                if all(schema_id in nested_ids for schema_id in source_schema_ids):
+                    owned_path = nested_path
+            if owned_path is None:
+                target_ids = [
+                    schema.id for schema in SchemaManager(self.file_io, target_path).list_all()
+                ]
+                if all(schema_id in target_ids for schema_id in source_schema_ids):
+                    owned_path = target_path
+
+            if owned_path is None:
+                logger.warning(
+                    "Not restoring table directory from %s to %s: ownership could not be verified",
+                    target_path,
+                    source_path
+                )
+                return
+
+            if self.file_io.exists(source_path):
+                logger.warning(
+                    "Not restoring table directory from %s to %s: source path was recreated",
+                    owned_path,
+                    source_path
+                )
+                return
+
+            if not self.file_io.rename(owned_path, source_path):
+                logger.warning(
+                    "Failed to restore table directory from %s to %s", owned_path, source_path
+                )
+        except Exception:
+            logger.warning(
+                "Recovery of table directory from %s to %s failed",
+                target_path,
+                source_path,
+                exc_info=True
+            )
 
     def _rename_commit_state(self, source_identifier, target_identifier) -> str:
         probe = None
