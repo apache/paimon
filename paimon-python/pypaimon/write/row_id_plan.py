@@ -26,24 +26,22 @@ from dataclasses import dataclass, field, replace
 
 import pyarrow as pa
 
-from pypaimon.read.plan import Plan
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
-from pypaimon.utils.range import Range
-
-
-@dataclass(frozen=True)
-class _RowIdAnchor:
-    row_range: Range
-    partition: object
-    bucket: int
-    anchor_file: object
-
 
 @dataclass(frozen=True)
 class CapturedRowIdPlan:
     table: object
-    plan: Plan
-    _execution: object = field(repr=False, compare=False)
+    _execution: object = field(repr=False)
+
+    @property
+    def plan(self):
+        return self._execution.plan
+
+    def __len__(self):
+        return len(self._execution)
+
+    @property
+    def bucket_count(self):
+        return self._execution.bucket_count
 
     @property
     def groups(self):
@@ -51,26 +49,12 @@ class CapturedRowIdPlan:
 
     @property
     def snapshot_id(self):
-        return self.plan.snapshot_id if self.plan.snapshot_id is not None else -1
+        snapshot_id = self._execution.snapshot_id
+        return snapshot_id if snapshot_id is not None else -1
 
     @property
     def first_row_ids(self):
         return [start for start, _, _ in self.groups]
-
-    @property
-    def first_row_id_index(self):
-        return {start: (split, split.files) for start, _, split in self.groups}
-
-    @property
-    def valid_row_id_ranges(self):
-        return Range.sort_and_merge_overlap(
-            [Range(start, end) for start, end, _ in self.groups], True, True)
-
-    @property
-    def anchors(self):
-        return [_RowIdAnchor(anchor.row_id_range(), split.partition, split.bucket, anchor)
-                for _, _, split in self.groups
-                for anchor in [retrieve_anchor_file(split.files)]]
 
     def route(self, row_ids):
         """Return each input row's captured logical file-group owner."""
@@ -86,7 +70,7 @@ class CapturedRowIdPlan:
 
     def for_group(self, group):
         plan = self.plan._with_splits([group[2]])
-        return CapturedRowIdPlan(self.table, plan, self._execution.for_plan(plan, [group]))
+        return CapturedRowIdPlan(self.table, self._execution.for_plan(plan, [group]))
 
     def for_split(self, split):
         """Keep one complete logical group and its captured snapshot metadata."""
@@ -132,7 +116,7 @@ def capture_row_id_plan(table, plan=None):
     if plan is None:
         plan = table.new_read_builder().new_scan().plan_all()
     plan = replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
-    return CapturedRowIdPlan(table, plan, create_row_id_plan_execution(table, plan))
+    return CapturedRowIdPlan(table, create_row_id_plan_execution(table, plan))
 
 
 def create_row_id_plan_execution(table, plan):

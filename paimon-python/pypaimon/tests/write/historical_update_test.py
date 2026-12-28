@@ -186,7 +186,7 @@ def _append_mutation(table, operation, only_matched=False, stream=False):
                     'pypaimon.execution.python.write.merge_into._build_tables'):
                 stack.enter_context(patch(method, side_effect=AssertionError('Python historical mutation fallback')))
         if operation == 'upsert':
-            return update.upsert_by_arrow_with_key(data, ['id'], **kwargs)
+            return update.upsert_by_key(data, ['id'], **kwargs)
         if operation == 'row-upsert':
             return update.upsert_by_key([
                 GenericRow([row[name] for name in table.field_names], table.fields) for row in data.to_pylist()

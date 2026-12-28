@@ -23,7 +23,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
 from pypaimon.read.read_builder import ReadBuilder
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.metadata_reader import TableMetadataReader
@@ -32,6 +32,11 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
+    @staticmethod
+    def row_id_index(splits):
+        from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+        return PythonRowIdReadIndex(splits)
+
     def plan_for_merge(self):
         return self.new_scan().plan()
 
@@ -53,15 +58,14 @@ class PythonReadBuilder(ReadBuilder):
         return _FrameLocator(table, snapshot, splits)
 
     @staticmethod
-    def video_indexes(table, split, names):
-        from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
-        return DataEvolutionSplitRead.video_indexes(table, split, names)
+    def episode_reader():
+        from pypaimon.execution.python.read.episode_reader import EpisodeReader
+        return EpisodeReader
 
     @staticmethod
     def reader_type(read):
-        from pypaimon.execution.python.read.merge_engine_support import validate_read
         from pypaimon.execution.python.read.table_read import PythonTableRead
-        validate_read(read)
+        PythonTableRead.configure(read)
         return PythonTableRead
 
     @staticmethod
@@ -69,7 +73,7 @@ class PythonReadBuilder(ReadBuilder):
         from dataclasses import replace
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
-        from pypaimon.read.auth_support import table_query_auth
+        from pypaimon.execution.python.read.auth_support import table_query_auth
         from pypaimon.read.scan_request import scan_partition_predicate
         validate_scan_options(scan.table)
         scan._query_auth_fn = table_query_auth(scan.table)
@@ -96,6 +100,10 @@ class PythonReadBuilder(ReadBuilder):
 
 
 class FileStoreTable(Table):
+    def _blob_ref(self, descriptor, ref=None):
+        from pypaimon.multimodal.blob_store import _resolve_blob_ref
+        return ref if ref is not None else _resolve_blob_ref(self.file_io, self.table_path, descriptor)
+
     def _require_file_store(self, operation):
         """File-store operations are available on this table."""
 
@@ -409,12 +417,12 @@ class FileStoreTable(Table):
 
         env = table.catalog_environment
         if env.rest_table_response is not None:
-            from pypaimon.api.api_response import ErrorResponse
+            from pypaimon.execution.python.rest.api_response import ErrorResponse
             from pypaimon.catalog.catalog_exception import TableNotExistException
 
             loader = env.catalog_loader
             if loader is None:
-                from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+                from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
                 loader = RESTCatalogLoader(env.catalog_context())
             try:
                 schema = loader.load().load_table_metadata(table.identifier).schema
@@ -628,23 +636,13 @@ class FileStoreTableMetadata(TableMetadataReader):
             return ()
         return (entry.file for entry in entries)
 
-    def schema(self, schema_id: int) -> Optional[TableSchema]:
-        return self._table.schema_manager.get_schema(schema_id)
-
-    def latest_schema(self) -> Optional[TableSchema]:
-        return self._table.schema_manager.latest()
-
-    def list_schemas(self, limit: Optional[int] = None) -> List[TableSchema]:
-        return self._table.schema_manager.list_all(limit)
-
     def consumer_manager(self):
-        """Get the consumer manager for this table."""
         from pypaimon.consumer.consumer_manager import ConsumerManager
         return ConsumerManager(self._table.file_io, self._table.table_path, self._table.current_branch())
 
     def snapshot_manager(self):
         """Get the snapshot manager for this table."""
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
         return SnapshotManager(
             self._table.file_io,
             self._table.table_path,

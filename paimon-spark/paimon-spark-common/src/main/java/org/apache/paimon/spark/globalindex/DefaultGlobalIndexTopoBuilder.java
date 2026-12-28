@@ -44,7 +44,6 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.apache.paimon.utils.InstantiationUtil;
-import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
 import org.apache.spark.api.java.JavaSparkContext;
@@ -54,6 +53,7 @@ import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -156,35 +156,26 @@ public class DefaultGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilder
                 GlobalIndexBuilderUtils.createShardIndexedSplits(
                         table, entries, rowsPerShard, rowRangesToBuild);
 
-        JavaSparkContext javaSparkContext = new JavaSparkContext(spark.sparkContext());
-        List<Pair<byte[], byte[]>> taskList = new ArrayList<>();
-        for (IndexedSplit indexedSplit : splits) {
+        List<byte[]> serializedSplits = new ArrayList<>(splits.size());
+        for (IndexedSplit split : splits) {
             checkArgument(
-                    indexedSplit.rowRanges().size() == 1,
+                    split.rowRanges().size() == 1,
                     "Each IndexedSplit should contain exactly one row range.");
-            DefaultGlobalIndexBuilder builder =
-                    new DefaultGlobalIndexBuilder(
-                            table,
-                            indexedSplit.dataSplit().partition(),
-                            readType,
-                            indexField,
-                            extraFields,
-                            indexType,
-                            indexedSplit.rowRanges().get(0),
-                            options,
-                            sourceMeta);
-            byte[] builderBytes = InstantiationUtil.serializeObject(builder);
-            byte[] splitBytes = InstantiationUtil.serializeObject(indexedSplit);
-            taskList.add(Pair.of(builderBytes, splitBytes));
+            serializedSplits.add(InstantiationUtil.serializeObject(split));
         }
 
         List<CommitMessage> commitMessages = new ArrayList<>();
-        if (!taskList.isEmpty()) {
-            int parallelism = parallelism(taskList.size(), options);
+        if (!serializedSplits.isEmpty()) {
+            int parallelism = parallelism(serializedSplits.size(), options);
+            // Keep the table and its Hadoop configuration out of the per-shard payload.
+            byte[] contextBytes =
+                    InstantiationUtil.serializeObject(
+                            new BuildContext(
+                                    table, readType, indexFields, indexType, options, sourceMeta));
             List<byte[]> commitMessageBytes =
-                    javaSparkContext
-                            .parallelize(taskList, parallelism)
-                            .mapPartitions(DefaultGlobalIndexTopoBuilder::buildIndexes)
+                    new JavaSparkContext(spark.sparkContext())
+                            .parallelize(serializedSplits, parallelism)
+                            .mapPartitions(input -> buildIndexes(contextBytes, input))
                             .collect();
             commitMessages.addAll(CommitMessageSerializer.deserializeAll(commitMessageBytes));
         }
@@ -218,29 +209,64 @@ public class DefaultGlobalIndexTopoBuilder implements GlobalIndexTopologyBuilder
     }
 
     @VisibleForTesting
-    static Iterator<byte[]> buildIndexes(Iterator<Pair<byte[], byte[]>> tasks) throws Exception {
+    static Iterator<byte[]> buildIndexes(byte[] contextBytes, Iterator<byte[]> splits)
+            throws Exception {
         ClassLoader classLoader = DefaultGlobalIndexBuilder.class.getClassLoader();
+        BuildContext context = InstantiationUtil.deserializeObject(contextBytes, classLoader);
+        ReadBuilder readBuilder = context.table.newReadBuilder().withReadType(context.readType);
+        GlobalIndexFileReadWrite fileReadWrite = createGlobalIndexFileReadWrite(context.table);
         List<byte[]> messages = new ArrayList<>();
-        // Each Spark partition owns one allocator across all of its serialized shard tasks.
-        GlobalIndexFileReadWrite fileReadWrite = null;
         CommitMessageSerializer serializer = new CommitMessageSerializer();
-        while (tasks.hasNext()) {
-            Pair<byte[], byte[]> task = tasks.next();
-            DefaultGlobalIndexBuilder indexBuilder =
-                    InstantiationUtil.deserializeObject(task.getLeft(), classLoader);
-            IndexedSplit split = InstantiationUtil.deserializeObject(task.getRight(), classLoader);
-            if (fileReadWrite == null) {
-                fileReadWrite = createGlobalIndexFileReadWrite(indexBuilder.table());
-            }
-            ReadBuilder builder = indexBuilder.table().newReadBuilder();
-            builder.withReadType(indexBuilder.readType());
-
-            try (RecordReader<InternalRow> recordReader = builder.newRead().createReader(split);
+        while (splits.hasNext()) {
+            IndexedSplit split = InstantiationUtil.deserializeObject(splits.next(), classLoader);
+            DefaultGlobalIndexBuilder indexBuilder = context.createBuilder(split);
+            try (RecordReader<InternalRow> recordReader =
+                            readBuilder.newRead().createReader(split);
                     CloseableIterator<InternalRow> data = recordReader.toCloseableIterator()) {
                 messages.add(serializer.serialize(indexBuilder.build(data, fileReadWrite)));
             }
         }
         return messages.iterator();
+    }
+
+    @VisibleForTesting
+    static final class BuildContext implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        private final FileStoreTable table;
+        private final RowType readType;
+        private final List<DataField> indexFields;
+        private final String indexType;
+        private final Options options;
+        private final byte[] sourceMeta;
+
+        BuildContext(
+                FileStoreTable table,
+                RowType readType,
+                List<DataField> indexFields,
+                String indexType,
+                Options options,
+                byte[] sourceMeta) {
+            this.table = table;
+            this.readType = readType;
+            this.indexFields = indexFields;
+            this.indexType = indexType;
+            this.options = options;
+            this.sourceMeta = sourceMeta;
+        }
+
+        private DefaultGlobalIndexBuilder createBuilder(IndexedSplit split) {
+            return new DefaultGlobalIndexBuilder(
+                    table,
+                    split.dataSplit().partition(),
+                    readType,
+                    indexFields.get(0),
+                    indexFields.subList(1, indexFields.size()),
+                    indexType,
+                    split.rowRanges().get(0),
+                    options,
+                    sourceMeta);
+        }
     }
 
     /**

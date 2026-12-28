@@ -50,7 +50,7 @@ public class EndsWith extends LeafBinaryFunction {
             Object max,
             Long nullCount,
             Object patternLiteral) {
-        return true;
+        return !min.equals(max) || test(type, min, patternLiteral);
     }
 
     @Override

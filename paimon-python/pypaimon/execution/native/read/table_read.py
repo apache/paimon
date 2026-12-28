@@ -21,12 +21,10 @@ from typing import List, Optional
 
 import pyarrow
 
-from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.read.read_support import close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.table import validate_native_blob_view
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
 
 
@@ -38,7 +36,26 @@ def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     reader = builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
-    return reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    batches = reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    return project_reader(batches, read)
+
+
+def project_reader(reader, read):
+    if read.output_projection is None:
+        return reader
+    columns = read.output_projection.columns
+    if all(path == [name] for name, path in columns):
+        names = [name for name, _ in columns]
+        return reader.project(['rowkind', *names] if read.include_row_kind else names)
+
+    aliases = {name: path[0] if len(path) == 1 else tuple(path) for name, path in columns}
+    if read.include_row_kind:
+        # The leading transport field must not overwrite a user's alias.
+        kind = read._row_kind_column
+        while kind in aliases:
+            kind = '_' + kind
+        aliases = {kind: 'rowkind', **aliases}
+    return reader.project(aliases)
 
 
 class NativeTableRead:
@@ -77,20 +94,20 @@ class NativeTableRead:
         parallelism = (os.cpu_count() or 1) if parallelism is None and read._read_parallelism is None else effective
         if not splits:
             return []
-        validate_native_blob_view(read.table, (field.name for field in read._scan_read_type))
-        from pypaimon.execution.native.read.split_adapter import native_split_from_python
-        rust_splits = []
-        for split in splits:
-            rust_split = getattr(split, '_native_split', None)
-            if rust_split is None:
-                rust_split = native_split_from_python(split, ranges_use_row_ids=(
-                    read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()))
-            rust_splits.append(rust_split)
+        from pypaimon.read.push_down_utils import predicate_field_names
+        names = {field.name for field in read.read_type}
+        if read.predicate is not None:
+            names.update(predicate_field_names(read.predicate))
+        validate_native_blob_view(read.table, names)
+        from pypaimon.execution.native.read.split_adapter import read_split
+        use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
+        rust_splits = [read_split(split, use_ids) for split in splits]
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         try:
             batches = native_read(
-                read, rust_splits, parallelism=parallelism, ordered=ordered, blob_parallelism=blob_parallelism)
+                read, rust_splits, parallelism=parallelism,
+                ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
             raise
@@ -103,50 +120,14 @@ class NativeTableRead:
             for batch in batches:
                 if batch.num_rows == 0:
                     continue
-                batch = self._prepare_batch(batch)
-                batch = read._project_batch_to_output(batch)
+                if read.include_row_kind and batch.schema.field(0).name != read._row_kind_column:
+                    batch = batch.rename_columns([read._row_kind_column, *batch.schema.names[1:]])
                 yield read._try_to_pad_batch_by_schema(batch, schema)
         except BaseException as error:
             failure = error
             raise
         finally:
             close_read_source(batches, failure)
-
-    def _prepare_batch(self, batch):
-        read = self._read
-        if read.include_row_kind and 'rowkind' in batch.schema.names:
-            index = batch.schema.get_field_index('rowkind')
-            batch = batch.rename_columns([
-                read._row_kind_column if position == index else name
-                for position, name in enumerate(batch.schema.names)
-            ])
-        if read.nested_name_paths:
-            batch = self._flatten_nested_batch(batch)
-        return batch
-
-    def _flatten_nested_batch(self, batch):
-        read = self._read
-        _, paths = read._reader_adapter()
-        # Rust already evaluated the complete predicate and projected away
-        # filter-only fields. Flatten just the user output dependencies; the
-        # Python split reader retains the additional adapter inputs internally.
-        outputs = adapter_output_paths(read.output_projection, read._adapter_read_type, paths)
-        needed = {path[0] for _, path in outputs}
-        fields_and_paths = [(field, path) for field, path in zip(read._adapter_read_type, paths)
-                            if field.name in needed]
-        adapter_fields = [field for field, _ in fields_and_paths]
-        paths = [path for _, path in fields_and_paths]
-        arrays = [extract_array(batch, path) for path in paths]
-        fields = list(read_arrow_schema(adapter_fields))
-        # Authorization can mask a NOT NULL field. Keep the captured source
-        # nullability when flattening, including whole-parent/MAP projections.
-        projected = output_schema(batch.schema, OutputProjection([
-            (field.name, path) for field, path in zip(fields, paths)]))
-        fields = [field.with_nullable(field.nullable or projected[i].nullable) for i, field in enumerate(fields)]
-        if read.include_row_kind:
-            arrays.insert(0, batch.column(read._row_kind_column))
-            fields.insert(0, batch.schema.field(read._row_kind_column))
-        return pyarrow.RecordBatch.from_arrays(arrays, schema=pyarrow.schema(fields))
 
     def read_rows(self, splits):
         read = self._read

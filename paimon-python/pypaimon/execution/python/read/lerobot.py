@@ -32,7 +32,7 @@ class _FrameLocator:
         self._set_splits(splits)
 
     def _set_splits(self, splits):
-        from pypaimon.read.datasource.torch_dataset import (
+        from pypaimon.execution.python.read.row_id_index import (
             SplitRangeIndex,
             row_ranges_for_split,
         )
@@ -66,7 +66,7 @@ class _FrameLocator:
                 contributing_field_ids=evaluation.contributing_field_ids,
             )
             ranges = evaluation.result.results().to_range_list() + unindexed
-            from pypaimon.read.datasource.torch_dataset import (
+            from pypaimon.execution.python.read.row_id_index import (
                 select_indexed_splits,
             )
             from pypaimon.utils.range import Range

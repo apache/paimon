@@ -31,7 +31,6 @@ from parameterized import parameterized
 
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -1521,29 +1520,9 @@ class ReaderBasicTest(unittest.TestCase):
         read_builder = table.new_read_builder()
         table_read = read_builder.new_read()
         splits = read_builder.new_scan().plan().splits()
-        
-        if splits:
-            # Use _create_split_read to create reader
-            split_read = PythonTableRead(table_read)._create_split_read(splits[0])
-            reader = split_read.create_reader()
-            batch_count = 0
-            total_rows = 0
-            max_batch_size = 0
-            
-            try:
-                while True:
-                    batch = reader.read_arrow_batch()
-                    if batch is None:
-                        break
-                    batch_count += 1
-                    batch_rows = batch.num_rows
-                    total_rows += batch_rows
-                    max_batch_size = max(max_batch_size, batch_rows)
-            finally:
-                reader.close()
-            
-            self.assertGreater(batch_count, 1,
-                               f"With batch_size=10, should get multiple batches, got {batch_count}")
-            self.assertEqual(total_rows, 50, "Should read all 50 rows")
-            self.assertLessEqual(max_batch_size, 20,
-                                 f"Max batch size should be close to configured 10, got {max_batch_size}")
+
+        with table_read._to_managed_arrow_batch_reader(splits) as reader:
+            batch_sizes = [batch.num_rows for batch in reader]
+        self.assertEqual(sum(batch_sizes), 50)
+        self.assertGreater(len(batch_sizes), 1)
+        self.assertLessEqual(max(batch_sizes), 20)

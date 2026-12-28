@@ -25,7 +25,7 @@ from pypaimon.execution.python.read.system.files import _render_partition
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
 
 
-def build_buckets(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     snapshot = table.resolve_snapshot()
     if snapshot is None:
         return _empty_table()

@@ -19,7 +19,6 @@
 """Python views of a Rust table and its versioned metadata."""
 
 from copy import copy
-from functools import cached_property
 
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
@@ -32,6 +31,11 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
+    @staticmethod
+    def row_id_index(splits):
+        from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
+        return NativeRowIdReadIndex(splits)
+
     def plan_for_merge(self):
         from pypaimon.execution.native.read.plan import plan_for_merge
         return plan_for_merge(self)
@@ -49,7 +53,7 @@ class NativeReadBuilder(ReadBuilder):
     @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.native.read.system_table import read_system_table
-        return read_system_table(read) if splits else read._empty_table()
+        return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
     def frame_locator(table, snapshot, splits):
@@ -57,9 +61,9 @@ class NativeReadBuilder(ReadBuilder):
         return None
 
     @staticmethod
-    def video_indexes(table, split, names):
-        # Core reads video descriptors with the projected control columns.
-        return None
+    def episode_reader():
+        from pypaimon.execution.native.read.episode_reader import EpisodeReader
+        return EpisodeReader
 
     @staticmethod
     def reader_type(read):
@@ -73,7 +77,7 @@ class NativeReadBuilder(ReadBuilder):
     @staticmethod
     def configure_scan(scan):
         from pypaimon.execution.native.read.plan import NativeTableScan
-        return NativeTableScan.prepare
+        return NativeTableScan
 
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
@@ -224,37 +228,32 @@ class RustTable(Table):
         from pypaimon_rust.datafusion import Table
         from pypaimon.execution.native.catalog.rust_catalog import (
             _options_to_native, native_filesystem_path, relative_local_path)
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.native.file_io import RustFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
 
         path = native_filesystem_path(str(table_path).rstrip('/'))
         if relative_local_path(path):
             path = os.path.abspath(path)
-        file_io = FileIO.get(path, Options(file_io_options or {}))
-        options = _options_to_native(file_io.properties.to_map())
-        native = Table.from_path(path, options=options)
+        properties = Options(file_io_options or {})
+        native = Table.from_path(path, options=_options_to_native(properties.to_map()))
+        file_io = RustFileIO(native, properties)
         identifier = Identifier(*native.identifier_parts(), branch=native.branch())
         return cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
                    table_type=native.table_type(), native=native)
 
-    @cached_property
+    @property
     def schema_manager(self):
-        from pypaimon.schema.schema_manager import SchemaManager
-        return SchemaManager(self.file_io, self.table_path, branch=self.current_branch())
+        from pypaimon.execution.native.metadata import RustSchemaManager
+        return RustSchemaManager(self)
 
     def _native_table(self):
         from pypaimon.execution.native.table import _native_table
         return _native_table(self)
 
-    def _open_blob(self, descriptor):
-        return self._native_table().open_blob(descriptor.serialize())
-
-    def _read_blob_ranges(self, ranges, parallelism):
-        from pypaimon.execution.native.read.blob_batch import read_descriptors
-        from pypaimon.table.row.blob import BlobDescriptor
-        descriptors = [None if r is None or None in r else BlobDescriptor(*r).serialize() for r in ranges]
-        return read_descriptors(self, descriptors, parallelism)
+    def _blob_ref(self, descriptor, ref=None):
+        from pypaimon.execution.native.read.row_iterator import native_blob_ref
+        return native_blob_ref(self, descriptor, ref)
 
     def uuid(self):
         return self.catalog_environment.uuid or self._native_table().uuid()
@@ -321,8 +320,6 @@ class RustTable(Table):
 
     def _copy_read_state(self, view):
         view._read_snapshot = self._read_snapshot
-        if '_native_read_snapshot' in vars(self):
-            view._native_read_snapshot = self._native_read_snapshot
         view._read_full_scan = getattr(self, '_read_full_scan', False)
 
     def _copy_with_snapshot(self, snapshot):

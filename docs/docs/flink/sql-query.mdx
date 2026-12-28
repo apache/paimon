@@ -135,6 +135,10 @@ By default, an incremental read uses changelog files when the table produces the
 reads newly changed files. Use `incremental-between-scan-mode` to select the scan mode explicitly.
 An incremental read is not a full table snapshot.
 
+On primary key tables with built-in bucket functions, a batch `diff` can compare snapshots
+with different bucket counts. Rows that only move between buckets are omitted.
+Use an unsharded scan without physical bucket filters when comparing these snapshots.
+
 Batch SQL drops `DELETE` records from an ordinary table result. To inspect deletes as data, read
 the [audit-log system table](../concepts/system-tables#audit-log-table), which exposes the row kind:
 

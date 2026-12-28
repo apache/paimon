@@ -54,7 +54,8 @@ def test_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
             from pypaimon.execution.native.write.native_commit import create_native_write_table
             with pytest.raises(TypeError, match="RustTable"):
                 _native_table(table)
-            assert create_native_write_table(table) is None
+            with pytest.raises(TypeError, match='RustTable'):
+                create_native_write_table(table)
 
 
 @pytest.mark.execution_defaults

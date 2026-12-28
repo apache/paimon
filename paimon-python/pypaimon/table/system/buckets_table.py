@@ -19,8 +19,6 @@
 
 from typing import List
 
-import pyarrow
-
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
 
@@ -50,8 +48,3 @@ class BucketsTable(SystemTable):
 
     def _primary_keys(self) -> List[str]:
         return ["partition", "bucket"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        from pypaimon.execution.python.read.system.buckets import build_buckets
-
-        return build_buckets(self.base_table)

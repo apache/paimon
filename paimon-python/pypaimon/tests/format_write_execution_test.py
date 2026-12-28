@@ -39,7 +39,8 @@ from pypaimon.table.format import Format, FormatTable, FormatTableCommit, Format
 
 
 def _table(tmp_path, options=None, pa_schema=None, schema=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    # This fixture builds the Python FormatTable directly.
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': False})
     catalog.create_database('default', True)
     schema = schema or Schema.from_pyarrow_schema(
         pa_schema or pa.schema([('id', pa.int32()), ('pt', pa.string())]),
@@ -93,6 +94,22 @@ for name in ('format_table_write', 'format_table_commit'):
     assert 'pypaimon.execution.python.write.' + name not in sys.modules
 """
     subprocess.run([sys.executable, '-c', code], check=True)
+
+
+@pytest.mark.parametrize('only_value', [False, True])
+def test_format_partition_entries_include_empty_directories(tmp_path, only_value):
+    from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+
+    table = _table(tmp_path, {'format-table.partition-path-only-value': str(only_value).lower()})
+    for value in ('a', 'b'):
+        Path(table.partition_directory({'pt': value})).mkdir(parents=True)
+    (Path(table.location()) / '_temporary').mkdir()
+    parts = list_partitions_from_file_system(table).elements
+    assert sorted(p.spec['pt'] for p in parts) == ['a', 'b']
+    entry, = table.new_read_builder().with_partition_filter({'pt': 'b'}).new_scan().list_partition_entries()
+    assert entry.spec == {'pt': 'b'}
+    assert entry.record_count == entry.file_count == entry.file_size_in_bytes == -1
+    assert entry.last_file_creation_time == entry.total_buckets == -1
 
 
 def test_format_write_public_types_and_partitioned_rolling(tmp_path):
@@ -1099,3 +1116,27 @@ def test_format_scan_skips_directory_that_vanishes_after_listing(tmp_path):
     with patch.object(file_io_type, 'list_status', list_status_while_pt_b_vanishes):
         splits = table.new_read_builder().new_scan().plan().splits()
     assert [split.partition for split in splits] == [{'pt': 'a'}]
+
+
+@pytest.mark.skipif(int(pa.__version__.split('.')[0]) < 16, reason="Requires nested MAP cast support")
+def test_format_task_casts_map_after_take(tmp_path):
+    target = pa.map_(pa.string(), pa.list_(pa.string()))
+    schema = pa.schema([('m', target), ('pt', pa.string())])
+    table = _table(tmp_path, pa_schema=schema)
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    row = [('key', ['value', None])]
+    source = pa.map_(pa.large_string(), pa.list_(pa.large_string()))
+    values = pa.array([row], type=source).take([0, 0])
+    try:
+        writer.prepare_for_task()
+        writer.write_arrow(pa.table({'m': values, 'pt': ['a', 'a']}))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+
+    path, = (tmp_path / 'format').rglob('*.parquet')
+    result = pq.ParquetFile(path).read().column('m')
+    assert result.type == target
+    assert result.to_pylist() == [row, row]

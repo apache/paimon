@@ -18,20 +18,26 @@
 """Engine-independent LeRobot Episode planning and local Arrow execution."""
 
 import json
+from typing import TYPE_CHECKING
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import GlobalIndexColumnUpdateAction, GlobalIndexSearchMode
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.multimodal.lerobot.dataset import (
     _read_arrow, _resolve_group_tables, _select_source, _selected_episodes,
 )
 from pypaimon.multimodal.lerobot.episode_clips import (
-    _CLIP, append_video_columns, plan_episode_spans, read_episode_spans,
+    _CLIP, append_video_columns, plan_episode_spans,
 )
 from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validate_tag_name
 from pypaimon.read.read_support import _ClosableArrowBatchReader
+from pypaimon.schema.arrow_schema import cast_arrow_read_table
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
+
+if TYPE_CHECKING:
+    import ray.data
 
 
 class LeRobotEpisodeScan:
@@ -65,7 +71,7 @@ class LeRobotEpisodeScan:
         self._projection = names
         return self
 
-    def _plan(self):
+    def _plan(self, *, distributed=False):
         if self._resolved is None:
             frame_name = _companion_identifier(self._group, "_frames")
             frames, episodes, datasets = _resolve_group_tables(
@@ -73,7 +79,7 @@ class LeRobotEpisodeScan:
                 snapshot_ids=self._snapshots, prefix=self._group)
             dataset_id = _select_dataset(frames, episodes, datasets, self._videos, **self._selector)
             self._resolved = frames, episodes, dataset_id
-        return _EpisodePlan(*self._resolved, self._episodes, self._projection, self._videos)
+        return _EpisodePlan(*self._resolved, self._episodes, self._projection, self._videos, distributed=distributed)
 
     def to_arrow_batch_reader(self, *, batch_size=1024):
         """Stream at most batch_size Episodes per batch. Close the reader after use."""
@@ -89,11 +95,18 @@ class LeRobotEpisodeScan:
         with self.to_arrow_batch_reader() as reader:
             return reader.read_all()
 
+    def to_ray(self, *, concurrency=None) -> "ray.data.Dataset":
+        """Read Episode batches on Ray workers and resolve their video columns locally."""
+        if concurrency is not None and (type(concurrency) is not int or concurrency < 1):
+            raise ValueError("concurrency must be positive.")
+        from pypaimon.ray.episodes import _to_ray
+        return _to_ray(self._plan(distributed=True), concurrency)
+
 
 class _EpisodePlan:
     """Share table snapshots, filters, column projections and Arrow types across engines."""
 
-    def __init__(self, frames, table, dataset_id, episodes, projection, video_columns):
+    def __init__(self, frames, table, dataset_id, episodes, projection, video_columns, *, distributed=False):
         self.dataset_id = dataset_id
         self.episodes = episodes
         self.video_columns = video_columns
@@ -106,9 +119,11 @@ class _EpisodePlan:
             raise ValueError("Episode and video column names overlap. Use select() to exclude conflicting columns.")
         builder = table.new_read_builder()
         if projection is not None:
-            controls = ["episode_index"]
+            controls = ["episode_index"] if not distributed or video_columns else []
             if video_columns:
                 controls.append("length")
+                if {"dataset_from_index", "dataset_to_index"}.issubset(available):
+                    controls.extend(["dataset_from_index", "dataset_to_index"])
             builder.with_projection(projection + [key for key in controls if key not in projection])
         if episodes != []:
             predicate = _predicate(table, self.dataset_id, episodes)
@@ -117,6 +132,15 @@ class _EpisodePlan:
         self.splits = [] if episodes == [] else builder.new_scan().plan().splits()
         if episodes and not self.splits:
             raise ValueError(f"Missing Episode indices: {episodes[:20]}")
+        if distributed and episodes:
+            # Different blocks cannot check for missing keys independently. Only fetch
+            # the requested IDs on the driver, from the same pinned snapshot.
+            actual = _read_arrow(table, ["episode_index"], predicate)["episode_index"].to_pylist()
+            missing = set(episodes).difference(actual)
+            if missing:
+                raise ValueError(f"Missing Episode indices: {sorted(missing)[:20]}")
+            if len(actual) != len(episodes):
+                raise ValueError("Duplicate or unexpected Episode key.")
         self.read = builder.new_read()
         # Keep declared nullability except where query authorization can produce nulls.
         self.schema = self.read._output_arrow_schema(
@@ -124,11 +148,11 @@ class _EpisodePlan:
         self.output_schema = pa.schema([self.schema.field(name) for name in self.columns] +
                                        [pa.field(name, _CLIP) for name in video_columns])
         if video_columns:
-            self.frames = frames.copy_without_time_travel({"blob-as-descriptor": "true"})
-
-    def frame_splits(self, episodes):
-        predicate = _predicate(self.frames, self.dataset_id, episodes)
-        return predicate, plan_episode_spans(self.frames, predicate, self.video_columns)
+            options = {"blob-as-descriptor": "true"}
+            if table.options.query_auth_enabled:
+                # A derived Episode boundary is not a physical row locator.
+                options["global-index.enabled"] = "false"
+            self.frames = frames.copy_without_time_travel(options)
 
     def batches(self, batch_size):
         if not self.splits:
@@ -137,14 +161,14 @@ class _EpisodePlan:
         # Episode keys are source-local and usually dense. Retain only a compressed
         # bitmap between windows on full scans, never the rows or their descriptors.
         seen = RoaringBitmap64() if remaining is None else None
+        if self.video_columns:
+            videos = _episode_videos(self.frames, self.dataset_id, self.video_columns, self.columns, self.schema)
         with self.read._to_managed_arrow_batch_reader(self.splits, parallelism=1) as reader:
             # Group small metadata batches only when looking up the corresponding frames.
             windows = (_metadata_windows(reader) if self.video_columns else
                        (pa.Table.from_batches([batch]) for batch in reader))
             for metadata in windows:
-                # Rebind the read columns without casting null VARIANT structs
-                # from older files through their non-nullable child fields.
-                metadata = pa.Table.from_arrays(metadata.columns, schema=self.schema)
+                metadata = cast_arrow_read_table(metadata, self.schema)
                 keys = metadata["episode_index"].to_pylist()
                 for key in keys:
                     if key is None or key < 0:
@@ -157,15 +181,35 @@ class _EpisodePlan:
                         if key in seen:
                             raise ValueError("Duplicate Episode key.")
                         seen.add(key)
-                if self.video_columns:
-                    predicate, splits = self.frame_splits(keys)
-                    spans = read_episode_spans(self.frames, splits, predicate, self.video_columns)
-                    result = append_video_columns(metadata, spans, self.video_columns, self.columns)
-                else:
-                    result = metadata.select(self.columns)
+                result = videos.resolve(metadata, keys) if self.video_columns else metadata.select(self.columns)
                 yield from result.to_batches(max_chunksize=batch_size)
         if remaining:
             raise ValueError(f"Missing Episode indices: {sorted(remaining)[:20]}")
+
+
+def _episode_videos(frames, dataset_id, names, columns, schema):
+    reader = frames._read_builder_type.episode_reader()
+    return reader(frames, dataset_id, names, columns, schema)
+
+
+class EpisodeVideos:
+    """Resolve clips on the reader's node, reusing one index across metadata windows."""
+
+    def __init__(self, frames, dataset_id, names, columns, schema):
+        self.frames = frames
+        self.dataset_id = dataset_id
+        self.names = names
+        self.columns = columns
+        # A scan must not reapply a stale or partially covered source index.
+        if (frames.options.global_index_column_update_action() == GlobalIndexColumnUpdateAction.IGNORE
+                or frames.options.scalar_scan_search_mode() == GlobalIndexSearchMode.FAST):
+            self.frames = frames.copy_without_time_travel({"global-index.enabled": "false"})
+
+    def resolve(self, metadata, keys):
+        predicate = _predicate(self.frames, self.dataset_id, keys)
+        splits = plan_episode_spans(self.frames, predicate, self.names)
+        spans = self.read_episode_spans(self.frames, splits, predicate, self.names)
+        return append_video_columns(metadata, spans, self.names, self.columns)
 
 
 def _metadata_windows(reader, max_episodes=1024):

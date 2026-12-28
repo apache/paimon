@@ -20,7 +20,7 @@
 from contextlib import ExitStack
 from datetime import date, datetime, time, timedelta, timezone
 import sys
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -31,7 +31,6 @@ from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpser
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.execution.native.write.native_update import NativeTableUpsert, _upsert_row_batches, create_native_upsert
 
 
 _UNSAFE_KINDS = ['timestamp', 'seconds', 'local-zone', 'offset-precision', 'time', 'datetime-date',
@@ -171,14 +170,12 @@ def test_exact_temporal_row_keys_keep_native_matching(rest_client, kind):
 
 @pytest.mark.parametrize('kind', _UNSAFE_KINDS + _TICK_KINDS)
 @pytest.mark.execution_defaults
-def test_lossy_temporal_keys_are_rejected_before_constructing_core_updater(rest_client, kind):
+def test_lossy_temporal_keys_are_rejected_before_writing(rest_client, kind):
     key_type, initial, _, value = _case(kind)
     _, target = _tables(rest_client, key_type, initial, False)
-    native_table = Mock()
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
-        writer = create_native_upsert(target, 'temporal-identity', [{'key': value, 'value': 99}], ['key'], ['value'])
-    assert writer is None
-    native_table.new_batch_write_builder.assert_not_called()
+    update = target.new_batch_write_builder().new_update().with_update_type(['value'])
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        update.upsert_by_key([GenericRow([value, 99], target.fields)], ['key'])
 
 
 @pytest.mark.parametrize('kind', _TICK_KINDS)
@@ -218,15 +215,9 @@ def test_temporal_precision_check_preserves_fold_and_equivalent_instants(rest_cl
         initial.astimezone(timezone(timedelta(microseconds=500))),
     ]
     for value in inputs:
-        native_table = Mock()
-        with patch(
-                'pypaimon.execution.native.write.native_update.create_native_write_table',
-                return_value=native_table):
-            writer = create_native_upsert(target, 'temporal-identity',
-                                          [{'key': value, 'value': 99}], ['key'], ['value'])
-        assert isinstance(writer, NativeTableUpsert)
-        native_table.new_batch_write_builder.assert_called_once()
-        assert writer.data[0].column('key').to_pylist() == [initial]
+        update = target.new_batch_write_builder().new_update().with_update_type(['value'])
+        messages = update.upsert_by_key([GenericRow([value, 99], target.fields)], ['key'])
+        assert messages and all(message.check_from_snapshot == 1 for message in messages)
 
 
 @pytest.mark.execution_defaults
@@ -235,11 +226,9 @@ def test_pytz_temporal_keys_keep_the_existing_instant_conversion(rest_client):
     initial = datetime(2021, 11, 7, 6, 30, microsecond=123000, tzinfo=timezone.utc)
     value = pytz.timezone('America/New_York').localize(datetime(2021, 11, 7, 1, 30, 0, 123000), is_dst=False)
     _, target = _tables(rest_client, pa.timestamp('ms', tz='UTC'), initial, False)
-    native_table = Mock()
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
-        writer = create_native_upsert(target, 'temporal-identity', [{'key': value, 'value': 99}], ['key'], ['value'])
-    assert isinstance(writer, NativeTableUpsert)
-    assert writer.data[0].column('key').to_pylist() == [initial]
+    update = target.new_batch_write_builder().new_update().with_update_type(['value'])
+    messages = update.upsert_by_key([GenericRow([value, 99], target.fields)], ['key'])
+    assert messages and all(message.check_from_snapshot == 1 for message in messages)
 
 
 @pytest.mark.execution_defaults
@@ -250,23 +239,6 @@ def test_partition_temporal_keys_also_preserve_their_original_identity(rest_clie
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         }), False)
     table = rest_client.get_table('default.temporal_partition')
-    native_table = Mock()
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table):
-        writer = create_native_upsert(table, 'temporal-identity',
-                                      [{'key': 1, 'p': datetime(2020, 1, 1, microsecond=123456), 'value': 99}],
-                                      ['key'], ['value'])
-    assert writer is None
-    native_table.new_batch_write_builder.assert_not_called()
-
-
-def test_temporal_keys_are_qualified_before_blob_payloads_in_any_row_shape():
-    schema = pa.schema([('key', pa.timestamp('ms')), ('payload', pa.large_binary()), ('keep', pa.int32())])
-    fields = Schema.from_pyarrow_schema(schema).fields
-    rows = [
-        {'key': datetime(2020, 1, 1, microsecond=123000), 'payload': b'first'},
-        {'key': datetime(2020, 1, 1, microsecond=123456), 'payload': b'second', 'keep': None},
-    ]
-    blobs = Mock()
-    blobs.to_batch.side_effect = AssertionError('Payload was consumed before temporal key qualification')
-    assert _upsert_row_batches(rows, fields, schema, blob_rows=blobs, key_names=['key']) is None
-    blobs.to_batch.assert_not_called()
+    update = table.new_batch_write_builder().new_update().with_update_type(['value'])
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        update.upsert_by_key([GenericRow([1, datetime(2020, 1, 1, microsecond=123456), 99], table.fields)], ['key'])

@@ -34,15 +34,6 @@ def input_batches(data):
     raise TypeError('Input routing requires a pyarrow Table or RecordBatch')
 
 
-def create_native_input_router(table, bucket_plan=None):
-    native_table = create_native_write_table(table)
-    if native_table is None:
-        return None
-    router = NativeInputRouter(table, bucket_plan)
-    router._prepare(native_table)
-    return router
-
-
 class NativeInputRouter:
     """Keep serializable configuration while Rust owns every input-row hash."""
 
@@ -51,12 +42,9 @@ class NativeInputRouter:
         self._bucket_plan = bucket_plan
         self._router = None
 
-    def _prepare(self, native_table=None):
+    def _prepare(self):
         from pypaimon_rust.datafusion import BucketRouter
-        if native_table is None:
-            native_table = create_native_write_table(self.table)
-        if native_table is None:
-            raise RuntimeError('Native input bucket routing is unavailable')
+        native_table = create_native_write_table(self.table)
         router = BucketRouter(native_table.schema())
         if self._bucket_plan is not None:
             router = router.with_bucket_plan(self._bucket_plan.to_arrow(self.table))
@@ -74,15 +62,6 @@ class NativeInputRouter:
         return state
 
 
-def create_native_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
-    native_table = create_native_write_table(table)
-    if native_table is None:
-        return None
-    router = NativeDynamicBucketAssignerRouter(table, num_channels, num_assigners)
-    router._prepare(native_table)
-    return router
-
-
 class NativeDynamicBucketAssignerRouter:
     """Route input rows to dynamic bucket assigners using Rust's row hashes."""
 
@@ -92,12 +71,9 @@ class NativeDynamicBucketAssignerRouter:
         self._num_assigners = num_assigners
         self._router = None
 
-    def _prepare(self, native_table=None):
+    def _prepare(self):
         from pypaimon_rust.datafusion import DynamicBucketAssignerRouter
-        if native_table is None:
-            native_table = create_native_write_table(self.table)
-        if native_table is None:
-            raise RuntimeError('Native dynamic bucket assigner routing is unavailable')
+        native_table = create_native_write_table(self.table)
         self._router = DynamicBucketAssignerRouter(native_table.schema(), self._num_channels, self._num_assigners)
 
     def route(self, data) -> pa.RecordBatch:
@@ -116,17 +92,6 @@ class NativeDynamicBucketAssignerRouter:
         return state
 
 
-def create_native_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
-                                          ignore_existing=False, base_snapshot_id=None):
-    native_table = create_native_write_table(table)
-    if native_table is None:
-        return None
-    assigner = NativeDynamicBucketAssigner(
-        table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
-    assigner._prepare(native_table)
-    return assigner
-
-
 class NativeDynamicBucketAssigner:
 
     def __init__(self, table, num_channels, num_assigners, assign_id,
@@ -139,12 +104,9 @@ class NativeDynamicBucketAssigner:
         self._base_snapshot_id = base_snapshot_id
         self._assigner = None
 
-    def _prepare(self, native_table=None):
+    def _prepare(self):
         from pypaimon_rust.datafusion import DynamicBucketAssigner
-        if native_table is None:
-            native_table = create_native_write_table(self.table)
-        if native_table is None:
-            raise RuntimeError('Native dynamic bucket assignment is unavailable')
+        native_table = create_native_write_table(self.table)
         self._assigner = DynamicBucketAssigner(
             native_table, self._num_channels, self._num_assigners, self._assign_id,
             restore_snapshot_id=self._base_snapshot_id, overwrite=self._ignore_existing)

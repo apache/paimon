@@ -18,7 +18,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from pypaimon.catalog.rest.fuse_support import FusePathResolver
+from pypaimon.filesystem.fuse_support import FusePathResolver
 from pypaimon.catalog.rest.rest_catalog import RESTCatalog
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import FuseOptions
@@ -193,7 +193,7 @@ class TestFuseLocalPath(unittest.TestCase):
         rest_api.get_database.return_value = mock_db
 
         # Mock LocalFileIO to return False for exists
-        with patch('pypaimon.catalog.rest.fuse_support.LocalFileIO') as mock_local_io:
+        with patch('pypaimon.filesystem.fuse_support.LocalFileIO') as mock_local_io:
             mock_instance = MagicMock()
             mock_instance.exists.return_value = False
             mock_local_io.return_value = mock_instance
@@ -213,7 +213,7 @@ class TestFuseLocalPath(unittest.TestCase):
         rest_api.get_database.return_value = mock_db
 
         # Mock LocalFileIO to return False for exists
-        with patch('pypaimon.catalog.rest.fuse_support.LocalFileIO') as mock_local_io:
+        with patch('pypaimon.filesystem.fuse_support.LocalFileIO') as mock_local_io:
             mock_instance = MagicMock()
             mock_instance.exists.return_value = False
             mock_local_io.return_value = mock_instance
@@ -233,7 +233,7 @@ class TestFuseLocalPath(unittest.TestCase):
         rest_api.get_database.return_value = mock_db
 
         # Mock LocalFileIO to return True for exists
-        with patch('pypaimon.catalog.rest.fuse_support.LocalFileIO') as mock_local_io:
+        with patch('pypaimon.filesystem.fuse_support.LocalFileIO') as mock_local_io:
             mock_instance = MagicMock()
             mock_instance.exists.return_value = True
             mock_local_io.return_value = mock_instance
@@ -276,7 +276,7 @@ class TestFuseLocalPath(unittest.TestCase):
         from pypaimon.common.identifier import Identifier
         identifier = Identifier.create("db1", "table1")
 
-        with patch('pypaimon.catalog.rest.fuse_support.FuseLocalFileIO') as mock_fuse_io:
+        with patch('pypaimon.filesystem.fuse_support.FuseLocalFileIO') as mock_fuse_io:
             mock_fuse_io.return_value = MagicMock()
             _ = catalog.file_io_for_data("oss://catalog/db1/table1", identifier)
             mock_fuse_io.assert_called_once()
@@ -315,7 +315,7 @@ class TestFuseLocalPath(unittest.TestCase):
         mock_db.location = "oss://catalog/default"
         rest_api.get_database.return_value = mock_db
 
-        with patch('pypaimon.catalog.rest.fuse_support.LocalFileIO') as mock_local_io:
+        with patch('pypaimon.filesystem.fuse_support.LocalFileIO') as mock_local_io:
             mock_instance = MagicMock()
             mock_instance.exists.return_value = False
             mock_local_io.return_value = mock_instance
@@ -333,7 +333,7 @@ class TestFuseLocalPath(unittest.TestCase):
         mock_db.location = "oss://catalog/default"
         rest_api.get_database.return_value = mock_db
 
-        with patch('pypaimon.catalog.rest.fuse_support.LocalFileIO') as mock_local_io:
+        with patch('pypaimon.filesystem.fuse_support.LocalFileIO') as mock_local_io:
             mock_instance = MagicMock()
             mock_instance.exists.return_value = True
             mock_local_io.return_value = mock_instance

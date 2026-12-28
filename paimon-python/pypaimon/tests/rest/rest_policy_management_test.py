@@ -20,11 +20,12 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import (AlreadyExistsException,
-                                         NoSuchResourceException)
-from pypaimon.api.rest_policy_management import RESTPolicyManagement
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import (
+    AlreadyExistsException, NoSuchResourceException
+)
+from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
 from pypaimon.common.json_util import JSON
 from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy

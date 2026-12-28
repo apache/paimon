@@ -573,7 +573,7 @@ def _execute_and_commit(
             num_inserted = sum(
                 f.row_count
                 for m in insert_msgs
-                for f in m.new_files
+                for f in m.written_files()
                 if not DataFileMeta.is_blob_file(f.file_name)
                 and not DataFileMeta.is_vector_file(f.file_name)
             )

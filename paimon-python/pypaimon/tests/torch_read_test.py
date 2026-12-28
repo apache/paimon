@@ -39,7 +39,6 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.multimodal.table import MultimodalTable
 
 from pypaimon.read.datasource.torch_dataset import (
-    SplitRangeIndex,
     TorchDataset,
     TorchIterDataset,
     TorchBatchIterDataset,
@@ -921,7 +920,7 @@ class TorchReadTest(unittest.TestCase):
         repeated = with_info.to_torch(splits).get_by_row_ids([7, 1, 7])
         repeated[0]['info'].clear()
         self.assertEqual(info, repeated[2]['info'])
-        with patch.object(reversed_view, '_select_splits', side_effect=AssertionError('unexpected read')):
+        with patch.object(reversed_view._row_id_index, 'select', side_effect=AssertionError('unexpected read')):
             for ids in ([0, 10], [-1]):
                 with self.assertRaises(KeyError):
                     reversed_view.get_by_row_ids(ids)
@@ -1207,6 +1206,7 @@ class TorchReadTest(unittest.TestCase):
                     self.assertEqual(dataset[0], restored[0])
 
     def test_split_range_index(self):
+        from pypaimon.execution.python.read.row_id_index import SplitRangeIndex
         index = SplitRangeIndex([
             [Range(split * 10, split * 10 + 9)]
             for split in range(10000)

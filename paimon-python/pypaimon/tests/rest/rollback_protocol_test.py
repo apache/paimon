@@ -24,8 +24,8 @@ import pytest
 import requests
 
 from pypaimon import Schema
-from pypaimon.api.api_request import RollbackTableRequest
-from pypaimon.api.api_response import GetTableResponse
+from pypaimon.execution.python.rest.api_request import RollbackTableRequest
+from pypaimon.execution.python.rest.api_response import GetTableResponse
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_exception import TableNotExistException, TableNoPermissionException
 from pypaimon.catalog.rest.rest_catalog import RESTCatalog
@@ -35,7 +35,6 @@ from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.instant import Instant
-from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
 
 
 @pytest.fixture
@@ -299,8 +298,6 @@ def test_copied_branch_rollback_omits_source_identity(catalog, transport, compac
 def test_same_branch_copy_and_independent_load_preserve_identity(table, catalog, transport, compact_head, conditional):
     assert table.copy({'scan.parallelism': '2'}).catalog_environment.uuid == 'loaded-table-uuid'
     assert table.copy({'branch': 'main'}).catalog_environment.uuid == 'loaded-table-uuid'
-    assert not _rest_catalog_supported(table)
-    assert not _rest_catalog_supported(table.copy({'branch': 'dev'}))
 
     transport.uuid = 'loaded-dev-uuid'
     branch = catalog.get_table(Identifier('db', 'table', branch='dev'))
@@ -308,7 +305,6 @@ def test_same_branch_copy_and_independent_load_preserve_identity(table, catalog,
     assert branch.catalog_environment.uuid == 'loaded-dev-uuid'
     assert branch.copy({'branch': 'dev'}).catalog_environment.uuid == 'loaded-dev-uuid'
     assert branch.catalog_environment.snapshot_commit(None).uuid == 'loaded-dev-uuid'
-    assert not _rest_catalog_supported(branch)
     transport.requests.clear()
 
     if conditional:

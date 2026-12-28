@@ -19,8 +19,6 @@
 
 from typing import List
 
-import pyarrow
-
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         RowType)
 from pypaimon.table.system.system_table import SystemTable
@@ -56,21 +54,6 @@ TABLE_TYPE = RowType(False, [
 ])
 
 
-def _metadata_file_path(table, entry):
-    return table.metadata_reader().data_file_path(entry)
-
-
-def _data_file_format(file_name):
-    parts = file_name.rsplit('.', 2)
-    if len(parts) < 2:
-        raise ValueError('{} is not a legal file name'.format(file_name))
-    if parts[-1].lower() in ('gz', 'bz2', 'deflate', 'snappy', 'lz4', 'zst'):
-        if len(parts) < 3:
-            raise ValueError('{} is not a legal file name'.format(file_name))
-        return parts[-2]
-    return parts[-1]
-
-
 class FilesTable(SystemTable):
     """The ``$files`` system table."""
 
@@ -82,8 +65,3 @@ class FilesTable(SystemTable):
 
     def _primary_keys(self) -> List[str]:
         return ["file_path"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        from pypaimon.execution.python.read.system.files import build_files
-
-        return build_files(self.base_table)

@@ -44,6 +44,7 @@ def _entry_points(table):
             table).new_batch_vector_search_read,
         "full-text scan": FullTextSearchBuilderImpl(table).new_full_text_scan,
         "full-text read": FullTextSearchBuilderImpl(table).new_full_text_read,
+        "full-text local": FullTextSearchBuilderImpl(table).execute_local,
         "hybrid routes": HybridSearchBuilderImpl(table).route_builders,
     }
 

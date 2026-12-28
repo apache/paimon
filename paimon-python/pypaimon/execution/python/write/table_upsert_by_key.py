@@ -33,7 +33,7 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.row_utils import require_columns
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.execution.python.read.auth_support import _authorize_update
 from pypaimon.execution.python.write.builder import new_writer
 
 # Composite key is represented as a tuple of values
@@ -87,10 +87,10 @@ class PythonTableUpsert:
 
     def _new_row_id_updater(self):
         context = self._context
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
         _authorize_update(context.table)
-        return TableUpdateByRowId._from_python(
+        return PythonTableUpdateByRowId(
             context.table, context.commit_user, context.commit_identifier)
 
     def _group_rows_by_partition(

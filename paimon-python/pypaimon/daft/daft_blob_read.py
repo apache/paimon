@@ -59,18 +59,10 @@ def _resolve_file_range(file, pos_field=None, size_field=None):
 
 def open_blob(file, catalog_options: Dict[str, str], table: str) -> BinaryIO:
     """Open a Daft ``File`` as a seekable stream via pypaimon's FileIO."""
-    from pypaimon.table.row.blob import BlobDescriptor, OffsetInputStream
-    from pypaimon.table.table_factory import as_rust_table
+    from pypaimon.table.row.blob import BlobDescriptor
     path, offset, length = _resolve_file_range(file)
     source = _get_table(_cache_key(catalog_options), table)
-    if as_rust_table(source) is not None:
-        return source._open_blob(BlobDescriptor(path, offset, length))
-    stream = source.file_io.new_input_stream(path)
-    try:
-        return OffsetInputStream(stream, offset, length)
-    except Exception:
-        stream.close()
-        raise
+    return source.file_io._open_blob(BlobDescriptor(path, offset, length), source.table_path)
 
 
 def read_blob(column, catalog_options: Dict[str, str], table: str, *, max_concurrency: int = 64):
@@ -97,12 +89,8 @@ def read_blob(column, catalog_options: Dict[str, str], table: str, *, max_concur
             ranges = [None if f is None else _resolve_file_range(f, pos_field, size_field)
                       for f in files.to_pylist()]
 
-        from pypaimon.table.table_factory import as_rust_table
         source = _get_table(_cache_key(catalog_options), table)
-        if as_rust_table(source) is not None:
-            values = source._read_blob_ranges(ranges, max_concurrency)
-        else:
-            values = source.file_io.read_ranges_coalesced_views(ranges, max_concurrency)
+        values = source.file_io.read_ranges_coalesced_views(ranges, max_concurrency)
         return pa.array(values, type=pa.binary())
 
     return _read_blobs(column)

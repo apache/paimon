@@ -29,7 +29,8 @@ from pypaimon.schema.data_types import RowType
 from pypaimon.utils.file_store_path_factory import _escape_partition_component
 from pypaimon.utils.range import Range
 from pypaimon.utils.range_helper import RangeHelper
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict, resolve_write_fields
+from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+from pypaimon.execution.python.write.commit.row_id_fields import resolve_write_fields
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
 
 

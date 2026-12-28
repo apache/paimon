@@ -79,7 +79,8 @@ def test_default_execution_roundtrip(request, monkeypatch, tmp_path, source, mod
     read_builder = table.new_read_builder()
     scan = read_builder.new_scan()
     splits = scan.plan().splits()
-    assert scan._execution._is_native == native
+    from pypaimon.execution.native.read.plan import NativeTableScan
+    assert isinstance(scan._execution, NativeTableScan) == native
     if native:
         def reject_python_read(*args, **kwargs):
             raise AssertionError('Default Native read fell back to Python')

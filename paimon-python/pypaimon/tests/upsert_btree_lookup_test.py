@@ -74,7 +74,7 @@ class UpsertBTreeLookupTest(BatchModeMixin, DataEvolutionTestBase, unittest.Test
             rows = [GenericRow(list(row.values()), table.fields) for row in data.to_pylist()]
             messages = update.upsert_by_key(rows, ['id'])
         else:
-            messages = update.upsert_by_arrow_with_key(data, ['id'])
+            messages = update.upsert_by_key(data, ['id'])
         commit = builder.new_commit()
         try:
             commit.commit(messages)

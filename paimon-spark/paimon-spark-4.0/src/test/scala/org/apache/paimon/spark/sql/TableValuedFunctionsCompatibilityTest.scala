@@ -49,12 +49,20 @@ class TableValuedFunctionsCompatibilityTest extends PaimonSparkTestBase {
     }
   }
 
-  test("paimon_incremental_query diffs the snapshots when the tags' buckets differ") {
+  test("paimon_incremental_query handles primary key bucket changes in Paimon") {
+    checkBucketChange("primary-key", expectExcept = false)
+  }
+
+  test("paimon_incremental_query falls back to Spark EXCEPT for append-only bucket changes") {
+    checkBucketChange("bucket-key", expectExcept = true)
+  }
+
+  private def checkBucketChange(keyOption: String, expectExcept: Boolean): Unit = {
     withTable("t") {
-      sql("""
-            |CREATE TABLE t (a INT, b INT) USING paimon
-            |TBLPROPERTIES ('primary-key'='a', 'bucket' = '1')
-            |""".stripMargin)
+      sql(s"""
+             |CREATE TABLE t (a INT, b INT) USING paimon
+             |TBLPROPERTIES ('$keyOption'='a', 'bucket' = '1')
+             |""".stripMargin)
 
       val table = loadTable("t")
       sql("INSERT INTO t VALUES (1, 11), (2, 22)")
@@ -67,8 +75,9 @@ class TableValuedFunctionsCompatibilityTest extends PaimonSparkTestBase {
 
       val df =
         sql("SELECT * FROM paimon_incremental_query('t', '2024-01-01', '2024-01-03') ORDER BY a, b")
-      // The bucket change makes Paimon diff the two snapshots in Spark instead of in its scan.
-      assert(df.queryExecution.analyzed.collectFirst { case e: Except => e }.isDefined)
+      assert(df.queryExecution.analyzed.collectFirst {
+        case e: Except => e
+      }.isDefined == expectExcept)
       checkAnswer(df, Seq(Row(3, 33)))
     }
   }

@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.api_response import ErrorResponse
+from pypaimon.execution.python.rest.api_response import ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
@@ -176,10 +176,10 @@ def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
 
 
 @pytest.mark.parametrize('mode', ['full', 'detail'])
-def test_pk_fast_only_contract_is_unchanged(source, mode):
+def test_pk_full_text_rejects_non_fast_modes(source, mode):
     table, _ = source
     selected = table.copy({'full-text-index.search-mode': mode})
-    with pytest.raises(NotImplementedError, match='FAST'):
+    with pytest.raises(ValueError, match='FAST'):
         _builder(selected).execute_local()
 
 

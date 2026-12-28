@@ -95,7 +95,7 @@ def _create_chunk_table(kind, tmp_path):
                 vector = BitmapDeletionVector()
                 vector.delete(0)
                 index_adds.append((tuple(split.partition.values), split.bucket,
-                                   PythonTableDeleteByRowId().initialize(table)._write_deletion_vector_index(
+                                   PythonTableDeleteByRowId(table)._write_deletion_vector_index(
                                        split.partition, split.bucket, {file.file_name: vector})))
         commit = table.new_batch_write_builder().new_commit()
         try:

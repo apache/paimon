@@ -25,12 +25,15 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.OutOfRangeException;
 import org.apache.paimon.utils.ChangelogManager;
 import org.apache.paimon.utils.FunctionWithException;
 import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.utils.TagManager;
+
+import org.apache.paimon.shade.guava30.com.google.common.math.IntMath;
 
 import javax.annotation.Nullable;
 
@@ -329,8 +332,22 @@ public class TimeTravelUtil {
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> startFiles,
             Snapshot end,
             Map<BinaryRow, Map<Integer, List<ManifestEntry>>> endFiles) {
+        rescaledDiffBuckets(schema, start, startFiles, end, endFiles, false);
+    }
+
+    /**
+     * Returns the common bucket count for each partition that changed its physical bucket count.
+     */
+    static Map<BinaryRow, Integer> rescaledDiffBuckets(
+            TableSchema schema,
+            Snapshot start,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> startFiles,
+            Snapshot end,
+            Map<BinaryRow, Map<Integer, List<ManifestEntry>>> endFiles,
+            boolean allowRescale) {
+        Map<BinaryRow, Integer> rescaled = new HashMap<>();
         if (schema.numBuckets() == -1) {
-            return;
+            return rescaled;
         }
 
         for (Map.Entry<BinaryRow, Map<Integer, List<ManifestEntry>>> entry :
@@ -357,6 +374,20 @@ public class TimeTravelUtil {
                 continue;
             }
 
+            if (allowRescale
+                    && startPartitionBucketNumber != null
+                    && endPartitionBucketNumber != null
+                    && startPartitionBucketNumber > 0
+                    && endPartitionBucketNumber > 0
+                    && !entry.getValue().containsKey(BucketMode.POSTPONE_BUCKET)
+                    && !endPartitionFiles.containsKey(BucketMode.POSTPONE_BUCKET)) {
+                // Both physical bucket ids for a key have the same remainder modulo gcd(m, n).
+                rescaled.put(
+                        entry.getKey(),
+                        IntMath.gcd(startPartitionBucketNumber, endPartitionBucketNumber));
+                continue;
+            }
+
             throw new InconsistentTagBucketException(
                     start.id(),
                     end.id(),
@@ -364,6 +395,7 @@ public class TimeTravelUtil {
                             "The bucket number of two snapshots are different (%s, %s), which is not supported in incremental diff query.",
                             startPartitionBucketNumber, endPartitionBucketNumber));
         }
+        return rescaled;
     }
 
     @Nullable

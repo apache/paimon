@@ -18,7 +18,7 @@
 """Whole-partition deletes do not use the row-level changelog writer."""
 
 from contextlib import ExitStack
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
@@ -26,9 +26,6 @@ import pytest
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
-from pypaimon.common.predicate import Predicate
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.execution.native.write.native_update import create_native_predicate_delete, create_native_update
 
 
 def _table(catalog, guarded=False):
@@ -54,25 +51,12 @@ def _table(catalog, guarded=False):
 
 
 @pytest.mark.execution_defaults
-def test_only_partition_delete_qualifies_a_native_changelog_table(rest_client):
+def test_row_delete_rejected_for_input_changelog(rest_client):
     table = _table(rest_client)
     predicates = table.new_read_builder().new_predicate_builder()
-    native_table = MagicMock()
-    with patch(
-            'pypaimon.execution.native.write.native_update.create_native_write_table',
-            return_value=native_table) as create:
-        assert create_native_predicate_delete(table, 'partition', predicates.equal('pt', 'a')) is not None
-        create.assert_called_once()
-        create.reset_mock()
-        for predicate in [None, predicates.equal('id', 1), PredicateBuilder.and_predicates([
-                predicates.equal('pt', 'a'), predicates.equal('value', 10)]),
-                Predicate('equal', 1, 'pt', ['a'], field_path=['value']),
-                Predicate('equal', 1, 'pt', ['a'], field_path=['pt', 'nested'])]:
-            assert create_native_predicate_delete(table, 'rows', predicate) is None
-        assert create_native_update(table, 'rows', ['value']) is None
-        create.assert_not_called()
-
-    assert create_native_predicate_delete(object(), 'unsupported', None) is None
+    with pytest.raises(NotImplementedError, match='data-evolution.enabled'):
+        table.new_batch_write_builder().new_update().delete_by_predicate(predicates.equal('id', 1))
+    assert table.snapshot_manager().get_latest_snapshot().id == 1
 
 
 @pytest.mark.parametrize('guarded', [False, True])

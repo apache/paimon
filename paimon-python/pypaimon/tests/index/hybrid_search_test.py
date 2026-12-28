@@ -25,7 +25,7 @@ import pytest
 
 from pypaimon.tests.table_utils import python_table
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import ErrorResponse, GetTableSnapshotResponse
+from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
 from pypaimon.multimodal.table import MultimodalTable, text_route, vector_route
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -523,7 +523,7 @@ def test_multimodal_search_and_row_lookup_share_resolved_metadata(rest_catalog, 
     assert indexes._ids(table) == list(range(12))
 
 
-def test_unsupported_literal_qualifies_before_core_execution(rest_catalog):
+def test_unsupported_literal_propagates_rust_error_without_python_retry(rest_catalog):
     from pypaimon.execution.python.read.search import hybrid_search
     catalog, _ = rest_catalog
     table = _table(catalog)
@@ -531,7 +531,7 @@ def test_unsupported_literal_qualifies_before_core_execution(rest_catalog):
     classic = python_table(table)
     expected = _scores(_builder(classic, predicate=predicate).execute_local())
     with patch.object(hybrid_search, 'route_builders', wraps=hybrid_search.route_builders) as fallback:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        with pytest.raises(ValueError, match='expected an int literal'):
             _builder(table, predicate=predicate).execute_local()
     fallback.assert_not_called()
     assert set(expected) == {1}

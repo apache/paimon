@@ -26,19 +26,24 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.common import native_support
+from pypaimon.execution.native.write.builder import prepare_native
 from pypaimon.execution.python.write import builder as table_write
 
 
-@pytest.mark.parametrize('result', [None, [], False, 0])
+@pytest.mark.parametrize('result', [[], False, 0])
 def test_preparation_preserves_empty_results(result):
-    assert native_support.try_prepare_native(lambda: result) is result
+    assert prepare_native(lambda: result) is result
+
+
+def test_preparation_rejects_unsupported_writes():
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        prepare_native(Mock(side_effect=NotImplementedError("unsupported")))
 
 
 def test_preparation_failure_propagates():
     factory = Mock(side_effect=ImportError('optional runtime unavailable'))
     with pytest.raises(ImportError, match='optional runtime unavailable'):
-        native_support.try_prepare_native(factory)
+        prepare_native(factory)
     factory.assert_called_once_with()
 
 
@@ -54,7 +59,7 @@ def test_fork_error_is_never_retried_by_python():
     with patch.dict(sys.modules, {'pypaimon_rust': runtime}), \
             patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True):
         with pytest.raises(ForkSafetyError) as caught:
-            native_support.try_prepare_native(Mock(side_effect=wrapped))
+            prepare_native(Mock(side_effect=wrapped))
     assert caught.value is failure
 
 
@@ -167,7 +172,7 @@ class BlockExecution(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, BlockExecution())
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.write.update_validation import _authorize_update
+from pypaimon.write.update_validation import check_update_access
 
 request = ScanRequest().with_shard(1, 3)
 assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
@@ -177,10 +182,8 @@ except ValueError:
     pass
 else:
     raise AssertionError('Invalid shard request was accepted')
-table = SimpleNamespace(
-    options=object(), identifier='db.table',
-    catalog_environment=SimpleNamespace(table_query_auth=lambda options, identifier: None))
-_authorize_update(table)
+table = SimpleNamespace(_write=SimpleNamespace(check_update_access=lambda target: target))
+assert check_update_access(table) is table
 '''
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)

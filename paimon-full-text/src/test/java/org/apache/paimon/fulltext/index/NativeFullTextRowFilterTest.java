@@ -68,6 +68,8 @@ import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -171,15 +173,19 @@ public class NativeFullTextRowFilterTest {
         return ids;
     }
 
-    @Test
-    public void testFilterThenRankMatchesFilteredUnfilteredRanking() throws Exception {
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "{\"match\":{\"query\":\"paimon lake\"}}",
+                "{\"match\":{\"column\":\"content\",\"terms\":\"paimon lake\"}}"
+            })
+    public void testFilterThenRankMatchesFilteredUnfilteredRanking(String query) throws Exception {
         int rowCount = 2_000;
         int categories = 8;
         Dataset dataset = writeDataset("filter_rank", rowCount, categories, 42);
         FileStoreTable table = dataset.table;
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
 
-        String query = matchQuery("paimon lake");
         int limit = 20;
 
         // Reference: rank every row without a filter, then keep the wanted category. BM25 scores
@@ -325,8 +331,13 @@ public class NativeFullTextRowFilterTest {
         }
     }
 
-    @Test
-    public void testRawPathAppliesFilterOverTheWholeRawCorpus() throws Exception {
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "{\"match\":{\"query\":\"paimon lake\"}}",
+                "{\"match\":{\"column\":\"content\",\"terms\":\"paimon lake\"}}"
+            })
+    public void testRawPathAppliesFilterOverTheWholeRawCorpus(String query) throws Exception {
         // Rows 0-999 are covered by the full-text index, rows 1000-1999 are not. In full-text
         // mode full the uncovered rows are searched through a temporary index; a filter must not
         // shrink that temporary corpus, so scores of the returned raw rows equal the scores of an
@@ -339,7 +350,6 @@ public class NativeFullTextRowFilterTest {
         options.put(CoreOptions.SCALAR_INDEX_SEARCH_MODE.key(), "full");
         FileStoreTable table = (FileStoreTable) dataset.table.copy(options);
         PredicateBuilder builder = new PredicateBuilder(table.rowType());
-        String query = matchQuery("paimon lake");
         int limit = 20;
         int idFrom = 1_800;
 

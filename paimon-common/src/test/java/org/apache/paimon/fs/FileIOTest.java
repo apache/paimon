@@ -86,7 +86,7 @@ public class FileIOTest {
 
     @Test
     public void testDefaultOverwritePreservesFlushFailure() throws IOException {
-        FileIO fileIO = Mockito.spy(LocalFileIO.create());
+        FileIO fileIO = Mockito.mock(FileIO.class, Mockito.CALLS_REAL_METHODS);
         Path target = new Path(tempDir.resolve("target").toUri());
         PositionOutputStream out = Mockito.mock(PositionOutputStream.class);
         IOException failure = new IOException("flush failed");

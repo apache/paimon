@@ -19,7 +19,7 @@ from typing import Any, List, Optional
 
 import pyarrow
 
-from pypaimon.table.system.files_table import _data_file_format
+from pypaimon.utils.path import format_identifier
 
 
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
@@ -152,7 +152,7 @@ def _file_stats(table, meta, file_schema):
     return nulls, lower, upper
 
 
-def build_files(table) -> pyarrow.Table:
+def build_rows(table, predicate) -> pyarrow.Table:
     snapshot = table.resolve_snapshot()
     if snapshot is None:
         return _empty_table()
@@ -189,7 +189,7 @@ def build_files(table) -> pyarrow.Table:
         rows["partition"].append(_render_partition(entry.partition))
         rows["bucket"].append(int(entry.bucket))
         rows["file_path"].append(metadata.data_file_path(entry))
-        rows["file_format"].append(_data_file_format(meta.file_name))
+        rows["file_format"].append(format_identifier(meta.file_name))
         rows["schema_id"].append(int(meta.schema_id))
         rows["level"].append(int(meta.level))
         rows["record_count"].append(int(meta.row_count))

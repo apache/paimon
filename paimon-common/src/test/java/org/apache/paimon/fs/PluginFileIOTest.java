@@ -39,6 +39,18 @@ import static org.mockito.Mockito.when;
 class PluginFileIOTest {
 
     @Test
+    void testOverwritesReachInnerOverrides() throws IOException {
+        FileIO delegate = mock(FileIO.class);
+        TestPluginFileIO fileIO = new TestPluginFileIO(delegate, new ClassLoader() {});
+        Path target = new Path("oss://bucket/table/snapshot/LATEST");
+
+        fileIO.overwriteFileUtf8(target, "content");
+        fileIO.overwriteHintFile(target, "42");
+        verify(delegate).overwriteFileUtf8(target, "content");
+        verify(delegate).overwriteHintFile(target, "42");
+    }
+
+    @Test
     void testCreateBlobPresignedUrlUsesPluginClassLoader() throws IOException {
         FileIO delegate = mock(FileIO.class);
         ClassLoader pluginClassLoader = new ClassLoader() {};

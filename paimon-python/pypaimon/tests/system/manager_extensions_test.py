@@ -39,7 +39,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.schema.data_types import DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
 
 def _write_snapshot(file_io: FileIO, snapshot_dir: str, snapshot_id: int,

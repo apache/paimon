@@ -29,7 +29,7 @@ import pytest
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
 from pypaimon.table.source.search_types import VectorSearchScanPlan
 from pypaimon.table.source.vector_search_split import RawVectorSearchSplit
 from pypaimon.tests.index import sorted_index_build_test as indexes
@@ -83,7 +83,7 @@ def _ids(table, result):
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('execution', ['local', 'ray'])
 def test_authorized_vector_build_uses_native_grant(rest_catalog, monkeypatch, execution):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.schema.schema_change import SchemaChange
 
     catalog, server = rest_catalog
@@ -322,7 +322,7 @@ def test_echoed_table_options_keep_table_precedence(catalog):
     options = {**table.options.options.to_map(), **RANGE, 'ivf-flat.sharding': 'range'}
     assert table.create_global_index('embedding', 'ivf-flat', options=options) == 1
     assert not indexes._files(table)[0].global_index_meta.is_centroid_index()
-    with pytest.raises(ValueError, match='extra_fields requires a centroid'):
+    with pytest.raises(ValueError, match='extra fields require centroid'):
         table.create_global_index('embedding', 'ivf-flat', options=options, extra_fields={'status': 'bitmap'})
 
 

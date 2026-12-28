@@ -252,6 +252,17 @@ class ReadBuilder(source.ReadBuilder):
 
     def new_read(self) -> TableRead:
         self._validate_map_key_filter()
+        # An alias bound to a leaf must not become a different column after
+        # with_projection changes the output, even if the names coincide.
+        pending = [self._predicate] if self._predicate is not None else []
+        while pending:
+            node = pending.pop()
+            if node.method in ('and', 'or'):
+                pending.extend(node.literals)
+            elif (node.field_path and len(node.field_path) > 1
+                  and node.field_path not in (self._output_name_paths() or [])):
+                raise ValueError("Predicate field %r with path %r is not in the reader projection"
+                                 % (node.field, node.field_path))
         return TableRead(
             table=self.table,
             predicate=self._predicate,

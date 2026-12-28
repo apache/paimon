@@ -35,7 +35,7 @@ import pyarrow as pa
 
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import GetTagResponse, PagedList
+from pypaimon.execution.python.rest.api_response import GetTagResponse, PagedList
 from pypaimon.catalog.catalog_exception import (TableNotExistException,
                                                 TagAlreadyExistException,
                                                 TagNotExistException)

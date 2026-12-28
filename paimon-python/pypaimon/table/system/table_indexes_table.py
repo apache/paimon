@@ -19,8 +19,6 @@
 
 from typing import List
 
-import pyarrow
-
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         RowType)
 from pypaimon.table.system.system_table import SystemTable
@@ -64,8 +62,3 @@ class TableIndexesTable(SystemTable):
 
     def _primary_keys(self) -> List[str]:
         return ["file_name"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        from pypaimon.execution.python.read.system.table_indexes import build_table_indexes
-
-        return build_table_indexes(self.base_table)

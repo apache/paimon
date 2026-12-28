@@ -56,7 +56,7 @@ modules = [
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
     'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
-    'pypaimon.catalog.filesystem_catalog_loader', 'pypaimon.catalog.rest.rest_catalog_loader',
+    'pypaimon.catalog.filesystem_catalog_loader', 'pypaimon.catalog.metadata',
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
     'pypaimon.table.source.deletion_file', 'pypaimon.index.deletion_vector_meta',
     'pypaimon.index.index_file_meta',
@@ -75,9 +75,8 @@ modules.extend('pypaimon.table.system.' + name + '_table' for name in SYSTEM_TAB
 for name in modules:
     importlib.import_module(name)
 
-from pypaimon.table.table_factory import as_rust_table, is_rust_table
+from pypaimon.table.table_factory import is_rust_table
 assert not is_rust_table(object())
-assert as_rust_table(object()) is None
 from pypaimon.utils.file_store_path_factory import FileStorePathFactory
 factory = FileStorePathFactory(
     '/warehouse', ['p'], '__DEFAULT_PARTITION__', 'parquet', 'data-', 'changelog-',

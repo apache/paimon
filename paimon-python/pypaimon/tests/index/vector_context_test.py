@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
@@ -63,9 +63,8 @@ def test_unused_context_attributes_preserve_native_vector_execution(option, batc
                                  if batch else Mock(row_ids=Mock(return_value=expected[0])))
     queries = [[1.0, 0.0], [0.0, 1.0]] if batch else [1.0, 0.0]
     with patch.object(loader, 'load', side_effect=AssertionError('Python catalog was reconstructed')), \
-            patch.object(native_vector_search, 'is_rust_table', return_value=True), \
             patch.object(native_vector_search, '_native_table', return_value=native_table) as resolve:
-        result = native_vector_search.try_native_vector_search(builder, queries, batch=batch)
+        result = native_vector_search.native_vector_search(builder, queries, batch=batch)
     assert result is not None
     resolve.assert_called_once()
     resolved_table = resolve.call_args[0][0]

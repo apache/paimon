@@ -74,7 +74,7 @@ def test_merge_into_counts_logical_inserted_rows(
             messages.extend(writer.prepare_commit())
             offset += batch_size
 
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message.written_files()]
         normal_files = [file for file in files
                         if not DataFileMeta.is_blob_file(file.file_name)
                         and not DataFileMeta.is_vector_file(file.file_name)]
@@ -89,7 +89,8 @@ def test_merge_into_counts_logical_inserted_rows(
         assert sum(file.row_count for file in blob_files) == (
             data.num_rows if with_blob else 0)
 
-        with patch(
+        with patch('pypaimon.execution.native.write.native_commit.serialize_commit_message',
+                   side_effect=AssertionError('Unexpected Python commit serialization')), patch(
                 'pypaimon.ray.data_evolution_merge_into.'
                 'distributed_write_collect_msgs', return_value=messages):
             result = _execute_and_commit(

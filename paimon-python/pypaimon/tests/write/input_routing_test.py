@@ -30,7 +30,7 @@ from pypaimon.execution.native.write.input_routing import NativeInputRouter
 from pypaimon.execution.native.write.postpone_bucket import NativePostponeBucketPlanner
 from pypaimon.write.input_adapter import create_input_router, create_postpone_bucket_planner
 from pypaimon.write.bucket_plan import PostponeBucketPlan
-from pypaimon.write.bucket_planning import PostponeBucketPlanning
+from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 from pypaimon.execution.python.write.input_routing import FixedBucketInputRouter
 
 
@@ -57,7 +57,7 @@ def sdk(monkeypatch):
 
 def test_bucket_router_selection_finishes_before_input(tmp_path):
     table = _table(tmp_path)
-    with patch('pypaimon.execution.native.write.input_routing.create_native_input_router',
+    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
                side_effect=RuntimeError('unsupported table environment')) as prepare:
         if isinstance(table, RustTable):
             with pytest.raises(RuntimeError, match='unsupported table environment'):
@@ -172,6 +172,26 @@ def test_router_pickle_discards_sdk_and_restores_bucket_plan(tmp_path, sdk):
 
 
 @pytest.mark.execution_defaults
+@pytest.mark.parametrize('partition', ['row_count', 'data_size', 'total_buckets'])
+def test_postpone_planner_combines_worker_batches_in_core(tmp_path, partition):
+    table = _table(tmp_path, bucket='-2', partition=partition)
+    planner = create_postpone_bucket_planner(table, known_num_buckets={})
+    data = pa.table({'id': [1, 2, 3, 4], partition: ['west', 'east', 'west', 'west'],
+                     'value': ['data'] * 4})
+    workers = [pickle.loads(pickle.dumps(planner)) for _ in range(2)]
+    batches = [worker.partition_statistics(data.slice(i * 2, 2)) for i, worker in enumerate(workers)]
+    assert all(len(set(batch.column_names)) == batch.num_columns for batch in batches)
+    with patch('pypaimon.execution.native.write.postpone_bucket._plan_dict',
+               side_effect=AssertionError('Materialized a partition dictionary before routing')):
+        stats = planner.combine_statistics(batches)
+        assert isinstance(stats, pa.RecordBatch)
+        plan = pickle.loads(pickle.dumps(planner.plan(stats)))
+        assert plan.to_arrow(table).num_rows == 2
+        assert len(create_input_router(table, plan).route(data)) == 4
+    assert plan.as_dict() == {('west',): 2, ('east',): 1}
+
+
+@pytest.mark.execution_defaults
 def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
     table = _table(tmp_path, bucket='-2', partition='row_count')
     native_table = Mock()
@@ -183,12 +203,12 @@ def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
     core.plan.return_value = expected.to_arrow(table)
     with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
                return_value=native_table), \
-            patch.object(PostponeBucketPlanning, 'input_partition_stats',
+            patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                          side_effect=AssertionError('Python input statistics')), \
-            patch.object(PostponeBucketPlanning, 'plan', side_effect=AssertionError('Python bucket inference')):
+            patch.object(PythonPostponeBucketPlanner, 'plan', side_effect=AssertionError('Python bucket inference')):
         planner = create_postpone_bucket_planner(table, known_num_buckets={})
         assert isinstance(planner, NativePostponeBucketPlanner)
-        assert not isinstance(planner, PostponeBucketPlanning)
+        assert not isinstance(planner, PythonPostponeBucketPlanner)
         batch = pa.table({'id': [1, 2, 3], 'row_count': ['west'] * 3, 'value': ['data'] * 3})
         stats = planner.input_partition_stats(batch)
         assert stats == {('west',): (3, 80)}
@@ -205,7 +225,7 @@ def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
 @pytest.mark.execution_defaults
 def test_planner_combines_partition_statistics_from_all_input_batches(tmp_path, sdk):
     table = _table(tmp_path, bucket='-2')
-    planner = NativePostponeBucketPlanner(table, {}, Mock())
+    planner = NativePostponeBucketPlanner(table, {})
     schema = pa.schema([('p', pa.string()), ('row_count', pa.int64()), ('data_size', pa.int64())])
     sdk.PostponeBucketPlanner.return_value.input_statistics.side_effect = [
         pa.record_batch([['west'], [1], [10]], schema=schema),
@@ -225,7 +245,7 @@ def test_planner_pickle_keeps_resolved_counts_and_worker_failures(tmp_path, sdk)
     core = sdk.PostponeBucketPlanner.return_value
     expected = PostponeBucketPlan({('west',): 7})
     core.plan.return_value = expected.to_arrow(table)
-    planner = NativePostponeBucketPlanner(table, {}, Mock())
+    planner = NativePostponeBucketPlanner(table, {})
     planner.plan({('west',): (13, 0)})
     planner._planner = lambda: None
     restored = pickle.loads(pickle.dumps(planner))
@@ -234,7 +254,7 @@ def test_planner_pickle_keeps_resolved_counts_and_worker_failures(tmp_path, sdk)
     failure = RuntimeError('worker statistics failed')
     core.input_statistics.side_effect = failure
     with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table', return_value=Mock()), \
-            patch.object(PostponeBucketPlanning, 'input_partition_stats', side_effect=AssertionError('Python replay')):
+            patch.object(PythonPostponeBucketPlanner, 'input_partition_stats', side_effect=AssertionError):
         with pytest.raises(RuntimeError) as raised:
             restored.input_partition_stats(pa.table({'id': [1], 'p': ['west'], 'value': ['x']}))
     assert raised.value is failure

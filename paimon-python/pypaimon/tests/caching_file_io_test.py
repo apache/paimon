@@ -928,8 +928,8 @@ class CachingFileIOTest(unittest.TestCase):
             process.join(10)
 
     def test_spawn_rest_file_io_preserves_cache_wrapper(self):
-        from pypaimon.catalog.rest.rest_token import RESTToken
-        from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+        from pypaimon.execution.python.rest.rest_token import RESTToken
+        from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
 

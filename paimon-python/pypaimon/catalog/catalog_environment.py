@@ -17,14 +17,10 @@
 
 from typing import Optional
 
-from pypaimon.api.rest_util import RESTUtil
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_loader import CatalogLoader
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.json_util import JSON
-from pypaimon.common.options.config import CatalogOptions
 from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
-from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 from pypaimon.snapshot.snapshot_commit import SnapshotCommit
 from pypaimon.snapshot.snapshot_loader import SnapshotLoader
 
@@ -66,6 +62,7 @@ class CatalogEnvironment:
             # Use file renaming-based snapshot commit
             # In a full implementation, this would use a proper lock factory
             # to create locks based on the catalog lock context
+            from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
             return RenamingSnapshotCommit(snapshot_manager)
 
     def catalog_table_rollback(self):
@@ -104,37 +101,6 @@ class CatalogEnvironment:
 
     def blob_index_cache(self):
         return getattr(self.catalog_context(), "blob_index_cache", None)
-
-    def dependency_read_context(self) -> Optional[CatalogContext]:
-        context = self.catalog_context()
-        if self.identifier is None or context is None:
-            return context
-
-        from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
-
-        # External REST tables intentionally have no snapshot loader, and a directly
-        # constructed RESTCatalog may omit `metastore=rest` from CatalogContext.
-        # For those cases, the resolved GetTable response is the remaining
-        # provenance proving that dependency reads must still use the REST transport.
-        rest_catalog = (
-            isinstance(self.catalog_loader, RESTCatalogLoader)
-            or self.rest_table_response is not None
-            or context.options.get(CatalogOptions.METASTORE) == "rest"
-        )
-        if not rest_catalog:
-            return context
-        from pypaimon.api.rest_api import RESTApi
-        read_via = RESTApi.HEADER_PREFIX + RESTApi.READ_VIA_HEADER
-        if context.options.contains_key(read_via):
-            return context
-
-        dependency_options = context.options.copy()
-        if not dependency_options.contains(CatalogOptions.METASTORE):
-            dependency_options.set(CatalogOptions.METASTORE, "rest")
-        dependency_options.to_map()[read_via] = RESTUtil.encode_string(
-            JSON.to_json(self.identifier, separators=(",", ":"))
-        )
-        return context.with_options(dependency_options)
 
     def copy(self, identifier: Identifier) -> 'CatalogEnvironment':
         """

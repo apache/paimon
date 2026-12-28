@@ -20,7 +20,8 @@
 import re
 from typing import Optional
 
-from pypaimon.catalog.catalog import Catalog, _responses
+from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.metadata import PagedList, Partition
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.table import Table
 
@@ -108,15 +109,18 @@ def check_not_system_table(identifier: Identifier, method: str) -> None:
             .format(method, identifier.get_full_name()))
 
 
-def list_partitions_from_file_system(table: Table) -> '_responses.PagedList[_responses.Partition]':
-    """Compute partitions from a table's own metadata (manifest entries).
+def list_partitions_from_file_system(table: Table) -> 'PagedList[Partition]':
+    """Convert the selected scan's partition entries to a single catalog page.
 
-    Mirrors Java ``CatalogUtils.listPartitionsFromFileSystem``: the aggregation
-    is shared by the filesystem catalog and by the REST catalog, which falls
-    back to it when the server does not implement the partition-listing
-    endpoint.
+    Mirrors Java CatalogUtils.listPartitionsFromFileSystem for file stores and format tables.
     """
-    from pypaimon.api.api_response import PagedList
-    from pypaimon.execution.python.manifest.partition_listing import list_partitions
-
-    return PagedList(elements=list_partitions(table))
+    scan = table.new_read_builder().new_scan()
+    # Include partitions whose files are all at level zero, even with deletion vectors.
+    if table.options.batch_scan_skip_level0():
+        scan.file_scanner.skip_level0 = False
+    return PagedList(elements=[
+        Partition(spec=entry.spec, record_count=entry.record_count, file_size_in_bytes=entry.file_size_in_bytes,
+                  file_count=entry.file_count, last_file_creation_time=entry.last_file_creation_time,
+                  total_buckets=entry.total_buckets)
+        for entry in scan.list_partition_entries()
+    ])

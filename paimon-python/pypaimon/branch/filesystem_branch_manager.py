@@ -19,15 +19,17 @@ import json
 import logging
 import os
 import re
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 from pypaimon.branch.branch_manager import BranchManager, BRANCH_PREFIX
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
 from pypaimon.filesystem.caching_file_io import CachingFileIO
-from pypaimon.schema.schema_manager import SchemaManager
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
 from pypaimon.tag.tag_manager import TagManager
+
+if TYPE_CHECKING:
+    from pypaimon.execution.python.schema_manager import SchemaManager
+    from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +41,9 @@ class FileSystemBranchManager(BranchManager):
         self,
         file_io: FileIO,
         table_path: str,
-        snapshot_manager: SnapshotManager,
+        snapshot_manager: 'SnapshotManager',
         tag_manager: TagManager,
-        schema_manager: SchemaManager,
+        schema_manager: 'SchemaManager',
         current_branch: str = "main"
     ):
         """
@@ -96,12 +98,7 @@ class FileSystemBranchManager(BranchManager):
         """
         if isinstance(manager, TagManager):
             return TagManager(self.file_io, self.table_path, branch)
-        elif isinstance(manager, SchemaManager):
-            return manager.copy_with_branch(branch)
-        elif isinstance(manager, SnapshotManager):
-            return manager.copy_with_branch(branch)
-        else:
-            return manager
+        return manager.copy_with_branch(branch)
 
     def _file_exists(self, path: str) -> bool:
         """
@@ -401,7 +398,7 @@ class FileSystemBranchManager(BranchManager):
                              f"'{self.current_branch}' and cannot be replaced or removed")
         return protected
 
-    def _snapshot_paths(self, manager: SnapshotManager):
+    def _snapshot_paths(self, manager: 'SnapshotManager'):
         paths = {}
         if self.file_io.exists(manager.snapshot_dir):
             for status in self.file_io.list_status(manager.snapshot_dir):
@@ -483,7 +480,7 @@ class FileSystemBranchManager(BranchManager):
             branch_name: The target branch name
             schema_id: The maximum schema id to copy
         """
-        branch_schema_manager = SchemaManager(self.file_io, self.branch_path(branch_name))
+        branch_schema_manager = self.schema_manager.copy_with_branch(branch_name)
 
         for i in range(schema_id + 1):
             schema = self.schema_manager.get_schema(i)

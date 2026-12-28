@@ -19,8 +19,6 @@
 
 from typing import List
 
-import pyarrow
-
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemTable
 
@@ -42,8 +40,3 @@ class BranchesTable(SystemTable):
 
     def _primary_keys(self) -> List[str]:
         return ["branch_name"]
-
-    def _build_arrow_table(self) -> pyarrow.Table:
-        from pypaimon.execution.python.read.system.branches import build_branches
-
-        return build_branches(self.base_table)

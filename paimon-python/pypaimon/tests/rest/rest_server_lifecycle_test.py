@@ -22,8 +22,8 @@ from http.server import HTTPServer
 from urllib.request import urlopen
 
 from pypaimon import CatalogFactory
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
 
