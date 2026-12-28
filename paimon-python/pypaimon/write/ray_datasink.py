@@ -444,46 +444,10 @@ def _consume_write_results(
 
 
 def _collect_partition_stats(dataset, planner):
-    import pickle
-
-    partition_col = "__paimon_partition__"
-    rows_col = "__paimon_rows__"
-    size_col = "__paimon_size__"
-
-    def _stats(batch: pa.Table) -> pa.Table:
-        stats = planner.input_partition_stats(batch)
-        items = list(stats.items())
-        return pa.table({
-            partition_col: pa.array(
-                [pickle.dumps(partition) for partition, _ in items],
-                type=pa.binary(),
-            ),
-            rows_col: pa.array(
-                [value[0] for _, value in items], type=pa.int64()
-            ),
-            size_col: pa.array(
-                [value[1] for _, value in items], type=pa.int64()
-            ),
-        })
-
     materialized = dataset.materialize()
-    stats_dataset = materialized.map_batches(
-        _stats, batch_format="pyarrow", zero_copy_batch=True
-    )
-    combined = {}
-    for batch in stats_dataset.iter_batches(batch_format="pyarrow"):
-        for partition, rows, size in zip(
-            batch.column(partition_col).to_pylist(),
-            batch.column(rows_col).to_pylist(),
-            batch.column(size_col).to_pylist(),
-        ):
-            key = pickle.loads(partition)
-            previous_rows, previous_size = combined.get(key, (0, 0))
-            combined[key] = (
-                previous_rows + rows,
-                previous_size + size,
-            )
-    return materialized, combined
+    partials = materialized.map_batches(
+        planner.partition_statistics, batch_format="pyarrow", zero_copy_batch=True)
+    return materialized, planner.combine_statistics(partials.iter_batches(batch_format="pyarrow"))
 
 
 def _write_primary_key_groups(

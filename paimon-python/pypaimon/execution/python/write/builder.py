@@ -36,11 +36,11 @@ def initialize_write(owner, table, commit_user, static_partition, stream,
                      restore_snapshot_id, fixed_bucket, bucket_plan):
     if fixed_bucket:
         from pypaimon.execution.python.write.postpone_batch_table_write import PythonPostponeFixedBucketWrite
-        execution = PythonPostponeFixedBucketWrite(owner)
+        execution = PythonPostponeFixedBucketWrite()
         execution.initialize(table, commit_user, static_partition, bucket_plan)
     else:
         from pypaimon.execution.python.write.table_write import PythonTableWrite
-        execution = PythonTableWrite(owner)
+        execution = PythonTableWrite()
         execution.initialize(table, commit_user, static_partition,
                              restore_snapshot_id=restore_snapshot_id)
     owner.table = table
@@ -148,6 +148,11 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
 def create_row_id_plan_execution(table, plan):
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
     return PythonRowIdPlan(plan)
+
+
+def plan_row_id_rewrite(table, messages, latest, plan):
+    from pypaimon.execution.python.write.row_id_rewrite import plan_row_id_rewrite as plan_rewrite
+    return plan_rewrite(table, messages, latest, plan)
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):

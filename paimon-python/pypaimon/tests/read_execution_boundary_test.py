@@ -401,7 +401,7 @@ def _python_read_source(primary=None, cleanup=None):
                               options=SimpleNamespace(data_evolution_enabled=lambda: False)),
         _blob_as_descriptor=False,
         _blob_view_output_indices=(),
-        _project_batch_to_output=lambda batch: batch,
+        _predicate_extra_fields=[],
         _try_to_pad_batch_by_schema=_try_to_pad_batch_by_schema,
         output_projection=None,
         _adapter_read_type=[DataField(0, 'id', AtomicType('INT'))],

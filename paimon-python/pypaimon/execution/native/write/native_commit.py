@@ -18,6 +18,7 @@
 """Keep prepared commits in Rust until Python accesses their mutable fields."""
 
 from pypaimon.common.json_util import JSON
+from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native.table import _catalog_metastore
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message import CommitMessage
@@ -25,7 +26,6 @@ from pypaimon.write.commit_message_serializer import serialize_commit_message
 
 
 def validate_file_store_messages(table, messages):
-    from pypaimon.common.native_support import unsupported_native
     for message in messages:
         if (message.compact_before or message.compact_after
                 or message.compact_changelog_files
@@ -44,8 +44,6 @@ def validate_file_store_messages(table, messages):
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
     """Use the same table and snapshot publisher as the native writer."""
     native_table = create_native_write_table(table)
-    if native_table is None:
-        return None
     if batch or overwrite_partition is not None:
         builder = native_table.new_batch_write_builder().with_commit_user(commit_user)
         if overwrite_partition is not None:
@@ -102,23 +100,21 @@ def _native_rest_table(table):
     native = _native_table(table, for_write=True)
     if (native.location() != table.table_path or native.uuid() != _rest_source_uuid(table)
             or native.branch() != table.current_branch()):
-        return None
+        unsupported_native("the current REST table identity")
     return native
 
 
 def create_native_write_table(table):
     """Preserve the resolved schema and the catalog's publication route."""
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.execution.native.table import _native_table
-    from pypaimon.table.table_factory import is_rust_table
+    from pypaimon_rust import TableType
 
     environment = table.catalog_environment
-    if not is_rust_table(table) or type(environment) is not CatalogEnvironment:
-        return None
-    from pypaimon_rust import TableType
     if (environment.catalog_loader and environment.supports_version_management
             and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)):
-        return _native_rest_table(table) if _rest_catalog_supported(table) else None
+        if not _rest_catalog_supported(table):
+            unsupported_native("this REST catalog or FileIO")
+        return _native_rest_table(table)
     return _native_table(table, for_write=True)
 
 
@@ -273,8 +269,6 @@ def prepare_native_row_id_conflict_check(table, messages):
     from pypaimon.execution.native.write.commit import NativeTableCommit
 
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
-    if native is None:
-        return None
     try:
         converted = to_native_commit_messages(table, messages)
     except BaseException:

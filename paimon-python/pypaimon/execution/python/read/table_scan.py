@@ -18,6 +18,9 @@
 """Python file scanner construction for the public TableScan."""
 
 from pypaimon.common.options.core_options import ChangelogProducer, IncrementalBetweenScanMode, StartupMode
+from contextlib import contextmanager
+from threading import local
+
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.auth_support import prune_scanner_by_auth
@@ -199,6 +202,19 @@ class PythonTableScan:
             skip_level0=scan.table.options.batch_scan_skip_level0(),
         )
 
+    def file_scanner_call(self, scanner, method):
+        """Delegate an explicit public base method without invoking its hook again."""
+        hook = getattr(_file_scanner_calls, 'hook', None)
+        if hook is not None and hook[0] is scanner and hook[1] == method:
+            for configuration, delegate in reversed(getattr(_file_scanner_calls, 'delegates', ())):
+                if configuration is scanner:
+                    return delegate(method)
+        # Calling a different public operation is a new authorization boundary:
+        # a projected-row grant must never authorize an explicit raw-file request.
+        if method == 'plan_files':
+            return self._scan_files(scanner, base=True)
+        return self._run_file_scan(method, self._scan._authorize(), base=True)
+
     def _file_scanner(self):
         """Return the private Python scanner without entering public dispatch."""
         scan = self._scan
@@ -239,7 +255,6 @@ class PythonTableScan:
 
     @staticmethod
     def _configure_file_scanner(scanner, configuration):
-        from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
         scanner._user_predicate = configuration._user_predicate
         scanner._partition_predicate = configuration._partition_predicate
         scanner._explicit_partition_filter = configuration._explicit_partition_filter
@@ -247,7 +262,11 @@ class PythonTableScan:
         scanner.partition_key_predicate = configuration.partition_key_predicate
         for name in ('limit', 'skip_level0', 'only_read_real_buckets', 'is_streaming'):
             setattr(scanner, name, getattr(configuration, name))
-        for name in ('scan', 'scan_with_stats', 'plan_files'):
+
+    @staticmethod
+    def _configure_hooks(scanner, configuration):
+        from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
+        for name in PublicFileScanner._EXECUTION_HOOKS:
             if (name in vars(configuration)
                     or getattr(type(configuration), name) is not getattr(PublicFileScanner, name)):
                 setattr(scanner, name, PythonTableScan._file_scanner_hook(configuration, name))
@@ -256,7 +275,6 @@ class PythonTableScan:
 
     @staticmethod
     def _file_scanner_hook(configuration, name):
-        from pypaimon.read.file_scanner import file_scanner_hook
         hook = getattr(configuration, name)
 
         def call():
@@ -272,12 +290,13 @@ class PythonTableScan:
         return scanner
 
     def _run_file_scan(self, method, auth_result, *, base=False, all_files=False):
-        from pypaimon.read.file_scanner import file_scanner_execution
         scan = self._scan
         scanner = self._scanner(auth_result)
         configuration = scan._file_scanner
         from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
         captured_configuration = configuration is None or isinstance(configuration, PublicFileScanner)
+        if isinstance(configuration, PublicFileScanner):
+            self._configure_hooks(scanner, configuration)
         unrestricted = all_files or method == 'plan_files'
 
         def auth_scope(request):
@@ -329,22 +348,25 @@ class PythonTableScan:
             return wrap_plan_with_auth(auth_result, plan), stats
         return result
 
-    def plan(self, *, base=False):
-        return self._run_file_scan('scan', self._scan._authorize(), base=base)
+    def plan(self):
+        return self._run_file_scan('scan', self._scan._authorize())
 
     def plan_all(self):
         if self._scan._authorize(all_columns=True) is not None:
             raise TableNoPermissionException(self._scan.table.identifier)
         return self._run_file_scan('scan', None, all_files=True)
 
-    def scan_with_stats(self, *, base=False):
-        return self._run_file_scan('scan_with_stats', self._scan._authorize(), base=base)
+    def scan_with_stats(self):
+        return self._run_file_scan('scan_with_stats', self._scan._authorize())
 
     def list_partition_entries(self):
         from pypaimon.execution.python.manifest.partition_listing import partition_entries
         return partition_entries(self._scan.table, self.scan_files(self._scan.file_scanner))
 
-    def scan_files(self, scanner, *, base=False):
+    def scan_files(self, scanner):
+        return self._scan_files(scanner, base=False)
+
+    def _scan_files(self, scanner, *, base):
         if self._scan._authorize(all_columns=True) is not None:
             raise TableNoPermissionException(self._scan.table.identifier)
         entries = self._run_file_scan('plan_files', None, base=base)
@@ -352,3 +374,27 @@ class PythonTableScan:
         scanner._scanned_snapshot = source._scanned_snapshot
         scanner._scanned_snapshot_id = source._scanned_snapshot_id
         return entries
+
+
+_file_scanner_calls = local()
+
+
+@contextmanager
+def file_scanner_execution(configuration, delegate):
+    """Keep a public hook's base calls inside its authorized Python operation."""
+    previous = getattr(_file_scanner_calls, 'delegates', ())
+    _file_scanner_calls.delegates = previous + ((configuration, delegate),)
+    try:
+        yield
+    finally:
+        _file_scanner_calls.delegates = previous
+
+
+@contextmanager
+def file_scanner_hook(configuration, method):
+    previous = getattr(_file_scanner_calls, 'hook', None)
+    _file_scanner_calls.hook = (configuration, method)
+    try:
+        yield
+    finally:
+        _file_scanner_calls.hook = previous

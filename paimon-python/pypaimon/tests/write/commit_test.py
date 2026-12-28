@@ -229,7 +229,8 @@ def test_batch_roundtrip_preserves_identity(tmp_path, rest_client, mode):
 def test_replaced_rest_table_rejects_stale_commit(tmp_path, rest_client):
     table = _table(tmp_path, catalog=rest_client)
     table.catalog_environment.uuid = 'stale-table-id'
-    assert create_native_commit(table, 'job') is None
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        create_native_commit(table, 'job')
 
 
 @requires_native
@@ -641,6 +642,7 @@ def test_disabled_option_never_initializes_native(tmp_path):
     commit.close()
 
 
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('kind', ['custom-env', 'custom-io'])
 def test_incompatible_publication_environment_is_not_reconstructed(
         tmp_path, rest_client, kind):
@@ -652,7 +654,8 @@ def test_incompatible_publication_environment_is_not_reconstructed(
     else:
         table.file_io = Mock()
     with patch('pypaimon.execution.native.write.native_commit._native_rest_table') as resolve:
-        assert create_native_commit(table, 'job') is None
+        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            create_native_commit(table, 'job')
         resolve.assert_not_called()
 
 

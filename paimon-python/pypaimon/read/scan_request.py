@@ -79,6 +79,36 @@ class ScanRequest:
             deletion_vectors_enabled=table.options.deletion_vectors_enabled(),
         )
 
+    @staticmethod
+    def from_custom_scanner(scan, scanner):
+        """Snapshot an externally supplied scanner without sharing its mutable ranges."""
+        row_ranges = getattr(scanner, '_row_ranges', None)
+        chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
+        return ScanRequest(
+            is_primary_key_table=scan.table.is_primary_key_table,
+            partition_keys=tuple(scan.table.partition_keys or ()),
+            predicate=scanner.predicate,
+            user_predicate=scanner._user_predicate,
+            partition_key_predicate=scanner.partition_key_predicate,
+            explicit_partition_filter=scanner._explicit_partition_filter,
+            auth_has_non_partition_filter=scanner.auth_has_non_partition_filter,
+            limit=scanner.limit,
+            data_evolution=scanner.data_evolution,
+            deletion_vectors_enabled=getattr(scanner, 'deletion_vectors_enabled', False),
+            idx_of_this_subtask=scanner.idx_of_this_subtask,
+            number_of_para_subtasks=scanner.number_of_para_subtasks,
+            start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
+            end_pos_of_this_subtask=scanner.end_pos_of_this_subtask,
+            chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
+            global_index_result=scanner._global_index_result,
+            row_ranges=(tuple((range_.from_, range_.to) for range_ in row_ranges)
+                        if row_ranges is not None else None),
+            read_predicate=scan.predicate,
+            read_limit=scan.limit,
+            partition_filter=scan.partition_predicate,
+            read_type=tuple(scan._read_type) if scan._read_type is not None else None,
+        )
+
     def with_shard(self, index, count):
         validate_shard_selection(index, count, self.start_pos_of_this_subtask)
         return replace(self, idx_of_this_subtask=index, number_of_para_subtasks=count)

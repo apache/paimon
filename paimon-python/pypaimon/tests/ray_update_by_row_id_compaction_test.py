@@ -182,7 +182,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                     before_rows = self._read_sorted(target)
                     with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group',
                                side_effect=AssertionError('Dropped fields must fail before rewriting')) as rewrite:
-                        with self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+                        with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
                             _commit_update_messages(table, messages, num_partitions=2)
                     rewrite.assert_not_called()
                     self.assertEqual(table.snapshot_manager().get_latest_snapshot().id, before_snapshot)
@@ -246,7 +246,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                             SchemaChange.add_column('age', AtomicType('INT'))])
                         before = table.snapshot_manager().get_latest_snapshot().id
                         with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group') as rewrite:
-                            with self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+                            with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
                                 if entry_point == 'update_by_row_id':
                                     _commit_update_messages(table, messages)
                                 else:
@@ -561,7 +561,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                     file.write_cols == ['nest.b'] for split in history.splits() for file in split.files))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
                     if update_row:
-                        with self.assertRaisesRegex(RuntimeError, 'cannot expand ROW field'):
+                        with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot expand ROW field'):
                             _commit_update_messages(table, messages, num_partitions=2)
                     else:
                         _commit_update_messages(table, messages, num_partitions=2)
@@ -636,7 +636,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                     RenamingSnapshotCommit, 'commit', new=publish,
                 ):
                     if case == 'recreate':
-                        with self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+                        with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
                             commit_updates_with_compaction_retry(
                                 table, messages, delete_messages, num_partitions=2)
                     else:
@@ -688,7 +688,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
         with patch.object(rewriter, '_rewrite_updates', side_effect=miss_precheck), patch.object(
             rewriter, '_retry_wait', side_effect=alter_before_retry,
-        ), self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+        ), self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
             _commit_update_messages(table, messages, num_partitions=2)
         self.assertEqual(attempts, [before, before])
         self.assertEqual(table.snapshot_manager().get_latest_snapshot().id, before)
@@ -938,6 +938,8 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         self._write(target, self._source(ids=(1, 2)))
         real_apply = update_module.distributed_update_apply
 
+        from pypaimon.execution.python.write import row_id_rewrite
+
         def stage_then_append_and_alter(*args, **kwargs):
             result = real_apply(*args, **kwargs)
             self._write(target, self._source(ids=(3, 4)))
@@ -947,7 +949,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         with patch.object(
             update_module, 'distributed_update_apply', side_effect=stage_then_append_and_alter,
         ), patch.object(
-            rewriter_module, '_validate_no_logical_conflict',
+            row_id_rewrite, '_validate_no_logical_conflict',
             side_effect=AssertionError('Ordinary commits must not run rebase-only checks'),
         ), patch.object(
             rewriter_module, '_rewrite_group',
@@ -1034,7 +1036,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
         with patch.object(
             update_module, 'distributed_update_apply', side_effect=stage_then_drop_and_compact,
-        ), self.assertRaisesRegex(RuntimeError, 'cannot restore a dropped field'):
+        ), self.assertRaisesRegex((RuntimeError, ValueError), 'cannot restore a dropped field'):
             update_by_row_id(
                 target, pa.table({'_ROW_ID': [0], 'age': [99]}), self.catalog_options,
                 update_cols=['age'], num_partitions=2)

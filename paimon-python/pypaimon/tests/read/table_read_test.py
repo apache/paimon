@@ -122,6 +122,20 @@ def test_read_keeps_primary_file_with_row_sidecar():
     assert native.call_args[0][1] == [split._native_split]
 
 
+def _read_projected(read, split, batch, paths):
+    from pypaimon.execution.native.read import table_read as native
+
+    builder = Mock()
+    builder.new_read.return_value.read_arrow.return_value = [batch]
+    with patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
+            patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder) as configure:
+        result = read.to_arrow([split])
+    builder.with_output_projection.assert_called_once_with(paths, result.schema)
+    assert configure.call_args.kwargs['read_type'] == read.read_type
+    assert configure.call_args.kwargs['include_row_kind'] == read.include_row_kind
+    return result
+
+
 def test_read_returns_named_variant_expression_columns():
     read = _table_read()
     variants = {
@@ -146,30 +160,18 @@ def test_read_returns_named_variant_expression_columns():
     ], True)
     split = _Split()
     split._native_split = object()
-    payload_type = pa.struct([
-        pa.field('0', pa.float32()),
-        pa.field('1', pa.float32()),
-    ])
     batch = pa.record_batch([
         pa.array([1, 2, 3], type=pa.int32()),
-        pa.array([
-            {'0': 1.25, '1': None},
-            {'0': 2.5, '1': None},
-            None,
-        ], type=payload_type),
-    ], names=['id', 'payload'])
-
-    with patch('pypaimon.execution.native.read.table_read.native_read',
-               return_value=[batch]) as native:
-        result = read.to_arrow([split])
+        pa.array([1.25, 2.5, None], type=pa.float32()),
+        pa.array([None, None, None], type=pa.float32())
+    ], names=['identifier', 'ratio', 'missing'])
+    result = _read_projected(read, split, batch, [['id'], ['payload', '0'], ['payload', '1']])
 
     assert result.column_names == ['identifier', 'ratio', 'missing']
     assert result.schema.field('ratio').type == pa.float32()
     assert result.column('identifier').to_pylist() == [1, 2, 3]
     assert result.column('ratio').to_pylist() == [1.25, 2.5, None]
     assert result.column('missing').to_pylist() == [None, None, None]
-    assert 'variant_fields' not in native.call_args.kwargs
-    assert native.call_args.args[0].read_type == read.read_type
 
 
 def test_variant_fields_never_silently_falls_back_to_python():
@@ -221,7 +223,7 @@ def test_read_consumes_retained_rust_splits_and_transports_limit():
 
     assert result.to_pydict() == {'id': [1, 2]}
     native.assert_called_once_with(
-        read, [first._native_split, second._native_split], blob_parallelism=None,
+        read, [first._native_split, second._native_split], schema=result.schema, blob_parallelism=None,
         parallelism=1,
         ordered=True,
     )
@@ -263,33 +265,16 @@ def test_read_flattens_nested_rows_and_map_keys_with_parent_nulls():
         ('attrs_selected', ['attrs', 'selected'])])
     split = _Split()
     split._native_split = object()
-    payload_type = pa.struct([
-        ('details', pa.struct([('score', pa.int32()), ('ignored', pa.string())])),
-        ('ignored', pa.string()),
-    ])
     batch = pa.record_batch([
-        pa.array([
-            {'details': {'score': 7, 'ignored': 'x'}, 'ignored': 'x'},
-            None,
-            {'details': None, 'ignored': 'z'},
-        ], type=payload_type),
-        pa.array([
-            [('selected', 10), ('other', 11)],
-            None,
-            [],
-        ], type=pa.map_(pa.string(), pa.int32())),
-    ], names=['payload', 'attrs'])
-
-    with patch('pypaimon.execution.native.read.table_read.native_read',
-               return_value=[batch]) as native:
-        result = read.to_arrow([split])
+        pa.array([7, None, None], type=pa.int32()),
+        pa.array([10, None, None], type=pa.int32()),
+    ], names=['payload_score', 'attrs_selected'])
+    result = _read_projected(read, split, batch, [['payload', 'details', 'score'], ['attrs', 'selected']])
 
     assert result.to_pydict() == {
         'payload_score': [7, None, None],
         'attrs_selected': [10, None, None],
     }
-    assert native.call_args.args[0].read_type == read.read_type
-    assert 'nested_projection' not in native.call_args.kwargs
 
 
 def test_read_preserves_physical_row_kinds():
@@ -300,15 +285,11 @@ def test_read_preserves_physical_row_kinds():
     batch = pa.record_batch([
         pa.array(['+I', '-U', '+U', '-D']),
         pa.array([1, 2, 3, 4], type=pa.int32()),
-    ], names=['rowkind', 'id'])
-
-    with patch('pypaimon.execution.native.read.table_read.native_read',
-               return_value=[batch]) as native:
-        result = read.to_arrow([split])
+    ], names=['_row_kind', 'id'])
+    result = _read_projected(read, split, batch, [['rowkind'], ['id']])
 
     assert result.schema.names == ['_row_kind', 'id']
     assert result.column('_row_kind').to_pylist() == ['+I', '-U', '+U', '-D']
-    assert native.call_args.args[0].include_row_kind is True
 
 
 def test_read_rejects_unserializable_python_split():
@@ -339,7 +320,7 @@ def test_read_bridges_python_planned_split():
     assert result[0].column('id').to_pylist() == [1]
     bridge.assert_called_once_with(split, ranges_use_row_ids=False)
     native.assert_called_once_with(
-        read, [converted], blob_parallelism=1,
+        read, [converted], schema=schema, blob_parallelism=1,
         parallelism=1,
         ordered=False,
     )

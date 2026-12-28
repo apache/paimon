@@ -192,7 +192,8 @@ def test_subset_of_python_sources_remains_authoritative_for_native(table, family
 def test_reader_filter_applies_to_explicit_sources_without_replanning(table, family):
     plan = _scan(_builder(table, family, limit=20), family).scan()
     captured_sources = pickle.dumps(plan.splits())
-    expected = _read(_reader(_builder(python_table(table), family, filtered=True, limit=20), family), family, plan)
+    expected = _read(_reader(_builder(python_table(table), family, filtered=True, limit=20), family),
+                     family, pickle.loads(pickle.dumps(plan)))
     reader = _reader(_builder(table, family, filtered=True, limit=20), family)
     with _native_only():
         actual = _read(reader, family, pickle.loads(pickle.dumps(plan)))
@@ -543,6 +544,10 @@ def test_public_sdk_plan_constructs_from_typed_sources_and_snapshot(table, famil
                    for split in reconstructed.splits())
         assert not hasattr(reconstructed, 'metadata') and not hasattr(reconstructed, 'snapshot_id')
         transported = _plan_from_native(table, reconstructed, full_text, False)
-        actual = _read(pickle.loads(pickle.dumps(reader)), family, pickle.loads(pickle.dumps(transported)))
+        # Enumerating the tasks and shipping each source must not unpack index files.
+        with patch('pypaimon.execution.native.read.native_search_plan.index_file',
+                   side_effect=AssertionError("Decoded index metadata in Python")):
+            transported.splits()
+            actual = _read(pickle.loads(pickle.dumps(reader)), family, pickle.loads(pickle.dumps(transported)))
     assert pickle.dumps(transported.splits()) == pickle.dumps(source.splits())
     _assert_results(actual, expected)

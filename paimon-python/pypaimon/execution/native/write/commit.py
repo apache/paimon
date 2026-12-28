@@ -33,6 +33,12 @@ class NativeTableCommit:
         except Exception as error:
             self._raise_commit_error(error)
 
+    def plan_row_id_rewrite(self, messages, plan):
+        try:
+            return self._native_commit.plan_row_id_rewrite(messages, plan)
+        except Exception as error:
+            self._raise_commit_error(error)
+
     def check_row_id_conflicts(self, messages, latest_snapshot_id, check_from_snapshot):
         try:
             return self._native_commit.check_row_id_conflicts(messages, latest_snapshot_id, check_from_snapshot)

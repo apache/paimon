@@ -20,10 +20,10 @@
 from copy import copy, deepcopy
 from functools import cached_property, partial
 
-from pypaimon.common.json_util import JSON
+from pypaimon.execution.native.metadata import _native_snapshot, _snapshot
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.execution.native.read.split_adapter import from_native_split, plan_split
-from pypaimon.snapshot.snapshot import Snapshot
+from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
 from pypaimon.table.source.search_types import (
     FullTextScanPlan, VectorSearchScanPlan,
     PrimaryKeyFullTextScanPlan, PrimaryKeyFullTextSearchSplit,
@@ -45,35 +45,81 @@ def _files(values):
     return [index_file(value) for value in values]
 
 
+class _NativeSplit:
+    """Carry the SDK split to workers until a public field is inspected or changed."""
+
+    def __init__(self, source, layout=None):
+        self._source = source
+        self._layout = layout
+
+    def _untouched(self):
+        return vars(self).keys() <= {'_source', '_layout', '_scalar_prefilter_ranges'}
+
+
+class _PrimaryKeySplit(_NativeSplit):
+    data_split = cached_property(lambda self: from_native_split(self._layout, self._source.data_split()))
+    payloads = cached_property(lambda self: tuple(_files(self._source.payloads())))
+    uncovered_data_files = cached_property(lambda self: tuple(self._source.uncovered_data_files()))
+
+    @cached_property
+    def row_ranges_by_file(self):
+        return {name: tuple(_range(value) for value in values)
+                for name, values in self._source.row_ranges_by_file().items()}
+
+
+class _PrimaryKeyVector(_PrimaryKeySplit, PrimaryKeyVectorSearchSplit):
+    pass
+
+
+class _PrimaryKeyText(_PrimaryKeySplit, PrimaryKeyFullTextSearchSplit):
+    pass
+
+
+class _IndexSplit(_NativeSplit):
+    row_range_start = cached_property(lambda self: self._source.row_range_start())
+    row_range_end = cached_property(lambda self: self._source.row_range_end())
+    scalar_index_files = cached_property(lambda self: _files(self._source.scalar_index_files()))
+
+
+class _IndexVector(_IndexSplit, IndexVectorSearchSplit):
+    vector_index_files = cached_property(lambda self: _files(self._source.vector_index_files()))
+
+
+class _IndexText(_IndexSplit, IndexFullTextSearchSplit):
+    column_name = cached_property(lambda self: self._source.column_name())
+    full_text_index_files = cached_property(lambda self: _files(self._source.full_text_index_files()))
+
+
+class _RawText(_NativeSplit, RawFullTextSearchSplit):
+    row_ranges = cached_property(lambda self: [_range(pair) for pair in self._source.row_ranges()])
+
+
+class _RawVector(_NativeSplit, RawVectorSearchSplit):
+    row_ranges = cached_property(lambda self: [_range(pair) for pair in self._source.row_ranges()])
+    index_type = cached_property(lambda self: self._source.index_type())
+    scalar_index_files = cached_property(lambda self: _files(self._source.scalar_index_files()))
+
+    def __init__(self, source):
+        super().__init__(source)
+        self._scalar_prefilter_ranges = []
+
+
 def _split_from_native(table, split, full_text):
     from pypaimon_rust import datafusion as sdk
-    from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
 
-    native_pk = sdk.PrimaryKeyFullTextSearchSplit if full_text else sdk.PrimaryKeyVectorSearchSplit
-    native_index = sdk.IndexFullTextSearchSplit if full_text else sdk.IndexVectorSearchSplit
-    native_raw = sdk.RawFullTextSearchSplit if full_text else sdk.RawVectorSearchSplit
-    if isinstance(split, native_pk):
-        data_split = from_native_split(table, split.data_split())
-        ranges = {name: tuple(_range(value) for value in values)
-                  for name, values in split.row_ranges_by_file().items()}
-        cls = PrimaryKeyFullTextSearchSplit if full_text else PrimaryKeyVectorSearchSplit
-        return cls(data_split, tuple(_files(split.payloads())), tuple(split.uncovered_data_files()), ranges)
-    if isinstance(split, native_index):
-        args = (split.row_range_start(), split.row_range_end(),
-                _files(split.full_text_index_files() if full_text else split.vector_index_files()),
-                _files(split.scalar_index_files()))
-        return IndexFullTextSearchSplit(split.column_name(), *args) if full_text else IndexVectorSearchSplit(*args)
-    if isinstance(split, native_raw):
-        ranges = [_range(value) for value in split.row_ranges()]
-        return RawFullTextSearchSplit(ranges) if full_text else RawVectorSearchSplit(
-            ranges, _files(split.scalar_index_files()), split.index_type())
+    if isinstance(split, sdk.PrimaryKeyFullTextSearchSplit if full_text else sdk.PrimaryKeyVectorSearchSplit):
+        return (_PrimaryKeyText if full_text else _PrimaryKeyVector)(split, table)
+    if isinstance(split, sdk.IndexFullTextSearchSplit if full_text else sdk.IndexVectorSearchSplit):
+        return (_IndexText if full_text else _IndexVector)(split)
+    if isinstance(split, sdk.RawFullTextSearchSplit if full_text else sdk.RawVectorSearchSplit):
+        return (_RawText if full_text else _RawVector)(split)
     raise TypeError('Unsupported Native %s search split: %s' % (
         'full-text' if full_text else 'vector', type(split).__name__))
 
 
 def _plan_from_native(table, native, full_text, primary_key):
     captured = native.snapshot()
-    snapshot = None if captured is None else JSON.from_json(captured._to_json(), Snapshot)
+    snapshot = _snapshot(captured)
     if primary_key:
         cls = PrimaryKeyFullTextScanPlan if full_text else PrimaryKeyVectorScanPlan
         plan = cls(0 if snapshot is None else snapshot.id, [], snapshot)
@@ -96,20 +142,22 @@ def _public_splits(table, native, full_text):
     if not full_text:
         ranges = [_range(pair) for pair in native.scalar_prefilter_ranges()]
         for split in splits:
-            if isinstance(split, RawVectorSearchSplit):
+            if ranges and isinstance(split, RawVectorSearchSplit):
                 split._scalar_prefilter_ranges = Range.and_(split.row_ranges, ranges)
     return splits
 
 
 def _split_to_native(split, full_text, snapshot=None):
     from pypaimon_rust import datafusion as sdk
-    from pypaimon.table.source.full_text_search_split import IndexFullTextSearchSplit, RawFullTextSearchSplit
 
     expected = ((PrimaryKeyFullTextSearchSplit, IndexFullTextSearchSplit, RawFullTextSearchSplit) if full_text else
                 (PrimaryKeyVectorSearchSplit, IndexVectorSearchSplit, RawVectorSearchSplit))
     if not isinstance(split, expected):
         raise TypeError('Unsupported %s search split: %s' % (
             'full-text' if full_text else 'vector', type(split).__name__))
+
+    if isinstance(split, _NativeSplit) and split._untouched():
+        return split._source
 
     def files(values):
         return [sdk.IndexFileMeta._deserialize(_index_row(value)) for value in values]
@@ -143,7 +191,7 @@ def _plan_to_native(plan, full_text):
     if getattr(plan, '_native_plan', None) is not None:
         return plan._native_plan
     captured = plan.snapshot()
-    snapshot = None if captured is None else sdk.Snapshot._from_json(JSON.to_json(captured))
+    snapshot = _native_snapshot(captured)
     splits = [_split_to_native(split, full_text, captured) for split in plan.splits()]
     if full_text:
         return sdk.FullTextScanPlan(splits, snapshot)
@@ -357,8 +405,7 @@ class NativeSearchRead:
             raise ValueError('Distributed search supports only data-evolution tables')
 
     def _split_plan(self, splits):
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-        snapshot = TimeTravelUtil.resolve_snapshot(self._table)
+        snapshot = self._table.resolve_snapshot()
         if self._primary_key:
             cls = PrimaryKeyFullTextScanPlan if self._full_text else PrimaryKeyVectorScanPlan
             return cls(0 if snapshot is None else snapshot.id, splits, snapshot)

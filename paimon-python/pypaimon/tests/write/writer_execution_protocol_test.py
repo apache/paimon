@@ -141,13 +141,13 @@ def test_bound_python_writer_uses_executor_helpers_and_live_context():
             return self.data
 
     owner.write_arrow_batch = lambda batch, bucket=None: batches.append((batch, bucket))
-    execution = SelectingWriter(owner)
+    execution = SelectingWriter()
     execution.data = original
-    execution.write_arrow('first', 1)
+    execution.write_arrow('first', 1, write_batch=owner.write_arrow_batch)
     execution.data = replacement
-    execution.write_arrow('second', 2)
+    execution.write_arrow('second', 2, write_batch=owner.write_arrow_batch)
     assert batches == [(original, 1), (replacement, 2)]
-    assert execution.public_writer is owner
+    assert not hasattr(execution, 'public_writer')
     assert not hasattr(owner, 'data')
     assert not hasattr(execution, 'writer')
     assert not hasattr(execution, '__getattr__')
@@ -161,7 +161,7 @@ def test_internal_prepare_validates_the_identifier_before_file_preparation(nativ
         execution = object.__new__(NativeStreamTableWrite)
         execution._native_writer = source
     else:
-        execution = PythonTableWrite(SimpleNamespace())
+        execution = PythonTableWrite()
         execution.file_store_write = source
     with pytest.raises((TypeError, OverflowError)):
         execution.prepare_commit(identifier)
@@ -296,15 +296,10 @@ def test_python_executor_writes_without_private_writer_hooks(tmp_path, postpone,
         }), False)
     table = catalog.get_table('default.input')
     builder = table.new_batch_write_builder()
-    # The context exposes only public batch delegation, with no private schema
-    # or routing hooks from the public writer implementation.
-    owner = SimpleNamespace()
-    execution = (PythonPostponeFixedBucketWrite(owner) if postpone else PythonTableWrite(owner))
-    owner.write_arrow_batch = execution.write_arrow_batch
+    execution = PythonPostponeFixedBucketWrite() if postpone else PythonTableWrite()
     execution.initialize(table, builder.commit_user)
     assert execution.table is table
-    for attribute in ('file_store_write', 'row_key_extractor', 'table_pyarrow_schema', 'restore_snapshot_id'):
-        assert not hasattr(owner, attribute)
+    assert not hasattr(execution, 'public_writer')
     commit = builder.new_commit()
     rows = [{'id': 1, 'pt': 'a', 'value': 10}, {'id': 2, 'pt': 'b', 'value': 20}]
     data = pa.Table.from_pylist(rows, schema=schema)
