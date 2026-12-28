@@ -737,10 +737,20 @@ public class DiscardingCompactChangesTest extends TableTestBase {
 
     @ParameterizedTest
     @CsvSource({
-        "false,false,true", "false,true,true", "true,false,true", "true,true,true",
-        "false,false,false", "false,true,false", "true,false,false", "true,true,false"
+        "false, true, NONE",
+        "true, true, NONE",
+        "false, false, NONE",
+        "true, false, NONE",
+        "false, true, APPENDS",
+        "true, true, APPENDS",
+        "false, false, APPENDS",
+        "true, false, APPENDS",
+        "false, false, COMPACT",
+        "true, false, COMPACT"
     })
-    void testBlobReplay(boolean expire, boolean recovery, boolean compactBlob) throws Exception {
+    void testBlobReplay(boolean recovery, boolean compactBlob, String expired) throws Exception {
+        boolean expire = !expired.equals("NONE");
+        boolean expireCompact = expired.equals("COMPACT");
         catalog.createTable(
                 identifier(),
                 Schema.newBuilder()
@@ -755,6 +765,10 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                 prepareAppend(table, GenericRow.of(1, Blob.fromData(new byte[] {1})));
         commit(table, original, false);
         table.createTag("keep");
+        List<CommitMessage> delayed =
+                expireCompact
+                        ? prepareAppend(table, GenericRow.of(5, Blob.fromData(new byte[] {5})))
+                        : null;
         write(table, GenericRow.of(2, Blob.fromData(new byte[] {2})));
         write(table, GenericRow.of(3, Blob.fromData(new byte[] {3})));
         Map<Boolean, List<DataFileMeta>> files =
@@ -781,12 +795,21 @@ public class DiscardingCompactChangesTest extends TableTestBase {
                     false);
         }
 
+        if (expireCompact) {
+            try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+                commit.compactManifests();
+            }
+            write(table, GenericRow.of(4, Blob.fromData(new byte[] {4})));
+        }
         if (expire) {
             assertThat(
                             table.newExpireSnapshots()
                                     .config(table.coreOptions().expireConfig())
                                     .expire())
                     .isPositive();
+        }
+        if (expireCompact) {
+            table.snapshotManager().invalidateCache();
         }
         List<String> beforeReplay = liveFiles(table);
         AppendOnlyFileStore store = spy((AppendOnlyFileStore) table.store());
@@ -795,7 +818,7 @@ public class DiscardingCompactChangesTest extends TableTestBase {
         AppendOnlyFileStoreTable replayTable = spy((AppendOnlyFileStoreTable) table);
         doReturn(store).when(replayTable).store();
         long before = table.snapshotManager().latestSnapshotId();
-        if (expire && compactBlob) {
+        if (expire && (compactBlob || expireCompact)) {
             // Only the tag still references the original Parquet file.
             assertThatThrownBy(() -> replay(replayTable, original, recovery))
                     .hasMessageContaining("partial append");
@@ -809,7 +832,13 @@ public class DiscardingCompactChangesTest extends TableTestBase {
             verify(scan).readSimpleEntries();
         }
         assertThat(liveFiles(table)).containsExactlyInAnyOrderElementsOf(beforeReplay);
-        assertThat(read(table)).hasSize(3);
+        assertThat(read(table)).hasSize(expireCompact ? 4 : 3);
+        if (expireCompact) {
+            // A complete delayed append and its fully live replay are both safe.
+            replay(table, delayed, recovery);
+            commit(table, delayed, false);
+            assertThat(read(table)).hasSize(5);
+        }
     }
 
     private void replay(FileStoreTable table, List<CommitMessage> messages, boolean recovery)

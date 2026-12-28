@@ -79,7 +79,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
     private final List<CommitMessage> appends = new ArrayList<>();
 
     private final Set<FileEntry.Identifier> removed = new HashSet<>();
-    private final Set<FileEntry.Identifier> mustBeLive = new HashSet<>();
+    private final Set<Set<FileEntry.Identifier>> columnAppends = new HashSet<>();
     private long checkedThrough;
 
     AppendChangesProvider(
@@ -104,7 +104,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
         long earliest = Long.MAX_VALUE;
         long latest = Long.MIN_VALUE;
         if (committable instanceof RecoveredAppend) {
-            mustBeLive.addAll(((RecoveredAppend) committable).mustBeLive);
+            columnAppends.addAll(((RecoveredAppend) committable).columnAppends);
         }
         for (CommitMessage message : committable.fileCommittables()) {
             Long snapshot = ((CommitMessageImpl) message).appendSnapshot();
@@ -175,7 +175,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
             }
         }
         if (!removed.isEmpty()) {
-            return new RecoveredAppend(committable, pending, mustBeLive);
+            return new RecoveredAppend(committable, pending, columnAppends);
         }
         return new ManifestCommittable(
                 committable.identifier(),
@@ -187,14 +187,14 @@ final class AppendChangesProvider implements CommitChangesProvider {
     /** Marks a recovery that filtered out replaced append files. */
     static final class RecoveredAppend extends ManifestCommittable {
         // Recovery strips replaced files before commit, so preserve the remaining checks.
-        private final Set<FileEntry.Identifier> mustBeLive;
+        private final Set<Set<FileEntry.Identifier>> columnAppends;
 
         private RecoveredAppend(
                 ManifestCommittable original,
                 List<CommitMessage> pending,
-                Set<FileEntry.Identifier> mustBeLive) {
+                Set<Set<FileEntry.Identifier>> columnAppends) {
             super(original.identifier(), original.watermark(), pending, original.properties());
-            this.mustBeLive = mustBeLive;
+            this.columnAppends = columnAppends;
         }
     }
 
@@ -260,7 +260,7 @@ final class AppendChangesProvider implements CommitChangesProvider {
                         tableName,
                         base,
                         end);
-                markPartialAppends(id);
+                trackColumnAppends(id);
                 return id;
             }
         }
@@ -270,42 +270,35 @@ final class AppendChangesProvider implements CommitChangesProvider {
 
     // Column files can be compacted separately. After a history gap, even an existing
     // file may have been replaced and kept alive only by a tag.
-    private void markPartialAppends(long missingSnapshot) {
-        if (removed.isEmpty()) {
-            return;
-        }
+    private void trackColumnAppends(long missingSnapshot) {
         for (CommitMessage message : appends) {
             if (message.checkFromSnapshot() >= missingSnapshot) {
                 continue;
             }
             ManifestEntryChanges entries = new ManifestEntryChanges(bucket);
             entries.collect(message);
-            boolean columnFiles = false;
-            boolean replaced = false;
-            for (ManifestEntry entry : entries.appendTableFiles) {
-                columnFiles |= isBlobFile(entry.fileName()) || isVectorStoreFile(entry.fileName());
-                replaced |= removed.contains(entry.identifier());
-            }
-            if (columnFiles && replaced) {
-                for (ManifestEntry entry : entries.appendTableFiles) {
-                    if (!removed.contains(entry.identifier())) {
-                        mustBeLive.add(entry.identifier());
-                    }
-                }
+            if (entries.appendTableFiles.stream()
+                    .anyMatch(e -> isBlobFile(e.fileName()) || isVectorStoreFile(e.fileName()))) {
+                columnAppends.add(
+                        entries.appendTableFiles.stream()
+                                .map(FileEntry::identifier)
+                                .collect(Collectors.toSet()));
             }
         }
     }
 
-    // Live files have already been removed by the normal duplicate-file check.
+    // After both filters, publish either the entire original append or none of it.
     void checkPartialAppends(List<ManifestEntry> remaining) {
-        if (!mustBeLive.isEmpty()) {
-            for (ManifestEntry entry : remaining) {
-                checkState(
-                        !mustBeLive.contains(entry.identifier()),
-                        "Cannot verify a partial append to %s after snapshot expiration: %s",
-                        tableName,
-                        entry.fileName());
-            }
+        if (columnAppends.isEmpty() || remaining.isEmpty()) {
+            return;
+        }
+        Set<FileEntry.Identifier> pending =
+                remaining.stream().map(FileEntry::identifier).collect(Collectors.toSet());
+        for (Set<FileEntry.Identifier> files : columnAppends) {
+            checkState(
+                    Collections.disjoint(pending, files) || pending.containsAll(files),
+                    "Cannot verify a partial append to %s after snapshot expiration.",
+                    tableName);
         }
     }
 
