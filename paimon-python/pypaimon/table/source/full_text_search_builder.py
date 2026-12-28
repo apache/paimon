@@ -86,8 +86,9 @@ class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
             raise ValueError("Limit must be positive, set via with_limit()")
 
     def execute_local(self) -> GlobalIndexResult:
+        search = self._table._search
         self._validate_limit()
-        return self._table._search.execute_full_text(self)
+        return search.execute_full_text(self)
 
     def with_query(self, field_name: str, query: str) -> 'FullTextSearchBuilder':
         self._field_name = field_name
@@ -100,8 +101,8 @@ class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
         return search.new_full_text_scan(self)
 
     def new_full_text_read(self) -> FullTextRead:
-        self._validate_limit()
         search = self._table._search
+        self._validate_limit()
         if self._filter is not None and not self._table.options.data_evolution_enabled():
             raise NotImplementedError("Full-text row filters require a data-evolution table.")
         definition = self._primary_key_full_text_definition()
