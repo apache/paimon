@@ -342,14 +342,12 @@ public class ParquetSchemaConverter {
                                 Types.primitive(
                                                 PrimitiveType.PrimitiveTypeName.BINARY,
                                                 Type.Repetition.REQUIRED)
-                                        .named(Variant.VALUE)
-                                        .withId(0))
+                                        .named(Variant.VALUE))
                         .addField(
                                 Types.primitive(
                                                 PrimitiveType.PrimitiveTypeName.BINARY,
                                                 Type.Repetition.REQUIRED)
-                                        .named(Variant.METADATA)
-                                        .withId(1))
+                                        .named(Variant.METADATA))
                         .named(name)
                         .withId(fieldId);
             default:

@@ -18,6 +18,7 @@
 
 package org.apache.paimon.format.parquet;
 
+import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
@@ -26,6 +27,7 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 
 import org.apache.parquet.schema.ColumnOrder;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Type;
@@ -449,5 +451,20 @@ public class ParquetSchemaConverterTest {
                                                                         DataTypes.INT())
                                                                 .notNull())))))
                 .isEqualTo(convertToPaimonRowType(oldAvroListOfMaps));
+    }
+
+    @Test
+    public void testVariantChildFieldsHaveNoFieldId() {
+        RowType rowType =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(1, "id", DataTypes.INT()),
+                                new DataField(2, "payload", DataTypes.VARIANT())));
+        MessageType messageType = convertToParquetMessageType(rowType);
+        Assertions.assertThat(messageType.getType("id").getId().intValue()).isEqualTo(1);
+        GroupType variantGroup = messageType.getType("payload").asGroupType();
+        Assertions.assertThat(variantGroup.getId().intValue()).isEqualTo(2);
+        Assertions.assertThat(variantGroup.getType(Variant.VALUE).getId()).isNull();
+        Assertions.assertThat(variantGroup.getType(Variant.METADATA).getId()).isNull();
     }
 }
