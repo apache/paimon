@@ -38,7 +38,6 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InternalRowUtils;
-import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ProjectedRow;
 
 import javax.annotation.Nullable;
@@ -50,7 +49,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -61,19 +60,19 @@ public class SchemaEvolutionUtil {
 
     private static final int NULL_FIELD_INDEX = -1;
 
-    /** Collects names by field ID, which is unique across all levels of a table schema. */
-    public static void collectFieldNames(DataType type, Set<Pair<Integer, String>> names) {
+    /** Visits declared fields, including nested fields. */
+    public static void forEachField(DataType type, Consumer<DataField> visitor) {
         if (type instanceof RowType) {
             for (DataField child : ((RowType) type).getFields()) {
-                names.add(Pair.of(child.id(), child.name()));
-                collectFieldNames(child.type(), names);
+                visitor.accept(child);
+                forEachField(child.type(), visitor);
             }
         } else if (type instanceof ArrayType) {
-            collectFieldNames(((ArrayType) type).getElementType(), names);
+            forEachField(((ArrayType) type).getElementType(), visitor);
         } else if (type instanceof MapType) {
             MapType map = (MapType) type;
-            collectFieldNames(map.getKeyType(), names);
-            collectFieldNames(map.getValueType(), names);
+            forEachField(map.getKeyType(), visitor);
+            forEachField(map.getValueType(), visitor);
         }
     }
 

@@ -56,12 +56,12 @@ import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.source.ChainSplit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
+import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.LazyField;
 import org.apache.paimon.utils.NestedProjectedRow;
-import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.ProjectedRow;
 import org.apache.paimon.utils.TypeUtils;
 import org.apache.paimon.utils.UserDefinedSeqComparator;
@@ -73,13 +73,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.paimon.CoreOptions.MergeEngine.DEDUPLICATE;
 import static org.apache.paimon.predicate.PredicateBuilder.containsFields;
@@ -95,7 +98,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     private final CoreOptions options;
     private final TableSchema tableSchema;
-    private final Set<Pair<Integer, String>> knownFieldNames = new HashSet<>();
+    private final Map<Integer, FieldHistory> fieldHistory = new HashMap<>();
     private Iterator<Long> remainingSchemaIds = Collections.emptyIterator();
     private long highestSchemaId = -1;
     private final RowType keyType;
@@ -151,28 +154,53 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     /** Only array aggregations need to defer nested projection until after DIFF. */
     @Nullable
-    public RowType nestedDiffProjection(@Nullable RowType requested) {
-        MergeFunctionFactory<KeyValue> factory = unwrapLookup(mfFactory);
-        if (!(factory instanceof AggregateMergeFunction.Factory)) {
-            return null;
-        }
-        AggregateMergeFunction.Factory aggregate = (AggregateMergeFunction.Factory) factory;
+    public RowType nestedDiffProjection(@Nullable RowType requested, IncrementalSplit split) {
         RowType output = outerReadType == null ? actualReadType() : outerReadType;
-        if (aggregate.hasNestedProjection(output)
-                || (requested != null && aggregate.hasNestedProjection(requested))) {
-            return requested == null ? output : requested;
+        RowType projection = requested == null ? output : requested;
+        if (hasArrayAggregate(output, true) || hasArrayAggregate(requested, true)) {
+            return projection;
         }
-        return null;
+        // Even a full array can need a conversion if the table predates the files.
+        return hasArrayAggregate(projection, false)
+                        && Stream.concat(split.beforeFiles().stream(), split.afterFiles().stream())
+                                .anyMatch(file -> file.schemaId() > tableSchema.id())
+                ? projection
+                : null;
+    }
+
+    private boolean hasArrayAggregate(@Nullable RowType projection, boolean nestedOnly) {
+        MergeFunctionFactory<KeyValue> factory = unwrapLookup(mfFactory);
+        return projection != null
+                && factory instanceof AggregateMergeFunction.Factory
+                && ((AggregateMergeFunction.Factory) factory)
+                        .hasArrayAggregate(projection, nestedOnly);
     }
 
     /** Compare full rows for two sides, or push down the projection for a single side. */
-    public MergeFileSplitRead forDiff(RowType projection, boolean compareValues) {
+    public MergeFileSplitRead forDiff(RowType projection, IncrementalSplit split) {
+        boolean compareValues = !split.beforeFiles().isEmpty() && !split.afterFiles().isEmpty();
         // Validate aliases before a single run can push them down by ID.
         if (!projection.isPrunedFrom(physicalValueType)) {
             NestedProjectedRow.create(physicalValueType, projection, this::isKnownProjection);
         }
+        // Resolve only requested, missing columns. Several can share one historical schema.
+        Map<Long, TableSchema> schemas = new HashMap<>();
         RowType input =
-                AggregateReadType.forDiff(physicalValueType, projection, compareValues, options);
+                new AggregateReadType(this::historicalField)
+                        .forDiff(
+                                physicalValueType,
+                                projection,
+                                compareValues,
+                                options,
+                                field ->
+                                        schemas.computeIfAbsent(
+                                                fieldHistory.get(field.id()).schemaId,
+                                                readerFactoryBuilder.schemaManager()::schema));
+        // Both sides must agree on the input type before creating the comparison serializer.
+        input =
+                alignInput(
+                        input,
+                        Stream.concat(split.beforeFiles().stream(), split.afterFiles().stream()));
         MergeFileSplitRead copy =
                 new MergeFileSplitRead(
                         options,
@@ -183,7 +211,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                         mfFactory,
                         readerFactoryBuilder.copyWithoutProjection().withReadValueType(input));
         // The split reader must not reopen schema history for aliases already checked above.
-        copy.knownFieldNames.addAll(knownFieldNames);
+        copy.fieldHistory.putAll(fieldHistory);
         copy.filtersForKeys = filtersForKeys;
         copy.filtersForAll = filtersForAll;
         if (ioManager != null) {
@@ -206,16 +234,24 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     @Override
     public MergeFileSplitRead withReadType(RowType readType) {
+        return withReadType(readType, null);
+    }
+
+    /** Routed records must use the same merge layout as the plan's serializer. */
+    public MergeFileSplitRead withReadType(RowType readType, @Nullable RowType routedType) {
         RowType withSequence = withSequenceFields(readType);
-        RowType mergeType = mfFactory.adjustReadType(withSequence);
+        RowType mergeType = routedType == null ? adjustReadType(withSequence, true) : routedType;
 
         // Resolve both layouts once per projection. Inspect file statistics only if they differ.
         readTypeWithoutRetracts = null;
         MergeFunctionFactory<KeyValue> unwrapped = unwrapLookup(mfFactory);
         if (mergeType != withSequence && unwrapped instanceof AggregateMergeFunction.Factory) {
-            RowType pruned =
-                    ((AggregateMergeFunction.Factory) unwrapped)
-                            .adjustReadTypeWithoutRetracts(withSequence);
+            RowType pruned = adjustReadType(withSequence, false);
+            if (routedType != null) {
+                pruned =
+                        ((AggregateMergeFunction.Factory) unwrapped)
+                                .alignArrayInput(pruned, routedType);
+            }
             if (!pruned.equals(mergeType)) {
                 readTypeWithoutRetracts = pruned;
             }
@@ -241,15 +277,82 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
 
     /** Returns the value type required internally by the configured merge function. */
     public RowType adjustReadType(RowType readType) {
-        return mfFactory.adjustReadType(withSequenceFields(readType));
+        return adjustReadType(withSequenceFields(readType), true);
+    }
+
+    /** Resolve only the array aggregates that need a shared input type for routing. */
+    @Nullable
+    public RowType postponeArrayInput(RowType projection, Supplier<TableSchema> declaration) {
+        if (!hasArrayAggregate(projection, false)) {
+            return null;
+        }
+        RowType input = adjustReadType(projection);
+        TableSchema source = declaration.get();
+        if (source.id() > tableSchema.id() + 1) {
+            input = alignDroppedArrayFields(input, source);
+        }
+        return alignInput(input, source);
+    }
+
+    // Routing precedes access to the files. A dependency may have widened and then been
+    // dropped between the table handle and the selected schema. Find its last declaration.
+    private RowType alignDroppedArrayFields(RowType input, TableSchema source) {
+        AggregateMergeFunction.Factory aggregate =
+                (AggregateMergeFunction.Factory) unwrapLookup(mfFactory);
+        Set<Integer> missing = new HashSet<>();
+        for (DataField field : input.getFields()) {
+            if (aggregate.isArrayAggregate(field)) {
+                missing.add(field.id());
+                SchemaEvolutionUtil.forEachField(field.type(), child -> missing.add(child.id()));
+            }
+        }
+        SchemaEvolutionUtil.forEachField(
+                source.logicalRowType(), field -> missing.remove(field.id()));
+        if (missing.isEmpty()) {
+            return input;
+        }
+
+        SchemaManager schemas = readerFactoryBuilder.schemaManager();
+        Iterator<Long> ids =
+                schemas.listAllIds().stream()
+                        .filter(id -> id > tableSchema.id() && id < source.id())
+                        .sorted(Comparator.reverseOrder())
+                        .iterator();
+        List<TableSchema> declarations = new ArrayList<>();
+        while (!missing.isEmpty() && ids.hasNext()) {
+            TableSchema schema = schemas.schema(ids.next());
+            int count = missing.size();
+            SchemaEvolutionUtil.forEachField(
+                    schema.logicalRowType(), field -> missing.remove(field.id()));
+            if (missing.size() < count) {
+                declarations.add(schema);
+            }
+        }
+        Collections.reverse(declarations);
+        for (TableSchema schema : declarations) {
+            input = alignInput(input, schema);
+        }
+        return input;
+    }
+
+    private RowType adjustReadType(RowType readType, boolean mayHaveRetracts) {
+        MergeFunctionFactory<KeyValue> factory = unwrapLookup(mfFactory);
+        if (factory instanceof AggregateMergeFunction.Factory) {
+            return ((AggregateMergeFunction.Factory) factory)
+                    .adjustReadType(
+                            readType,
+                            new AggregateReadType(this::historicalField),
+                            mayHaveRetracts);
+        }
+        return mfFactory.adjustReadType(readType);
     }
 
     private RowType withSequenceFields(RowType readType) {
         List<DataField> fields = null;
-        MergeFunctionFactory<KeyValue> factory = unwrapLookup(mfFactory);
-        if (factory instanceof AggregateMergeFunction.Factory
-                && ((AggregateMergeFunction.Factory) factory).hasNestedProjection(readType)) {
-            readType = AggregateReadType.bindFields(readType, physicalValueType, options);
+        if (hasArrayAggregate(readType, true)) {
+            readType =
+                    new AggregateReadType(this::historicalField)
+                            .bindFields(readType, physicalValueType, options);
         }
         for (String name : sequenceFields) {
             if (readType.getFieldIndex(name) < 0) {
@@ -499,8 +602,17 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                                 new ReducerMergeFunctionWrapper(
                                         unwrapLookup(mfFactory).create(type)),
                         exposedDeletes,
-                        outerReadType);
+                        chainReadContext,
+                        mergeOutputType());
         return filterAndProjectKey(reader, forceKeepDelete);
+    }
+
+    @Nullable
+    private RowType mergeOutputType() {
+        // The requested order must not decide whether we use a newer file's comparison type.
+        return outerReadType == null && hasArrayAggregate(actualReadType(), false)
+                ? actualReadType()
+                : outerReadType;
     }
 
     private KeyValueFileReaderFactory.Builder builderFor(@Nullable RowType type) {
@@ -517,7 +629,20 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             boolean keepDelete)
             throws IOException {
         RecordReader<KeyValue> reader =
-                readFiles(partition, bucket, files, deletionFiles, outerReadType);
+                readFiles(partition, bucket, files, deletionFiles, mergeOutputType());
+        return filterAndProjectKey(reader, keepDelete);
+    }
+
+    /** A two-sided DIFF already has one shared comparison layout from forDiff. */
+    public RecordReader<KeyValue> createDiffReader(
+            IncrementalSplit split, boolean before, boolean keepDelete) throws IOException {
+        RecordReader<KeyValue> reader =
+                readFiles(
+                        split.partition(),
+                        split.bucket(),
+                        before ? split.beforeFiles() : split.afterFiles(),
+                        before ? split.beforeDeletionFiles() : split.afterDeletionFiles(),
+                        outerReadType);
         return filterAndProjectKey(reader, keepDelete);
     }
 
@@ -537,6 +662,7 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                                 .build(partition, bucket, dvFactory, false, filtersForAll),
                 type -> new ReducerMergeFunctionWrapper(mfFactory.create(type)),
                 null,
+                null,
                 outputType);
     }
 
@@ -554,8 +680,33 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                         () -> nonOverlappedSectionFactory,
                         type -> mergeFuncWrapper,
                         null,
+                        null,
                         null);
         return finishMergeReader(reader, keepDelete);
+    }
+
+    // A long-lived table or reader can predate the schema of the files being merged.
+    // Resolve the layout for this split only, even if an older declaration is cached by name.
+    private RowType alignInput(RowType input, Stream<DataFileMeta> files) {
+        long[] ids =
+                files.mapToLong(DataFileMeta::schemaId)
+                        .filter(id -> id > tableSchema.id())
+                        .distinct()
+                        .sorted()
+                        .toArray();
+        for (long id : ids) {
+            input = alignInput(input, readerFactoryBuilder.schemaManager().schema(id));
+        }
+        return input;
+    }
+
+    private RowType alignInput(RowType input, TableSchema source) {
+        if (source.id() <= tableSchema.id()) {
+            return input;
+        }
+        AggregateMergeFunction.Factory aggregate =
+                (AggregateMergeFunction.Factory) unwrapLookup(mfFactory);
+        return aggregate.alignArrayInput(input, source.logicalRowType());
     }
 
     private RecordReader<KeyValue> readSections(
@@ -564,17 +715,31 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             Supplier<KeyValueFileReaderFactory> singleRunFactory,
             Function<RowType, MergeFunctionWrapper<KeyValue>> mergeFunction,
             @Nullable DeletionFile.Factory exposedDeletes,
+            @Nullable ChainReadContext chain,
             @Nullable RowType outputType)
             throws IOException {
         // Sections are consumed sequentially. Build each merge layout at most once per split.
         RowType inputType = actualReadType();
         Function<RowType, SectionReader> merged =
-                type ->
-                        sectionReader(
-                                mergeFactory.apply(type),
-                                mergeFunction.apply(type),
-                                type,
-                                outputType);
+                type -> {
+                    if (hasArrayAggregate(outputType, false)) {
+                        Stream<DataFileMeta> local = files.stream();
+                        if (chain != null) {
+                            // Schema IDs are local to each branch. The chain reader resolves
+                            // other branches using their own schema managers.
+                            String branch = options.branch();
+                            Map<String, String> branches = chain.fileBranchMapping();
+                            local =
+                                    local.filter(
+                                            f ->
+                                                    branch.equalsIgnoreCase(
+                                                            branches.get(f.fileName())));
+                        }
+                        type = alignInput(type, local);
+                    }
+                    return sectionReader(
+                            mergeFactory.apply(type), mergeFunction.apply(type), type, outputType);
+                };
         LazyField<SectionReader> regular = new LazyField<>(() -> merged.apply(inputType));
         // Only sections projected here can change their merge layout. DIFF compares both
         // sides with the same serializer before applying its output projection.
@@ -889,11 +1054,10 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
             }
         }
         // DIFF can project a merge reader configured with an older field name.
-        if (knownFieldNames.isEmpty()) {
-            SchemaEvolutionUtil.collectFieldNames(tableSchema.logicalRowType(), knownFieldNames);
+        if (fieldHistory.isEmpty()) {
+            recordFields(tableSchema);
         }
-        Pair<Integer, String> name = Pair.of(field.id(), field.name());
-        if (findFieldName(name)) {
+        if (findFieldName(field)) {
             return true;
         }
 
@@ -903,21 +1067,50 @@ public class MergeFileSplitRead implements SplitRead<KeyValue> {
                         .filter(id -> id > highestSchemaId && id != tableSchema.id())
                         .sorted(Comparator.reverseOrder())
                         .iterator();
-        return findFieldName(name);
+        return findFieldName(field);
     }
 
-    private boolean findFieldName(Pair<Integer, String> name) {
+    private boolean findFieldName(DataField field) {
         SchemaManager schemas = readerFactoryBuilder.schemaManager();
-        while (!knownFieldNames.contains(name)) {
+        while (true) {
+            FieldHistory history = fieldHistory.get(field.id());
+            if (history != null && history.names.contains(field.name())) {
+                return true;
+            }
             if (!remainingSchemaIds.hasNext()) {
                 return false;
             }
             long id = remainingSchemaIds.next();
-            SchemaEvolutionUtil.collectFieldNames(
-                    schemas.schema(id).logicalRowType(), knownFieldNames);
+            recordFields(schemas.schema(id));
             highestSchemaId = Math.max(highestSchemaId, id);
         }
-        return true;
+    }
+
+    private DataField historicalField(DataField field) {
+        return isKnownProjection(null, field) ? fieldHistory.get(field.id()).field : field;
+    }
+
+    private void recordFields(TableSchema schema) {
+        // History is visited newest first. An older name must not select an older type.
+        SchemaEvolutionUtil.forEachField(
+                schema.logicalRowType(),
+                field ->
+                        fieldHistory
+                                .computeIfAbsent(
+                                        field.id(), id -> new FieldHistory(schema.id(), field))
+                                .names
+                                .add(field.name()));
+    }
+
+    private static class FieldHistory {
+        private final long schemaId;
+        private final DataField field;
+        private final Set<String> names = new HashSet<>();
+
+        private FieldHistory(long schemaId, DataField field) {
+            this.schemaId = schemaId;
+            this.field = field;
+        }
     }
 
     @Nullable

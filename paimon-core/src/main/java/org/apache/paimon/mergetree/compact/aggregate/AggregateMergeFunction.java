@@ -38,6 +38,7 @@ import org.apache.paimon.utils.ArrayUtils;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -162,28 +163,57 @@ public class AggregateMergeFunction implements MergeFunction<KeyValue> {
 
         @Override
         public RowType adjustReadType(RowType readType) {
-            return AggregateReadType.adjust(readType, rowType, options, this::aggregateFunction);
+            return adjustReadType(readType, new AggregateReadType(field -> field), true);
         }
 
-        /** Resolves a projection for snapshots whose files have no DELETE or UPDATE_BEFORE rows. */
-        public RowType adjustReadTypeWithoutRetracts(RowType readType) {
-            return AggregateReadType.adjust(
-                    readType, rowType, options, this::aggregateFunction, false);
+        /** Resolve dependencies using the schema history available to the split reader. */
+        public RowType adjustReadType(
+                RowType readType, AggregateReadType planner, boolean mayHaveRetracts) {
+            return planner.adjust(
+                    readType, rowType, options, this::aggregateFunction, mayHaveRetracts);
         }
 
-        /** Whether an aggregated array uses a different name or element layout. */
-        public boolean hasNestedProjection(RowType projection) {
+        /** Whether the read includes an array aggregate, optionally requiring a changed layout. */
+        public boolean hasArrayAggregate(RowType projection, boolean nestedOnly) {
             for (DataField field : projection.getFields()) {
-                if (!(field.type() instanceof ArrayType) || !rowType.containsField(field.id())) {
-                    continue;
-                }
-                DataField original = rowType.getField(field.id());
-                if ((!field.type().equals(original.type()) || !field.name().equals(original.name()))
-                        && AggregateReadType.isArrayAggregate(aggregateFunction(original.name()))) {
-                    return true;
+                if (isArrayAggregate(field)) {
+                    DataField original = rowType.getField(field.id());
+                    if (!nestedOnly
+                            || !field.type().equals(original.type())
+                            || !field.name().equals(original.name())) {
+                        return true;
+                    }
                 }
             }
             return false;
+        }
+
+        public boolean isArrayAggregate(DataField field) {
+            return field.type() instanceof ArrayType
+                    && rowType.containsField(field.id())
+                    && AggregateReadType.isArrayAggregate(
+                            aggregateFunction(rowType.getField(field.id()).name()));
+        }
+
+        /** Restrict input alignment to aggregate arrays, leaving sibling projections intact. */
+        public RowType alignArrayInput(RowType input, RowType source) {
+            List<DataField> fields = null;
+            for (int i = 0; i < input.getFieldCount(); i++) {
+                DataField field = input.getFields().get(i);
+                if (!source.containsField(field.id()) || !isArrayAggregate(field)) {
+                    continue;
+                }
+                DataType type =
+                        AggregateReadType.alignInput(
+                                field.type(), source.getField(field.id()).type());
+                if (!type.equals(field.type())) {
+                    if (fields == null) {
+                        fields = new ArrayList<>(input.getFields());
+                    }
+                    fields.set(i, field.newType(type));
+                }
+            }
+            return fields == null ? input : input.copy(fields);
         }
 
         private String aggregateFunction(String name) {
