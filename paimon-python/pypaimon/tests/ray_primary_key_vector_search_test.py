@@ -905,8 +905,10 @@ def test_batch_raw_scan_reads_each_file_once(table):
 def test_indexed_search_reuses_visibility_for_refinement(table, tmp_path, batch, cardinality):
     from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
     from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.execution.python.read import split_read
     from pypaimon.table.source.deletion_file import DeletionFile
 
+    table = table.copy({"parquet.filter.columnindex.enabled": "false"})
     plan = builder(table).new_vector_search_scan().scan()
     split, = plan.splits()
     vector = BitmapDeletionVector()
@@ -918,9 +920,12 @@ def test_indexed_search_reuses_visibility_for_refinement(table, tmp_path, batch,
     split.data_split.data_deletion_files = [deletion]
     request = (batch_builder if batch else builder)(table, limit=4, options={"ivf.refine_factor": "2"})
     reader = request.new_batch_vector_search_read() if batch else request.new_vector_search_read()
-    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read:
+    with patch.object(DeletionVector, "read", wraps=DeletionVector.read) as read, \
+            patch.object(split_read, "FormatPyArrowReader", wraps=split_read.FormatPyArrowReader) as parquet:
         results = reader.read_batch_plan(plan) if batch else [reader.read_plan(plan)]
         read.assert_called_once()
+        parquet.assert_called_once()
+        assert parquet.call_args.kwargs["row_ranges"] == [(1, 3)]
     for result in results:
         assert {p.row_position for p in result.positions} == {1, 2, 3}
         assert result.splits[0].data_split().data_deletion_files == [deletion]
