@@ -717,6 +717,11 @@ def test_python_source_metadata_round_trips_through_public_native_plan_construct
         copied = _plan_to_native(restored, full_text)
         assert all(a is b for a, b in zip(copied.splits(), native.splits()))
         assert copied.snapshot() is native.snapshot()
+        from dataclasses import replace
+        changed = replace(restored.splits()[1], row_ranges=[Range(5, 6)])
+        edited = _plan_to_native(type(restored)([changed], restored.snapshot()), full_text)
+        assert edited.splits()[0].row_ranges() == [(5, 6)]
+        assert native.splits()[1].row_ranges() == [(4, 9)]
         empty = _plan_to_native(_ordinary_plan(family), full_text)
     assert json.loads(native.snapshot()._to_json())['schemaId'] == 2
     assert isinstance(native.snapshot(), datafusion.Snapshot)

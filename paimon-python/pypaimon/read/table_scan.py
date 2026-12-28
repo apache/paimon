@@ -130,7 +130,7 @@ class TableScan(source.TableScan):
     def with_row_ranges(self, row_ranges) -> 'TableScan':
         request = self._scan_configuration.with_row_ranges(row_ranges)
         if self._file_scanner is not None:
-            vars(self._file_scanner).pop('_row_ranges', None)
+            self._file_scanner._set_row_ranges(request.row_ranges)
         return self._configure(request)
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'TableScan':

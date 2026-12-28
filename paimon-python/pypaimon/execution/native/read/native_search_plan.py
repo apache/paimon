@@ -48,9 +48,15 @@ def _files(values):
 class _NativeSplit:
     """Carry the SDK split to workers until a public field is inspected or changed."""
 
-    def __init__(self, source, layout=None):
-        self._source = source
-        self._layout = layout
+    @classmethod
+    def wrap(cls, source, layout=None):
+        # Leave the dataclass constructor available for dataclasses.replace().
+        split = object.__new__(cls)
+        split._source = source
+        split._layout = layout
+        if isinstance(split, RawVectorSearchSplit):
+            split._scalar_prefilter_ranges = []
+        return split
 
     def _untouched(self):
         return vars(self).keys() <= {'_source', '_layout', '_scalar_prefilter_ranges'}
@@ -99,20 +105,16 @@ class _RawVector(_NativeSplit, RawVectorSearchSplit):
     index_type = cached_property(lambda self: self._source.index_type())
     scalar_index_files = cached_property(lambda self: _files(self._source.scalar_index_files()))
 
-    def __init__(self, source):
-        super().__init__(source)
-        self._scalar_prefilter_ranges = []
-
 
 def _split_from_native(table, split, full_text):
     from pypaimon_rust import datafusion as sdk
 
     if isinstance(split, sdk.PrimaryKeyFullTextSearchSplit if full_text else sdk.PrimaryKeyVectorSearchSplit):
-        return (_PrimaryKeyText if full_text else _PrimaryKeyVector)(split, table)
+        return (_PrimaryKeyText if full_text else _PrimaryKeyVector).wrap(split, table)
     if isinstance(split, sdk.IndexFullTextSearchSplit if full_text else sdk.IndexVectorSearchSplit):
-        return (_IndexText if full_text else _IndexVector)(split)
+        return (_IndexText if full_text else _IndexVector).wrap(split)
     if isinstance(split, sdk.RawFullTextSearchSplit if full_text else sdk.RawVectorSearchSplit):
-        return (_RawText if full_text else _RawVector)(split)
+        return (_RawText if full_text else _RawVector).wrap(split)
     raise TypeError('Unsupported Native %s search split: %s' % (
         'full-text' if full_text else 'vector', type(split).__name__))
 

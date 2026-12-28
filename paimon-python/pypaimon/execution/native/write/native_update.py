@@ -55,8 +55,6 @@ def _native_row_id_table(table):
 
 def create_native_update(table, commit_user, columns):
     """Use the public core updater for direct and grouped row-ID updates."""
-    if not _native_update_columns_supported(table, columns):
-        return None
     native_table = _native_row_id_table(table)
     if native_table is None:
         return None
@@ -81,8 +79,6 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
     """Create a core updater sharing one snapshot across incremental calls."""
     # Columns are selected per call; one core updater pins the snapshot and
     # tracks overlaps across Parquet and dedicated Blob updates.
-    if not _native_update_columns_supported(table, None):
-        return None
     native_table = _native_row_id_table(table)
     if native_table is None:
         return None
@@ -100,8 +96,6 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
 def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count,
                                 stream=False, plan=None):
     """Core owns whole-file sharding, the captured reader and positional updates."""
-    if not _native_update_columns_supported(table, columns):
-        return None
     native_table = _native_row_id_table(table)
     if native_table is None:
         return None
@@ -247,7 +241,7 @@ def _upsert_row_batches(rows, fields, schema, table=None, blob_rows=None, key_na
 def create_native_upsert(table, commit_user, data, keys, columns):
     """Prepare one core upsert from Arrow columns or named row values."""
     # Unmatched inserts write the full schema, including unselected video columns.
-    if table.options.video_frame_fields() or not _native_update_columns_supported(table, columns):
+    if table.options.video_frame_fields():
         return None
     native_table = _native_row_id_table(table)
     if native_table is None:

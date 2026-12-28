@@ -17,7 +17,6 @@
 """File-level configuration for the public table scanner."""
 
 from dataclasses import replace
-from functools import cached_property
 
 from pypaimon.common.options.core_options import StartupMode
 from pypaimon.read.scan_request import scan_partition_predicate
@@ -55,6 +54,7 @@ class FileScanner:
 
     def __init__(self, scan):
         self._scan = scan
+        self._set_row_ranges(scan._scan_configuration.row_ranges)
         self.table = scan.table
         self._partition_predicate = scan.partition_predicate
         self.is_streaming = self.table.options.startup_mode() in (StartupMode.INCREMENTAL, StartupMode.LATEST_DELTA)
@@ -92,16 +92,12 @@ class FileScanner:
         else:
             self._update(explicit_partition_filter=True, partition_key_predicate=value)
 
-    @cached_property
-    def _row_ranges(self):
-        ranges = self._scan._scan_configuration.row_ranges
-        return None if ranges is None else [Range(start, end) for start, end in ranges]
+    def _set_row_ranges(self, ranges):
+        self._row_ranges = None if ranges is None else [Range(start, end) for start, end in ranges]
 
     def _request(self):
         request = self._scan._scan_configuration
-        # An exposed list or one of its Range objects may have been mutated.
-        if '_row_ranges' not in vars(self):
-            return request
+        # The list and its Range objects remain mutable until planning.
         ranges = self._row_ranges
         return replace(request, row_ranges=None if ranges is None else tuple((r.from_, r.to) for r in ranges))
 
