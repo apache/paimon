@@ -183,8 +183,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         return self._rest
 
     def list_databases(self):
-        names = self._native.list_databases()
-        return names if self._rest else sorted(names)
+        return self._native.list_databases()
 
     def list_databases_paged(self, max_results=None, page_token=None, database_name_pattern=None):
         return PagedList(*self._native.list_databases_paged(max_results, page_token, database_name_pattern))
@@ -209,8 +208,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         self._native.alter_database(name, list(removals), updates)
 
     def list_tables(self, database_name):
-        names = self._native.list_tables(database_name)
-        return names if self._rest else sorted(name for name in names if not name.startswith('.'))
+        return self._native.list_tables(database_name)
 
     def list_tables_paged(self, database_name, max_results=None, page_token=None,
                           table_name_pattern=None, table_type=None):
@@ -418,7 +416,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         identifier = _identifier(identifier)
         check_function_name(identifier.get_object_name())
         self._native.create_function(
-            native_identifier(identifier), records.native_function(function), ignore_if_exists)
+            records.native_function(identifier.get_database_name(), function), ignore_if_exists)
 
     def drop_function(self, identifier, ignore_if_not_exists=False):
         identifier = _identifier(identifier)

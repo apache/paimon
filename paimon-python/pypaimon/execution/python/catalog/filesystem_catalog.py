@@ -139,22 +139,29 @@ class FileSystemCatalog(Catalog):
 
         self.file_io.delete(db_path, True)
 
-    def list_tables(self, database_name: str) -> List[str]:
-        try:
-            self.get_database(database_name)
-        except DatabaseNotExistException:
-            raise
+    def list_databases_paged(self, max_results=None, page_token=None, database_name_pattern=None):
+        if database_name_pattern is not None:
+            raise NotImplementedError("Filesystem catalogs do not support listing filters")
+        return PagedList(self.list_databases())
 
+    def list_tables(self, database_name: str) -> List[str]:
+        import pyarrow.fs as pafs
+
+        self.get_database(database_name)
         db_path = self.get_database_path(database_name)
-        statuses = self.file_io.list_status(db_path)
-        table_names = []
-        for status in statuses:
-            import pyarrow.fs as pafs
-            is_directory = hasattr(status, 'type') and status.type == pafs.FileType.Directory
-            name = status.base_name if hasattr(status, 'base_name') else ""
-            if is_directory and name and not name.startswith("."):
-                table_names.append(name)
-        return sorted(table_names)
+        tables = []
+        for status in self.file_io.list_status(db_path):
+            if status.type == pafs.FileType.Directory and status.base_name:
+                schemas = SchemaManager(self.file_io, f"{db_path}/{status.base_name}")
+                if self.file_io.exists(schemas._to_schema_path(0)) or schemas._list_versioned_files():
+                    tables.append(status.base_name)
+        return sorted(tables)
+
+    def list_tables_paged(self, database_name, max_results=None, page_token=None,
+                          table_name_pattern=None, table_type=None):
+        if table_name_pattern is not None or table_type is not None:
+            raise NotImplementedError("Filesystem catalogs do not support listing filters")
+        return PagedList(self.list_tables(database_name))
 
     def _load_data_table(self, identifier: Identifier) -> Table:
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):

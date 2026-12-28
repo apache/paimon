@@ -838,9 +838,12 @@ def test_incremental_to_auto_tag_is_explicitly_unsupported(catalog, mode):
 
 
 @pytest.mark.execution_defaults
-@pytest.mark.parametrize('primary', [True, False])
-def test_incremental_to_auto_tag_uses_previous_period(catalog, primary):
-    options = {'bucket': '1'} if primary else {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
+@pytest.mark.parametrize('kind', ['pk', 'append', 'evolution'])
+def test_incremental_to_auto_tag_uses_previous_period(catalog, kind):
+    primary = kind == 'pk'
+    options = {'bucket': '1' if primary else '-1'}
+    if kind == 'evolution':
+        options.update({'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
     table = _table(catalog, 'tag_diff', primary_key=primary, options=options)
     for idx, value in enumerate(['before', 'after', 'latest'], 1):
         _write(table, 1000 * idx, [{'k': 1 if primary else idx, 'v': value}])

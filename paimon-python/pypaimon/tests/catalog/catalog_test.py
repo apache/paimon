@@ -310,6 +310,10 @@ def test_table_file_io_survives_transfer_without_python_storage(catalog):
         assert worker.file_io.get_file_status(path).size == 7
         assert worker.file_io.delete(path)
         assert not table.file_io.exists(path)
+        assert worker.file_io.try_to_write_atomic(path, 'first')
+        assert not table.file_io.try_to_write_atomic(path, 'second')
+        with table.file_io.new_input_stream(path) as stream:
+            assert stream.read() == b'first'
 
 
 def test_table_file_io_presigning_checks_the_blob_location(catalog):

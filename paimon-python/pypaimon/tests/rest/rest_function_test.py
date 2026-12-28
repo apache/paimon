@@ -77,6 +77,15 @@ def _mock_function(identifier: Identifier) -> FunctionImpl:
     )
 
 
+def test_create_function_in_another_database(rest_client):
+    rest_client.create_database("dst", True)
+    source = Identifier.create("default", "area")
+    target = Identifier.create("dst", "area")
+    rest_client.create_function(source, _mock_function(source))
+    rest_client.create_function(target, rest_client.get_function(source))
+    assert rest_client.get_function(target) == _mock_function(target)
+
+
 def test_function_metadata_round_trip(rest_client):
     identifier = Identifier.create("default", "area")
     function = _mock_function(identifier)

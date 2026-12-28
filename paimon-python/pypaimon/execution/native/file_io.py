@@ -68,6 +68,9 @@ class RustFileIO(FileIO):
     def mkdirs(self, path):
         return self._io.mkdirs(self.to_filesystem_path(path))
 
+    def try_to_write_atomic(self, path, content):
+        return self._io.try_to_write_atomic(self.to_filesystem_path(path), content)
+
     def rename(self, src, dst):
         return self._io.rename(self.to_filesystem_path(src), self.to_filesystem_path(dst))
 

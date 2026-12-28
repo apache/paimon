@@ -17,12 +17,21 @@
 
 """Coalesce LeRobot rows into compact physical video ranges within a read split."""
 
+from typing import List, NamedTuple
+
 import pyarrow as pa
 
 from pypaimon.multimodal.video_clip import VideoClipDescriptor, VideoClipError
 
 _CONTROL = ["dataset_id", "episode_index", "frame_index"]
 _CLIP = pa.struct([("first_frame", pa.binary()), ("frame_count", pa.int64())])
+
+
+class _VideoSpan(NamedTuple):
+    episode_index: int
+    frame_index: int
+    frame_count: int
+    first_frames: List[bytes]
 
 
 def _control_columns(table):
@@ -38,24 +47,24 @@ def plan_episode_spans(table, predicate, names):
 def append_video_columns(metadata, spans, names, columns):
     """Join compact spans to the matching metadata rows, preserving column order and types."""
     by_episode = {}
-    for ep, start, count, heads in spans:
-        by_episode.setdefault(ep, []).append((start, count, heads))
+    for span in spans:
+        by_episode.setdefault(span.episode_index, []).append(span)
 
     views = [[] for _ in names]
     for ep, length in zip(metadata["episode_index"].to_pylist(), metadata["length"].to_pylist()):
         parts = by_episode.pop(ep, [])
-        parts.sort(key=lambda item: item[0])
+        parts.sort(key=lambda item: item.frame_index)
         expected = 0
-        for start, count, heads in parts:
-            if start != expected or count <= 0 or len(heads) != len(names):
+        for part in parts:
+            if part.frame_index != expected or part.frame_count <= 0 or len(part.first_frames) != len(names):
                 raise VideoClipError("incomplete_frame_sequence")
-            expected += count
+            expected += part.frame_count
         if not expected or expected != length:
             raise VideoClipError("incomplete_frame_sequence")
         for i, view in enumerate(views):
             clip = VideoClipDescriptor.merge(
-                VideoClipDescriptor.from_struct({"first_frame": heads[i], "frame_count": count})
-                for _, count, heads in parts)
+                VideoClipDescriptor.from_struct({"first_frame": part.first_frames[i], "frame_count": part.frame_count})
+                for part in parts)
             view.append(clip.to_struct())
     if by_episode:
         raise VideoClipError("missing_or_duplicate_episode")

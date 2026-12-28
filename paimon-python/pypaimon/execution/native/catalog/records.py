@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Union
 from pypaimon.catalog.metadata import SemanticView, SemanticViewDefinition
 from pypaimon.catalog.model import Model, ModelField, ProviderModelDefinition
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.json_util import JSON
 from pypaimon.function import function_change as changes
 from pypaimon.function.function import Function, FunctionImpl
 from pypaimon.function.function_definition import (
@@ -36,7 +35,7 @@ from pypaimon.management.permission_assignment import PermissionAssignment
 from pypaimon.management.permission_columns import PermissionColumns
 from pypaimon.management.permission_resource import PermissionResource
 from pypaimon.management.row_filter import RowFilter
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import DataField, DataTypeParser
 
 if TYPE_CHECKING:
     import pypaimon_rust as rust
@@ -78,21 +77,24 @@ def _definition(value: rust.FunctionDefinition) -> FunctionDefinition:
     return FunctionDefinition.file(files, value.language, value.class_name, value.function_name)
 
 
-def native_function(value: Function) -> rust.Function:
+def native_function(database: str, value: Function) -> rust.Function:
     import pypaimon_rust as rust
 
     def fields(params):
-        return None if params is None else [rust.DataField.from_json(JSON.to_json(f)) for f in params]
+        return None if params is None else [
+            rust.DataField(f.id, f.name, f.type.to_dict(), f.description, f.default_value) for f in params]
 
     return rust.Function(
-        native_identifier(value.identifier()), fields(value.input_params()), fields(value.return_params()),
+        rust.Identifier(database, value.name()), fields(value.input_params()), fields(value.return_params()),
         value.is_deterministic(), {k: _native_definition(v) for k, v in value.definitions().items()},
         value.comment(), value.options())
 
 
 def function(value: rust.Function) -> FunctionImpl:
     def fields(params):
-        return None if params is None else [JSON.from_json(f.to_json(), DataField) for f in params]
+        return None if params is None else [
+            DataField(f.id(), f.name(), DataTypeParser.parse_data_type(f.data_type()),
+                      f.description(), f.default_value()) for f in params]
 
     return FunctionImpl(
         identifier(value.identifier), fields(value.input_params), fields(value.return_params),

@@ -22,7 +22,7 @@ import numpy as np
 
 from pypaimon.execution.python.read.episode_index import EpisodeVideoIndex
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
-from pypaimon.multimodal.lerobot.episode_clips import _control_columns
+from pypaimon.multimodal.lerobot.episode_clips import _VideoSpan, _control_columns
 from pypaimon.multimodal.lerobot.episode_scan import EpisodeVideos
 from pypaimon.multimodal.video_clip import VideoClipDescriptor, VideoClipError
 from pypaimon.table.special_fields import SpecialFields
@@ -61,7 +61,8 @@ def _spans(batch, names, indexes):
         else:
             rows = order[start:end]
             clips = [VideoClipDescriptor.from_frames(column[int(i)] for i in rows) for column in videos]
-        yield int(episode[start]), int(frame[start]), count, [clip.first_frame.serialize() for clip in clips]
+        yield _VideoSpan(int(episode[start]), int(frame[start]), count,
+                         [clip.first_frame.serialize() for clip in clips])
         start = int(end)
 
 

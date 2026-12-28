@@ -56,19 +56,29 @@ jobs:
           # Apply the pending bindings on top of the pinned upstream revision.
           patches=(
             e9bd9ed76b53d2610aea1aba5af40f6b1b45153d  # paimon-rust #1892
+            971c3a9755f8f3fd60396dbeb22d9f9b8cb07332  # paimon-rust #1892 Share filesystem listing results across paged and plain calls
             c61d9e2e043101adef7911d63f3fdefadae6212d  # paimon-rust #1893
             cc4716a92332c60c3e8c161068b76d5bed8a876c  # paimon-rust #1893 FileIO and OSS presigning
             c70977c7632702914807a134dfdf97df4d54170f  # paimon-rust #1893 Temporary presigned blobs
             dbf95b8f890e24d8cacde2c58cbe7d1dab2f03b7  # paimon-rust #1893 Use the FileIO endpoint
             fd5963f69e85757bd838dc684515508b2a4fcfda  # paimon-rust #1893 Optional download endpoint
             23b9fa79a0a336c5d8327a8e5e0f135a9f437f55  # paimon-rust #1893 Reusable blob download endpoint
+            e7064867cbdbca10e8bc184777642426670ac530  # paimon-rust #1893 Conditional FileIO operations and refreshable OSS credentials
+            37aeff36f512e41de3acc1cb48246dcbbe5e8a43  # paimon-rust #1893 FileIO paths, buffers and OSS blob copies
+            0a0e93d7a281d7bcad3a454d78d90879616adb1e  # paimon-rust #1893 Publish atomic writes through FileIO and stream conditional copies
             c62d80c2d62b6996dc0493133ea6540be4c3e2d9  # paimon-rust #1894
+            65a25f9006ba0bc57440016f204a8b380d34ff0e  # paimon-rust #1894 Convert Arrow rows lazily in bounded slices
             66f98cec14b36d93fc05eaf269d0c85c7ddb9e88  # paimon-rust #1895
+            86f1eddd172277934e366a7048be41611a56e4d6  # paimon-rust #1895 Expose temporal indices and preserve Arrow payload types
             7e023f540c0aa2c4be0c0a81d67e115b9d7266a0  # paimon-rust #1896
+            e1e75cc0104ce4cf555b6dd9cebf8ec35be5c788  # paimon-rust #1896 Return named LeRobot video spans
             d880b5b6027c5a1467c15b9f196177959c39bee6  # paimon-rust #1898
+            56955ea6c27b6be994a19ecce32d8ff35581eb5d  # paimon-rust #1898 Plan append and primary key diffs from resolved tag snapshots
             d9e090e4f478c5d2b44c7f3788c94499b35decb2  # paimon-rust #1899
             b7923129362f95039afbfe79e3dc171419777e7c  # paimon-rust #1899 Typed catalog metadata and requests
+            a91074fa8e7fa57d0b49c95e4bcb6c5476cb8605  # paimon-rust #1899 Construct typed function fields and use one creation identifier
             8432cb6426b8d5283caf2e52a7ff10534bfbb51f  # paimon-rust #1900
+            ea16b981f6f7f3bcc0ed24713b1bf10a1187226d  # paimon-rust #1900 Reject explicit extra fields on range index builds
           )
           # The container runs as a different user from the checkout owner.
           git config --global --add safe.directory "$PWD"

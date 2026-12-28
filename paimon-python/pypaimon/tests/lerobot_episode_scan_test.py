@@ -81,7 +81,7 @@ def test_assemble_across_unordered_batches():
     for invalid in ([], spans[:-1], spans + spans[:1], [spans[0]] * 4):
         with pytest.raises(VideoClipError, match="incomplete_frame_sequence"):
             append_video_columns(metadata, invalid, names, [])
-    spans[-1][3][0] = frame(200).serialize()
+    spans[-1].first_frames[0] = frame(200).serialize()
     with pytest.raises(VideoClipError, match="discontinuous"):
         append_video_columns(metadata, spans, names, [])
 
@@ -474,8 +474,8 @@ def test_episode_read_uses_only_native_frame_execution(group, monkeypatch):
     scan = connect(options=options).scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=["camera"])
     monkeypatch.setattr(EpisodeVideoIndex, "create", Mock(side_effect=AssertionError("Python BTree lookup")))
     monkeypatch.setattr(DataEvolutionSplitRead, "video_indexes", Mock(side_effect=AssertionError("Python split read")))
-    spans = Mock(wraps=data.video_spans)
-    monkeypatch.setattr(data, "video_spans", spans)
+    spans = Mock(wraps=data.lerobot_video_spans)
+    monkeypatch.setattr(data, "lerobot_video_spans", spans)
     assert scan.to_arrow().num_rows == 2
     spans.assert_called()
 
