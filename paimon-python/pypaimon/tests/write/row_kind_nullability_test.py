@@ -252,7 +252,7 @@ def test_schema_only_writer_keeps_strict_nested_validation():
     from pypaimon.execution.python.write.table_write import PythonTableWrite
 
     writer = TableWrite.__new__(TableWrite)
-    writer._execution = PythonTableWrite(writer)
+    writer._execution = PythonTableWrite()
     writer._execution.file_store_write = SimpleNamespace(write_cols=None)
     writer._execution.table_pyarrow_schema = pa.schema([
         ('items', pa.list_(pa.field('element', pa.int32(), nullable=False)))])

@@ -263,7 +263,7 @@ class PlanTest(unittest.TestCase):
     def setUp(self):
         # Capability/FFI tests use a stub scanner as configuration and fallback
         # storage. Public hook selection is covered with real scanner facades.
-        selected = patch('pypaimon.read.table_scan.TableScan._has_scanner_hooks', return_value=False)
+        selected = patch('pypaimon.execution.native.read.plan.NativeTableScan._has_scanner_hooks', return_value=False)
         selected.start()
         self.addCleanup(selected.stop)
         # Model an installed companion extension. Individual tests supply the
