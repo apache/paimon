@@ -36,8 +36,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
  * Logical metadata shared by all versions of a resource. A resource can be created before any file
  * is uploaded. Its name is independent of the file name and need not have a type-specific suffix.
  *
- * <p>A catalog's {@code alterResource} operation changes only logical properties such as the
- * comment. Publishing different content requires a new version.
+ * <p>Each {@link ResourceVersion} associates this resource with a file.
  *
  * @since 2.2.0
  */

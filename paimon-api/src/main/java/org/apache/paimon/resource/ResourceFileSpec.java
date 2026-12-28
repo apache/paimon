@@ -20,9 +20,10 @@ package org.apache.paimon.resource;
 
 import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.utils.ResourceUriUtils;
 import org.apache.paimon.utils.SensitiveConfigUtils;
 
+import org.apache.paimon.shade.guava30.com.google.common.base.Ascii;
+import org.apache.paimon.shade.guava30.com.google.common.base.Utf8;
 import org.apache.paimon.shade.guava30.com.google.common.net.PercentEscaper;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonCreator;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGetter;
@@ -99,10 +100,11 @@ public final class ResourceFileSpec implements Serializable {
                 parsed.getScheme() != null || parsed.getRawAuthority() == null,
                 "Resource URI without a scheme must not contain an authority.");
         if ("file".equalsIgnoreCase(parsed.getScheme())) {
-            ResourceUriUtils.validateFileAuthority(parsed);
-            if (!ResourceUriUtils.hasUtf8Path(parsed)) {
-                throw ResourceUriUtils.invalidLocalPathEncoding();
-            }
+            String authority = parsed.getRawAuthority();
+            checkArgument(
+                    authority == null || Ascii.equalsIgnoreCase("localhost", authority),
+                    "Unsupported authority in resource file URI.");
+            checkArgument(hasUtf8Path(parsed), "Local resource path contains invalid UTF-8.");
         } else if (parsed.getScheme() != null) {
             checkArgument(
                     parsed.getRawPath().equals(new Path(parsed).toUri().getRawPath()),
@@ -120,6 +122,32 @@ public final class ResourceFileSpec implements Serializable {
         }
         this.size = size;
         this.lastModifiedTime = lastModifiedTime;
+    }
+
+    /** Returns whether each run of percent escapes in a hierarchical URI's path is valid UTF-8. */
+    private static boolean hasUtf8Path(URI uri) {
+        // Check before URI.getPath() can replace malformed UTF-8 and select a different file.
+        String rawPath = uri.getRawPath();
+        int pos = rawPath.indexOf('%');
+        if (pos < 0) {
+            return true;
+        }
+
+        byte[] bytes = new byte[(rawPath.length() - pos) / 3];
+        while (pos >= 0) {
+            int length = 0;
+            do {
+                int high = Character.digit(rawPath.charAt(pos + 1), 16);
+                int low = Character.digit(rawPath.charAt(pos + 2), 16);
+                bytes[length++] = (byte) ((high << 4) | low);
+                pos += 3;
+            } while (pos < rawPath.length() && rawPath.charAt(pos) == '%');
+            if (!Utf8.isWellFormed(bytes, 0, length)) {
+                return false;
+            }
+            pos = rawPath.indexOf('%', pos);
+        }
+        return true;
     }
 
     @JsonCreator
