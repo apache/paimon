@@ -73,6 +73,10 @@ public class ParquetUtil {
         for (BlockMetaData blockMetaData : blockMetaDataList) {
             List<ColumnChunkMetaData> columnChunkMetaDataList = blockMetaData.getColumns();
             for (ColumnChunkMetaData columnChunkMetaData : columnChunkMetaDataList) {
+                // A nested path like [a, b] would collide with the top-level column "a.b".
+                if (columnChunkMetaData.getPath().size() != 1) {
+                    continue;
+                }
                 Statistics<?> stats = columnChunkMetaData.getStatistics();
                 String columnName = columnChunkMetaData.getPath().toDotString();
                 Statistics<?> midStats;

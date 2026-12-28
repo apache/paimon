@@ -17,7 +17,80 @@
 
 """Convert public Python split values for Native execution."""
 
+from functools import cached_property
+
+from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.read import split_serializer
+from pypaimon.read.split import DataSplit
+from pypaimon.table.row.generic_row import GenericRowDeserializer
+from pypaimon.utils.path import to_file_io_path
+
+
+class _DataSplit(DataSplit):
+    """Only materialize file metadata when a Python caller inspects it."""
+
+    def __init__(self, table, split):
+        self._source = split
+        self._key_fields = table.trimmed_primary_keys_fields
+        self._partition_fields = table.partition_keys_fields
+        self._bucket = split.bucket()
+        self.raw_convertible = split.raw_convertible()
+        self.snapshot_id = split.snapshot_id()
+        self.is_streaming = split.is_streaming()
+        self.bucket_path = split.bucket_path()
+        self.total_buckets = split.total_buckets()
+
+    @cached_property
+    def _partition(self):
+        return GenericRowDeserializer.from_bytes(self._source.partition_bytes(), self._partition_fields)
+
+    @cached_property
+    def data_deletion_files(self):
+        from pypaimon.table.source.deletion_file import DeletionFile
+        deletions = self._source.deletion_files()
+        return None if deletions is None else [
+            None if d is None else DeletionFile(to_file_io_path(d[0]), *d[1:]) for d in deletions]
+
+    @cached_property
+    def _files(self):
+        return [data_file(f, self._key_fields, self.bucket_path) for f in self._source.data_files()]
+
+
+def from_native_split(table, native):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.utils.range import Range
+
+    split = _DataSplit(table, native)
+    ranges = native.row_ranges()
+    if ranges is not None:
+        split = IndexedSplit(split, [Range(*r) for r in ranges], native.scores())
+    split._native_split = native
+    return _with_auth(split, native)
+
+
+def _with_auth(split, native):
+    auth = native.auth_result()
+    if auth is None:
+        return split
+    from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+    from pypaimon.read.query_auth_split import QueryAuthSplit
+    wrapped = QueryAuthSplit(split, TableQueryAuthResult(auth.filter, auth.column_masking))
+    wrapped._native_split = native
+    return wrapped
+
+
+def plan_split(split, prepare=None):
+    """Reuse an intact native split. Respect Python edits and outer selectors."""
+    if (isinstance(split, _DataSplit) and getattr(split, '_native_split', None) is split._source
+            and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files'))
+            and split.snapshot_id == split._source.snapshot_id()
+            and split.bucket_path == split._source.bucket_path()
+            and split.total_buckets == split._source.total_buckets()
+            and split.is_streaming == split._source.is_streaming()
+            and split.raw_convertible == split._source.raw_convertible()):
+        return split._source
+    from pypaimon_rust.datafusion import Split
+    return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
 
 def _native_read_split(split, ranges_use_row_ids):
@@ -66,6 +139,46 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
     only its row ranges to perform the physical read. File slices need the
     reader's tracking mode to map their local offsets to those ranges.
     """
+    from pypaimon.table.format.format_data_split import FormatDataSplit
+    from pypaimon.table.object.object_split import ObjectSplit
+    if isinstance(split, (FormatDataSplit, ObjectSplit)):
+        raise ValueError("Native reads require splits planned by the native table")
+    data = split_serializer.serialize_split_v1(_native_read_split(split, ranges_use_row_ids), include_scores=False)
     from pypaimon_rust.datafusion import Split as NativeSplit
-    return NativeSplit.deserialize(split_serializer.serialize_split_v1(
-        _native_read_split(split, ranges_use_row_ids), include_scores=False))
+    return NativeSplit.deserialize(data)
+
+
+def read_split(split, ranges_use_row_ids):
+    native = getattr(split, '_native_split', None)
+    if native is not None:
+        return native
+    from pypaimon_rust import Split
+    if isinstance(split, Split):
+        return split
+    return native_split_from_python(split, ranges_use_row_ids=ranges_use_row_ids)
+
+
+class NativeRowIdReadIndex:
+    """Keep the captured files and authorization in Rust between batches."""
+
+    def __init__(self, splits):
+        from pypaimon_rust import RowIdReadIndex
+        self._index = RowIdReadIndex([read_split(split, True) for split in splits])
+        self._count = self._index.position_count()
+
+    def __contains__(self, row_id):
+        return row_id in self._index
+
+    def positions(self):
+        return self if self._count is not None else None
+
+    def __len__(self):
+        return self._count or 0
+
+    def take(self, indices):
+        return self._index.row_ids_at(indices)
+
+    def select(self, row_ids):
+        import pyarrow as pa
+        selected = self._index.select(pa.array(row_ids, type=pa.int64()))
+        return [_with_auth(split, split) for split in selected]

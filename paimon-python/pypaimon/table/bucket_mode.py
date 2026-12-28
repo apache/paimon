@@ -16,6 +16,10 @@
 # under the License.
 
 from enum import Enum, auto
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pypaimon.table.table import Table
 
 
 class BucketMode(Enum):
@@ -29,3 +33,14 @@ class BucketMode(Enum):
     POSTPONE_MODE = auto()
 
     POSTPONE_BUCKET = -2
+
+    @classmethod
+    def from_table(cls, table: "Table") -> "BucketMode":
+        count = table.options.bucket()
+        if not table.is_primary_key_table:
+            return cls.BUCKET_UNAWARE if count == -1 else cls.HASH_FIXED
+        if count == cls.POSTPONE_BUCKET.value:
+            return cls.POSTPONE_MODE
+        if count == -1:
+            return cls.CROSS_PARTITION if table.schema().cross_partition_update() else cls.HASH_DYNAMIC
+        return cls.HASH_FIXED

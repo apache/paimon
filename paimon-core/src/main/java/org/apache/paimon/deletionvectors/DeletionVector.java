@@ -103,6 +103,9 @@ public interface DeletionVector extends DeletionVectorJudger {
     /** Returns whether every position in the given non-negative, half-open range is deleted. */
     boolean isRangeDeleted(long startInclusive, long endExclusive);
 
+    /** Returns the number of deleted positions in the given non-negative, half-open range. */
+    long rangeCardinality(long startInclusive, long endExclusive);
+
     /** Iterates over all deleted positions in this deletion vector. */
     void forEachDeletedPosition(LongConsumer consumer);
 

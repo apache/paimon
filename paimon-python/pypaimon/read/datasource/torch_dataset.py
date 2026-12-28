@@ -18,7 +18,6 @@
 """
 Module to read a Paimon table into PyTorch Dataset.
 """
-import bisect
 import operator
 import os
 import queue
@@ -27,8 +26,10 @@ import sys
 import threading
 import warnings
 from collections import deque
+from copy import deepcopy
 from typing import Any, Callable, Iterator, List, Optional
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import torch
@@ -41,7 +42,6 @@ from pypaimon.read.read_support import (
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
 
 
 def _share_epoch_with_torch_workers(value):
@@ -120,114 +120,6 @@ def _balanced_slice(values: List[Any], shard_id: int, shard_count: int):
     return values[start:start + size]
 
 
-class _RowIdRangeIndex:
-
-    def __init__(self, ranges, limit=None):
-        self.ranges = []
-        self.ends = []
-        remaining = limit
-        size = 0
-        for row_range in ranges:
-            count = row_range.count()
-            if remaining is not None:
-                if remaining <= 0:
-                    break
-                count = min(count, remaining)
-                remaining -= count
-            if count == 0:
-                continue
-            self.ranges.append(Range(
-                row_range.from_, row_range.from_ + count - 1))
-            size += count
-            self.ends.append(size)
-
-    def __len__(self):
-        return self.ends[-1] if self.ends else 0
-
-    def take(self, indices):
-        row_ids = []
-        for index in indices:
-            range_index = bisect.bisect_right(self.ends, index)
-            previous_end = self.ends[range_index - 1] if range_index else 0
-            row_ids.append(
-                self.ranges[range_index].from_ + index - previous_end)
-        return row_ids
-
-
-class SplitRangeIndex:
-
-    def __init__(self, ranges_by_split):
-        self.intervals = sorted(
-            (row_range.from_, row_range.to, split_index)
-            for split_index, ranges in enumerate(ranges_by_split)
-            for row_range in ranges
-        )
-        self.starts = [interval[0] for interval in self.intervals]
-        self.max_ends = []
-        max_end = -1
-        for _, end, _ in self.intervals:
-            max_end = max(max_end, end)
-            self.max_ends.append(max_end)
-
-    def find(self, ranges):
-        split_indices = set()
-        for row_range in ranges:
-            right = bisect.bisect_right(self.starts, row_range.to)
-            left = bisect.bisect_left(
-                self.max_ends, row_range.from_, 0, right)
-            for position in range(left, right):
-                _, end, split_index = self.intervals[position]
-                if end >= row_range.from_:
-                    split_indices.add(split_index)
-        return sorted(split_indices)
-
-
-def row_ranges_for_split(split) -> List[Range]:
-    """Return the merged global row-ID ranges covered by ``split``."""
-    if isinstance(split, QueryAuthSplit):
-        split = split.split
-    if isinstance(split, IndexedSplit):
-        ranges = split.row_ranges()
-    else:
-        ranges = [
-            data_file.row_id_range()
-            for data_file in split.files
-            if data_file.first_row_id is not None
-        ]
-    return Range.sort_and_merge_overlap(ranges, True)
-
-
-def select_indexed_splits(
-        splits, split_ranges, split_range_index, ranges) -> List[Split]:
-    """Return ``IndexedSplit``s restricting ``splits`` to ``ranges``.
-
-    Row ranges reach the format readers through ``IndexedSplit``, which lets a
-    data-evolution read skip files and row blocks that no requested row ID
-    touches. Authorization wrappers are preserved.
-    """
-    selected = []
-    for split_index in split_range_index.find(ranges):
-        original = splits[split_index]
-        auth_result = None
-        split = original
-        if isinstance(split, QueryAuthSplit):
-            auth_result = split.auth_result
-            split = split.split
-
-        if isinstance(split, IndexedSplit):
-            split = split.data_split()
-        allowed = Range.and_(ranges, split_ranges[split_index])
-        if not allowed:
-            continue
-
-        indexed = IndexedSplit(split, allowed)
-        selected.append(
-            QueryAuthSplit(indexed, auth_result)
-            if auth_result is not None else indexed
-        )
-    return selected
-
-
 class TorchDataset(Dataset):
     """
     Map-style PyTorch Dataset for Paimon table data.
@@ -253,17 +145,14 @@ class TorchDataset(Dataset):
                 or blob_parallelism < 1):
             raise ValueError("blob_parallelism must be a positive int or None")
         self._blob_parallelism = blob_parallelism
+        self._io_session = None
         self.table_read = table_read
         self.splits = splits
         self._data = None
         self._row_ids = None
-        self._split_ranges = None
-        self._split_range_index = None
+        self._row_id_index = None
         if self._supports_lazy_row_id_read():
-            self._split_ranges = [
-                row_ranges_for_split(split) for split in splits
-            ]
-            self._split_range_index = SplitRangeIndex(self._split_ranges)
+            self._row_id_index = table_read.table._read_builder_type.row_id_index(splits)
             self._row_ids = self._compact_row_id_index()
             if self._row_ids is None:
                 row_id_read = TableRead(
@@ -280,6 +169,46 @@ class TorchDataset(Dataset):
                     self._materialize()
         else:
             self._materialize()
+
+    def _range_session(self):
+        # Older pickles lack the field, and a fork can inherit the parent
+        # session without its threads. Only synchronize the first read.
+        session = getattr(self, '_io_session', None)
+        pid = os.getpid()
+        if session is not None and session.pid == pid:
+            return session
+
+        from pypaimon.common import range_read_session
+        with range_read_session.SESSION_INIT_LOCK:
+            session = getattr(self, '_io_session', None)
+            if session is None or session.pid != pid:
+                from pypaimon.filesystem.oss_file_io import OssFileIO
+                read = getattr(self, 'table_read', None)
+                auto_oss = (read is not None and self._blob_parallelism is None
+                            and isinstance(read.table.file_io, OssFileIO))
+                session = range_read_session.RangeReadSession(
+                    TableRead._MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
+                self._io_session = session
+            return session
+
+    def __getstate__(self):
+        # Keep pickle's (dict, slots) layout for subclasses, including inherited
+        # and name-mangled slots. object.__getstate__ requires Python 3.11.
+        from copyreg import _slotnames
+        state = dict(self.__dict__, _io_session=None)
+        slots = {name: getattr(self, name) for name in _slotnames(type(self))
+                 if name != '_io_session' and hasattr(self, name)}
+        return (state, slots) if slots else state
+
+    def close(self):
+        """Release reusable range readers after the last batch in this process."""
+        session = getattr(self, '_io_session', None)
+        if session is not None:
+            self._io_session = None
+            session.close()
+
+    def __del__(self):
+        self.close()
 
     def _supports_lazy_row_id_read(self) -> bool:
         if not self.table_read.table.options.row_tracking_enabled():
@@ -317,23 +246,17 @@ class TorchDataset(Dataset):
     def _compact_row_id_index(self):
         if self.table_read.predicate is not None:
             return None
-        ranges = []
-        for original, split_ranges in zip(
-                self.splits, self._split_ranges):
-            split = original
+        self._has_auth_splits = False
+        for split in self.splits:
             if isinstance(split, QueryAuthSplit):
+                self._has_auth_splits = True
                 if getattr(split.auth_result, "filter", None):
                     return None
                 split = split.split
             deletion_files = split.data_deletion_files or []
             if any(deletion is not None for deletion in deletion_files):
                 return None
-            ranges.extend(split_ranges)
-        merged = Range.sort_and_merge_overlap(ranges, True)
-        if sum(r.count() for r in ranges) != sum(
-                r.count() for r in merged):
-            return None
-        return _RowIdRangeIndex(ranges, self.table_read.limit)
+        return self._row_id_index.positions()
 
     def _read_batch(self, read, splits):
         if self._blob_parallelism is None:
@@ -345,8 +268,7 @@ class TorchDataset(Dataset):
         self._data = self._read_batch(self.table_read, self.splits)
         self.table_read = None
         self.splits = None
-        self._split_ranges = None
-        self._split_range_index = None
+        self._row_id_index = None
 
     def __len__(self) -> int:
         """
@@ -356,7 +278,9 @@ class TorchDataset(Dataset):
             Total number of rows across all splits
         """
         if self._row_ids is not None:
-            return len(self._row_ids)
+            size = len(self._row_ids)
+            limit = self.table_read.limit
+            return size if limit is None else min(size, max(0, limit))
         return 0 if self._data is None else self._data.num_rows
 
     def __getitem__(self, index: int):
@@ -389,21 +313,56 @@ class TorchDataset(Dataset):
             return self._data.take(pa.array(
                 normalized, type=pa.int64())).to_pylist()
 
-        if isinstance(self._row_ids, _RowIdRangeIndex):
+        if not isinstance(self._row_ids, pa.Array):
             row_ids = self._row_ids.take(normalized)
         else:
             row_ids = self._row_ids.take(pa.array(
                 normalized, type=pa.int64())).to_pylist()
-        ranges = Range.sort_and_merge_overlap(
-            [Range(row_id, row_id) for row_id in set(row_ids)], True)
-        splits = self._select_splits(ranges)
+        return self._read_row_ids(row_ids)
 
-        if isinstance(self._row_ids, _RowIdRangeIndex):
-            from pypaimon.read.read_dispatch import try_read_torch_blob_batch
-            rows = try_read_torch_blob_batch(self.table_read, splits, row_ids, self._blob_parallelism)
-            if rows is not None:
-                return rows
+    def get_by_row_ids(self, row_ids) -> List[dict]:
+        """Return rows by Paimon ``_ROW_ID``, preserving order and repeats.
 
+        Supply IDs from the same snapshot as the Dataset. Only unrestricted,
+        lazy range-indexed views are supported. IDs outside the selected
+        ranges raise KeyError before any batch data is read. For Dataset
+        positions use ``__getitems__`` instead.
+        """
+        if (self._row_ids is None or isinstance(self._row_ids, pa.Array)
+                or self.table_read.limit is not None
+                or self.table_read.table.options.query_auth_enabled
+                or getattr(self, '_has_auth_splits', True)):
+            raise ValueError("Row ID lookup requires an unrestricted range-indexed Dataset")
+        if isinstance(row_ids, (str, bytes, bytearray)):
+            raise TypeError("Expected an iterable of integer row IDs")
+
+        requested = []
+        for value in row_ids:
+            if isinstance(value, pa.Scalar):
+                value = value.as_py()
+            if isinstance(value, (bool, np.bool_)) or (
+                    isinstance(value, torch.Tensor) and value.dtype == torch.bool):
+                raise TypeError("Expected an integer row ID, got bool")
+            row_id = operator.index(value)
+            if row_id < 0 or row_id > 2**63 - 1 or row_id not in self._row_id_index:
+                raise KeyError("Row ID outside Dataset: %s" % row_id)
+            requested.append(row_id)
+        return self._read_row_ids(requested) if requested else []
+
+    def _read_row_ids(self, row_ids):
+        unique_ids = set(row_ids)
+        splits = self._row_id_index.select(row_ids)
+        rows = self.table_read._reader_type.read_torch_rows(self, splits, row_ids)
+        # In-place transforms must not affect other occurrences of the same sample.
+        if len(unique_ids) < len(row_ids):
+            for i, row_id in enumerate(row_ids):
+                if row_id in unique_ids:
+                    unique_ids.remove(row_id)
+                else:
+                    rows[i] = deepcopy(rows[i])
+        return rows
+
+    def _read_selected_rows(self, splits, row_ids):
         read_has_row_id = any(
             field.name == SpecialFields.ROW_ID.name
             for field in self.table_read.read_type
@@ -419,21 +378,21 @@ class TorchDataset(Dataset):
         )
         batch = self._read_batch(batch_read, splits)
         # Capture physical row IDs before aliases can hide or overwrite them.
-        batch_row_ids = batch.column(SpecialFields.ROW_ID.name).to_pylist()
+        batch_row_ids = batch.column(SpecialFields.ROW_ID.name)
         projection = self.table_read.output_projection
         if projection is None:
             batch = batch.select([field.name for field in self.table_read.read_type])
         else:
             batch = batch.select([path[0] for _, path in projection.columns])
             batch = batch.rename_columns([alias for alias, _ in projection.columns])
-        by_row_id = dict(zip(batch_row_ids, batch.to_pylist()))
-        missing = set(row_ids) - set(by_row_id)
-        if missing:
+        requested = pa.array(row_ids, type=pa.int64())
+        positions = pc.index_in(requested, value_set=batch_row_ids)
+        if positions.null_count:
+            missing = requested.filter(positions.is_null()).unique().sort()
             raise RuntimeError(
-                "Paimon rows disappeared while reading TorchDataset: %s"
-                % sorted(missing)
+                "Paimon rows disappeared while reading TorchDataset: %s" % missing.to_pylist()
             )
-        return [by_row_id[row_id] for row_id in row_ids]
+        return batch.take(positions).to_pylist()
 
     def _normalize_index(self, index) -> int:
         index = operator.index(index)
@@ -442,10 +401,6 @@ class TorchDataset(Dataset):
         if index < 0 or index >= len(self):
             raise IndexError("TorchDataset index out of range")
         return index
-
-    def _select_splits(self, ranges) -> List[Split]:
-        return select_indexed_splits(
-            self.splits, self._split_ranges, self._split_range_index, ranges)
 
 
 class _BaseTorchIterDataset(IterableDataset):

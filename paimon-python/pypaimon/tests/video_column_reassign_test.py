@@ -23,8 +23,8 @@ import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pm
 
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
@@ -66,6 +66,7 @@ def _publish_reassigned_partition(table, partition_value):
 
 @pytest.mark.parametrize('phase', ['after_mapping', 'commit_cas'])
 @pytest.mark.parametrize('concurrent_change', ['same_partition', 'other_partition', 'append'])
+@pytest.mark.python_only
 def test_video_backfill_reassign_interleavings(tmp_path, monkeypatch, phase, concurrent_change):
     conn = pm.connect(options={'warehouse': str(tmp_path / 'warehouse')})
     table = conn.create_table('images', schema=pa.schema([
@@ -91,7 +92,7 @@ def test_video_backfill_reassign_interleavings(tmp_path, monkeypatch, phase, con
             _publish_reassigned_partition(raw, 'a' if concurrent_change == 'same_partition' else 'b')
         injected.append(raw.snapshot_manager().get_latest_snapshot().id)
 
-    real_init = PythonTableUpdateByRowId.initialize
+    real_init = PythonTableUpdateByRowId.__init__
     real_commit = RenamingSnapshotCommit.commit
 
     def init_after_reassign(updater, *args, **kwargs):
@@ -108,7 +109,7 @@ def test_video_backfill_reassign_interleavings(tmp_path, monkeypatch, phase, con
 
     with monkeypatch.context() as patch:
         if phase == 'after_mapping':
-            patch.setattr(PythonTableUpdateByRowId, 'initialize', init_after_reassign)
+            patch.setattr(PythonTableUpdateByRowId, '__init__', init_after_reassign)
         else:
             patch.setattr(RenamingSnapshotCommit, 'commit', commit_after_reassign)
         if concurrent_change == 'same_partition':

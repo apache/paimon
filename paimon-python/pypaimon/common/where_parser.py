@@ -185,6 +185,37 @@ def _cast_time(value_str: str) -> datetime.time:
         raise ValueError(f"Invalid TIME literal: {value_str!r}") from None
 
 
+def _cast_timestamp(value_str: str, precision: int) -> Any:
+    """Keep sub-microsecond literals as text for the typed reader."""
+    parts = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:[ T](\S+))?', value_str.strip())
+    if parts is not None:
+        date_str, time_str = parts.groups()
+        try:
+            date = _cast_date(date_str)
+            if time_str and precision > 6:
+                clock, _, fraction = time_str.partition('.')
+                if 6 < len(fraction) <= min(precision, 9):
+                    if not fraction.isdigit():
+                        raise ValueError
+                    _cast_time(clock + '.' + fraction[:6])
+                    return value_str
+            time = _cast_time(time_str) if time_str else datetime.time()
+            return datetime.datetime.combine(date, time)
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid TIMESTAMP literal: {value_str!r}") from None
+
+
+def _cast_boolean(value_str: str) -> bool:
+    """Parse a BOOLEAN literal, accepting the same spellings as Java ``BinaryStringUtils.toBoolean``."""
+    literal = value_str.lower()
+    if literal in ('t', 'true', 'y', 'yes', '1'):
+        return True
+    if literal in ('f', 'false', 'n', 'no', '0'):
+        return False
+    raise ValueError(f"Invalid BOOLEAN literal: {value_str!r}")
+
+
 def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     """Cast a literal string to the appropriate Python type based on the field type."""
     if value_str is None:
@@ -196,6 +227,8 @@ def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
 
     base_type = type_name.split('(')[0].strip()
 
+    if base_type in ('BLOB', 'BINARY', 'VARBINARY'):
+        return value_str.encode('utf-8')
     if base_type in integer_types:
         return int(value_str)
     if base_type in float_types:
@@ -203,15 +236,14 @@ def _cast_literal(value_str: Optional[str], type_name: str) -> Any:
     if base_type in decimal_types:
         return _cast_decimal(value_str, type_name)
     if base_type == 'BOOLEAN':
-        return value_str.lower() in ('true', '1', 'yes')
+        return _cast_boolean(value_str)
     if base_type == 'DATE':
-        # DATE/TIME columns read back as datetime.date / datetime.time; leaving the
-        # literal a string makes the arrow comparison kernel raise instead of
-        # filtering. TIMESTAMP is intentionally left out: its LOCAL TIME ZONE form
-        # reads back tz-aware and needs dedicated normalization.
         return _cast_date(value_str)
     if base_type == 'TIME':
         return _cast_time(value_str)
+    timestamp = re.fullmatch(r'TIMESTAMP\b(?:\s*\(\s*(\d+)\s*\))?(?:\s*WITHOUT\s+TIME\s+ZONE)?', type_name)
+    if timestamp:
+        return _cast_timestamp(value_str, int(timestamp.group(1) or 6))
     return value_str
 
 

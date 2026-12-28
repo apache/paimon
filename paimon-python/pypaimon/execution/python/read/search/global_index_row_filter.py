@@ -17,35 +17,49 @@
 
 """Exact row filtering for data-evolution search candidates."""
 
-from pypaimon.common.like_optimization import try_optimize_like
+from pypaimon.common.like_optimization import string_match_fields
+from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.read.read_support import _ClosableArrowBatchReader
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.execution.python.read.search.global_index_live_row_filter import table_at_snapshot
+from pypaimon.execution.python.read.search.global_index_live_row_filter import live_rows, table_at_snapshot
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 
-def is_exact(predicate, result):
-    """Apply Java FilteredRowIdReader's predicate contract before search Top-K.
+def scalar_index_result(table, predicate, files, partition_filter, snapshot, *, keep_exact_or_matches=False):
+    """Decide exactness after intersecting predicates and excluding deleted candidates."""
+    from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
+        DataEvolutionGlobalIndexScanner,
+    )
 
-    Reader exactness alone is insufficient: contains, endsWith and residual
-    LIKE must be refined even when a bitmap dictionary yields exact rows.
-    Simple LIKE rewrites to equality/prefix retain their usual exactness.
-    """
-    if result is None or not result.is_exact():
-        return False
-    pending = [predicate] if predicate is not None else []
-    while pending:
-        leaf = pending.pop()
-        if leaf.method in ('and', 'or'):
-            pending.extend(leaf.literals)
-            continue
-        method = leaf.method
-        if method == 'like':
-            optimized = try_optimize_like(leaf.literals[0])
-            method = optimized[0] if optimized is not None else 'like'
-        if method in ('contains', 'endsWith', 'ends_with', 'like'):
-            return False
-    return True
+    if not files:
+        return None
+    scanner = DataEvolutionGlobalIndexScanner.create(
+        table, index_files=files, snapshot=snapshot, partition_filter=partition_filter)
+    if scanner is None:
+        return None
+
+    try:
+        refine = table.options.global_index_filter_refine_from_data()
+        eligible = None
+        if not refine and string_match_fields(predicate):
+            live = live_rows(table, partition_filter, snapshot)
+            if live is not None:
+                eligible = GlobalIndexResult.create(live)
+        if keep_exact_or_matches and predicate.method == 'or' and not refine:
+            # Vector search keeps independently proven OR arms even when a
+            # different arm would need a data read. A declined arm still
+            # requires the normal fallback for an unsupported predicate.
+            confirmed = RoaringBitmap64()
+            for child in predicate.literals:
+                result = scanner.scan(child, eligible)
+                if result is None:
+                    return None
+                if result.is_exact():
+                    confirmed.or_inplace(result.results())
+            return GlobalIndexResult.create(confirmed)
+        return scanner.scan(predicate, eligible)
+    finally:
+        scanner.close()
 
 
 def matching_rows(table, predicate, candidates, partition_filter=None, snapshot=None):
@@ -54,8 +68,6 @@ def matching_rows(table, predicate, candidates, partition_filter=None, snapshot=
     if candidates.is_empty():
         return matched
     table = table_at_snapshot(table, snapshot)
-    table = table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
     builder = (table.new_read_builder().with_filter(predicate)
                .with_projection([SpecialFields.ROW_ID.name]))
     if partition_filter is not None:

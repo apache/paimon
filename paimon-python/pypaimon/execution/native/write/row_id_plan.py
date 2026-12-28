@@ -18,7 +18,8 @@
 
 """Typed split transport for Core's captured row-ID plans."""
 
-from pypaimon.execution.native.runtime import native_runtime_available
+
+from functools import cached_property
 
 
 def _with_bucket_path(table, split):
@@ -44,26 +45,23 @@ def _with_bucket_path(table, split):
 
 
 def native_plan(table, plan):
-    from pypaimon_rust.datafusion import Plan, Split
-    from pypaimon.read.split_serializer import serialize_split_v1
-    return Plan(plan.snapshot_id, [Split.deserialize(serialize_split_v1(_with_bucket_path(table, split)))
-                                   for split in plan.splits()])
+    from pypaimon_rust.datafusion import Plan
+    from pypaimon.execution.native.read.split_adapter import plan_split
+
+    def prepare(split):
+        return _with_bucket_path(table, split)
+
+    return Plan(plan.snapshot_id, [plan_split(split, prepare) for split in plan.splits()])
 
 
 def create_native_row_id_plan(table, plan):
-    if not (table.options.native_write_enabled() or table.options.native_read_enabled()
-            or table.options.native_plan_enabled()) or not native_runtime_available():
-        return None
     from pypaimon_rust.datafusion import RowIdPlan
     return RowIdPlan(native_plan(table, plan))
 
 
 def python_groups(table, plan):
-    from pypaimon.execution.native.table import _partition_fields
-    from pypaimon.read.split_serializer import deserialize_split_v1
-    return [(start, end, deserialize_split_v1(split.serialize(), _partition_fields(table),
-                                              table.trimmed_primary_keys_fields))
-            for start, end, split in plan.groups()]
+    from pypaimon.execution.native.read.split_adapter import from_native_split
+    return [(start, end, from_native_split(table, split)) for start, end, split in plan.groups()]
 
 
 class NativeRowIdPlan:
@@ -73,12 +71,16 @@ class NativeRowIdPlan:
         self.table = table
         self.plan = plan
         self._native = native
-        self.groups = groups if groups is not None else python_groups(table, self._ensure_native())
+        if groups is not None:
+            self.groups = groups
+
+    @cached_property
+    def groups(self):
+        return python_groups(self.table, self._ensure_native())
 
     def _ensure_native(self):
         if self._native is None:
-            from pypaimon_rust.datafusion import RowIdPlan
-            self._native = RowIdPlan(native_plan(self.table, self.plan))
+            self._native = create_native_row_id_plan(self.table, self.plan)
         return self._native
 
     def route(self, row_ids):

@@ -35,7 +35,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 ])
 def test_python_stream_casts_mask_results_to_declared_schema(
         tmp_path, method, target, source, source_type, expected):
-    catalog = CatalogFactory.create({"warehouse": str(tmp_path / "warehouse")})
+    catalog = CatalogFactory.create({"native.enabled": False, "warehouse": str(tmp_path / "warehouse")})
     catalog.create_database("default", True)
     schema = pa.schema([("id", pa.int32()), ("text", pa.string())])
     catalog.create_table("default.masked", Schema.from_pyarrow_schema(

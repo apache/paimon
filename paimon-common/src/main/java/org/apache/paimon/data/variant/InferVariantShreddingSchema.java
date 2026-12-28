@@ -36,6 +36,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.paimon.data.variant.GenericVariantUtil.MAX_DECIMAL16_PRECISION;
+
 /**
  * Infer a schema when there are Variant values in the shredding schema. Only VariantType values at
  * the top level or nested in row fields are shredded. VariantType nested in arrays or maps are not
@@ -416,8 +418,8 @@ public class InferVariantShreddingSchema {
         int scale = Math.max(d1.getScale(), d2.getScale());
         int range = Math.max(d1.getPrecision() - d1.getScale(), d2.getPrecision() - d2.getScale());
 
-        if (range + scale > DecimalType.MAX_PRECISION) {
-            // DecimalType can't support precision > 38
+        if (range + scale > MAX_DECIMAL16_PRECISION) {
+            // Variant stores at most 16 bytes for a decimal.
             return DataTypes.VARIANT();
         } else {
             return DataTypes.DECIMAL(range + scale, scale);
@@ -760,7 +762,7 @@ public class InferVariantShreddingSchema {
             }
             return decimalType.getPrecision() <= 18
                     ? DataTypes.DECIMAL(18, decimalType.getScale())
-                    : DataTypes.DECIMAL(DecimalType.MAX_PRECISION, decimalType.getScale());
+                    : DataTypes.DECIMAL(MAX_DECIMAL16_PRECISION, decimalType.getScale());
         }
         return dataType;
     }
@@ -892,7 +894,7 @@ public class InferVariantShreddingSchema {
                 if (decimalType.getPrecision() <= 18) {
                     return DataTypes.DECIMAL(18, decimalType.getScale());
                 } else {
-                    return DataTypes.DECIMAL(DecimalType.MAX_PRECISION, decimalType.getScale());
+                    return DataTypes.DECIMAL(MAX_DECIMAL16_PRECISION, decimalType.getScale());
                 }
             }
         } else {

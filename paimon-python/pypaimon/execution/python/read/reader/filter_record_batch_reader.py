@@ -283,12 +283,10 @@ class FilterRecordBatchReader(RecordBatchReader):
         for index in timestamp_indices:
             field = table.schema.field(index)
             table = table.set_column(index, field.with_type(pa.int64()), table.column(index).cast(pa.int64()))
-        import polars
-
-        df = polars.from_arrow(table)
+        rows, width = self._table_rows(table)
         iterator = InternalRowWrapperIterator(
-            self._iter_df_rows(df),
-            df.width,
+            rows,
+            width,
             self.file_io,
             self.blob_field_indices,
             self.vector_field_indices,

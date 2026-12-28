@@ -26,7 +26,7 @@ import org.apache.paimon.spark.schema.SparkSystemColumns
 import org.apache.paimon.spark.util.OptionUtils
 import org.apache.paimon.spark.write.SparseUpdateSparkWrite
 import org.apache.paimon.table.FileStoreTable
-import org.apache.paimon.types.RowType
+import org.apache.paimon.types.{ArrayType => PaimonArrayType, DataType => PaimonType, DataTypeChecks, MapType => PaimonMapType, RowType, VarCharType}
 
 import org.apache.spark.sql.{DataFrame, PaimonUtils, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Attribute
@@ -134,9 +134,41 @@ private[spark] object SchemaEvolutionHelper {
       dataSchema: StructType,
       caseSensitive: Boolean): RowType = {
     val filtered = SparkSystemColumns.filterSparkSystemColumns(dataSchema)
-    val target = SparkTypeUtils.fromPaimonRowType(table.schema().logicalRowType())
+    val stored = table.schema().logicalRowType()
+    val target = SparkTypeUtils.fromPaimonRowType(stored)
     val resolved = resolveNullTypes(filtered, Some(target), Nil, caseSensitive)
-    SparkTypeUtils.toPaimonType(resolved).asInstanceOf[RowType]
+    val incoming = SparkTypeUtils.toPaimonType(resolved).asInstanceOf[RowType]
+    if (DataTypeChecks.containsDecimal256(stored)) {
+      restoreDecimalTypes(incoming, stored, caseSensitive).asInstanceOf[RowType]
+    } else {
+      incoming
+    }
+  }
+
+  // Spark exposes wide decimals as STRING. Recover the stored type for matching fields only,
+  // leaving additions and unrelated type changes to the normal schema merge.
+  private def restoreDecimalTypes(
+      source: PaimonType,
+      target: PaimonType,
+      caseSensitive: Boolean): PaimonType = (source, target) match {
+    case (_: VarCharType, decimal) if DataTypeChecks.isDecimal256(decimal) =>
+      decimal.copy(source.isNullable)
+    case (s: RowType, t: RowType) =>
+      s.copy(s.getFields.asScala.map {
+        field =>
+          val existing = t.getFields.asScala.find(
+            f => if (caseSensitive) f.name == field.name else f.name.equalsIgnoreCase(field.name))
+          existing
+            .map(f => field.newType(restoreDecimalTypes(field.`type`(), f.`type`(), caseSensitive)))
+            .getOrElse(field)
+      }.asJava)
+    case (s: PaimonArrayType, t: PaimonArrayType) =>
+      s.newElementType(restoreDecimalTypes(s.getElementType, t.getElementType, caseSensitive))
+    case (s: PaimonMapType, t: PaimonMapType) =>
+      s.newKeyValueType(
+        restoreDecimalTypes(s.getKeyType, t.getKeyType, caseSensitive),
+        restoreDecimalTypes(s.getValueType, t.getValueType, caseSensitive))
+    case _ => source
   }
 
   /**

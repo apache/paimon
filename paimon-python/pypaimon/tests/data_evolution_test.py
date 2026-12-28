@@ -30,7 +30,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.common.predicate import Predicate
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.table.row.offset_row import OffsetRow
 
 
@@ -415,7 +415,7 @@ class DataEvolutionTest(unittest.TestCase):
             "Full set b mismatch",
         )
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_multiple_appends(self):
         simple_pa_schema = pa.schema([
             ('f0', pa.int32()),
@@ -669,7 +669,7 @@ class DataEvolutionTest(unittest.TestCase):
 
     def test_empty_projection_after_partial_write(self):
         table = self._create_filter_test_table("default.empty_projection")
-        rb = table.copy({"read.native.enabled": "false"}).new_read_builder().with_projection([])
+        rb = table.new_read_builder().with_projection([])
         self.assertEqual(rb.new_read().to_arrow(rb.new_scan().plan().splits()).shape, (3, 0))
 
     def test_with_filter(self):
@@ -1191,6 +1191,9 @@ class DataEvolutionTest(unittest.TestCase):
         }, schema=pa.schema([('f2', pa.string())]))
         w1.write_arrow(d1)
         cmts1 = w1.prepare_commit()
+        for msg in cmts1:
+            for nf in msg.new_files:
+                nf.first_row_id = 0
         c1.commit(cmts1)
         w1.close()
         c1.close()

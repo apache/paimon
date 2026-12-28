@@ -15,13 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Frame-addressed temporary videos from table-owned MP4 payloads."""
+"""Frame-addressed clips from table-owned MP4 payloads."""
 
 import re
+import weakref
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Optional
+from typing import TYPE_CHECKING, Iterable, Iterator, Optional
 from urllib.parse import urlsplit
 
 from pypaimon.common.file_io import FileIO, pread, supports_pread
@@ -29,6 +30,9 @@ from pypaimon.filesystem.caching_file_io import CachingInputStream
 from pypaimon.filesystem.uri_utils import table_relative_path
 from pypaimon.multimodal._video_clip_mp4 import VideoClipError, build_plan
 from pypaimon.table.row.blob import BlobDescriptor, OffsetInputStream, VideoFrameDescriptor
+
+if TYPE_CHECKING:
+    import av
 
 
 def _descriptor(value):
@@ -135,7 +139,7 @@ class VideoClip:
 
     Construct from ordered frame descriptors or a table-owned BLOB. Frame
     ordinals are relative to the MP4 payload.
-    Use as a context manager to remove temporary objects on exit.
+    Use as a context manager to close frame iterators and remove temporary objects.
     """
 
     def __init__(self, table, first_frame, frame_count):
@@ -144,13 +148,16 @@ class VideoClip:
         if frame_count is not None and (type(frame_count) is not int or frame_count <= 0):
             raise ValueError("frame_count must be a positive integer or None for the remaining frames.")
         _validate_extent(descriptor)
-        self.table_root = str(table.table_path)
+        from pypaimon.table.table_factory import as_rust_table
+        self._table = as_rust_table(table)
+        self.table_root = str(table.location())
         self.file_io = table.file_io
         table_relative_path(self.table_root, descriptor.uri)
         self.first_frame = descriptor
         self.frame_count = frame_count
         self._cleanup = ExitStack()
         self._closed = False
+        self._readers = weakref.WeakSet()
         self.last_plan = None
 
     @classmethod
@@ -173,6 +180,24 @@ class VideoClip:
             blob.uri, blob.offset, blob.length, start_frame,
             getattr(blob, "moov_offset", 0), getattr(blob, "moov_length", 0)), frame_count)
 
+    def iter_frames(self, *, indices: Optional[Iterable[int]] = None) -> Iterator["av.VideoFrame"]:
+        """Decode an MP4 clip in presentation order or select clip-relative frames.
+
+        Indices start at zero, preserve request order and may repeat. Negative
+        or out-of-range indices raise IndexError. Frames keep the source PTS
+        and time base. Decoding may read dependencies outside the requested
+        interval but never yields them. Requires pypaimon[video].
+
+        Close the clip when stopping early to release the underlying stream.
+        """
+        if self._closed:
+            raise ValueError("VideoClip is closed.")
+        from pypaimon.multimodal._video_decoder import iter_clip_frames
+
+        reader = iter_clip_frames(self.file_io, self.first_frame, self.frame_count, indices)
+        self._readers.add(reader)
+        return reader
+
     def plan(self, *, width=None, height=None):
         """Inspect the sample index without materializing a clip or decoding pixels.
 
@@ -182,6 +207,10 @@ class VideoClip:
         if self._closed:
             raise ValueError("VideoClip is closed.")
         d = self.first_frame
+        if self._table is not None:
+            with self._table._open_blob(d) as view:
+                view.video_moov_range = (d.moov_offset, d.moov_length)
+                return build_plan(view, d, self.frame_count, width, height)
         with self.file_io.new_input_stream(d.uri) as source:
             view = OffsetInputStream(source, d.offset, d.length)
             view.video_moov_range = (d.moov_offset, d.moov_length)
@@ -231,6 +260,9 @@ class VideoClip:
         self.close()
 
     def close(self):
-        """Remove only objects created by this clip. Safe to call repeatedly."""
+        """Close active readers and remove only objects created by this clip."""
         self._closed = True
+        for reader in list(self._readers):
+            self._cleanup.callback(reader.close)
+        self._readers.clear()
         self._cleanup.close()

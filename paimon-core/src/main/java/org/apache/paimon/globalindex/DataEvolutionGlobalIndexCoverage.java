@@ -91,6 +91,7 @@ public class DataEvolutionGlobalIndexCoverage {
             }
             addCoverage(meta.indexFieldId(), meta.rowRange());
         }
+        coverageByField.replaceAll((k, v) -> Range.sortAndMergeOverlap(v, true));
     }
 
     public List<Range> unindexedRanges(RowType rowType, @Nullable Predicate predicate) {
@@ -123,11 +124,48 @@ public class DataEvolutionGlobalIndexCoverage {
         }
 
         List<Range> predicateIndexedRanges = Range.sortAndMergeOverlap(indexedRanges, true);
-        List<Range> unindexedRanges = new ArrayList<>();
-        for (Range dataRange : Range.sortAndMergeOverlap(dataRanges, true)) {
-            unindexedRanges.addAll(dataRange.exclude(predicateIndexedRanges));
+        List<Range> sortedDataRanges = Range.sortAndMergeOverlap(dataRanges, true);
+        return excludeSorted(sortedDataRanges, predicateIndexedRanges);
+    }
+
+    static List<Range> excludeSorted(
+            List<Range> sortedDataRanges, List<Range> sortedExcludedRanges) {
+        if (sortedDataRanges.isEmpty()) {
+            return Collections.emptyList();
         }
-        return Range.sortAndMergeOverlap(unindexedRanges, true);
+        if (sortedExcludedRanges.isEmpty()) {
+            return sortedDataRanges;
+        }
+
+        List<Range> result = new ArrayList<>();
+        int j = 0;
+        for (Range data : sortedDataRanges) {
+            long current = data.from;
+            boolean exhausted = false;
+            while (j < sortedExcludedRanges.size()) {
+                Range excluded = sortedExcludedRanges.get(j);
+                if (excluded.to < current) {
+                    j++;
+                    continue;
+                }
+                if (excluded.from > data.to) {
+                    break;
+                }
+                if (current < excluded.from) {
+                    result.add(new Range(current, excluded.from - 1));
+                }
+                if (excluded.to >= data.to) {
+                    exhausted = true;
+                    break;
+                }
+                current = excluded.to + 1;
+                j++;
+            }
+            if (!exhausted && current <= data.to) {
+                result.add(new Range(current, data.to));
+            }
+        }
+        return result;
     }
 
     private void addCoverage(int fieldId, Range range) {
@@ -141,10 +179,9 @@ public class DataEvolutionGlobalIndexCoverage {
             if (fieldRanges == null || fieldRanges.isEmpty()) {
                 return Collections.emptyList();
             }
-            fieldRanges = Range.sortAndMergeOverlap(fieldRanges, true);
             ranges = ranges == null ? fieldRanges : Range.and(ranges, fieldRanges);
         }
-        return ranges == null ? Collections.emptyList() : Range.sortAndMergeOverlap(ranges, true);
+        return ranges == null ? Collections.emptyList() : ranges;
     }
 
     private List<Range> dataRangesByDataFiles() {

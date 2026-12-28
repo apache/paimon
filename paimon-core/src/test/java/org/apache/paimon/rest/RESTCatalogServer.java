@@ -235,7 +235,7 @@ public class RESTCatalogServer {
     private final MockWebServer server;
 
     private final Map<String, Database> databaseStore = new ConcurrentHashMap<>();
-    private final Map<String, TableMetadata> tableMetadataStore = new ConcurrentHashMap<>();
+    private final Map<Identifier, TableMetadata> tableMetadataStore = new ConcurrentHashMap<>();
     private final RESTPermissionStore permissionStore = new RESTPermissionStore();
     private final Map<PolicyKey, DataPolicy> policyStore = new ConcurrentHashMap<>();
     private final Map<String, Object> tablePolicyLocks = new ConcurrentHashMap<>();
@@ -252,19 +252,20 @@ public class RESTCatalogServer {
     private final Queue<ListPartitionsResponse> scriptedListPartitionsByFilterResponses =
             new ConcurrentLinkedQueue<>();
 
-    private final Map<String, List<Partition>> tablePartitionsStore = new ConcurrentHashMap<>();
-    private final Map<String, View> viewStore = new ConcurrentHashMap<>();
-    private final Map<String, TableSnapshot> tableLatestSnapshotStore = new HashMap<>();
-    private final Map<String, TableSnapshot> tableWithSnapshotId2SnapshotStore = new HashMap<>();
+    private final Map<Identifier, List<Partition>> tablePartitionsStore = new ConcurrentHashMap<>();
+    private final Map<Identifier, View> viewStore = new ConcurrentHashMap<>();
+    private final Map<Identifier, TableSnapshot> tableLatestSnapshotStore = new HashMap<>();
+    private final Map<Identifier, Map<Long, TableSnapshot>> snapshotsByTable = new HashMap<>();
     private final List<String> noPermissionDatabases = new ArrayList<>();
-    private final List<String> noPermissionTables = new ArrayList<>();
-    private final List<String> noPermissionViews = new ArrayList<>();
-    private final Map<String, Function> functionStore = new ConcurrentHashMap<>();
+    private final List<Identifier> noPermissionTables = new ArrayList<>();
+    private final List<Identifier> noPermissionViews = new ArrayList<>();
+    private final Map<Identifier, Function> functionStore = new ConcurrentHashMap<>();
     private final RESTCatalogModelHandler modelHandler =
             new RESTCatalogModelHandler(databaseStore, databaseLifecycleLocks);
-    private final Map<String, List<String>> columnAuthHandler = new HashMap<>();
-    private final Map<String, List<Predicate>> rowFilterAuthHandler = new HashMap<>();
-    private final Map<String, Map<String, Transform>> columnMaskingAuthHandler = new HashMap<>();
+    private final Map<Identifier, List<String>> columnAuthHandler = new HashMap<>();
+    private final Map<Identifier, List<Predicate>> rowFilterAuthHandler = new HashMap<>();
+    private final Map<Identifier, Map<String, Transform>> columnMaskingAuthHandler =
+            new HashMap<>();
     public final ConfigResponse configResponse;
     public final String warehouse;
 
@@ -317,10 +318,9 @@ public class RESTCatalogServer {
     }
 
     public void setTableSchema(Identifier identifier, TableSchema schema) {
-        TableMetadata metadata = tableMetadataStore.get(identifier.getFullName());
+        TableMetadata metadata = tableMetadataStore.get(identifier);
         tableMetadataStore.put(
-                identifier.getFullName(),
-                new TableMetadata(schema, metadata.isExternal(), metadata.uuid()));
+                identifier, new TableMetadata(schema, metadata.isExternal(), metadata.uuid()));
     }
 
     public void shutdown() throws IOException {
@@ -337,17 +337,16 @@ public class RESTCatalogServer {
         TableSnapshot tableSnapshot =
                 new TableSnapshot(
                         snapshot, recordCount, fileSizeInBytes, fileCount, lastFileCreationTime);
-        tableLatestSnapshotStore.put(identifier.getFullName(), tableSnapshot);
-        tableWithSnapshotId2SnapshotStore.put(
-                geTableFullNameWithSnapshotId(identifier, snapshot.id()), tableSnapshot);
+        tableLatestSnapshotStore.put(identifier, tableSnapshot);
+        snapshots(identifier).put(snapshot.id(), tableSnapshot);
     }
 
     public void setDataToken(Identifier identifier, RESTToken token) {
-        DataTokenStore.putDataToken(warehouse, identifier.getFullName(), token);
+        DataTokenStore.putDataToken(warehouse, identifier, token);
     }
 
     public void removeDataToken(Identifier identifier) {
-        DataTokenStore.removeDataToken(warehouse, identifier.getFullName());
+        DataTokenStore.removeDataToken(warehouse, identifier);
     }
 
     public void setPartitionListingSupported(boolean partitionListingSupported) {
@@ -391,30 +390,30 @@ public class RESTCatalogServer {
     }
 
     public void addNoPermissionTable(Identifier identifier) {
-        noPermissionTables.add(identifier.getFullName());
+        noPermissionTables.add(identifier);
     }
 
     public void addNoPermissionView(Identifier identifier) {
-        noPermissionViews.add(identifier.getFullName());
+        noPermissionViews.add(identifier);
     }
 
     public void addTableColumnAuth(Identifier identifier, List<String> select) {
-        columnAuthHandler.put(identifier.getFullName(), select);
+        columnAuthHandler.put(identifier, select);
     }
 
     public void setRowFilterAuth(Identifier identifier, List<Predicate> rowFilters) {
         if (rowFilters == null) {
-            rowFilterAuthHandler.remove(identifier.getFullName());
+            rowFilterAuthHandler.remove(identifier);
         } else {
-            rowFilterAuthHandler.put(identifier.getFullName(), rowFilters);
+            rowFilterAuthHandler.put(identifier, rowFilters);
         }
     }
 
     public void setColumnMaskingAuth(Identifier identifier, Map<String, Transform> columnMasking) {
         if (columnMasking == null) {
-            columnMaskingAuthHandler.remove(identifier.getFullName());
+            columnMaskingAuthHandler.remove(identifier);
         } else {
-            columnMaskingAuthHandler.put(identifier.getFullName(), columnMasking);
+            columnMaskingAuthHandler.put(identifier, columnMasking);
         }
     }
 
@@ -436,7 +435,7 @@ public class RESTCatalogServer {
     }
 
     public RESTToken getDataToken(Identifier identifier) {
-        return DataTokenStore.getDataToken(warehouse, identifier.getFullName());
+        return DataTokenStore.getDataToken(warehouse, identifier);
     }
 
     public Map<String, String> getHeader(RecordedRequest request) {
@@ -643,10 +642,10 @@ public class RESTCatalogServer {
                                         : null;
                         if (identifier != null && ResourcePaths.TABLES.equals(resources[1])) {
                             if (!identifier.isSystemTable()
-                                    && !tableMetadataStore.containsKey(identifier.getFullName())) {
+                                    && !tableMetadataStore.containsKey(identifier)) {
                                 throw new Catalog.TableNotExistException(identifier);
                             }
-                            if (noPermissionTables.contains(identifier.getFullName())) {
+                            if (noPermissionTables.contains(identifier)) {
                                 throw new Catalog.TableNoPermissionException(identifier);
                             }
                         }
@@ -672,12 +671,12 @@ public class RESTCatalogServer {
                                         || isListPartitionsByFilter)) {
                             return mockResponse(new ErrorResponse(null, null, "", 501), 501);
                         } else if (isDropPartitions) {
-                            synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {
+                            synchronized (tableLifecycleLocks.lock(identifier)) {
                                 return dropPartitionsHandle(restAuthParameter.data(), identifier);
                             }
                         } else if (isPartitions) {
                             if ("POST".equals(restAuthParameter.method())) {
-                                synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {
+                                synchronized (tableLifecycleLocks.lock(identifier)) {
                                     return partitionsApiHandle(
                                             restAuthParameter.method(),
                                             restAuthParameter.data(),
@@ -736,21 +735,20 @@ public class RESTCatalogServer {
                         } else if (isTableAuth) {
                             return authTable(identifier, restAuthParameter.data());
                         } else if (isCommitSnapshot) {
-                            synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {
+                            synchronized (tableLifecycleLocks.lock(identifier)) {
                                 return commitTableHandle(identifier, restAuthParameter.data());
                             }
                         } else if (isRollbackTable) {
                             RollbackTableRequest requestBody =
                                     parseRequest(data, RollbackTableRequest.class);
-                            if (noPermissionTables.contains(identifier.getFullName())) {
+                            if (noPermissionTables.contains(identifier)) {
                                 throw new Catalog.TableNoPermissionException(identifier);
                             }
-                            if (!tableMetadataStore.containsKey(identifier.getFullName())) {
+                            if (!tableMetadataStore.containsKey(identifier)) {
                                 throw new Catalog.TableNotExistException(identifier);
                             }
                             MockRESTMessage.validateRollbackHead(
-                                    requestBody,
-                                    tableLatestSnapshotStore.get(identifier.getFullName()));
+                                    requestBody, tableLatestSnapshotStore.get(identifier));
                             if (requestBody.getInstant() instanceof Instant.SnapshotInstant) {
                                 long snapshotId =
                                         ((Instant.SnapshotInstant) requestBody.getInstant())
@@ -994,7 +992,7 @@ public class RESTCatalogServer {
                                     "akSecret",
                                     "akSecret" + currentTimeMillis),
                             currentTimeMillis);
-            DataTokenStore.putDataToken(warehouse, tableIdentifier.getFullName(), dataToken);
+            DataTokenStore.putDataToken(warehouse, tableIdentifier, dataToken);
         }
         GetTableTokenResponse getTableTokenResponse =
                 new GetTableTokenResponse(dataToken.token(), dataToken.expireAtMillis());
@@ -1004,10 +1002,10 @@ public class RESTCatalogServer {
     }
 
     private MockResponse snapshotHandle(Identifier identifier) throws Exception {
-        if (!tableMetadataStore.containsKey(identifier.getFullName())) {
+        if (!tableMetadataStore.containsKey(identifier)) {
             throw new Catalog.TableNotExistException(identifier);
         }
-        TableMetadata tableMetadata = tableMetadataStore.get(identifier.getFullName());
+        TableMetadata tableMetadata = tableMetadataStore.get(identifier);
         if (tableMetadata.isExternal()) {
             ErrorResponse response =
                     new ErrorResponse(
@@ -1019,7 +1017,7 @@ public class RESTCatalogServer {
         }
         RESTResponse response;
         Optional<TableSnapshot> snapshotOptional =
-                Optional.ofNullable(tableLatestSnapshotStore.get(identifier.getFullName()));
+                Optional.ofNullable(tableLatestSnapshotStore.get(identifier));
         if (!snapshotOptional.isPresent()) {
             response =
                     new ErrorResponse(
@@ -1087,8 +1085,8 @@ public class RESTCatalogServer {
     }
 
     private Optional<MockResponse> checkTablePartitioned(Identifier identifier) {
-        if (tableMetadataStore.containsKey(identifier.getFullName())) {
-            TableMetadata tableMetadata = tableMetadataStore.get(identifier.getFullName());
+        if (tableMetadataStore.containsKey(identifier)) {
+            TableMetadata tableMetadata = tableMetadataStore.get(identifier);
             boolean partitioned =
                     CoreOptions.fromMap(tableMetadata.schema().options())
                             .partitionedTableInMetastore();
@@ -1104,16 +1102,16 @@ public class RESTCatalogServer {
 
     private MockResponse authTable(Identifier identifier, String data) throws Exception {
         AuthTableQueryRequest requestBody = parseRequest(data, AuthTableQueryRequest.class);
-        if (noPermissionTables.contains(identifier.getFullName())) {
+        if (noPermissionTables.contains(identifier)) {
             throw new Catalog.TableNoPermissionException(identifier);
         }
 
-        TableMetadata metadata = tableMetadataStore.get(identifier.getFullName());
+        TableMetadata metadata = tableMetadataStore.get(identifier);
         if (metadata == null) {
             throw new Catalog.TableNotExistException(identifier);
         }
         synchronized (policyLock(metadata.uuid())) {
-            TableMetadata current = tableMetadataStore.get(identifier.getFullName());
+            TableMetadata current = tableMetadataStore.get(identifier);
             if (current == null || !current.uuid().equals(metadata.uuid())) {
                 throw new Catalog.TableNotExistException(identifier);
             }
@@ -1123,7 +1121,7 @@ public class RESTCatalogServer {
 
     private MockResponse authTable(
             Identifier identifier, AuthTableQueryRequest requestBody, TableMetadata metadata) {
-        List<String> columnAuth = columnAuthHandler.get(identifier.getFullName());
+        List<String> columnAuth = columnAuthHandler.get(identifier);
         if (columnAuth != null) {
             List<String> select = requestBody.select();
             if (select == null) {
@@ -1142,12 +1140,10 @@ public class RESTCatalogServer {
         }
         List<Predicate> rowFilters =
                 new ArrayList<>(
-                        rowFilterAuthHandler.getOrDefault(
-                                identifier.getFullName(), Collections.emptyList()));
+                        rowFilterAuthHandler.getOrDefault(identifier, Collections.emptyList()));
         Map<String, Transform> columnMasking =
                 new HashMap<>(
-                        columnMaskingAuthHandler.getOrDefault(
-                                identifier.getFullName(), Collections.emptyMap()));
+                        columnMaskingAuthHandler.getOrDefault(identifier, Collections.emptyMap()));
         for (Map.Entry<PolicyKey, DataPolicy> entry : policyStore.entrySet()) {
             if (!entry.getKey().tableUuid.equals(metadata.uuid())
                     || !appliesToQueryPrincipal(entry.getValue())) {
@@ -1213,10 +1209,10 @@ public class RESTCatalogServer {
 
     private MockResponse commitTableHandle(Identifier identifier, String data) throws Exception {
         CommitTableRequest requestBody = parseRequest(data, CommitTableRequest.class);
-        if (noPermissionTables.contains(identifier.getFullName())) {
+        if (noPermissionTables.contains(identifier)) {
             throw new Catalog.TableNoPermissionException(identifier);
         }
-        if (!tableMetadataStore.containsKey(identifier.getFullName())) {
+        if (!tableMetadataStore.containsKey(identifier)) {
             throw new Catalog.TableNotExistException(identifier);
         }
         return commitSnapshot(
@@ -1230,8 +1226,7 @@ public class RESTCatalogServer {
     private MockResponse rollbackTableByIdHandle(Identifier identifier, long snapshotId)
             throws Exception {
         FileStoreTable table = getFileTable(identifier);
-        String identifierWithSnapshotId = geTableFullNameWithSnapshotId(identifier, snapshotId);
-        TableSnapshot toSnapshot = tableWithSnapshotId2SnapshotStore.get(identifierWithSnapshotId);
+        TableSnapshot toSnapshot = snapshots(identifier).get(snapshotId);
         if (toSnapshot == null) {
             return mockResponse(
                     new ErrorResponse(
@@ -1244,7 +1239,7 @@ public class RESTCatalogServer {
                         Collections.singletonMap(SNAPSHOT_CLEAN_EMPTY_DIRECTORIES.key(), "true"));
         table.rollbackTo(snapshotId);
         cleanSnapshot(identifier, snapshotId, latestSnapshotId);
-        tableLatestSnapshotStore.put(identifier.getFullName(), toSnapshot);
+        tableLatestSnapshotStore.put(identifier, toSnapshot);
         return new MockResponse().setResponseCode(200);
     }
 
@@ -1254,9 +1249,8 @@ public class RESTCatalogServer {
         boolean isExist = table.tagManager().tagExists(tagName);
         if (isExist) {
             Snapshot snapshot = table.tagManager().getOrThrow(tagName).trimToSnapshot();
-            String identifierWithSnapshotId =
-                    geTableFullNameWithSnapshotId(identifier, snapshot.id());
-            if (tableWithSnapshotId2SnapshotStore.containsKey(identifierWithSnapshotId)) {
+            TableSnapshot toSnapshot = snapshots(identifier).get(snapshot.id());
+            if (toSnapshot != null) {
                 table =
                         table.copy(
                                 Collections.singletonMap(
@@ -1264,9 +1258,7 @@ public class RESTCatalogServer {
                 long latestSnapshotId = table.snapshotManager().latestSnapshotId();
                 table.rollbackTo(tagName);
                 cleanSnapshot(identifier, snapshot.id(), latestSnapshotId);
-                tableLatestSnapshotStore.put(
-                        identifier.getFullName(),
-                        tableWithSnapshotId2SnapshotStore.get(identifierWithSnapshotId));
+                tableLatestSnapshotStore.put(identifier, toSnapshot);
                 return new MockResponse().setResponseCode(200);
             }
         }
@@ -1276,10 +1268,10 @@ public class RESTCatalogServer {
 
     private MockResponse rollbackSchemaHandle(Identifier identifier, String data) throws Exception {
         RollbackSchemaRequest requestBody = parseRequest(data, RollbackSchemaRequest.class);
-        if (noPermissionTables.contains(identifier.getFullName())) {
+        if (noPermissionTables.contains(identifier)) {
             throw new Catalog.TableNoPermissionException(identifier);
         }
-        if (!tableMetadataStore.containsKey(identifier.getFullName())) {
+        if (!tableMetadataStore.containsKey(identifier)) {
             throw new Catalog.TableNotExistException(identifier);
         }
         FileStoreTable table = getFileTable(identifier);
@@ -1302,8 +1294,7 @@ public class RESTCatalogServer {
             throws IOException {
         if (latestSnapshotId > snapshotId) {
             for (long i = snapshotId + 1; i < latestSnapshotId + 1; i++) {
-                tableWithSnapshotId2SnapshotStore.remove(
-                        geTableFullNameWithSnapshotId(identifier, i));
+                snapshots(identifier).remove(i);
             }
         }
     }
@@ -1317,7 +1308,6 @@ public class RESTCatalogServer {
                 List<String> functions =
                         (new ArrayList<>(functionStore.keySet()))
                                 .stream()
-                                        .map(n -> Identifier.fromString(n))
                                         .filter(
                                                 identifier ->
                                                         identifier
@@ -1339,7 +1329,7 @@ public class RESTCatalogServer {
                     if (!databaseStore.containsKey(databaseName)) {
                         throw new Catalog.DatabaseNotExistException(databaseName);
                     }
-                    if (!functionStore.containsKey(identity.getFullName())) {
+                    if (!functionStore.containsKey(identity)) {
                         Function function =
                                 new FunctionImpl(
                                         identity,
@@ -1349,7 +1339,7 @@ public class RESTCatalogServer {
                                         requestBody.definitions(),
                                         requestBody.comment(),
                                         requestBody.options());
-                        functionStore.put(identity.getFullName(), function);
+                        functionStore.put(identity, function);
                         return new MockResponse().setResponseCode(200);
                     } else {
                         throw new Catalog.FunctionAlreadyExistException(
@@ -1375,15 +1365,15 @@ public class RESTCatalogServer {
     private MockResponse functionApiHandlerInDatabase(
             Identifier identifier, String method, String data, Map<String, String> parameters)
             throws Exception {
-        if (!functionStore.containsKey(identifier.getFullName())) {
+        if (!functionStore.containsKey(identifier)) {
             throw new Catalog.FunctionNotExistException(identifier);
         }
-        Function function = functionStore.get(identifier.getFullName());
+        Function function = functionStore.get(identifier);
         switch (method) {
             case "DELETE":
                 permissionStore.executeAtomically(
                         () -> {
-                            functionStore.remove(identifier.getFullName());
+                            functionStore.remove(identifier);
                             permissionStore.removeFunction(identifier);
                             return null;
                         });
@@ -1451,7 +1441,7 @@ public class RESTCatalogServer {
                                 newDefinitions,
                                 newComment,
                                 newOptions);
-                functionStore.put(identifier.getFullName(), function);
+                functionStore.put(identifier, function);
                 break;
             default:
                 return new MockResponse().setResponseCode(404);
@@ -1495,7 +1485,6 @@ public class RESTCatalogServer {
             String databaseName, Map<String, String> parameters) {
         String namePattern = parameters.get(FUNCTION_NAME_PATTERN);
         return functionStore.keySet().stream()
-                .map(Identifier::fromString)
                 .filter(identifier -> identifier.getDatabaseName().equals(databaseName))
                 .filter(
                         identifier ->
@@ -1504,8 +1493,7 @@ public class RESTCatalogServer {
                                                 identifier.getObjectName(), namePattern)))
                 .map(
                         identifier -> {
-                            return toGetFunctionResponse(
-                                    functionStore.get(identifier.getFullName()));
+                            return toGetFunctionResponse(functionStore.get(identifier));
                         })
                 .collect(Collectors.toList());
     }
@@ -1735,24 +1723,22 @@ public class RESTCatalogServer {
     }
 
     private void removeDatabaseTableState(String databaseName) {
-        List<String> tableNames =
+        List<Identifier> tables =
                 tableMetadataStore.keySet().stream()
-                        .filter(
-                                tableName ->
-                                        databaseName.equals(
-                                                Identifier.fromString(tableName).getDatabaseName()))
+                        .filter(identifier -> databaseName.equals(identifier.getDatabaseName()))
                         .collect(Collectors.toList());
-        for (String tableName : tableNames) {
-            synchronized (tableLifecycleLocks.lock(tableName)) {
-                TableMetadata metadata = tableMetadataStore.get(tableName);
+        for (Identifier identifier : tables) {
+            synchronized (tableLifecycleLocks.lock(identifier)) {
+                TableMetadata metadata = tableMetadataStore.get(identifier);
                 if (metadata == null) {
                     continue;
                 }
                 synchronized (policyLock(metadata.uuid())) {
-                    if (tableMetadataStore.remove(tableName, metadata)) {
+                    if (tableMetadataStore.remove(identifier, metadata)) {
                         removePolicies(metadata.uuid());
-                        tableLatestSnapshotStore.remove(tableName);
-                        tablePartitionsStore.remove(tableName);
+                        tableLatestSnapshotStore.remove(identifier);
+                        snapshotsByTable.remove(identifier);
+                        tablePartitionsStore.remove(identifier);
                     }
                 }
             }
@@ -1769,10 +1755,8 @@ public class RESTCatalogServer {
                 : new Object[] {databaseLifecycleLock(right), databaseLifecycleLock(left)};
     }
 
-    private static void removeDatabaseObjects(Map<String, ?> objects, String databaseName) {
-        objects.keySet()
-                .removeIf(
-                        name -> databaseName.equals(Identifier.fromString(name).getDatabaseName()));
+    private static void removeDatabaseObjects(Map<Identifier, ?> objects, String databaseName) {
+        objects.keySet().removeIf(identifier -> databaseName.equals(identifier.getDatabaseName()));
     }
 
     private MockResponse tablesHandle(
@@ -1793,8 +1777,8 @@ public class RESTCatalogServer {
                         if (!databaseStore.containsKey(databaseName)) {
                             throw new Catalog.DatabaseNotExistException(databaseName);
                         }
-                        synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {
-                            if (tableMetadataStore.containsKey(identifier.getFullName())) {
+                        synchronized (tableLifecycleLocks.lock(identifier)) {
+                            if (tableMetadataStore.containsKey(identifier)) {
                                 throw new Catalog.TableAlreadyExistException(identifier);
                             }
                             Schema schema = requestBody.getSchema();
@@ -1814,7 +1798,7 @@ public class RESTCatalogServer {
                                                 UUID.randomUUID().toString(),
                                                 isExternal);
                             }
-                            tableMetadataStore.put(identifier.getFullName(), tableMetadata);
+                            tableMetadataStore.put(identifier, tableMetadata);
                         }
                     }
                     return new MockResponse().setResponseCode(200);
@@ -1830,8 +1814,8 @@ public class RESTCatalogServer {
         String tableNamePattern = parameters.get(TABLE_NAME_PATTERN);
         String tableType = parameters.get(TABLE_TYPE);
         List<String> tables = new ArrayList<>();
-        for (Map.Entry<String, TableMetadata> entry : tableMetadataStore.entrySet()) {
-            Identifier identifier = Identifier.fromString(entry.getKey());
+        for (Map.Entry<Identifier, TableMetadata> entry : tableMetadataStore.entrySet()) {
+            Identifier identifier = entry.getKey();
             if (databaseName.equals(identifier.getDatabaseName())
                     && (Objects.isNull(tableNamePattern)
                             || matchNamePattern(identifier.getTableName(), tableNamePattern))) {
@@ -1913,8 +1897,8 @@ public class RESTCatalogServer {
         String tableNamePattern = parameters.get(TABLE_NAME_PATTERN);
         String tableType = parameters.get(TABLE_TYPE);
         List<GetTableResponse> tableDetails = new ArrayList<>();
-        for (Map.Entry<String, TableMetadata> entry : tableMetadataStore.entrySet()) {
-            Identifier identifier = Identifier.fromString(entry.getKey());
+        for (Map.Entry<Identifier, TableMetadata> entry : tableMetadataStore.entrySet()) {
+            Identifier identifier = entry.getKey();
             if (databaseName.equals(identifier.getDatabaseName())
                     && (Objects.isNull(tableNamePattern)
                             || matchNamePattern(identifier.getTableName(), tableNamePattern))) {
@@ -1980,8 +1964,8 @@ public class RESTCatalogServer {
         String tableNamePattern = parameters.get(TABLE_NAME_PATTERN);
         String databaseNamePattern = parameters.get(DATABASE_NAME_PATTERN);
         List<Identifier> tables = new ArrayList<>();
-        for (Map.Entry<String, TableMetadata> entry : tableMetadataStore.entrySet()) {
-            Identifier identifier = Identifier.fromString(entry.getKey());
+        for (Map.Entry<Identifier, TableMetadata> entry : tableMetadataStore.entrySet()) {
+            Identifier identifier = entry.getKey();
             if ((Objects.isNull(databaseNamePattern))
                     || matchNamePattern(identifier.getDatabaseName(), databaseNamePattern)
                             && (Objects.isNull(tableNamePattern)
@@ -2009,10 +1993,10 @@ public class RESTCatalogServer {
 
     private MockResponse tableByIdHandle(String requestPath) throws Exception {
         String tableId = StringUtils.substringAfterLast(requestPath, "/");
-        for (Map.Entry<String, TableMetadata> entry : tableMetadataStore.entrySet()) {
+        for (Map.Entry<Identifier, TableMetadata> entry : tableMetadataStore.entrySet()) {
             TableMetadata tableMetadata = entry.getValue();
             if (tableId.equals(tableMetadata.uuid())) {
-                Identifier identifier = Identifier.fromString(entry.getKey());
+                Identifier identifier = entry.getKey();
                 return tableHandle("GET", "", identifier);
             }
         }
@@ -2025,7 +2009,7 @@ public class RESTCatalogServer {
     private MockResponse tableHandle(String method, String data, Identifier identifier)
             throws Exception {
         RESTResponse response;
-        if (noPermissionTables.contains(identifier.getFullName())) {
+        if (noPermissionTables.contains(identifier)) {
             throw new Catalog.TableNoPermissionException(identifier);
         }
         switch (method) {
@@ -2035,7 +2019,7 @@ public class RESTCatalogServer {
                     TableSchema schema = catalog.loadTableSchema(identifier);
                     tableMetadata = createTableMetadata(identifier, schema, null, false);
                 } else {
-                    tableMetadata = tableMetadataStore.get(identifier.getFullName());
+                    tableMetadata = tableMetadataStore.get(identifier);
                 }
                 Schema schema = tableMetadata.schema().toSchema();
                 String path = schema.options().remove(PATH.key());
@@ -2059,13 +2043,13 @@ public class RESTCatalogServer {
                 alterTableImpl(identifier, requestBody.getChanges());
                 return new MockResponse().setResponseCode(200);
             case "DELETE":
-                synchronized (tableLifecycleLocks.lock(identifier.getFullName())) {
-                    tableMetadata = tableMetadataStore.get(identifier.getFullName());
+                synchronized (tableLifecycleLocks.lock(identifier)) {
+                    tableMetadata = tableMetadataStore.get(identifier);
                     if (tableMetadata == null) {
                         return new MockResponse().setResponseCode(404);
                     }
                     synchronized (policyLock(tableMetadata.uuid())) {
-                        TableMetadata current = tableMetadataStore.get(identifier.getFullName());
+                        TableMetadata current = tableMetadataStore.get(identifier);
                         if (current == null || !current.uuid().equals(tableMetadata.uuid())) {
                             return new MockResponse().setResponseCode(404);
                         }
@@ -2078,9 +2062,10 @@ public class RESTCatalogServer {
                         }
                         removePolicies(current.uuid());
                         permissionStore.removeTable(identifier);
-                        tableMetadataStore.remove(identifier.getFullName(), current);
-                        tableLatestSnapshotStore.remove(identifier.getFullName());
-                        tablePartitionsStore.remove(identifier.getFullName());
+                        tableMetadataStore.remove(identifier, current);
+                        tableLatestSnapshotStore.remove(identifier);
+                        snapshotsByTable.remove(identifier);
+                        tablePartitionsStore.remove(identifier);
                     }
                 }
                 return new MockResponse().setResponseCode(200);
@@ -2092,12 +2077,12 @@ public class RESTCatalogServer {
     private MockResponse replaceTableHandle(Identifier identifier, String data) throws Exception {
         ReplaceTableRequest requestBody = parseRequest(data, ReplaceTableRequest.class);
         Schema newSchema = requestBody.getSchema();
-        TableMetadata tableMetadata = tableMetadataStore.get(identifier.getFullName());
+        TableMetadata tableMetadata = tableMetadataStore.get(identifier);
         if (tableMetadata == null) {
             throw new Catalog.TableNotExistException(identifier);
         }
         synchronized (policyLock(tableMetadata.uuid())) {
-            TableMetadata current = tableMetadataStore.get(identifier.getFullName());
+            TableMetadata current = tableMetadataStore.get(identifier);
             if (current == null || !current.uuid().equals(tableMetadata.uuid())) {
                 throw new Catalog.TableNotExistException(identifier);
             }
@@ -2122,17 +2107,17 @@ public class RESTCatalogServer {
             TableMetadata newTableMetadata =
                     createTableMetadata(
                             identifier, replacedSchema, current.uuid(), current.isExternal());
-            tableMetadataStore.put(identifier.getFullName(), newTableMetadata);
+            tableMetadataStore.put(identifier, newTableMetadata);
             FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
             Snapshot truncateSnapshot = table.snapshotManager().latestSnapshot();
             if (truncateSnapshot != null) {
                 tableLatestSnapshotStore.put(
-                        identifier.getFullName(),
-                        new TableSnapshot(truncateSnapshot, 0L, 0L, 0L, 0L));
+                        identifier, new TableSnapshot(truncateSnapshot, 0L, 0L, 0L, 0L));
             } else {
-                tableLatestSnapshotStore.remove(identifier.getFullName());
+                tableLatestSnapshotStore.remove(identifier);
+                snapshotsByTable.remove(identifier);
             }
-            tablePartitionsStore.remove(identifier.getFullName());
+            tablePartitionsStore.remove(identifier);
         }
         return new MockResponse().setResponseCode(200);
     }
@@ -2152,23 +2137,22 @@ public class RESTCatalogServer {
                 if (!databaseStore.containsKey(toTable.getDatabaseName())) {
                     throw new Catalog.DatabaseNotExistException(toTable.getDatabaseName());
                 }
-                if (noPermissionTables.contains(fromTable.getFullName())) {
+                if (noPermissionTables.contains(fromTable)) {
                     throw new Catalog.TableNoPermissionException(fromTable);
                 }
-                Object[] tableLocks =
-                        tableLifecycleLocks.ordered(fromTable.getFullName(), toTable.getFullName());
+                Object[] tableLocks = tableLifecycleLocks.ordered(fromTable, toTable);
                 synchronized (tableLocks[0]) {
                     synchronized (tableLocks[1]) {
-                        TableMetadata observed = tableMetadataStore.get(fromTable.getFullName());
+                        TableMetadata observed = tableMetadataStore.get(fromTable);
                         if (observed == null) {
                             throw new Catalog.TableNotExistException(fromTable);
                         }
                         synchronized (policyLock(observed.uuid())) {
-                            TableMetadata current = tableMetadataStore.get(fromTable.getFullName());
+                            TableMetadata current = tableMetadataStore.get(fromTable);
                             if (current == null || !current.uuid().equals(observed.uuid())) {
                                 throw new Catalog.TableNotExistException(fromTable);
                             }
-                            if (tableMetadataStore.containsKey(toTable.getFullName())) {
+                            if (tableMetadataStore.containsKey(toTable)) {
                                 throw new Catalog.TableAlreadyExistException(toTable);
                             }
                             if (!isFormatTable(current.schema().toSchema())
@@ -2181,9 +2165,9 @@ public class RESTCatalogServer {
                                             current.schema(),
                                             current.uuid(),
                                             current.isExternal());
-                            tableMetadataStore.remove(fromTable.getFullName(), current);
-                            tableMetadataStore.put(toTable.getFullName(), renamedMetadata);
-                            renamePartitionState(fromTable, toTable);
+                            tableMetadataStore.remove(fromTable, current);
+                            tableMetadataStore.put(toTable, renamedMetadata);
+                            renameTableState(fromTable, toTable);
                             permissionStore.renameTable(fromTable, toTable);
                         }
                     }
@@ -2193,13 +2177,19 @@ public class RESTCatalogServer {
         return new MockResponse().setResponseCode(200);
     }
 
-    private void renamePartitionState(Identifier source, Identifier destination) {
-        String sourceName = source.getFullName();
-        String destinationName = destination.getFullName();
-        tablePartitionsStore.remove(destinationName);
-        List<Partition> partitions = tablePartitionsStore.remove(sourceName);
-        if (partitions != null) {
-            tablePartitionsStore.put(destinationName, partitions);
+    private void renameTableState(Identifier source, Identifier destination) {
+        moveTableState(tableLatestSnapshotStore, source, destination);
+        moveTableState(snapshotsByTable, source, destination);
+        moveTableState(tablePartitionsStore, source, destination);
+    }
+
+    private static <T> void moveTableState(
+            Map<Identifier, T> store, Identifier source, Identifier destination) {
+        T value = store.remove(source);
+        if (value == null) {
+            store.remove(destination);
+        } else {
+            store.put(destination, value);
         }
     }
 
@@ -2210,9 +2200,9 @@ public class RESTCatalogServer {
         switch (method) {
             case "GET":
                 List<Partition> partitions = new ArrayList<>();
-                for (Map.Entry<String, List<Partition>> entry : tablePartitionsStore.entrySet()) {
-                    String objectName = Identifier.fromString(entry.getKey()).getObjectName();
-                    if (objectName.equals(tableIdentifier.getObjectName())) {
+                for (Map.Entry<Identifier, List<Partition>> entry :
+                        tablePartitionsStore.entrySet()) {
+                    if (entry.getKey().equals(tableIdentifier)) {
                         partitions.addAll(
                                 entry.getValue().stream()
                                         .filter(
@@ -2231,14 +2221,14 @@ public class RESTCatalogServer {
                         RESTCatalogPartitionSupport.canonicalizeRequestedOptions(
                                 request, catalogContext, partitionOptionsCreateSupported);
                 String tableName = tableIdentifier.getFullName();
-                TableMetadata tableMetadata = tableMetadataStore.get(tableName);
+                TableMetadata tableMetadata = tableMetadataStore.get(tableIdentifier);
                 if (tableMetadata == null) {
                     throw new Catalog.TableNotExistException(tableIdentifier);
                 }
                 List<Partition> storedPartitions =
                         RESTCatalogPartitionSupport.copyPartitions(
                                 tablePartitionsStore.getOrDefault(
-                                        tableName, Collections.emptyList()));
+                                        tableIdentifier, Collections.emptyList()));
                 Set<Map<String, String>> existingSpecs =
                         storedPartitions.stream().map(Partition::spec).collect(Collectors.toSet());
                 if (!request.ignoreIfExists()) {
@@ -2310,7 +2300,7 @@ public class RESTCatalogServer {
                         request.replaceStatistics());
                 MockResponse response =
                         mockResponse(new CreatePartitionsResponse(created, existed), 200);
-                tablePartitionsStore.put(tableName, storedPartitions);
+                tablePartitionsStore.put(tableIdentifier, storedPartitions);
                 return response;
             default:
                 return new MockResponse().setResponseCode(404);
@@ -2409,8 +2399,7 @@ public class RESTCatalogServer {
             throws Exception {
         DropPartitionsRequest request = parseRequest(data, DropPartitionsRequest.class);
         List<Partition> storedPartitions =
-                tablePartitionsStore.computeIfAbsent(
-                        tableIdentifier.getFullName(), ignored -> new ArrayList<>());
+                tablePartitionsStore.computeIfAbsent(tableIdentifier, ignored -> new ArrayList<>());
         Set<Map<String, String>> existingSpecs =
                 storedPartitions.stream().map(Partition::spec).collect(Collectors.toSet());
         List<Map<String, String>> missing = new ArrayList<>();
@@ -2455,7 +2444,7 @@ public class RESTCatalogServer {
         if (request.getFilter() == null || request.getFilter().isEmpty()) {
             return mockResponse(new ErrorResponse(null, null, "filter is required", 400), 400);
         }
-        TableMetadata metadata = tableMetadataStore.get(tableIdentifier.getFullName());
+        TableMetadata metadata = tableMetadataStore.get(tableIdentifier);
         RowType partitionType = metadata == null ? null : metadata.schema().logicalPartitionType();
         String defaultPartName =
                 metadata == null
@@ -2475,8 +2464,7 @@ public class RESTCatalogServer {
         }
         List<Partition> partitions = new ArrayList<>();
         for (Partition partition :
-                tablePartitionsStore.getOrDefault(
-                        tableIdentifier.getFullName(), Collections.emptyList())) {
+                tablePartitionsStore.getOrDefault(tableIdentifier, Collections.emptyList())) {
             boolean patternMatched =
                     request.getPartitionNamePattern() == null
                             || matchNamePattern(
@@ -2526,9 +2514,8 @@ public class RESTCatalogServer {
             List<Map<String, String>> partitionSpecs) {
         List<Partition> partitions = new ArrayList<>();
         Set<Map<String, String>> partitionSpecSet = new HashSet<>(partitionSpecs);
-        for (Map.Entry<String, List<Partition>> entry : tablePartitionsStore.entrySet()) {
-            String objectName = Identifier.fromString(entry.getKey()).getObjectName();
-            if (objectName.equals(tableIdentifier.getObjectName())) {
+        for (Map.Entry<Identifier, List<Partition>> entry : tablePartitionsStore.entrySet()) {
+            if (entry.getKey().equals(tableIdentifier)) {
                 for (Partition partition : entry.getValue()) {
                     if (partitionSpecSet.contains(partition.spec())) {
                         partitions.add(partition);
@@ -2561,7 +2548,7 @@ public class RESTCatalogServer {
                     nextBranchDropResponse = null;
                     if (dropResponse == null || applyNextBranchDrop) {
                         table.deleteBranch(branch);
-                        tableMetadataStore.remove(branchIdentifier.getFullName());
+                        tableMetadataStore.remove(branchIdentifier);
                     }
                     return dropResponse == null
                             ? new MockResponse().setResponseCode(200)
@@ -2582,8 +2569,7 @@ public class RESTCatalogServer {
                                             identifier.getTableName(),
                                             branch);
                             tableLatestSnapshotStore.put(
-                                    identifier.getFullName(),
-                                    tableLatestSnapshotStore.get(branchIdentifier.getFullName()));
+                                    identifier, tableLatestSnapshotStore.get(branchIdentifier));
                         }
                     } else {
                         CreateBranchRequest requestBody =
@@ -2601,11 +2587,9 @@ public class RESTCatalogServer {
                                         identifier.getTableName(),
                                         requestBody.branch());
                         tableLatestSnapshotStore.put(
-                                branchIdentifier.getFullName(),
-                                tableLatestSnapshotStore.get(identifier.getFullName()));
+                                branchIdentifier, tableLatestSnapshotStore.get(identifier));
                         tableMetadataStore.put(
-                                branchIdentifier.getFullName(),
-                                tableMetadataStore.get(identifier.getFullName()));
+                                branchIdentifier, tableMetadataStore.get(identifier));
                     }
                     return new MockResponse().setResponseCode(200);
                 default:
@@ -2857,10 +2841,10 @@ public class RESTCatalogServer {
                                     schema.dialects(),
                                     schema.comment(),
                                     schema.options());
-                    if (viewStore.containsKey(identifier.getFullName())) {
+                    if (viewStore.containsKey(identifier)) {
                         throw new Catalog.ViewAlreadyExistException(identifier);
                     }
-                    viewStore.put(identifier.getFullName(), view);
+                    viewStore.put(identifier, view);
                 }
                 return new MockResponse().setResponseCode(200);
             default:
@@ -2871,7 +2855,6 @@ public class RESTCatalogServer {
     private List<String> listViews(String databaseName, Map<String, String> parameters) {
         String viewNamePattern = parameters.get(VIEW_NAME_PATTERN);
         return viewStore.keySet().stream()
-                .map(Identifier::fromString)
                 .filter(identifier -> identifier.getDatabaseName().equals(databaseName))
                 .map(Identifier::getTableName)
                 .filter(
@@ -2937,7 +2920,6 @@ public class RESTCatalogServer {
             String databaseName, Map<String, String> parameters) {
         String viewNamePattern = parameters.get(VIEW_NAME_PATTERN);
         return viewStore.keySet().stream()
-                .map(Identifier::fromString)
                 .filter(identifier -> identifier.getDatabaseName().equals(databaseName))
                 .filter(
                         identifier ->
@@ -2946,7 +2928,7 @@ public class RESTCatalogServer {
                                                 identifier.getTableName(), viewNamePattern)))
                 .map(
                         identifier -> {
-                            View view = viewStore.get(identifier.getFullName());
+                            View view = viewStore.get(identifier);
                             ViewSchema schema =
                                     new ViewSchema(
                                             view.rowType().getFields(),
@@ -2993,8 +2975,7 @@ public class RESTCatalogServer {
         String namePattern = parameters.get(FUNCTION_NAME_PATTERN);
         String databaseNamePattern = parameters.get(DATABASE_NAME_PATTERN);
         List<Identifier> fullFunctions = new ArrayList<>();
-        for (Map.Entry<String, Function> entry : functionStore.entrySet()) {
-            Identifier identifier = Identifier.fromString(entry.getKey());
+        for (Identifier identifier : functionStore.keySet()) {
             if ((Objects.isNull(databaseNamePattern))
                     || matchNamePattern(identifier.getDatabaseName(), databaseNamePattern)
                             && (Objects.isNull(namePattern)
@@ -3030,8 +3011,7 @@ public class RESTCatalogServer {
         String viewNamePattern = parameters.get(VIEW_NAME_PATTERN);
         String databaseNamePattern = parameters.get(DATABASE_NAME_PATTERN);
         List<Identifier> fullViews = new ArrayList<>();
-        for (Map.Entry<String, View> entry : viewStore.entrySet()) {
-            Identifier identifier = Identifier.fromString(entry.getKey());
+        for (Identifier identifier : viewStore.keySet()) {
             if ((Objects.isNull(databaseNamePattern))
                     || matchNamePattern(identifier.getDatabaseName(), databaseNamePattern)
                             && (Objects.isNull(viewNamePattern)
@@ -3056,14 +3036,14 @@ public class RESTCatalogServer {
     private MockResponse viewHandleInDatabase(
             String method, Identifier identifier, String requestData) throws Exception {
         RESTResponse response;
-        if (noPermissionViews.contains(identifier.getFullName())) {
+        if (noPermissionViews.contains(identifier)) {
             throw new Catalog.ViewNoPermissionException(identifier);
         }
-        if (viewStore.containsKey(identifier.getFullName())) {
+        if (viewStore.containsKey(identifier)) {
             switch (method) {
                 case "GET":
-                    if (viewStore.containsKey(identifier.getFullName())) {
-                        View view = viewStore.get(identifier.getFullName());
+                    if (viewStore.containsKey(identifier)) {
+                        View view = viewStore.get(identifier);
                         ViewSchema schema =
                                 new ViewSchema(
                                         view.rowType().getFields(),
@@ -3087,16 +3067,16 @@ public class RESTCatalogServer {
                 case "DELETE":
                     permissionStore.executeAtomically(
                             () -> {
-                                viewStore.remove(identifier.getFullName());
+                                viewStore.remove(identifier);
                                 permissionStore.removeView(identifier);
                                 return null;
                             });
                     return new MockResponse().setResponseCode(200);
                 case "POST":
-                    if (viewStore.containsKey(identifier.getFullName())) {
+                    if (viewStore.containsKey(identifier)) {
                         AlterViewRequest request =
                                 parseRequest(requestData, AlterViewRequest.class);
-                        ViewImpl view = (ViewImpl) viewStore.get(identifier.getFullName());
+                        ViewImpl view = (ViewImpl) viewStore.get(identifier);
                         HashMap<String, String> newDialects = new HashMap<>(view.dialects());
                         Map<String, String> newOptions = new HashMap<>(view.options());
                         String newComment = view.comment().orElse(null);
@@ -3152,7 +3132,7 @@ public class RESTCatalogServer {
                                         newDialects,
                                         newComment,
                                         newOptions);
-                        viewStore.put(identifier.getFullName(), view);
+                        viewStore.put(identifier, view);
                         return new MockResponse().setResponseCode(200);
                     } else {
                         throw new Catalog.ViewNotExistException(identifier);
@@ -3178,21 +3158,21 @@ public class RESTCatalogServer {
                 if (!databaseStore.containsKey(toView.getDatabaseName())) {
                     throw new Catalog.DatabaseNotExistException(toView.getDatabaseName());
                 }
-                if (noPermissionViews.contains(fromView.getFullName())) {
+                if (noPermissionViews.contains(fromView)) {
                     throw new Catalog.ViewNoPermissionException(fromView);
                 }
-                if (!viewStore.containsKey(fromView.getFullName())) {
+                if (!viewStore.containsKey(fromView)) {
                     throw new Catalog.ViewNotExistException(fromView);
                 }
-                if (viewStore.containsKey(toView.getFullName())) {
+                if (viewStore.containsKey(toView)) {
                     throw new Catalog.ViewAlreadyExistException(toView);
                 }
                 permissionStore.executeAtomically(
                         () -> {
-                            if (viewStore.containsKey(fromView.getFullName())) {
-                                View view = viewStore.get(fromView.getFullName());
-                                viewStore.remove(fromView.getFullName());
-                                viewStore.put(toView.getFullName(), view);
+                            if (viewStore.containsKey(fromView)) {
+                                View view = viewStore.get(fromView);
+                                viewStore.remove(fromView);
+                                viewStore.put(toView, view);
                                 permissionStore.renameView(fromView, toView);
                             }
                             return null;
@@ -3205,10 +3185,10 @@ public class RESTCatalogServer {
     protected void alterTableImpl(Identifier identifier, List<SchemaChange> changes)
             throws Catalog.TableNotExistException, Catalog.ColumnAlreadyExistException,
                     Catalog.ColumnNotExistException {
-        TableMetadata tableMetadata = tableMetadataStore.get(identifier.getFullName());
+        TableMetadata tableMetadata = tableMetadataStore.get(identifier);
         if (tableMetadata != null) {
             synchronized (policyLock(tableMetadata.uuid())) {
-                TableMetadata current = tableMetadataStore.get(identifier.getFullName());
+                TableMetadata current = tableMetadataStore.get(identifier);
                 if (current == null || !current.uuid().equals(tableMetadata.uuid())) {
                     throw new Catalog.TableNotExistException(identifier);
                 }
@@ -3231,7 +3211,7 @@ public class RESTCatalogServer {
                                         candidateSchema,
                                         current.uuid(),
                                         current.isExternal());
-                        tableMetadataStore.put(identifier.getFullName(), newTableMetadata);
+                        tableMetadataStore.put(identifier, newTableMetadata);
                         permissionStore.evolveTableColumns(
                                 identifier, current.schema(), candidateSchema);
                         return;
@@ -3243,7 +3223,7 @@ public class RESTCatalogServer {
                     TableMetadata newTableMetadata =
                             createTableMetadata(
                                     identifier, newSchema, current.uuid(), current.isExternal());
-                    tableMetadataStore.put(identifier.getFullName(), newTableMetadata);
+                    tableMetadataStore.put(identifier, newTableMetadata);
                 } catch (Catalog.TableNotExistException
                         | Catalog.ColumnAlreadyExistException
                         | Catalog.ColumnNotExistException
@@ -3256,8 +3236,8 @@ public class RESTCatalogServer {
         }
     }
 
-    private String geTableFullNameWithSnapshotId(Identifier identifier, long snapshotId) {
-        return String.format("%s-%d", identifier.getFullName(), snapshotId);
+    private Map<Long, TableSnapshot> snapshots(Identifier identifier) {
+        return snapshotsByTable.computeIfAbsent(identifier, ignored -> new HashMap<>());
     }
 
     public static volatile boolean commitSuccessThrowException = false;
@@ -3269,10 +3249,10 @@ public class RESTCatalogServer {
             Snapshot snapshot,
             List<PartitionStatistics> statistics)
             throws Catalog.TableNotExistException {
-        if (!tableMetadataStore.containsKey(identifier.getFullName())) {
+        if (!tableMetadataStore.containsKey(identifier)) {
             throw new Catalog.TableNotExistException(identifier);
         }
-        boolean isExternal = tableMetadataStore.get(identifier.getFullName()).isExternal();
+        boolean isExternal = tableMetadataStore.get(identifier).isExternal();
         if (isExternal) {
             new ErrorResponse(
                     ErrorResponse.RESOURCE_TYPE_TABLE,
@@ -3284,7 +3264,7 @@ public class RESTCatalogServer {
         if (!tableId.equals(table.catalogEnvironment().uuid())) {
             throw new Catalog.TableNotExistException(identifier);
         }
-        TableSnapshot currentSnapshot = tableLatestSnapshotStore.get(identifier.getFullName());
+        TableSnapshot currentSnapshot = tableLatestSnapshotStore.get(identifier);
         String currentSnapshotUuid =
                 currentSnapshot == null ? null : currentSnapshot.snapshot().uuid();
         if (!Objects.equals(currentSnapshotUuid, baseSnapshotUuid)) {
@@ -3307,7 +3287,7 @@ public class RESTCatalogServer {
             // update snapshot and stats
             tableSnapshot =
                     tableLatestSnapshotStore.compute(
-                            identifier.getFullName(),
+                            identifier,
                             (k, old) -> {
                                 long recordCount = 0;
                                 long fileSizeInBytes = 0;
@@ -3338,18 +3318,17 @@ public class RESTCatalogServer {
                                         fileCount,
                                         lastFileCreationTime);
                             });
-            tableWithSnapshotId2SnapshotStore.put(
-                    geTableFullNameWithSnapshotId(identifier, snapshot.id()), tableSnapshot);
+            snapshots(identifier).put(snapshot.id(), tableSnapshot);
             // upsert partitions stats
-            if (!tablePartitionsStore.containsKey(identifier.getFullName())) {
+            if (!tablePartitionsStore.containsKey(identifier)) {
                 if (statistics != null) {
                     List<Partition> newPartitions =
                             statistics.stream().map(this::toPartition).collect(Collectors.toList());
-                    tablePartitionsStore.put(identifier.getFullName(), newPartitions);
+                    tablePartitionsStore.put(identifier, newPartitions);
                 }
             } else {
                 tablePartitionsStore.compute(
-                        identifier.getFullName(),
+                        identifier,
                         (k, oldPartitions) -> {
                             if (oldPartitions == null || statistics == null) {
                                 return oldPartitions;
@@ -3489,7 +3468,7 @@ public class RESTCatalogServer {
     }
 
     private FileStoreTable getFileTable(Identifier identifier) {
-        TableMetadata tableMetadata = tableMetadataStore.get(identifier.getFullName());
+        TableMetadata tableMetadata = tableMetadataStore.get(identifier);
         TableSchema schema = tableMetadata.schema();
         CatalogEnvironment catalogEnv =
                 new CatalogEnvironment(
@@ -3637,7 +3616,7 @@ public class RESTCatalogServer {
         }
         PermissionResource resource = assignment.getResource();
         Identifier identifier = Identifier.create(resource.getDatabase(), resource.getTable());
-        TableMetadata metadata = tableMetadataStore.get(identifier.getFullName());
+        TableMetadata metadata = tableMetadataStore.get(identifier);
         RESTColumnPermissionSupport.ValidationError error =
                 RESTColumnPermissionSupport.validate(assignment, metadata);
         return error == null
@@ -3666,25 +3645,21 @@ public class RESTCatalogServer {
                         databaseStore.containsKey(resource.getDatabase())
                                 && tableMetadataStore.containsKey(
                                         Identifier.create(
-                                                        resource.getDatabase(), resource.getTable())
-                                                .getFullName());
+                                                resource.getDatabase(), resource.getTable()));
                 break;
             case FUNCTION:
                 exists =
                         databaseStore.containsKey(resource.getDatabase())
                                 && functionStore.containsKey(
                                         Identifier.create(
-                                                        resource.getDatabase(),
-                                                        resource.getFunction())
-                                                .getFullName());
+                                                resource.getDatabase(), resource.getFunction()));
                 break;
             case VIEW:
                 exists =
                         databaseStore.containsKey(resource.getDatabase())
                                 && viewStore.containsKey(
                                         Identifier.create(
-                                                        resource.getDatabase(), resource.getView())
-                                                .getFullName());
+                                                resource.getDatabase(), resource.getView()));
                 break;
             default:
                 exists = false;
@@ -3839,7 +3814,7 @@ public class RESTCatalogServer {
         Identifier identifier =
                 Identifier.create(
                         policy.getResource().getDatabase(), policy.getResource().getTable());
-        TableMetadata metadata = tableMetadataStore.get(identifier.getFullName());
+        TableMetadata metadata = tableMetadataStore.get(identifier);
         if (!CoreOptions.fromMap(metadata.schema().options()).queryAuthEnabled()) {
             return mockResponse(
                     new ErrorResponse(
@@ -3885,7 +3860,7 @@ public class RESTCatalogServer {
     @Nullable
     private TableMetadata tableMetadata(PermissionResource resource) {
         return tableMetadataStore.get(
-                Identifier.create(resource.getDatabase(), resource.getTable()).getFullName());
+                Identifier.create(resource.getDatabase(), resource.getTable()));
     }
 
     private Object policyLock(String tableUuid) {
@@ -3943,7 +3918,9 @@ public class RESTCatalogServer {
             return functionResponse.name();
         } else if (entity instanceof Identifier) {
             Identifier identifier = (Identifier) entity;
-            return identifier.getFullName();
+            return identifier.getDatabaseName().contains(".")
+                    ? identifier.getEscapedFullName()
+                    : identifier.getFullName();
         } else {
             return entity.toString();
         }

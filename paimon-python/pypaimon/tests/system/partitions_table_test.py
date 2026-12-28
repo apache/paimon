@@ -29,7 +29,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.system.partitions_table import PartitionsTable
@@ -136,6 +136,9 @@ class PartitionsTableTest(unittest.TestCase):
                 self.assertIsNone(value)
 
     def test_aggregates_deleted_record_count(self):
+        # The manifest entries below are supplied by a Python reader mock.
+        self.catalog = CatalogFactory.create({
+            "warehouse": os.path.join(self.tmp, "warehouse"), "native.enabled": False})
         self._create_partitioned_table()
         self._write_two_partitions()
 
@@ -179,7 +182,7 @@ class PartitionsTableTest(unittest.TestCase):
             "deletion_vectors_enabled",
             return_value=True,
         ), patch(
-            "pypaimon.table.system.partitions_table.IndexFileHandler.scan",
+            "pypaimon.manifest.reader.IndexManifestFileReader.read_snapshot",
             return_value=entries,
         ):
             arrow_table = _read(table)
@@ -195,7 +198,7 @@ class PartitionsTableTest(unittest.TestCase):
     def test_creation_times_use_java_gap_and_overlap_resolution(self):
         import os
         import time
-        from pypaimon.table.system.system_table import metadata_epoch_millis, metadata_local_millis
+        from pypaimon.execution.python.read.system.timestamps import metadata_epoch_millis, metadata_local_millis
         original = os.environ.get('TZ')
         try:
             os.environ['TZ'] = 'America/New_York'

@@ -102,6 +102,11 @@ class RESTBaseTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
+    def assertTableType(self, table, python_type):
+        from pypaimon.catalog.rust_catalog import RustCatalog
+        from pypaimon.table.rust_table import RustTable
+        self.assertIsInstance(table, RustTable if isinstance(self.rest_catalog, RustCatalog) else python_type)
+
     def tearDown(self):
         # Shutdown server
         self.server.shutdown()

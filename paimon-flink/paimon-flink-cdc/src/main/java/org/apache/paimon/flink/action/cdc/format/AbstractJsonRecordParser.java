@@ -39,6 +39,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -86,24 +87,21 @@ public abstract class AbstractJsonRecordParser extends AbstractRecordParser {
         fillDefaultTypes(record, schemaBuilder);
         Map<String, Object> recordMap =
                 convertValue(record, new TypeReference<Map<String, Object>>() {});
-        Map<String, String> rowData =
-                recordMap.entrySet().stream()
-                        .filter(entry -> Objects.nonNull(entry.getKey()))
-                        .collect(
-                                Collectors.toMap(
-                                        Map.Entry::getKey,
-                                        entry -> {
-                                            if (Objects.nonNull(entry.getValue())
-                                                    && !TypeUtils.isBasicType(entry.getValue())) {
-                                                try {
-                                                    return writeValueAsString(entry.getValue());
-                                                } catch (JsonProcessingException e) {
-                                                    LOG.error("Failed to deserialize record.", e);
-                                                    return Objects.toString(entry.getValue());
-                                                }
-                                            }
-                                            return Objects.toString(entry.getValue());
-                                        }));
+        Map<String, String> rowData = new HashMap<>();
+        for (Map.Entry<String, Object> entry : recordMap.entrySet()) {
+            if (entry.getKey() == null) {
+                continue;
+            }
+            Object value = entry.getValue();
+            if (value != null && !TypeUtils.isBasicType(value)) {
+                try {
+                    value = writeValueAsString(value);
+                } catch (JsonProcessingException e) {
+                    LOG.error("Failed to deserialize record.", e);
+                }
+            }
+            rowData.put(entry.getKey(), Objects.toString(value, null));
+        }
         evalComputedAndMetadataColumns(rowData, schemaBuilder);
 
         return rowData;

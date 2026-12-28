@@ -18,11 +18,22 @@
 import pyarrow as pa
 
 
+def write_value_schema(table, schema):
+    """Java's KV value type can persist DELETEs with only keys and sequence."""
+    from pypaimon.common.options.core_options import MergeEngine
+
+    if (not table.is_primary_key_table or table.cross_partition_update
+            or table.options.merge_engine() != MergeEngine.DEDUPLICATE):
+        return schema
+    required = set(table.primary_keys + table.options.sequence_field())
+    return pa.schema([field if field.name in required else field.with_nullable(True)
+                      for field in schema], metadata=schema.metadata)
+
+
 def _pandas_write_schema(table, schema):
     """Keep ignored events available for the normal row-kind NULL checks."""
     if table is None or not table.is_primary_key_table:
         return schema
-    from pypaimon.write.row_kind import write_value_schema
     schema = write_value_schema(table, schema)
     options = table.options
     raw = options.options.to_map()
@@ -43,8 +54,8 @@ def _pandas_write_batch(table, dataframe, schema, table_schema):
     if table is not None and schema.names != table_schema.names:
         from pypaimon.table.bucket_mode import BucketMode
         required = list(table.partition_keys)
-        if table.bucket_mode() == BucketMode.HASH_FIXED and table.options.bucket() > 1:
-            required.extend(table.table_schema.bucket_keys)
+        if BucketMode.from_table(table) == BucketMode.HASH_FIXED and table.options.bucket() > 1:
+            required.extend(table.schema().bucket_keys)
         row_kind_field = table.options.options.to_map().get('rowkind.field')
         if row_kind_field is not None:
             required.append(row_kind_field)
@@ -78,7 +89,28 @@ def _write_ray(writer, dataset, overwrite=False, concurrency=None, ray_remote_ar
 
 def postpone_distributed_write_options(table, bucket_plan, overwrite):
     """Build a distributed bucket plan before worker writers receive data."""
-    from pypaimon.write.backend_dispatch import create_postpone_bucket_planner
     return {'postpone_bucket_planner': create_postpone_bucket_planner(
         table, known_num_buckets=(bucket_plan.as_dict() if bucket_plan is not None
                                   else {} if overwrite else None))}
+
+
+def create_postpone_bucket_planner(table, known_num_buckets=None):
+    """Resolve metadata before Ray materializes or writes any input."""
+    return table._write.create_postpone_bucket_planner(table, known_num_buckets)
+
+
+def create_input_router(table, bucket_plan=None):
+    """Select bucket routing before a distributed task receives input rows."""
+    return table._write.create_input_router(table, bucket_plan)
+
+
+def create_dynamic_bucket_assigner_router(table, num_channels, num_assigners):
+    """Select routing to dynamic bucket assigners before a task receives rows."""
+    return table._write.create_dynamic_bucket_assigner_router(table, num_channels, num_assigners)
+
+
+def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id,
+                                   ignore_existing=False, base_snapshot_id=None):
+    """Select restoration before assignment; authorization failures are terminal."""
+    return table._write.create_dynamic_bucket_assigner(
+        table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)

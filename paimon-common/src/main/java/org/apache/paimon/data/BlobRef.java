@@ -24,6 +24,8 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.UriReader;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.Objects;
 
@@ -40,10 +42,19 @@ public class BlobRef implements Blob {
 
     private final UriReader uriReader;
     private final BlobDescriptor descriptor;
+    @Nullable private final BlobViewStruct accessLogReference;
 
     public BlobRef(UriReader uriReader, BlobDescriptor descriptor) {
+        this(uriReader, descriptor, null);
+    }
+
+    public BlobRef(
+            UriReader uriReader,
+            BlobDescriptor descriptor,
+            @Nullable BlobViewStruct accessLogReference) {
         this.uriReader = uriReader;
         this.descriptor = descriptor;
+        this.accessLogReference = accessLogReference;
     }
 
     @Override
@@ -71,15 +82,23 @@ public class BlobRef implements Blob {
 
     @Override
     public BlobDescriptor toDescriptor() {
+        BlobAccessLogger.logDescriptor(accessLogReference);
         return descriptor;
     }
 
     @Override
     public SeekableInputStream newInputStream() throws IOException {
-        return new OffsetSeekableInputStream(
-                uriReader.newInputStream(descriptor.uri()),
-                descriptor.offset(),
-                descriptor.length());
+        SeekableInputStream stream =
+                new OffsetSeekableInputStream(
+                        uriReader.newInputStream(descriptor.uri()),
+                        descriptor.offset(),
+                        descriptor.length());
+        logContentAccess();
+        return stream;
+    }
+
+    void logContentAccess() {
+        BlobAccessLogger.logContent(accessLogReference);
     }
 
     /** Package-private, see {@link ReusingBlobRefStreamProvider}. */

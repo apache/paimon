@@ -32,14 +32,14 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.write.commit_message import CommitMessage
 
 
-_PLANNERS = ['python', pytest.param('native', marks=[pytest.mark.native_plan, pytest.mark.skipif(
+_PLANNERS = ['python', pytest.param('native', marks=[pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(),
     reason='pypaimon-rust>=0.4.0 required for native DV paths')])]
 
@@ -49,8 +49,7 @@ def _table(tmp_path, layout, first_partition='a', partition_type=None, legacy_pa
     catalog.create_database('db', True)
     options = {
         'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'scan.native-plan.enabled': 'false',
-        'index-file-in-data-file-dir': str(layout.startswith('bucket')).lower(),
+        'deletion-vectors.enabled': 'true', 'index-file-in-data-file-dir': str(layout.startswith('bucket')).lower(),
         'partition.legacy-name': str(legacy_partition_name).lower(),
     }
     if layout == 'bucket-external':
@@ -70,7 +69,8 @@ def _table(tmp_path, layout, first_partition='a', partition_type=None, legacy_pa
     table = catalog.get_table('db.t')
     # Seed through Python with deterministic row-id ordering. Updates and
     # reads below exercise the configured backend against Java index paths.
-    builder = table.copy({'write.native.enabled': 'false'}).new_batch_write_builder()
+    seed = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': False})
+    builder = seed.get_table('db.t').new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         writer.write_arrow(pa.Table.from_pydict({
@@ -179,10 +179,11 @@ def test_bucket_dv_requires_java_directory(tmp_path, planner, wrong_directory):
 
 @pytest.mark.parametrize('file_uri', [False, True])
 @pytest.mark.parametrize('escaped_root', [False, True])
+@pytest.mark.python_only
 def test_floating_bucket_dv_does_not_search_python_directory(tmp_path, file_uri, escaped_root):
     if escaped_root:
         tmp_path = tmp_path / 'root%2Fdir'
-    table = _table(tmp_path, 'bucket', 0.1, pa.float32()).copy({'read.native.enabled': 'false'})
+    table = _table(tmp_path, 'bucket', 0.1, pa.float32())
     _delete(table, [0])
     entry = _entries(table, 2)[0]
     factory = table.path_factory()
@@ -474,7 +475,7 @@ def test_multiple_dv_index_files_in_one_bucket_keep_all_deletions(tmp_path, plan
         commit.close()
     _delete(table, [0, 4])
     old = _entries(table, 3)[0]
-    deleter = PythonTableDeleteByRowId().initialize(table)
+    deleter = PythonTableDeleteByRowId(table)
     _, vectors = deleter._read_existing_deletion_vectors(old.partition, old.bucket, 3)
     assert len(vectors) == 2
     # Java rolls DV index files by target size, so one bucket can legitimately

@@ -16,15 +16,6 @@
 # under the License.
 
 from pypaimon.write.bucket_plan import PostponeBucketPlan
-from pypaimon.write.bucket_planning import PostponeBucketPlanning
+from pypaimon.write.input_adapter import create_postpone_bucket_planner as PostponeBucketPlanner
 
 __all__ = ["PostponeBucketPlan", "PostponeBucketPlanner"]
-
-
-class PostponeBucketPlanner(PostponeBucketPlanning):
-    """Plan fixed bucket counts for postpone batch writes."""
-
-    @staticmethod
-    def _load_bucket_metadata(table):
-        from pypaimon.write.backend_dispatch import load_postpone_bucket_metadata
-        return load_postpone_bucket_metadata(table)

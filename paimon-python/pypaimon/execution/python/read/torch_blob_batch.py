@@ -62,19 +62,30 @@ def _references(table, name, file, ranges):
         reader.close()
 
 
-def _payloads(read, files, name, parallelism):
+def _payloads(read, files, name, parallelism, session):
+    from pypaimon.common.file_io import FileIO
+
     table = read.table
-    budget = read._MAX_TOTAL_BLOB_WORKERS
+    budget = session.capacity
+    if session.auto_oss:
+        parallelism = budget
     workers = min(budget, len(files), read._resolve_parallelism(None, len(files)))
 
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
-        return dict(zip(ids, table.file_io.read_blobs_concurrent(blobs, limit)))
+        fetch_blobs = table.file_io.read_blobs_concurrent
+        if getattr(fetch_blobs, '__func__', None) is FileIO.read_blobs_concurrent:
+            values = fetch_blobs(blobs, limit, _session=session)
+        else:
+            values = fetch_blobs(blobs, limit)
+        return dict(zip(ids, values))
 
     def one_file(pair):
         return fetch(_references(table, name, *pair), read._cap_blob_parallelism(workers, parallelism))
 
     if workers == 1:
+        if session.auto_oss and len(files) > 1:
+            return fetch([ref for pair in files for ref in _references(table, name, *pair)], budget)
         return {k: v for pair in files for k, v in one_file(pair).items()}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         if parallelism < budget:
@@ -85,17 +96,25 @@ def _payloads(read, files, name, parallelism):
         return fetch([ref for part in parts for ref in part], budget)
 
 
-def try_read_blob_batch(read, splits, row_ids, name, parallelism):
+def try_read_blob_batch(dataset, splits, row_ids):
     """Return ordered rows or None when the general merge path is required."""
+    read = dataset.table_read
+    parallelism = dataset._blob_parallelism
     options = read.table.options
     fields = read.read_type
-    if (read.output_projection is not None
+    if (options.query_auth_enabled or options.read_parallelism() is not None
+            or read.output_projection is not None
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or read.predicate is not None or read.limit is not None
             or options.blob_as_descriptor() or options.blob_descriptor_fields()
             or options.blob_view_fields() or options.video_frame_fields()
             or len({f.name for f in fields}) != len(fields)):
         return None
+    from pypaimon.read.reader.field_indices import blob_field_indices
+    blobs = blob_field_indices(fields)
+    if len(blobs) != 1 or len(fields) < 2:
+        return None
+    name = fields[blobs.pop()].name
     files = _aligned_files(read, splits, name)
     if not files:
         return None
@@ -108,7 +127,7 @@ def try_read_blob_batch(read, splits, row_ids, name, parallelism):
     # and physical row IDs. Neither side needs the other's result to start.
     with ThreadPoolExecutor(max_workers=1) as executor:
         pending = executor.submit(id_read.to_arrow, splits, blob_parallelism=parallelism)
-        payloads = _payloads(read, files, name, parallelism or 1)
+        payloads = _payloads(read, files, name, parallelism or 1, dataset._range_session())
         records = pending.result().to_pylist()
 
     by_id = {row[key]: row for row in records}

@@ -63,10 +63,22 @@ under the License.
             <td>Write blob field using blob descriptor rather than blob bytes.</td>
         </tr>
         <tr>
+            <td><h5>blob-compaction.delete-ratio-threshold</h5></td>
+            <td style="word-wrap: break-word;">0.2</td>
+            <td>Double</td>
+            <td>Minimum fraction of deleted rows that triggers blob deletion-vector reclamation when blob-compaction.remove-deleted-payloads is enabled. The calculation excludes rows whose payloads were already removed. When a blob column's files contiguously align with a normal data file's row-ID range and deletion-vector cardinality metadata is available, planning first screens the normal file as a whole against this threshold without reading physical deletion-vector bitmaps (so standalone reclamation starts once the aligned anchor group reaches the threshold), and the worker then re-evaluates each individual blob file against this threshold using its exact deletion count. Otherwise, planning evaluates each blob file directly. Multi-file merges remove deleted payloads even below this threshold. Must be finite and in (0.0, 1.0].</td>
+        </tr>
+        <tr>
             <td><h5>blob-compaction.enabled</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
             <td>Whether to compact blob files when compacting a data evolution table.</td>
+        </tr>
+        <tr>
+            <td><h5>blob-compaction.remove-deleted-payloads</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether blob compaction replaces the payloads of rows marked as deleted by deletion vectors with NULL placeholders, preserving row IDs and deletion vectors. Requires blob-compaction.enabled and deletion-vectors.enabled.</td>
         </tr>
         <tr>
             <td><h5>blob-descriptor-field</h5></td>
@@ -939,12 +951,6 @@ under the License.
             <td>The max parallelism of Flink/Spark for building global index.</td>
         </tr>
         <tr>
-            <td><h5>global-index.build.max-shard</h5></td>
-            <td style="word-wrap: break-word;">32</td>
-            <td>Integer</td>
-            <td>The preferred max number of shards for building global index. If the number of shards calculated by 'global-index.row-count-per-shard' exceeds this value, max-shard will be automatically increased to accommodate the data volume while keeping 'global-index.row-count-per-shard' unchanged.</td>
-        </tr>
-        <tr>
             <td><h5>global-index.column-update-action</h5></td>
             <td style="word-wrap: break-word;">THROW_ERROR</td>
             <td><p>Enum</p></td>
@@ -1160,12 +1166,6 @@ Mainly to resolve data skew on primary keys. We recommend starting with 64 mb wh
             <td style="word-wrap: break-word;">(none)</td>
             <td>Duration</td>
             <td>The discovery interval of lookup continuous reading. This is used as an SQL hint. If it's not configured, the lookup function will fallback to 'continuous.discovery-interval'.</td>
-        </tr>
-        <tr>
-            <td><h5>lookup.hash-load-factor</h5></td>
-            <td style="word-wrap: break-word;">0.75</td>
-            <td>Float</td>
-            <td>The index load factor for lookup.</td>
         </tr>
         <tr>
             <td><h5>lookup.merge-buffer-size</h5></td>
@@ -1733,6 +1733,12 @@ For an internal format table in a REST catalog, it also makes the catalog own th
             <td style="word-wrap: break-word;">(none)</td>
             <td>Long</td>
             <td>Optional timestamp used in case of "from-timestamp" scan mode. If there is no snapshot earlier than this time, the earliest snapshot will be chosen.</td>
+        </tr>
+        <tr>
+            <td><h5>scan.version</h5></td>
+            <td style="word-wrap: break-word;">(none)</td>
+            <td>String</td>
+            <td>Specify the version to read for time travel, as in 'VERSION AS OF'. Use a tag name, a snapshot ID, or a watermark such as 'watermark-123'. A matching tag takes precedence.</td>
         </tr>
         <tr>
             <td><h5>scan.watermark</h5></td>

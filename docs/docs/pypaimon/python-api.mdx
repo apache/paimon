@@ -45,6 +45,26 @@ Use the Python API to manage catalogs and control table reads, writes, and commi
 
 Connect to filesystem, JDBC, or REST catalogs. Create databases and tables, define partition and primary keys, and alter schemas.
 
+`catalog.get_table()` returns a `Table`. Use its builders so that planning and reading use the same table implementation.
+
+```python
+from pypaimon import Table
+
+def preview(table: Table):
+    builder = table.new_read_builder().with_limit(10)
+    splits = builder.new_scan().plan().splits()
+    return builder.new_read().to_arrow(splits)
+
+table = catalog.get_table("default.events")
+print(table.full_name(), table.field_names, table.partition_keys, table.primary_keys)
+print(preview(table))
+print(preview(catalog.get_table("default.events$snapshots")))
+```
+
+Use `table.row_type()` for the logical schema, `table.comment()` for the comment, and `table.options()` for the option map. Apply overrides with `table.copy({"read.parallelism": "2"})`. To open a Paimon table directly from its directory, use `Table.from_path(path)`.
+
+If you previously accessed the `comment` attribute of a format, object, or Iceberg table, use `table.comment()` instead.
+
 [Read the guide](./catalogs).
 
 ## Batch writes
@@ -53,6 +73,12 @@ Connect to filesystem, JDBC, or REST catalogs. Create databases and tables, defi
 <span id="commit-callback"></span>
 
 Write Arrow or pandas batches, publish a snapshot, overwrite data, and register commit callbacks.
+
+For format tables, create the writers and committer from the same overwrite builder. Each writer stages hidden files. Pass all writers' messages to one commit, including an empty list when there is no output. An empty overwrite clears an unpartitioned table or a fully specified partition. Dynamic partition overwrite replaces only partitions present in the output.
+
+Ray and Daft also stage format table appends. Only the task attempts selected by the coordinator publish files. A local append writer makes files visible as it writes them.
+
+Format tables publish files individually. Readers may see both old and new files during a commit. Avoid concurrent overwrite jobs on the same partition. If an older file uses the null partition marker as a literal value and the writer cannot safely replace the partition, the overwrite fails before publishing any files.
 
 [Read the guide](./writing).
 
@@ -72,6 +98,8 @@ Write Arrow or pandas batches, publish a snapshot, overwrite data, and register 
 <span id="predicate"></span>
 
 Push down predicates and projections, plan splits, and read Arrow, pandas, Python iterators, or DuckDB results. Includes incremental scans, sharding, and plan inspection.
+
+Use `table.pin_read_view()` on a Paimon table to keep the same snapshot and scan boundaries across reads. An empty pinned view stays empty after later commits. Format and object tables reject snapshot and incremental selectors.
 
 [Read the guide](./reading).
 

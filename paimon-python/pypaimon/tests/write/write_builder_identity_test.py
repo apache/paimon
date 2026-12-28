@@ -23,8 +23,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _table(tmp_path, postpone=False):
@@ -33,8 +32,6 @@ def _table(tmp_path, postpone=False):
     options = {
         'bucket': '-2' if postpone else '-1', 'postpone.default-bucket-num': '2',
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
     }
     if postpone:
         options.pop('row-tracking.enabled')

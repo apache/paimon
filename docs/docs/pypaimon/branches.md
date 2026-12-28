@@ -182,3 +182,16 @@ table.rollback_to('v3')  # tag name
 
 The `rollback_to` method accepts either an `int` (snapshot ID) or a `str` (tag name) and automatically dispatches
 to the appropriate rollback logic.
+
+### Rollback to Timestamp
+
+You can also rollback a table to the latest snapshot committed at or before a given timestamp (in Unix epoch milliseconds):
+
+```python
+table = catalog.get_table('database_name.table_name')
+
+# Rollback to the latest snapshot at or before timestamp 1767225600000
+table.rollback_to_timestamp(1767225600000)
+```
+
+Raises a `ValueError` if no snapshot exists at or before the given timestamp.

@@ -23,6 +23,14 @@ from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 class RoaringBitmap64Test(unittest.TestCase):
 
+    def test_inclusive_range_cardinality(self):
+        bitmap = RoaringBitmap64()
+        bitmap.add(0)
+        bitmap.add_range((1 << 32) - 1, (1 << 32) + 2)
+        self.assertEqual(1, bitmap.range_cardinality(0, 0))
+        self.assertEqual(0, bitmap.range_cardinality(1, 99))
+        self.assertEqual(3, bitmap.range_cardinality((1 << 32) - 1, (1 << 32) + 1))
+
     def test_to_range_list_empty(self):
         self.assertEqual([], RoaringBitmap64().to_range_list())
 

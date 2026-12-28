@@ -38,6 +38,7 @@ table = fixtures.table
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("mode", ["full", "fast"])
 @pytest.mark.parametrize("refine", [False, True])
+@pytest.mark.python_only
 def test_ray_applies_exact_row_filter_before_worker_top_k(table, ray_cluster, batch, mode, refine):
     scalar_index(table)
     table.raw_table = table.raw_table.copy({
@@ -147,7 +148,7 @@ def test_worker_filters_overlapping_scalar_shards_at_planned_snapshot(tmp_path, 
 
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("mode", ["exact", "candidate", "unavailable"])
-@pytest.mark.python_plan
+@pytest.mark.python_only
 def test_shared_scalar_index_is_evaluated_once_on_ray(table, tmp_path, ray_cluster, batch, mode):
     import os
     from pathlib import Path

@@ -79,6 +79,7 @@ class ProcessRowIdRangesTest(unittest.TestCase):
             "row-tracking.enabled": "true",
             "data-evolution.enabled": "true",
             "target-file-row-num": "3",
+            "write-only": "true",
         })
         self._write(target, 10)
 

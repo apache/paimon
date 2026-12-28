@@ -20,6 +20,7 @@ package org.apache.paimon.operation.commit;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.Snapshot.CommitKind;
+import org.apache.paimon.append.dataevolution.SerializationAssignment;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.errors.ErrorMessages;
 import org.apache.paimon.globalindex.CentroidIndexMeta;
@@ -30,6 +31,7 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.SimpleFileEntry;
@@ -50,6 +52,7 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.FileNotFoundException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -751,6 +754,7 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
         Map<BinaryRow, Map<Integer, RowRangeIndex>> active = new HashMap<>();
         Map<Long, TableSchema> schemas = new HashMap<>();
         Map<Pair<Long, List<String>>, Set<Integer>> fileFieldIds = new HashMap<>();
+        Snapshot previousSnapshot = null;
         for (long baseline = firstBaseline; baseline < latestSnapshot.id(); baseline++) {
             List<IndexManifestEntry> starting = byBaseline.get(baseline);
             if (starting != null) {
@@ -778,9 +782,21 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
                         });
             }
             Snapshot snapshot = snapshotManager.snapshot(baseline + 1);
-            for (ManifestEntry change :
+            List<ManifestEntry> changes =
                     commitScanner()
-                            .readIncrementalEntries(snapshot, new ArrayList<>(active.keySet()))) {
+                            .readIncrementalEntries(snapshot, new ArrayList<>(active.keySet()));
+            boolean rowPreservingCompact =
+                    !changes.isEmpty()
+                            && snapshot.commitKind() == CommitKind.COMPACT
+                            && isRowPreservingCompaction(
+                                    loadPreviousSnapshot(previousSnapshot, baseline),
+                                    snapshot,
+                                    changes);
+            previousSnapshot = snapshot;
+            if (rowPreservingCompact) {
+                continue;
+            }
+            for (ManifestEntry change : changes) {
                 DataFileMeta file = change.file();
                 Map<Integer, RowRangeIndex> fields = active.get(change.partition());
                 if (fields == null || file.firstRowId() == null) {
@@ -810,6 +826,70 @@ public class DataEvolutionConflictDetection extends ConflictDetection {
             }
         }
         return Optional.empty();
+    }
+
+    @Nullable
+    private Snapshot loadPreviousSnapshot(
+            @Nullable Snapshot cachedPrevious, long previousSnapshotId) {
+        if (cachedPrevious != null && cachedPrevious.id() == previousSnapshotId) {
+            return cachedPrevious;
+        }
+        try {
+            return snapshotManager.tryGetSnapshot(previousSnapshotId);
+        } catch (FileNotFoundException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Checks whether a {@link CommitKind#COMPACT} snapshot is a pure row-preserving compaction that
+     * keeps existing row IDs and column values intact.
+     */
+    private boolean isRowPreservingCompaction(
+            @Nullable Snapshot previous, Snapshot current, List<ManifestEntry> changes) {
+        if (previous == null || SerializationAssignment.planFile(current) != null) {
+            return false;
+        }
+        Long previousNextRowId = previous.nextRowId();
+        Long currentNextRowId = current.nextRowId();
+        if (previousNextRowId == null || !previousNextRowId.equals(currentNextRowId)) {
+            return false;
+        }
+
+        Map<BinaryRow, List<Range>> addedRanges = new HashMap<>();
+        Map<BinaryRow, List<Range>> deletedRanges = new HashMap<>();
+        for (ManifestEntry change : changes) {
+            DataFileMeta file = change.file();
+            if (file.firstRowId() == null) {
+                return false;
+            }
+            Range range = file.nonNullRowIdRange();
+            if (change.kind() == FileKind.ADD) {
+                if (file.fileSource().orElse(null) != FileSource.COMPACT
+                        || file.maxSequenceNumber() > previous.id()) {
+                    return false;
+                }
+                addedRanges
+                        .computeIfAbsent(change.partition(), ignored -> new ArrayList<>())
+                        .add(range);
+            } else {
+                deletedRanges
+                        .computeIfAbsent(change.partition(), ignored -> new ArrayList<>())
+                        .add(range);
+            }
+        }
+        if (!addedRanges.keySet().equals(deletedRanges.keySet())) {
+            return false;
+        }
+        for (Map.Entry<BinaryRow, List<Range>> deleted : deletedRanges.entrySet()) {
+            List<Range> mergedAdded =
+                    Range.sortAndMergeOverlap(addedRanges.get(deleted.getKey()), true);
+            List<Range> mergedDeleted = Range.sortAndMergeOverlap(deleted.getValue(), true);
+            if (!mergedAdded.equals(mergedDeleted)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private List<IndexManifestEntry> globalIndexFileAdditions(

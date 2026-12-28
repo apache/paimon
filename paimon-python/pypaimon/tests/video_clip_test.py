@@ -50,6 +50,10 @@ from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.utils.file_type import FileType
 
 
+def _clip_table(location, file_io):
+    return SimpleNamespace(location=lambda: location, file_io=file_io)
+
+
 def sample_mp4(*, vfr=False, audio=False, codec="libx264", b_frames=0, lookahead=False):
     av = pytest.importorskip("av")
     if codec not in av.codecs_available:
@@ -97,17 +101,89 @@ def sample_mp4(*, vfr=False, audio=False, codec="libx264", b_frames=0, lookahead
     return buf.getvalue()
 
 
+def frame_signatures(decoded):
+    return [(hashlib.sha256(f.to_ndarray(format="rgb24")).digest(), f.pts * f.time_base) for f in decoded]
+
+
 def frames(mp4):
     av = pytest.importorskip("av")
     with av.open(io.BytesIO(mp4)) as reader:
-        return [
-            (hashlib.sha256(f.to_ndarray(format="rgb24")).digest(), f.pts * f.time_base)
-            for f in reader.decode(video=0)
-        ]
+        return frame_signatures(reader.decode(video=0))
 
 
 def descriptor(buf, first=48):
     return VideoFrameDescriptor("oss://test/data.video", 57, len(buf), first)
+
+
+def clip_input(data, first=49, count=10):
+    d = descriptor(data, first)
+    streams = []
+
+    class Source(io.BytesIO):
+        def readinto(self, buffer):
+            pos = self.tell()
+            size = super().readinto(buffer)
+            assert d.offset <= pos <= pos + size <= d.offset + d.length
+            return size
+
+    def open_stream(uri):
+        assert uri == d.uri
+        stream = Source(b"x" * d.offset + data + b"outside")
+        streams.append(stream)
+        return stream
+
+    table = _clip_table("oss://test/", SimpleNamespace(new_input_stream=open_stream))
+    return VideoClip(table, d, count), streams
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"codec": "libx265"}, {"codec": "mpeg4"}, {"codec": "libaom-av1"},
+    {"vfr": True}, {"audio": True}, {"b_frames": 3}, {"codec": "mpeg4", "b_frames": 2},
+])
+def test_iter_frames_uses_clip_relative_indices(options):
+    data = sample_mp4(**options)
+    expected = frames(data)
+    # The interval crosses multiple GOPs and need not be independently copyable.
+    clip, streams = clip_input(data, first=5, count=77)
+    with clip:
+        assert frame_signatures(clip.iter_frames()) == expected[5:82]
+        order = [76, 0, 0, 7, 63, 62, 1]
+        assert frame_signatures(clip.iter_frames(indices=iter(order))) == [expected[i + 5] for i in order]
+        assert all(s.closed for s in streams)
+        assert clip.last_plan is None
+
+
+def test_iter_frames_close_and_invalid_indices():
+    clip, streams = clip_input(sample_mp4())
+    with clip:
+        a, b = clip.iter_frames(), clip.iter_frames(indices=[2, 4])
+        assert not list(clip.iter_frames(indices=[]))
+        assert not streams
+        next(a)
+        next(b)
+        a.close()
+        assert streams[0].closed and not streams[1].closed
+        for i, error in [(-1, IndexError), (10, IndexError), (False, TypeError), (1.5, TypeError)]:
+            with pytest.raises(error):
+                next(clip.iter_frames(indices=[i]))
+            assert len(streams) == 2
+    assert streams[1].closed
+    assert list(b) == []
+    with pytest.raises(ValueError, match="closed"):
+        clip.iter_frames()
+
+
+def test_iter_frames_rejects_corrupt_dependency():
+    av = pytest.importorskip("av")
+    data = bytearray(sample_mp4(codec="mpeg4"))
+    with av.open(io.BytesIO(data)) as source:
+        packet = next(p for i, p in enumerate(source.demux(video=0)) if i == 48)
+    # Retain the VOP header but damage the reference picture before this clip.
+    data[packet.pos + 14:packet.pos + packet.size] = bytes(packet.size - 14)
+    clip, streams = clip_input(data, first=49, count=10)
+    with clip, pytest.raises(OSError, match="Corrupt video frame"):
+        next(clip.iter_frames())
+    assert streams[0].closed
 
 
 def test_video_store_frame_ranges_and_ranged_blobs(tmp_path, monkeypatch):
@@ -128,10 +204,16 @@ def test_video_store_frame_ranges_and_ranged_blobs(tmp_path, monkeypatch):
         assert clip.first_frame.offset == selected.descriptor.offset + len(mp4)
         assert clip.first_frame.length == len(mp4)
         assert clip.plan().frames == 96
+    expected = frames(mp4)
     with store.get_object(key="video_001") as video:
         assert video.plan().frames == 96
+        assert frame_signatures(video.iter_frames()) == expected
     with store.get_object(key="video_001", range="frames=48-") as video:
         assert video.plan().frames == 48
+        assert frame_signatures(video.iter_frames()) == expected[48:]
+        assert frame_signatures(video.iter_frames(indices=[47])) == expected[-1:]
+        with pytest.raises(IndexError):
+            next(video.iter_frames(indices=[48]))
 
     live = []
 
@@ -152,8 +234,11 @@ def test_video_store_frame_ranges_and_ranged_blobs(tmp_path, monkeypatch):
     for invalid in ["bytes=0-12", "frames=40-10", "frames=0-1,4-5", "frames=-"]:
         with pytest.raises(ValueError):
             store.get_object(key="video_001", range=invalid)
-    with pytest.raises(VideoClipError, match="bad_frame_range"):
-        store.get_object(key="video_001", range="frames=0-96").plan()
+    with store.get_object(key="video_001", range="frames=0-96") as invalid:
+        with pytest.raises(VideoClipError, match="bad_frame_range"):
+            invalid.plan()
+        with pytest.raises(VideoClipError, match="bad_frame_range"):
+            next(invalid.iter_frames())
 
 
 def test_frame_rows_require_explicit_payload_selection(tmp_path):
@@ -166,6 +251,7 @@ def test_frame_rows_require_explicit_payload_selection(tmp_path):
     table.add_video(str(path), [{"id": i} for i in range(96)])
     blobs = table.blobs(column="video", key_column="id")
     row = blobs.get_object(key=48)
+    assert row.read() == blobs.get_object(key=48, range="bytes=0-").read() == path.read_bytes()
     with pytest.raises(VideoClipError, match="frame rows"):
         table.videos(column="video", key_column="id").get_object(key=48)
     for value in (row, row.descriptor, blobs.get_object(key=48, range="bytes=0-")):
@@ -176,6 +262,7 @@ def test_frame_rows_require_explicit_payload_selection(tmp_path):
     with VideoClip.from_frames(table, [row]) as clip:
         assert clip.first_frame.frame_index == 48
         assert clip.plan().frames == 1
+        assert frame_signatures(clip.iter_frames()) == frames(path.read_bytes())[48:49]
     with VideoClip.from_blob(table, row.descriptor.payload_descriptor) as clip:
         assert clip.plan().frames == 96
 
@@ -402,6 +489,13 @@ def test_uncoded_mp4v_shifts_later_ordinals():
     for first, count in ((48, 24), (72, 12)):
         with pytest.raises(VideoClipError, match="uncoded_mp4v_vop"):
             build_plan(io.BytesIO(data), descriptor(data, first), count)
+        clip, _ = clip_input(data, first, count)
+        with clip, pytest.raises(ValueError, match="Decoded PTS"):
+            list(clip.iter_frames())
+    # A sparse read need not validate samples after the last requested frame.
+    clip, _ = clip_input(data, 0, None)
+    with clip:
+        assert frame_signatures(clip.iter_frames(indices=[0])) == frames(data)[:1]
     # An unselected suffix does not affect existing display ordinals.
     assert build_plan(io.BytesIO(data), descriptor(data, 48), 1).frames == 1
     assert not build_plan(io.BytesIO(data), descriptor(data, 0), None).header
@@ -620,7 +714,7 @@ def test_cached_clip_reads_each_cold_block_once():
     delegate.get_file_size = lambda uri: len(data)
     cache = LocalMemoryCacheManager(2 * len(data), block_size)
     file_io = CachingFileIO(delegate, cache, {FileType.DATA})
-    with VideoClip(SimpleNamespace(table_path="oss://test/", file_io=file_io), d, 24) as clip:
+    with VideoClip(_clip_table("oss://test/", file_io), d, 24) as clip:
         assert clip.plan() == build_plan(io.BytesIO(mp4), d, 24)
     assert len(blocks) == len(set(blocks)) > 2
 
@@ -645,7 +739,7 @@ def test_parallel_mp4v_prefix_reads():
     file_io = OssFileIO.__new__(OssFileIO)
     file_io.properties = Options({})
     file_io.new_input_stream = lambda uri: Positioned(data)
-    table = SimpleNamespace(table_path="oss://test/", file_io=file_io)
+    table = _clip_table("oss://test/", file_io)
 
     def prefix_reads():
         return sorted(r for r in reads if packets[0][0] <= r[0] < packets[-1][0])
@@ -682,7 +776,7 @@ def test_copy_only_needs_metadata():
 
     d = descriptor(data)
     p = build_plan(io.BytesIO(data), d, 48)
-    table = SimpleNamespace(file_io=IO(), table_path="oss://test/")
+    table = _clip_table("oss://test/", IO())
     with VideoClip.from_blob(table, d.payload_descriptor, start_frame=48, frame_count=48) as clip:
         assert clip.plan() == p
     with pytest.raises(ValueError, match="closed"):
@@ -707,7 +801,7 @@ def test_signed_endpoint_and_cleanup(monkeypatch, internal, version_id):
     bucket.upload_part_copy.return_value.etag = "part-etag"
     bucket.complete_multipart_upload.return_value = SimpleNamespace(versionid=version_id)
     file_io._create_oss_bucket.return_value = bucket
-    table = SimpleNamespace(table_path="oss://bucket/table", file_io=file_io)
+    table = _clip_table("oss://bucket/table", file_io)
     d = VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0)
     clip = VideoClip(table, d, 48)
     plan = VideoCopyPlan(b"", 57, 500, 48, 320, 180)
@@ -757,7 +851,7 @@ def oss_clip(monkeypatch):
     file_io = OssFileIO.__new__(OssFileIO)
     file_io.properties = Options({})
     file_io._create_oss_bucket = MagicMock(return_value=bucket)
-    table = SimpleNamespace(table_path="oss://bucket/table", file_io=file_io)
+    table = _clip_table("oss://bucket/table", file_io)
     clip = VideoClip(table, VideoFrameDescriptor("oss://bucket/table/video", 57, 500, 0), 48)
     monkeypatch.setattr(clip, "plan", lambda **kw: VideoCopyPlan(b"", 57, 500, 48, 320, 180))
     signer = MagicMock(endpoint="https://oss-cn-hangzhou.aliyuncs.com", bucket_name="bucket")
@@ -862,7 +956,7 @@ def test_generic_signed_urls_and_cleanup():
         live.append(url)
         return url, lambda: live.remove(url), None
 
-    raw = SimpleNamespace(table_path="oss://test/table", file_io=SimpleNamespace(_presign_video_clip=presign))
+    raw = _clip_table("oss://test/table", SimpleNamespace(_presign_video_clip=presign))
     blob = BlobDescriptor("oss://test/table/f.video", 57, 500)
     with VideoClip.from_blob(raw, blob, start_frame=48, frame_count=2) as clip:
         assert clip.to_presigned_url() == "https://mock/0.mp4"
@@ -885,7 +979,7 @@ def test_ordered_frame_descriptors_and_cleanup_on_error():
         live.append("https://mock/video.mp4")
         return live[0], live.clear, None
 
-    raw = SimpleNamespace(table_path="oss://test/table", file_io=SimpleNamespace(_presign_video_clip=presign))
+    raw = _clip_table("oss://test/table", SimpleNamespace(_presign_video_clip=presign))
     rows = [VideoFrameDescriptor("oss://test/table/video", 57, 500, i).serialize() for i in (48, 49)]
     with pytest.raises(RuntimeError, match="consumer failed"):
         with VideoClip.from_frames(raw, rows) as clip:

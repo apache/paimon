@@ -27,21 +27,16 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
-from pypaimon.tests.native_blob_uri_reader_test import Factory
+from pypaimon.tests.write.blob_uri_reader_test import Factory
 from pypaimon.tests.write.write_factory_reconfiguration_test import _ENGINES, _read, _table, _write
-
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
 
 
 def _blob_table(tmp_path, native):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB')),
               DataField(2, 'pt', AtomicType('STRING'))]
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-               'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     catalog.create_table('default.blobs', Schema(fields=fields, partition_keys=['pt'], options=options), False)
     return catalog.get_table('default.blobs')
 
@@ -221,12 +216,10 @@ def test_fixed_idle_prepare_requires_strictly_newer_commit_of_same_user(tmp_path
 
 @pytest.mark.parametrize('native', _ENGINES, ids=['python', 'native'])
 def test_idle_retirement_releases_captured_blob_consumer(tmp_path, native):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))]
-    options = {'write.native.enabled': str(native).lower(), 'commit.native.enabled': 'false',
-               'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
-               'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}
     catalog.create_table('default.blobs', Schema(fields=fields, options=options), False)
     table = catalog.get_table('default.blobs')
     builder = table.new_stream_write_builder()

@@ -107,7 +107,6 @@ def test_partition_truncate_does_not_consume_the_append_commit(backend):
 @pytest.mark.parametrize('failure', [False, True])
 def test_public_commit_calls_one_executor_protocol_without_replay(backend, failure):
     options = Mock()
-    options.native_commit_enabled.return_value = backend == 'native'
     options.snapshot_ignore_empty_commit.return_value = False
     table = Mock(options=options, identifier='default.test')
     owner = BatchTableCommit(table, 'user', None)
@@ -115,9 +114,13 @@ def test_public_commit_calls_one_executor_protocol_without_replay(backend, failu
     message = CommitMessage((), 0, [], deleted_files=[Mock()])
     messages = [message]
     prepared = messages if backend == 'python' else ['wire-message']
-    owner._prepare_native_commit = Mock(return_value=(executor, prepared) if backend == 'native' else None)
+    from pypaimon.execution.native.write import builder as native_builder
+    from pypaimon.execution.python.write import builder as python_builder
+    table._write = native_builder if backend == "native" else python_builder
     if backend == 'python':
-        owner._python_commit = executor
+        owner._execution = executor
+    else:
+        owner._prepare = Mock(return_value=(executor, prepared))
     if failure:
         executor.commit.side_effect = TimeoutError('outcome unknown')
         with pytest.raises(TimeoutError, match='outcome unknown'):

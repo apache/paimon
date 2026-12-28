@@ -22,17 +22,16 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.read.auth_support import (
     authorize, latest_auth_fields, validate_auth_rules)
 from pypaimon.read.plan import Plan
-from pypaimon.read.scan_config import (
-    _validate_scan_mode, _parse_incremental_timestamp_window, validate_scan_options)
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.scan_stats import ScanStats
+from pypaimon.table import source
 
 
 if TYPE_CHECKING:
-    from pypaimon.table.file_store_table import FileStoreTable
+    from pypaimon.table.table import Table
 
 
-class TableScan:
+class TableScan(source.TableScan):
     """Public scan facade selecting the configured execution backend."""
 
     def __init__(
@@ -42,18 +41,16 @@ class TableScan:
         limit: Optional[int],
         partition_predicate: Optional[Predicate] = None,
     ):
-        self.table: "FileStoreTable" = table
+        self.table: "Table" = table
         self.predicate = predicate
         self.limit = limit
         self.partition_predicate = partition_predicate
         self._read_type = None
-        self._query_auth_fn = self.table.catalog_environment.table_query_auth(
-            self.table.options, self.table.identifier)
         self._file_scanner = None
         self._execution = None
-        validate_scan_options(self.table)
         self._scan_configuration = ScanRequest.for_table(
             table, predicate, limit, partition_predicate)
+        self._planner_type = table._read_builder_type.configure_scan(self)
 
     @property
     def file_scanner(self):
@@ -78,7 +75,8 @@ class TableScan:
                 partition_filter=self.partition_predicate,
                 read_type=tuple(self._read_type) if self._read_type is not None else None,
             )
-        neutral = getattr(type(scanner), '_is_dispatch_file_scanner', False) is True
+        from pypaimon.read.file_scanner import FileScanner
+        neutral = isinstance(scanner, FileScanner)
         row_ranges = getattr(scanner, '_row_ranges', None)
         chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
         return ScanRequest(
@@ -109,9 +107,22 @@ class TableScan:
                           if neutral and scanner._policy_overrides else None),
         )
 
-    def plan(self) -> Plan:
-        from pypaimon.read.read_dispatch import plan_scan
-        return plan_scan(self)
+    def _has_scanner_hooks(self):
+        from pypaimon.read.file_scanner import FileScanner
+        scanner = self._file_scanner
+        return scanner is not None and (
+            type(scanner) is not FileScanner or bool(FileScanner._EXECUTION_HOOKS & vars(scanner).keys()))
+
+    def _planner(self):
+        if self._execution is None:
+            self._execution = self._planner_type(self)
+        return self._execution
+
+    def plan(self, *, _file_scanner_base=False) -> Plan:
+        return self._planner().plan(base=_file_scanner_base)
+
+    def list_partition_entries(self):
+        return self._planner().list_partition_entries()
 
     def plan_all(self) -> Plan:
         """Plan splits including L0 and all matching data-evolution column files.
@@ -119,23 +130,21 @@ class TableScan:
         Existing filters and limits still apply. Query authorization must be
         unrestricted, as required by writer restore, overwrite and indexing.
         """
-        from pypaimon.read.read_dispatch import plan_all
-        return plan_all(self)
+        return self._planner().plan_all()
 
-    def __auth_query(self, all_columns=False):
+    def _authorize(self, all_columns=False):
         request = self._scan_request()
         return authorize(self.table, self._query_auth_fn, None if all_columns else self._read_type,
                          request.read_predicate, request.partition_filter)
 
-    def scan_with_stats(self) -> Tuple[Plan, Optional[ScanStats]]:
+    def scan_with_stats(self, *, _file_scanner_base=False) -> Tuple[Plan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
 
         Only used by :meth:`ReadBuilder.explain`; the regular read path
         keeps going through :meth:`plan`. Native scans always collect lightweight
         counters in the same core planning pass, without opening data files.
         """
-        from pypaimon.read.read_dispatch import scan_with_stats
-        return scan_with_stats(self)
+        return self._planner().scan_with_stats(base=_file_scanner_base)
 
     def with_shard(self, idx_of_this_subtask, number_of_para_subtasks) -> 'TableScan':
         if self._file_scanner is None:
@@ -177,15 +186,11 @@ class TableScan:
             self._file_scanner.with_chunk_shuffle(seed, chunk_size)
         return self
 
-    def _validate_scan_mode(self):
-        _validate_scan_mode(self.table)
-
     def _create_file_scanner(self) -> "FileScanner":
-        from pypaimon.read.read_dispatch import new_file_scanner
-        return new_file_scanner(self)
+        from pypaimon.read.file_scanner import FileScanner
+        return FileScanner(self)
 
 
 __all__ = [
     "TableScan", "authorize", "latest_auth_fields", "validate_auth_rules",
-    "_validate_scan_mode", "_parse_incremental_timestamp_window",
 ]

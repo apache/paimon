@@ -23,17 +23,19 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
+from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal import source_col
 from pypaimon.common.json_util import JSON
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon import Schema as PaimonSchema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
+from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.utils.range import Range
 
 try:
@@ -146,6 +148,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(["id", "content", "embedding", "payload"],
                          [field.name for field in table.raw_table.fields])
 
+    @pytest.mark.python_only
     def test_add_video_column_to_existing_images(self):
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange
@@ -210,6 +213,7 @@ class MultimodalTableTest(unittest.TestCase):
         current = self.conn.get_table("evolved_video")
         self.assertEqual([None] * 4, [row["video"] for row in current.scan().to_list()])
 
+    @pytest.mark.python_only
     def test_add_video_column_validation(self):
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange as C
@@ -347,6 +351,232 @@ class MultimodalTableTest(unittest.TestCase):
                 container.mux(packet)
         return path
 
+    def _raw_h264_file(self, b_frames=3, name="source.h264"):
+        av = pytest.importorskip("av")
+        import numpy as np
+        if "libx264" not in av.codecs_available:
+            self.skipTest("libx264 is unavailable")
+        path = os.path.join(self.temp_dir, name)
+        with av.open(path, "w", format="h264") as container:
+            stream = container.add_stream("libx264", rate=24)
+            stream.width = stream.height = 64
+            stream.pix_fmt = "yuv420p"
+            stream.codec_context.gop_size = 8
+            stream.codec_context.max_b_frames = b_frames
+            stream.codec_context.options = {
+                "preset": "ultrafast",
+                "x264-params": "log-level=none:threads=1:scenecut=0",
+            }
+            for i in range(24):
+                frame = av.VideoFrame.from_ndarray(
+                    np.full((64, 64, 3), i * 9, dtype=np.uint8), format="rgb24")
+                for packet in stream.encode(frame):
+                    container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+        return path
+
+    def test_auto_video_raw_h264_remux_and_indexed_read(self):
+        av = pytest.importorskip("av")
+        import numpy as np
+        from fractions import Fraction
+        from pypaimon.multimodal.lerobot.dataset import _PyAVVideoDecoder
+        from pypaimon.multimodal.mp4 import ContainerFrameIndex
+
+        cases = [
+            (0, 24),
+            (3, Fraction(30000, 1001)),
+            (3, 59.94),
+            (3, Fraction(60000, 1001)),
+        ]
+        for number, (b_frames, fps) in enumerate(cases):
+            with self.subTest(b_frames=b_frames, fps=fps):
+                path = self._raw_h264_file(b_frames, name="auto_%d.h264" % number)
+                with av.open(path) as container:
+                    pixels = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+                table = self._auto_video_table("h264_%d" % number)
+                self.assertIs(table, table.add_video(path, source_fps=fps, metadata={"episode_id": 7}))
+                rows = sorted(table.scan().to_list(), key=lambda r: r["frame_index"])
+                self.assertEqual(24, len(rows))
+                np.testing.assert_allclose(
+                    [i / float(fps) for i in range(24)],
+                    [r["timestamp"] for r in rows],
+                    rtol=0,
+                    atol=1e-9,
+                )
+                descriptor = pmm.VideoFrameDescriptor.deserialize(rows[0]["video"])
+                self.assertGreater(descriptor.moov_length, 0)
+                _, bodies = table.scan().read_blobs("video")
+                payload = bodies["video"][0]
+                index = ContainerFrameIndex(io.BytesIO(payload), len(payload))
+                self.assertEqual(24, len(index.pts))
+                with av.open(io.BytesIO(payload)) as container:
+                    self.assertEqual("h264", container.streams.video[0].codec_context.name)
+                    actual = list(container.decode(video=0))
+                    self.assertEqual(24, len(actual))
+                    self.assertEqual(
+                        [i / Fraction(str(fps)) for i in range(24)],
+                        [frame.pts * frame.time_base for frame in actual],
+                    )
+                    for expected, frame in zip(pixels, actual):
+                        np.testing.assert_array_equal(expected, frame.to_ndarray(format="rgb24"))
+                try:
+                    import torch  # noqa: F401
+                except ImportError:
+                    continue
+                decoder = _PyAVVideoDecoder(io.BytesIO(payload), keyframe_index=index)
+                try:
+                    for i in [23, 0, 12, 7, 18, 1]:
+                        np.testing.assert_array_equal(pixels[i], decoder[i].permute(1, 2, 0).numpy())
+                finally:
+                    decoder.close()
+
+    def test_add_video_raw_h264_and_h265_with_frames_builds_moov(self):
+        av = pytest.importorskip("av")
+        import numpy as np
+        from pypaimon.multimodal.lerobot.dataset import _PyAVVideoDecoder
+        from pypaimon.multimodal.mp4 import ContainerFrameIndex
+
+        cases = [("h264", 0), ("h264", 3), ("hevc", 0), ("hevc", 3)]
+        for number, (codec, b_frames) in enumerate(cases):
+            with self.subTest(codec=codec, b_frames=b_frames):
+                path = (
+                    self._raw_h264_file(b_frames, name="frames_%d.h264" % number)
+                    if codec == "h264"
+                    else self._raw_hevc_file(b_frames)
+                )
+                with av.open(path) as container:
+                    pixels = [f.to_ndarray(format="rgb24") for f in container.decode(video=0)]
+                table = self.conn.create_table(
+                    "raw_frames_%d" % number,
+                    schema=pa.schema([
+                        pa.field("frame_index", pa.int64()),
+                        pa.field("episode_id", pa.int64()),
+                        pa.field("video", pa.large_binary()),
+                    ]),
+                    options={"video-frame-field": "video"},
+                )
+                frame_rows = [
+                    {"frame_index": i, "episode_id": number}
+                    for i in range(24)
+                ]
+                table.add_video(path, frame_rows)
+                rows = sorted(table.scan().to_list(), key=lambda r: r["frame_index"])
+                self.assertEqual(24, len(rows))
+                descriptor = pmm.VideoFrameDescriptor.deserialize(rows[0]["video"])
+                self.assertTrue(descriptor.uri.endswith(".video"))
+                self.assertGreater(descriptor.moov_length, 0)
+                _, bodies = table.scan().read_blobs("video")
+                payload = bodies["video"][0]
+                index = ContainerFrameIndex(io.BytesIO(payload), len(payload))
+                with av.open(io.BytesIO(payload)) as container:
+                    self.assertEqual(codec, container.streams.video[0].codec_context.name)
+                    decoded = list(container.decode(video=0))
+                    self.assertEqual(24, len(decoded))
+                    for expected, frame in zip(pixels, decoded):
+                        np.testing.assert_array_equal(expected, frame.to_ndarray(format="rgb24"))
+                try:
+                    import torch  # noqa: F401
+                except ImportError:
+                    continue
+                decoder = _PyAVVideoDecoder(io.BytesIO(payload), keyframe_index=index)
+                try:
+                    for i in [23, 0, 11, 5, 19, 2]:
+                        np.testing.assert_array_equal(pixels[i], decoder[i].permute(1, 2, 0).numpy())
+                finally:
+                    decoder.close()
+
+    def test_add_video_raw_bounds_subset_dedup_and_io(self):
+        pytest.importorskip("av")
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        h264_path = self._raw_h264_file(b_frames=2, name="validation.h264")
+        hevc_path = self._raw_hevc_file(b_frames=2)
+        mp4_path = self._auto_video_file(range(24))
+        original_mp4 = Path(mp4_path).read_bytes()
+
+        schema = pa.schema([
+            pa.field("frame_index", pa.int64()),
+            pa.field("episode_id", pa.int64()),
+            pa.field("video", pa.large_binary()),
+        ])
+        rows_24 = [{"frame_index": i, "episode_id": 1} for i in range(24)]
+        rows_25 = rows_24 + [{"frame_index": 24, "episode_id": 1}]
+
+        # 1. Out-of-bounds frame indices are rejected.
+        plain_table = self.conn.create_table(
+            "raw_bounds",
+            schema=schema,
+            options={"video-frame-field": "video"},
+        )
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            plain_table.add_video(h264_path, rows_25)
+        with self.assertRaisesRegex(ValueError, "out of bounds"):
+            plain_table.add_video(h264_path, rows_24[:15], first_frame=10)
+
+        # 2. Subset of frames with first_frame=0 and replace_video are supported.
+        plain_table.add_video(h264_path, rows_24[:10], first_frame=0)
+        self.assertEqual(10, len(plain_table.scan().to_list()))
+        plain_table.replace_video("episode_id = 1", hevc_path, first_frame=0)
+        desc = pmm.VideoFrameDescriptor.deserialize(plain_table.scan().to_list()[0]["video"])
+        self.assertGreater(desc.moov_length, 0)
+
+        # 3. Consecutive slices of the same raw video deduplicate into one physical payload.
+        dedup_table = self.conn.create_table(
+            "raw_dedup",
+            schema=schema,
+            options={"video-frame-field": "video"},
+        )
+        dedup_table.add_videos([
+            (h264_path, rows_24[:12], 0),
+            (h264_path, rows_24[12:], 12),
+        ])
+        dedup_rows = sorted(dedup_table.scan().to_list(), key=lambda r: r["frame_index"])
+        first_desc = pmm.VideoFrameDescriptor.deserialize(dedup_rows[0]["video"])
+        second_desc = pmm.VideoFrameDescriptor.deserialize(dedup_rows[12]["video"])
+        self.assertEqual(first_desc.payload_descriptor, second_desc.payload_descriptor)
+        self.assertEqual(0, first_desc.frame_index)
+        self.assertEqual(12, second_desc.frame_index)
+
+        # 4. Temporary MP4 files are released once the writer moves to the next video.
+        with tempfile.TemporaryDirectory() as tmp_root:
+            with patch("tempfile.tempdir", tmp_root):
+                max_live = [0]
+                from pypaimon.multimodal import video as video_mod
+                orig_remux = video_mod._remux_raw_video
+
+                def tracking_remux(*args, **kwargs):
+                    result = orig_remux(*args, **kwargs)
+                    dirs = [d for d in os.listdir(tmp_root) if d.startswith("paimon_raw_video_")]
+                    max_live[0] = max(max_live[0], len(dirs))
+                    return result
+
+                with patch.object(video_mod, "_remux_raw_video", side_effect=tracking_remux):
+                    plain_table.add_videos([
+                        (h264_path, rows_24),
+                        (hevc_path, rows_24),
+                    ])
+                self.assertEqual(1, max_live[0])
+                self.assertEqual([], [d for d in os.listdir(tmp_root) if d.startswith("paimon_raw_video_")])
+
+        # 5. Existing MP4 writes incur zero extra I/O (new_input_stream called once).
+        mp4_table = self.conn.create_table(
+            "mp4_zero_extra_io",
+            schema=schema,
+            options={"video-frame-field": "video"},
+        )
+        uri = "oss://source-bucket/episode.mp4"
+        factory = mp4_table.raw_table.file_io.uri_reader_factory
+        orig_create = factory.create
+        reader = Mock()
+        reader.new_input_stream.side_effect = lambda p: io.BytesIO(original_mp4)
+        with patch.object(factory, "create", side_effect=lambda p: reader if p == uri else orig_create(p)):
+            mp4_table.add_video(pmm.BlobDescriptor(uri, 0, len(original_mp4)), rows_24)
+        reader.new_input_stream.assert_called_once_with(uri)
+        _, mp4_bodies = mp4_table.scan().read_blobs("video")
+        self.assertEqual(original_mp4, mp4_bodies["video"][0])
+
     def test_auto_video_raw_hevc_remux_and_indexed_read(self):
         av = pytest.importorskip("av")
         import numpy as np
@@ -461,15 +691,22 @@ class MultimodalTableTest(unittest.TestCase):
 
     def test_auto_video_raw_hevc_reuses_local_descriptor(self):
         from pathlib import Path
-        path = Path(self._raw_hevc_file())
-        original = path.read_bytes()
-        path.write_bytes(b"prefix" + original + b"suffix")
-        table = self._auto_video_table()
-        descriptor = pmm.BlobDescriptor(path.as_uri(), 6, len(original))
-        with patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")):
-            table.add_video(descriptor, source_fps=24)
-        self.assertEqual(24, len(table.scan().to_list()))
+        for codec in ("hevc", "h264"):
+            with self.subTest(codec=codec):
+                path = Path(
+                    self._raw_hevc_file()
+                    if codec == "hevc"
+                    else self._raw_h264_file(name="local_desc.h264")
+                )
+                original = path.read_bytes()
+                path.write_bytes(b"prefix" + original + b"suffix")
+                table = self._auto_video_table("reuse_%s" % codec)
+                descriptor = pmm.BlobDescriptor(path.as_uri(), 6, len(original))
+                with patch("tempfile.TemporaryFile", side_effect=AssertionError("unexpected raw copy")):
+                    table.add_video(descriptor, source_fps=24)
+                self.assertEqual(24, len(table.scan().to_list()))
 
+    @pytest.mark.python_only
     def test_auto_video_raw_hevc_remote_descriptor(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -487,6 +724,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertTrue(stream.closed)
         self.assertEqual(24, len(table.scan().to_list()))
 
+    @pytest.mark.python_only
     def test_auto_video_raw_hevc_forward_only(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -639,6 +877,7 @@ class MultimodalTableTest(unittest.TestCase):
                 stat.assert_not_called()
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
+    @pytest.mark.python_only
     def test_auto_video_local_uri_changes_use_fileio_path(self):
         from pathlib import PurePosixPath, PureWindowsPath
         from types import SimpleNamespace
@@ -673,6 +912,7 @@ class MultimodalTableTest(unittest.TestCase):
                 self.assertTrue(source.closed)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
+    @pytest.mark.python_only
     def test_auto_video_remote_uri_and_descriptor(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -1152,6 +1392,7 @@ class MultimodalTableTest(unittest.TestCase):
             self.assertEqual(open(video_path, "rb").read(), payload)
             self.assertGreater(len(ContainerFrameIndex(io.BytesIO(payload), len(payload)).keyframes), 1)
 
+    @pytest.mark.python_only
     def test_video_write_apis_preserve_payload(self):
         from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
@@ -1260,6 +1501,7 @@ class MultimodalTableTest(unittest.TestCase):
             table.raw_table.snapshot_manager().get_latest_snapshot()
         )
 
+    @pytest.mark.python_only
     def test_replace_video_updates_only_matching_frame_rows(self):
         from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
@@ -1476,7 +1718,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual("DECIMAL(12, 2)", types_by_name["amount"])
         self.assertEqual("DATE", types_by_name["dt"])
         self.assertEqual("TIMESTAMP(6)", types_by_name["created_at"])
-        self.assertEqual("TIMESTAMP_LTZ(6)", types_by_name["created_ltz"])
+        self.assertIn(types_by_name["created_ltz"], ("TIMESTAMP_LTZ(6)", "TIMESTAMP(6) WITH LOCAL TIME ZONE"))
         self.assertEqual("ARRAY<STRING>", types_by_name["tags"])
         self.assertEqual("MAP<STRING NOT NULL, INT>", types_by_name["attrs"])
         self.assertEqual("ROW<rank: INT>", types_by_name["meta"])
@@ -1629,7 +1871,7 @@ class MultimodalTableTest(unittest.TestCase):
         store.delete_object("images/cat.jpg")
         self.assertEqual([], store.list_objects(prefix="images/"))
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_blob_store_list_reads_batches_and_stops_at_limit(self):
         from pypaimon.read.table_read import TableRead
 
@@ -1796,6 +2038,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(external_path, store.head_object("videos/1").descriptor.uri)
         self.assertEqual(data, store.get_object("videos/2").read())
 
+    @pytest.mark.python_only
     def test_blob_store_managed_object_reads_through_fuse_file_io(self):
         from pypaimon.common.file_io import FileIO
         from pypaimon.filesystem.local_file_io import FuseLocalFileIO
@@ -1947,8 +2190,8 @@ class MultimodalTableTest(unittest.TestCase):
 
         self.assertEqual(expected.identifier, actual.identifier)
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             raced = self.conn.create_table(
                 "existing",
                 schema=_schema({
@@ -1995,8 +2238,8 @@ class MultimodalTableTest(unittest.TestCase):
             return original_get(name)
 
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             with patch.object(
                     self.conn,
                     "get_table",
@@ -2015,8 +2258,8 @@ class MultimodalTableTest(unittest.TestCase):
         winner = self.conn.create_table("winner", schema=schema)
 
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             actual = self.conn.create_table(
                 "winner",
                 data=pa.table({"id": [1, 2, 3]}),
@@ -2162,7 +2405,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(1, result.num_rows)
         self.assertEqual([1], result["id"].to_pylist())
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_scan_to_arrow_forwards_blob_parallelism(self):
         users = self.conn.create_table(
             "serial_blob_users", data=[{"id": 1}],
@@ -2183,7 +2426,7 @@ class MultimodalTableTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "blob_parallelism must be >= 1"):
             users.scan().to_arrow(blob_parallelism=0)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_scan_to_arrow_batch_reader(self):
         users = self.conn.create_table(
             "batch_users",
@@ -2326,8 +2569,6 @@ class MultimodalTableTest(unittest.TestCase):
             options=_PARQUET_OPTIONS,
         )
         python_images = images.copy({
-            "scan.native-plan.enabled": "false",
-            "read.native.enabled": "false",
             "blob-as-descriptor": "false",
         })
         requested = [0, 1, 0]
@@ -2414,6 +2655,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(0, empty.num_rows)
         self.assertEqual(columns, empty.column_names)
 
+    @pytest.mark.execution_defaults
     def test_take_batch_preserves_nested_row_values_with_colliding_names(self):
         # Reading ROW children on data evolution tables requires the native reader.
         pytest.importorskip("pypaimon_rust")
@@ -2429,7 +2671,7 @@ class MultimodalTableTest(unittest.TestCase):
                 {"meta.x": 18, "meta": {"x__0": 38}, "_ROW": {"ID": 48}},
             ],
             options=_PARQUET_OPTIONS,
-        ).copy({"read.native.enabled": "true"})
+        )
         row_ids = [1, 0, 1]
         for columns, expected in (
             (["meta.x", "meta.x", "meta.x__0"], [[18, 17, 18], [18, 17, 18], [38, 37, 38]]),
@@ -3160,6 +3402,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(
             [], list(obs.scan().where("clip = 'none'").stream_blobs("image")))
 
+    @pytest.mark.python_only
     def test_scan_stream_blobs_closes_underlying_iterator(self):
         table = self.conn.create_table(
             "stream_cleanup", schema=_schema({
@@ -3177,14 +3420,13 @@ class MultimodalTableTest(unittest.TestCase):
                 reader.close()
                 closed.append(True)
 
-        with patch("pypaimon.read.read_dispatch._native_read_execution", return_value=None), \
-                patch.object(PythonTableRead, "_arrow_batch_generator", tracked_read):
+        with patch.object(PythonTableRead, "_arrow_batch_generator", tracked_read):
             stream = table.scan().stream_blobs("image")
             next(stream)
             stream.close()
             self.assertEqual([True], closed)
 
-            for method in ("ScanQuery._fetch_bodies", "_select_arrow_columns"):
+            for method in ("fetch_blob_bodies", "_select_arrow_columns"):
                 with self.subTest(method=method):
                     closed.clear()
                     query = table.scan()
@@ -3391,7 +3633,7 @@ class MultimodalTableTest(unittest.TestCase):
         batch = pa.table({"assets": pa.array([None, [], entries],
                                              type=pa.list_(pa.list_(pa.string())))})
         file_io = Mock()
-        file_io.read_ranges_coalesced.return_value = [b"body", None, None, None, b"body"]
+        file_io.read_ranges_coalesced.return_value = [b"body", b"body"]
         actual = _map_blob_batch(
             batch, file_io, ["assets"], ["assets"], 2, lambda scalar, blobs: blobs, {},
             map_blob_cols=["assets"])
@@ -3400,7 +3642,7 @@ class MultimodalTableTest(unittest.TestCase):
             ("empty", b""), ("missing", None), ("blob", b"body"),
         ]]}, actual)
         file_io.read_ranges_coalesced.assert_called_once_with(
-            [("test://blob", 0, 4), None, None, None, ("test://blob", 0, 4)], 2)
+            [("test://blob", 0, 4), ("test://blob", 0, 4)], 2)
 
     @unittest.skipIf(ray is None, "ray is not installed")
     def test_ray_filter_preserves_map_blob_bytes(self):
@@ -3568,7 +3810,7 @@ class MultimodalTableTest(unittest.TestCase):
 
     def test_fetch_bodies_decodes_descriptor_inline_and_null(self):
         # Cells may be descriptor bytes (incl. -1 read-to-EOF), inline bytes, or null.
-        from pypaimon.multimodal.query import ScanQuery
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.common.file_io import FileIO
         from pypaimon.table.row.blob import BlobDescriptor
         data = bytes(range(64))
@@ -3582,7 +3824,7 @@ class MultimodalTableTest(unittest.TestCase):
             b"raw-inline-bytes",
             None,
         ]
-        bodies = ScanQuery._fetch_bodies(
+        bodies = fetch_blob_bodies(
             file_io, {"image": cells}, ["image"], 4)
         self.assertEqual(
             [data, data[10:18], b"raw-inline-bytes", None], bodies["image"])
@@ -3591,7 +3833,7 @@ class MultimodalTableTest(unittest.TestCase):
         # Blobs must be read through file_io.read_ranges_coalesced (which carries the
         # resolved DLF/OSS token), never via uri_reader_factory -- that would rebuild a
         # FileIO from the raw catalog options and fail in DLF data-token mode.
-        from pypaimon.multimodal.query import ScanQuery
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.table.row.blob import BlobDescriptor
 
         class _FakeIO:
@@ -3603,7 +3845,7 @@ class MultimodalTableTest(unittest.TestCase):
                 return [None if r is None else b"BODY:" + r[0].encode() for r in ranges]
 
         cells = [BlobDescriptor("oss://bucket/x", 4, 10).serialize(), b"inline-blob", None]
-        bodies = ScanQuery._fetch_bodies(_FakeIO(), {"img": cells}, ["img"], 8)
+        bodies = fetch_blob_bodies(_FakeIO(), {"img": cells}, ["img"], 8)
         self.assertEqual([b"BODY:oss://bucket/x", b"inline-blob", None], bodies["img"])
 
     def test_fetch_bodies_coalesces_mixed_array_map_and_scalar_blobs(self):
@@ -3634,11 +3876,11 @@ class MultimodalTableTest(unittest.TestCase):
         }, bodies)
 
     def test_fetch_bodies_rejects_unresolved_blob_view(self):
-        from pypaimon.multimodal.query import ScanQuery
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.table.row.blob import BlobViewStruct
         view_bytes = BlobViewStruct("db.tbl", 1, 2).serialize()
         with self.assertRaisesRegex(ValueError, "blob-view"):
-            ScanQuery._fetch_bodies(None, {"image": [view_bytes]}, ["image"], 4)
+            fetch_blob_bodies(None, {"image": [view_bytes]}, ["image"], 4)
 
     def test_scan_does_not_expose_pre_filter(self):
         users = self.conn.create_table(
@@ -3788,14 +4030,14 @@ class MultimodalTableTest(unittest.TestCase):
             users.copy({"row-tracking.enabled": "false"}).update(
                 where="_ROW_ID = %s" % row_id, values={"label": "new"})
 
-    @pytest.mark.native_plan
+    @pytest.mark.execution_defaults
     def test_update_by_row_id_uses_native_predicate_update(self):
         from pypaimon.execution.python.write.table_update import PythonTableUpdate
 
         users = self.conn.create_table(
             "users", schema=_schema({"id": pa.int32(), "label": pa.string()}),
             data=[{"id": 7, "label": "first"}, {"id": 7, "label": "second"}],
-            options=dict(_PARQUET_OPTIONS, **{"write.native.enabled": "true"}))
+            options=dict(_PARQUET_OPTIONS, **{}))
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
         with patch.object(PythonTableUpdate, "_execute_predicate_update",
@@ -3806,7 +4048,10 @@ class MultimodalTableTest(unittest.TestCase):
             {row["_ROW_ID"]: row["label"]
              for row in users.scan().select(["label"]).with_row_id().to_list()})
 
-    def test_update_by_row_id_keeps_the_existing_backend_fallback_boundary(self):
+    @pytest.mark.execution_defaults
+    @pytest.mark.execution_defaults
+    def test_update_by_row_id_never_replays_native_failures(self):
+        pytest.importorskip("pypaimon_rust")
         from unittest.mock import Mock
 
         users = self.conn.create_table(
@@ -3814,17 +4059,15 @@ class MultimodalTableTest(unittest.TestCase):
             data=[{"id": 7, "label": "first"}, {"id": 7, "label": "second"}], options=_PARQUET_OPTIONS)
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
-        users = users.copy({"write.native.enabled": "true"})
-        prepare = Mock(return_value=None)
-        with patch("pypaimon.write.update_dispatch.prepare_native_write_operation", prepare), patch(
-                "pypaimon.write.backend_dispatch.prepare_native_write_operation", prepare):
-            users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "fallback"})
+        from pypaimon.execution.native.write import native_update
+        with patch.object(native_update, "create_native_predicate_update",
+                          wraps=native_update.create_native_predicate_update) as prepare:
+            users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "updated"})
         prepare.assert_called_once()
-        self.assertEqual("predicate_update", prepare.call_args[0][0])
-        predicate = prepare.call_args[0][3]
+        predicate = prepare.call_args[0][2]
         self.assertEqual("_ROW_ID", predicate.field)
         self.assertEqual([row_ids["second"]], predicate.literals)
-        expected = {row_ids["first"]: "first", row_ids["second"]: "fallback"}
+        expected = {row_ids["first"]: "first", row_ids["second"]: "updated"}
         self.assertEqual(expected, {row["_ROW_ID"]: row["label"]
                                     for row in users.scan().select(["label"]).with_row_id().to_list()})
 
@@ -3832,8 +4075,8 @@ class MultimodalTableTest(unittest.TestCase):
         backend = Mock()
         error = OSError("native execution failed")
         backend.update.side_effect = error
-        with patch("pypaimon.write.update_dispatch.prepare_native_write_operation", return_value=backend), patch(
-                "pypaimon.write.update_dispatch.create_python_update_operation",
+        with patch.object(native_update, "create_native_predicate_update", return_value=backend), patch(
+                "pypaimon.execution.python.write.table_update.PythonTableUpdate",
                 side_effect=AssertionError("must not replay a failed Native update")):
             with self.assertRaises(OSError) as failure:
                 users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "bad"})
@@ -4605,8 +4848,8 @@ class MultimodalTableTest(unittest.TestCase):
 
             def execute_batch_local(self):
                 return [
-                    GlobalIndexResult.from_range(Range(0, 0)),
-                    GlobalIndexResult.from_range(Range(2, 2)),
+                    DictBasedScoredIndexResult({0: 1.0}),
+                    DictBasedScoredIndexResult({2: 1.0}),
                 ]
 
         patcher = patch.object(type(docs.raw_table), "new_batch_vector_search_builder",

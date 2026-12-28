@@ -28,6 +28,7 @@ the delegate FileIO.
 import hashlib
 import io
 import os
+import re
 import threading
 import uuid
 import weakref
@@ -221,8 +222,9 @@ class LocalDiskCacheManager:
 
         need_evict = False
         with self._lock:
+            # Another reader may have filled this block while we wrote the temporary file.
+            self._current_size += len(data) - self._entry_index.get(path, 0)
             self._entry_index[path] = len(data)
-            self._current_size += len(data)
             need_evict = (self._max_size_bytes < (2 ** 63 - 1)
                           and self._current_size > self._max_size_bytes)
         if need_evict:
@@ -248,9 +250,15 @@ class LocalDiskCacheManager:
 
     def _scan_and_populate_index(self) -> int:
         total = 0
-        for dirpath, _, filenames in os.walk(self._cache_dir):
+        # Native FileIO can share this directory. Its blocks, generations
+        # and lock files belong to a separate eviction policy.
+        for dirpath, dirs, filenames in os.walk(self._cache_dir):
+            if dirpath == os.fspath(self._cache_dir):
+                dirs[:] = [name for name in dirs if re.fullmatch('[0-9a-f]{2}', name)]
+                continue
+            dirs.clear()
             for fn in filenames:
-                if '.tmp.' in fn:
+                if not re.fullmatch('[0-9a-f]{64}-[0-9]+-[0-9]+', fn):
                     continue
                 fp = os.path.join(dirpath, fn)
                 try:
@@ -458,6 +466,7 @@ class CachingFileIO(FileIO):
     def __init__(self, delegate: FileIO, cache, whitelist=None):
         self._delegate = delegate
         self._cache = cache
+        self._resolved = {}
         if whitelist is None:
             self._whitelist = {FileType.META, FileType.GLOBAL_INDEX}
         else:
@@ -465,7 +474,13 @@ class CachingFileIO(FileIO):
 
     def __getstate__(self):
         # Python 3.10 otherwise finds the delegate's hook through __getattr__.
-        return self.__dict__.copy()
+        state = self.__dict__.copy()
+        state.pop('_resolved', None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._resolved = {}
 
     # Fallback caps when local-cache.max-size is unset (memory shares the heap).
     _DEFAULT_MEMORY_CACHE_MAX_SIZE = 256 * 1024 * 1024
@@ -516,6 +531,18 @@ class CachingFileIO(FileIO):
     @property
     def properties(self):
         return self._delegate.properties
+
+    def _resolve_for_path(self, path: str):
+        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        if not isinstance(self._delegate, ResolvingFileIO):
+            return self
+        delegate = self._delegate._get_fileio(path)
+        if not self._is_cacheable(path):
+            return delegate
+        # The PyArrow metadata and row-group caches key on the wrapper's identity.
+        if delegate not in self._resolved:
+            self._resolved.setdefault(delegate, CachingFileIO(delegate, self._cache, self._whitelist))
+        return self._resolved[delegate]
 
     def _is_cacheable(self, path: str):
         file_type = FileType.classify(path)
@@ -596,6 +623,7 @@ class CachingFileIO(FileIO):
         return getattr(delegate, name)
 
     def close(self):
+        self._resolved.clear()
         self._delegate.close()
 
 
