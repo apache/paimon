@@ -304,8 +304,7 @@ def test_file_partition_selection_is_independent_of_later_row_filters(
     assert sorted(entry.partition.values[0] for entry in scanner.plan_files()) == expected
 
 
-@pytest.mark.execution_defaults
-def test_incremental_facade_retains_level_zero_after_native_preparation_fails(tmp_path):
+def test_incremental_facade_retains_level_zero(tmp_path):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.files', Schema.from_pyarrow_schema(
@@ -315,12 +314,11 @@ def test_incremental_facade_retains_level_zero_after_native_preparation_fails(tm
     selected = table.copy({'incremental-between-timestamp': '0,9223372036854775807'})
     scan = selected.new_read_builder().new_scan()
     assert scan.file_scanner.skip_level0 is False
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=None):
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            scan.plan()
-    python = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
-    plan = python.get_table('default.files').copy({
-        'incremental-between-timestamp': '0,9223372036854775807'}).new_read_builder().new_scan().plan()
+    if isinstance(table, RustTable):
+        with patch('pypaimon.execution.native.read.plan.native_plan', side_effect=OSError('planning failed')):
+            with pytest.raises(OSError, match='planning failed'):
+                scan.plan()
+    plan = scan.plan()
     assert len(plan.splits()) == 1
     assert all(file.level == 0 for split in plan.splits() for file in split.files)
 
@@ -360,11 +358,11 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
 def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
     scan = table.new_read_builder().new_scan()
     scan._query_auth_fn = object()
-    with patch.object(NativeTableScan, 'plan_files', return_value=None), \
+    with patch.object(NativeTableScan, 'plan_files', side_effect=PermissionError('access denied')), \
             patch('pypaimon.execution.python.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):
         if isinstance(table, RustTable):
-            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+            with pytest.raises(PermissionError, match='access denied'):
                 scan.file_scanner.plan_files()
             authorize.assert_not_called()
         else:
