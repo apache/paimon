@@ -36,6 +36,7 @@ import org.apache.paimon.types.VarCharType;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -634,5 +635,43 @@ public class UpdatedDataFieldsProcessFunctionBaseTest {
                 UpdatedDataFieldsProcessFunctionBase.canConvert(
                         oldType, newType, TypeMapping.defaultMapping());
         assertEquals(UpdatedDataFieldsProcessFunctionBase.ConvertAction.EXCEPTION, convertAction);
+    }
+
+    @Test
+    public void testCanConvertAllowNonStringToString() {
+        TypeMapping allowNonStringToString =
+                new TypeMapping(
+                        Collections.singleton(
+                                TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING));
+
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.EXCEPTION,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        DataTypes.INT(), DataTypes.STRING(), TypeMapping.defaultMapping()));
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.EXCEPTION,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        DataTypes.STRING(), DataTypes.INT(), TypeMapping.defaultMapping()));
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.EXCEPTION,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        DataTypes.STRING(), DataTypes.INT(), null));
+
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.CONVERT,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        DataTypes.INT(), DataTypes.STRING(), allowNonStringToString));
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.IGNORE,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        DataTypes.STRING(), DataTypes.INT(), allowNonStringToString));
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.IGNORE,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        new VarCharType(true, 20), DataTypes.INT(), allowNonStringToString));
+        assertEquals(
+                UpdatedDataFieldsProcessFunctionBase.ConvertAction.EXCEPTION,
+                UpdatedDataFieldsProcessFunctionBase.canConvert(
+                        DataTypes.INT(), DataTypes.DATE(), allowNonStringToString));
     }
 }

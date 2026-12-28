@@ -221,11 +221,16 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
                     : ConvertAction.IGNORE;
         }
 
-        // object can always be converted to string
-        if ((oldIdx < 0 && newIdx >= 0)
+        // object can always be converted to string; keep an existing string column when allowed
+        if (typeMapping != null
                 && typeMapping.containsMode(
                         TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING)) {
-            return ConvertAction.CONVERT;
+            if (oldIdx < 0 && newIdx >= 0) {
+                return ConvertAction.CONVERT;
+            }
+            if (oldIdx >= 0 && newIdx < 0) {
+                return ConvertAction.IGNORE;
+            }
         }
 
         oldIdx = BINARY_TYPES.indexOf(oldType.getTypeRoot());
@@ -457,8 +462,9 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
         CONVERT,
 
         /**
-         * {@code oldType} and {@code newType} belongs to the same type family, but old type has
-         * higher precision than new type. Ignore this convert request.
+         * {@code oldType} can already accommodate values of {@code newType} (for example, higher
+         * precision in the same type family or a string column under {@code
+         * ALLOW_NON_STRING_TO_STRING}). Ignore this convert request.
          */
         IGNORE,
 

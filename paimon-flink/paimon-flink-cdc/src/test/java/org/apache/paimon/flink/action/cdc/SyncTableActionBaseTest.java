@@ -20,17 +20,27 @@ package org.apache.paimon.flink.action.cdc;
 
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.action.cdc.kafka.KafkaSyncTableAction;
+import org.apache.paimon.flink.sink.cdc.CdcRecord;
+import org.apache.paimon.flink.sink.cdc.CdcRecordUtils;
 import org.apache.paimon.flink.sink.cdc.CdcSchema;
 import org.apache.paimon.flink.sink.cdc.RichCdcMultiplexRecord;
 import org.apache.paimon.flink.sink.cdc.UpdatedDataFieldsProcessFunction;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.reader.RecordReaderIterator;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
@@ -47,10 +57,13 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Tests for single-table CDC schema initialization. */
 class SyncTableActionBaseTest {
@@ -235,21 +248,22 @@ class SyncTableActionBaseTest {
     }
 
     @Test
-    void testAllowNonStringToStringSchemaCompatibilityOnStartup() throws Exception {
+    void testPreCreatedStringColumnWithNonStringSource() throws Exception {
         try (TestingKafkaSyncTableAction action = new TestingKafkaSyncTableAction(warehouse)) {
+            action.withTableConfig(Collections.singletonMap("bucket", "1"));
             action.sourceSchema =
                     Schema.newBuilder()
-                            .column("id", DataTypes.INT())
+                            .column("id", DataTypes.INT().notNull())
                             .column("s", DataTypes.STRING())
-                            .column("i", DataTypes.INT())
+                            .primaryKey("id")
                             .build();
             action.beforeBuildingSourceSink();
 
             action.sourceSchema =
                     Schema.newBuilder()
-                            .column("id", DataTypes.INT())
+                            .column("id", DataTypes.INT().notNull())
                             .column("s", DataTypes.INT())
-                            .column("i", DataTypes.STRING())
+                            .primaryKey("id")
                             .build();
             assertThatThrownBy(action::beforeBuildingSourceSink)
                     .isInstanceOf(IllegalArgumentException.class)
@@ -261,6 +275,69 @@ class SyncTableActionBaseTest {
                             Collections.singleton(
                                     TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING)));
             action.beforeBuildingSourceSink();
+
+            // First schema event keeps the pre-created STRING column instead of throwing.
+            CdcSchema firstSchemaEvent =
+                    CdcSchema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.INT())
+                            .primaryKey("id")
+                            .build();
+            action.evolveSchema(firstSchemaEvent);
+            assertThat(action.fileStoreTable().schema().fields())
+                    .extracting(DataField::name, DataField::type)
+                    .containsExactly(
+                            tuple("id", DataTypes.INT().notNull()), tuple("s", DataTypes.STRING()));
+
+            // Incoming non-string value is written into the pre-created STRING column.
+            assertThat(action.writeAndRead(1, "42")).containsExactly("1,42");
+        }
+    }
+
+    @Test
+    void testNonStringColumnWidensToString() throws Exception {
+        try (TestingKafkaSyncTableAction action = new TestingKafkaSyncTableAction(warehouse)) {
+            action.withTableConfig(Collections.singletonMap("bucket", "1"));
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.INT())
+                            .primaryKey("id")
+                            .build();
+            action.beforeBuildingSourceSink();
+
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.STRING())
+                            .primaryKey("id")
+                            .build();
+            assertThatThrownBy(action::beforeBuildingSourceSink)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            "Paimon schema and source table schema are not compatible");
+
+            action.withTypeMapping(
+                    new TypeMapping(
+                            Collections.singleton(
+                                    TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING)));
+            action.beforeBuildingSourceSink();
+
+            // First schema event widens the Paimon INT column to STRING.
+            CdcSchema firstSchemaEvent =
+                    CdcSchema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.STRING())
+                            .primaryKey("id")
+                            .build();
+            action.evolveSchema(firstSchemaEvent);
+            assertThat(action.fileStoreTable().schema().fields())
+                    .extracting(DataField::name, DataField::type)
+                    .containsExactly(
+                            tuple("id", DataTypes.INT().notNull()), tuple("s", DataTypes.STRING()));
+
+            // Incoming string value is written into the evolved STRING column.
+            assertThat(action.writeAndRead(1, "hello")).containsExactly("1,hello");
         }
     }
 
@@ -335,6 +412,33 @@ class SyncTableActionBaseTest {
                 function.close();
             }
             fileStoreTable = (FileStoreTable) catalog.getTable(identifier);
+        }
+
+        private List<String> writeAndRead(int id, String sValue) throws Exception {
+            Map<String, String> data = new HashMap<>();
+            data.put("id", String.valueOf(id));
+            data.put("s", sValue);
+            CdcRecord record = new CdcRecord(RowKind.INSERT, data);
+            GenericRow row =
+                    CdcRecordUtils.toGenericRow(record, fileStoreTable.schema().fields(), false)
+                            .orElseThrow(AssertionError::new);
+            BatchWriteBuilder writeBuilder = fileStoreTable.newBatchWriteBuilder();
+            try (BatchTableWrite write = writeBuilder.newWrite();
+                    BatchTableCommit commit = writeBuilder.newCommit()) {
+                write.write(row);
+                commit.commit(write.prepareCommit());
+            }
+            ReadBuilder readBuilder = fileStoreTable.newReadBuilder();
+            List<String> rows = new ArrayList<>();
+            try (RecordReaderIterator<InternalRow> it =
+                    new RecordReaderIterator<>(
+                            readBuilder.newRead().createReader(readBuilder.newScan().plan()))) {
+                while (it.hasNext()) {
+                    InternalRow r = it.next();
+                    rows.add(r.getInt(0) + "," + r.getString(1));
+                }
+            }
+            return rows;
         }
 
         @Override
