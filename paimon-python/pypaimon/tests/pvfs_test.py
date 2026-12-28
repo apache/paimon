@@ -185,6 +185,33 @@ class PVFSTest(unittest.TestCase):
             self.assertTrue(self.pvfs.rmdir(path))
         self.assertFalse(self.pvfs.exists(path))
 
+    @parameterized.expand([(True,), (False,)])
+    def test_drop_database(self, cache_enabled):
+        options = dict(self.pvfs.options.to_map())
+        options['cache-enabled'] = cache_enabled
+        fs = PaimonVirtualFileSystem(options, skip_instance_cache=True)
+        database = f"pvfs://{self.catalog}/{self.database}"
+        tables = [f"{database}/first", f"{database}/second"]
+        for path in tables:
+            fs.mkdir(path)
+            self.assertTrue(fs.exists(path))
+
+        self.assertTrue(fs.rm(database, recursive=True))
+        self.assertFalse(fs.exists(database))
+        for path in tables:
+            self.assertFalse(fs.exists(path))
+
+    def test_rmdir_database_with_cached_table(self):
+        database = f"pvfs://{self.catalog}/{self.database}"
+        table = f"{database}/{self.table}"
+        self.pvfs.mkdir(table)
+        self.assertTrue(self.pvfs.exists(table))
+
+        other = PaimonVirtualFileSystem(self.pvfs.options, skip_instance_cache=True)
+        other.rm(table)
+        self.assertTrue(self.pvfs.rmdir(database))
+        self.assertFalse(self.pvfs.exists(table))
+
     def test_api(self):
         nested_dir = self.temp_path / self.database / self.table
         nested_dir.mkdir(parents=True)
