@@ -191,12 +191,6 @@ public class RESTTokenFileIO implements FileIO {
     }
 
     @Override
-    public boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
-            throws IOException {
-        return fileIO().tryToWriteAtomic(path, content, beforePublish);
-    }
-
-    @Override
     public String createBlobPresignedUrl(
             Path tableRoot, BlobDescriptor descriptor, Duration validity) throws IOException {
         if (!path.equals(tableRoot)) {

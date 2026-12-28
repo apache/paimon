@@ -63,24 +63,18 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
         if (fileIO.exists(newSnapshotPath)) {
             return false;
         }
+        String json = snapshot.toJson();
+        // Another writer may have published and expired this id while we prepared the
+        // manifests. In that case the target path is absent again.
+        Long latest = target.latestSnapshotIdFromFileSystem();
+        if (latest != null && latest >= snapshot.id()) {
+            return false;
+        }
+        // The file system checks may have outlasted the lease.
         ensureValid();
         boolean committed;
         try {
-            committed =
-                    fileIO.tryToWriteAtomic(
-                            newSnapshotPath,
-                            snapshot.toJson(),
-                            () -> {
-                                // Another writer may have published and expired this id while we
-                                // prepared the snapshot. The target would then be absent again.
-                                Long latest = target.latestSnapshotIdFromFileSystem();
-                                if (latest != null && latest >= snapshot.id()) {
-                                    throw new StaleSnapshotException();
-                                }
-                                ensureValid();
-                            });
-        } catch (StaleSnapshotException e) {
-            return false;
+            committed = fileIO.tryToWriteAtomic(newSnapshotPath, json);
         } catch (IOException e) {
             // Rename may have succeeded even if the file system reported an error.
             if (!fileIO.exists(newSnapshotPath)) {
@@ -104,7 +98,4 @@ public class RenamingSnapshotCommit extends SnapshotCommit {
         }
         return committed;
     }
-
-    /** A definite rejection before publication, not a failed rename with an unknown outcome. */
-    private static class StaleSnapshotException extends RuntimeException {}
 }

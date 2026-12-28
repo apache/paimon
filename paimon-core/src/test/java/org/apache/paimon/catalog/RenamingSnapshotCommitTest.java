@@ -23,6 +23,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.operation.Lock;
 import org.apache.paimon.options.ExpireConfig;
@@ -31,6 +32,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.ExpireSnapshotsImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -38,6 +40,7 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.HintFileUtils;
 import org.apache.paimon.utils.SnapshotManager;
 
@@ -52,6 +55,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -70,7 +74,7 @@ public class RenamingSnapshotCommitTest {
 
     @ParameterizedTest(name = "expire={0}, delayedLatestHint={1}")
     @CsvSource({"false, false", "true, false", "true, true"})
-    public void testConcurrentPublishBeforeRename(
+    public void testConcurrentPublishDuringManifestPreparation(
             boolean expire, boolean delayedLatestHint, @TempDir java.nio.file.Path tmp)
             throws Exception {
         Path tablePath = new Path(tmp.toUri());
@@ -80,21 +84,20 @@ public class RenamingSnapshotCommitTest {
         FileStoreTable fast = FileStoreTableFactory.create(plain, tablePath);
         commitRow(fast, 1);
         SnapshotManager manager = fast.snapshotManager();
-        AtomicReference<Path> staged = new AtomicReference<>();
+        AtomicBoolean paused = new AtomicBoolean();
         FileIO delayed =
                 new LocalFileIO() {
                     @Override
-                    public void writeFile(Path path, String content, boolean overwrite)
+                    public PositionOutputStream newOutputStream(Path path, boolean overwrite)
                             throws IOException {
-                        super.writeFile(path, content, overwrite);
-                        // Advance the head while the slow writer is staging snapshot 2.
-                        if (path.getParent().equals(manager.snapshotDirectory())
-                                && path.getName().startsWith(".snapshot-2.")
-                                && staged.compareAndSet(null, path)) {
-                            commitRow(fast, 2);
-                            commitRow(fast, 3);
+                        // The slow writer has chosen id 2 but is still preparing its manifests.
+                        if (path.getName().startsWith(FileStorePathFactory.MANIFEST_LIST_PREFIX)
+                                && paused.compareAndSet(false, true)) {
+                            for (int id = 2; id <= 12; id++) {
+                                commitRow(fast, id);
+                            }
                             if (expire) {
-                                expireAllButLatest(fast);
+                                expireWithDefaultRetention(fast);
                                 if (delayedLatestHint) {
                                     // Writer 1 completes its delayed LATEST write.
                                     manager.commitLatestHint(1L);
@@ -102,17 +105,29 @@ public class RenamingSnapshotCommitTest {
                             }
                             assertThat(manager.snapshotExists(2)).isEqualTo(!expire);
                         }
+                        return super.newOutputStream(path, overwrite);
                     }
                 };
-        commitRow(FileStoreTableFactory.create(delayed, tablePath), 4);
-        assertThat(staged.get()).isNotNull();
-        assertThat(plain.exists(staged.get())).isFalse();
+        commitRow(FileStoreTableFactory.create(delayed, tablePath), 13);
+        assertThat(paused.get()).isTrue();
         assertThat(readIds(FileStoreTableFactory.create(plain, tablePath)))
-                .containsExactlyInAnyOrder(1, 2, 3, 4);
-        assertThat(manager.latestSnapshotId()).isEqualTo(4L);
+                .containsExactlyInAnyOrder(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
+        assertThat(manager.latestSnapshotId()).isEqualTo(13L);
         assertThat(manager.snapshotExists(2)).isEqualTo(!expire);
         assertThat(HintFileUtils.readHint(plain, HintFileUtils.LATEST, manager.snapshotDirectory()))
-                .isEqualTo(4L);
+                .isEqualTo(13L);
+    }
+
+    private static void expireWithDefaultRetention(FileStoreTable table) {
+        ExpireSnapshotsImpl expiration = (ExpireSnapshotsImpl) table.newExpireSnapshots();
+        expiration.config(table.coreOptions().expireConfig());
+        // Advance only the expiration clock. The ten newest snapshots (3 through 12) survive.
+        long now =
+                table.snapshotManager().snapshot(12L).timeMillis()
+                        + Duration.ofMinutes(65).toMillis();
+        expiration.setCurrentTimeMillis(() -> now);
+        expiration.expire();
+        assertThat(table.snapshotManager().earliestSnapshotId()).isEqualTo(3L);
     }
 
     @Test

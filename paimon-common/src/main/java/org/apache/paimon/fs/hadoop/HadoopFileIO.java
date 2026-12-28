@@ -169,12 +169,6 @@ public class HadoopFileIO implements FileIO, HadoopOptionsProvider {
     }
 
     @Override
-    public boolean tryToWriteAtomic(Path path, String content, Runnable beforePublish)
-            throws IOException {
-        return FileIOUtils.tryToWriteAtomicByRename(this, path, content, beforePublish);
-    }
-
-    @Override
     public boolean rename(Path src, Path dst) throws IOException {
         org.apache.hadoop.fs.Path hadoopSrc = path(src);
         org.apache.hadoop.fs.Path hadoopDst = path(dst);
