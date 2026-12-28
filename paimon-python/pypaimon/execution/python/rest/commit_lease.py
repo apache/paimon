@@ -20,8 +20,10 @@ import threading
 import time
 from typing import Optional
 
-from pypaimon.api.rest_exception import (AlreadyExistsException, BadRequestException, ForbiddenException,
-                                         NoSuchResourceException, NotAuthorizedException)
+from pypaimon.execution.python.rest.rest_exception import (
+    AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException,
+    NotAuthorizedException
+)
 
 logger = logging.getLogger(__name__)
 

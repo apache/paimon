@@ -29,7 +29,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector

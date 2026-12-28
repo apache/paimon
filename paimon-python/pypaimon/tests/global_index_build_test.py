@@ -249,7 +249,7 @@ class GlobalIndexBuildTest(
             GlobalIndexBuilder(table, 'embedding', 'ivf-pq').build()
         self.assertEqual([], GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}).build())
         with self.assertRaisesRegex(ValueError, "extra_fields requires a centroid-sharded vector index"):
-            GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={})
+            GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={}).build()
 
     def test_centroid_bitmaps_share_the_primary_vector_index_definition(self):
         self._check_centroid_scalar_index_definition(b'B')
@@ -1495,7 +1495,8 @@ class GlobalIndexBuildTest(
                 build_options = {'deletion-vectors.enabled': str(not enabled).lower()}
                 if enabled:
                     with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options)
+                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER,
+                                           options=build_options).build()
                 else:
                     self.assertEqual([], GlobalIndexBuilder(
                         table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options).build())

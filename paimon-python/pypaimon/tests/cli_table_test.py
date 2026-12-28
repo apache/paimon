@@ -208,7 +208,8 @@ class CliTableTest(unittest.TestCase):
                                         for meta in metas])
 
     def _use_python_metadata(self):
-        # Fault injection into Python storage managers needs a Python catalog.
+        # Use the same backend for fault injection and the CLI under test.
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         self.config_file = os.path.join(self.tempdir, 'python-metadata.yaml')
         with open(self.config_file, 'w') as f:
             f.write(f"warehouse: {self.warehouse}\nnative.enabled: false\n")

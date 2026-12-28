@@ -26,9 +26,9 @@ import pandas
 from parameterized import parameterized
 
 from pypaimon import PaimonVirtualFileSystem
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
-from pypaimon.api.client import AlreadyExistsException
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.client import AlreadyExistsException
 from pypaimon.tests.rest.api_test import RESTCatalogServer
 
 
@@ -277,7 +277,7 @@ class PVFSTest(unittest.TestCase):
 
     def test_path_traversal_rejected_in_get_actual_path(self):
         """Even if '..' reaches get_actual_path, boundary check must block it."""
-        from pypaimon.filesystem.pvfs import PVFSTableIdentifier
+        from pypaimon.execution.python.rest.pvfs import PVFSTableIdentifier
         identifier = PVFSTableIdentifier(
             endpoint="http://localhost",
             catalog="cat",
@@ -296,7 +296,7 @@ class PVFSTest(unittest.TestCase):
 
     def test_legitimate_subpaths_allowed(self):
         """Normal sub-paths without traversal must still work."""
-        from pypaimon.filesystem.pvfs import PVFSTableIdentifier
+        from pypaimon.execution.python.rest.pvfs import PVFSTableIdentifier
         identifier = PVFSTableIdentifier(
             endpoint="http://localhost",
             catalog="cat",

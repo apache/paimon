@@ -24,8 +24,8 @@ import pytest
 import requests
 
 from pypaimon import Schema
-from pypaimon.api.api_request import RollbackTableRequest
-from pypaimon.api.api_response import GetTableResponse
+from pypaimon.execution.python.rest.api_request import RollbackTableRequest
+from pypaimon.execution.python.rest.api_response import GetTableResponse
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_exception import TableNotExistException, TableNoPermissionException
 from pypaimon.catalog.rest.rest_catalog import RESTCatalog

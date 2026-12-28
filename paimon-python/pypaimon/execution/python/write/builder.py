@@ -17,6 +17,8 @@
 
 """Construct writers and mutation operations for FileStoreTable."""
 
+from pypaimon.execution.python.read.auth_support import _authorize_update
+
 
 def new_writer(table, commit_user, static_partition=None, stream=False,
                restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
@@ -91,7 +93,6 @@ def row_id_delete(request, commit_identifier):
 
 def shard_update(table, projection, columns, commit_user, shard, count, plan):
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
-    from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
     return ShardTableUpdator(table, projection, columns, commit_user, shard, count,
                              splits=None if plan is None else plan.splits())
@@ -99,7 +100,6 @@ def shard_update(table, projection, columns, commit_user, shard, count, plan):
 
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
-    from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     if isinstance(precomputed, CapturedRowIdPlan):
@@ -110,7 +110,6 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed):
 
 def create_row_id_delete(table, precomputed):
     from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-    from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
     return PythonTableDeleteByRowId(table, precomputed)
 
@@ -156,23 +155,16 @@ def plan_row_id_rewrite(table, messages, snapshot):
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
-    from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
     from pypaimon.execution.python.write.commit.row_id_conflict import check_row_id_conflicts as check
     check(table, messages, latest_snapshot_id, check_from_snapshot)
 
 
 def check_update_access(table):
-    from pypaimon.write.update_validation import _authorize_update
     _authorize_update(table)
 
 
 def build_global_index(request, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
-    if request._centroid_sharding or request._multi_vector:
-        feature = 'Centroid-sharded vector indexes' if request._centroid_sharding else 'MultiVector indexes'
-        raise NotImplementedError(
-            '%s require native.enabled and a supported pypaimon-rust runtime and table.'
-            % feature)
     from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
     return PythonGlobalIndexBuilder(request).build(
         partition_filter, execution=execution, concurrency=concurrency,

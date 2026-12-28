@@ -25,11 +25,11 @@ from typing import Optional, Union
 
 from cachetools import TTLCache
 
-from pypaimon.api.auth.bearer import BearTokenAuthProvider
-from pypaimon.api.auth.dlf_provider import DLFAuthProvider
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_util import RESTUtil
-from pypaimon.catalog.rest.rest_token import RESTToken
+from pypaimon.execution.python.rest.auth.bearer import BearTokenAuthProvider
+from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_util import RESTUtil
+from pypaimon.execution.python.rest.rest_token import RESTToken
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
@@ -253,19 +253,20 @@ class RESTTokenFileIO(FileIO):
     def try_to_write_atomic(self, path: str, content: str) -> bool:
         return self.file_io().try_to_write_atomic(path, content)
 
-    def _presign_video_clip(self, clip, validity, **options):
-        if clip.table_root != self.path:
+    def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
+        if table_root != self.path:
             raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
         lifetime = int(validity.total_seconds() * 1000)
         file_io, token = self._file_io_with_token(lifetime)
-        # A consumer can keep the clip open beyond the signing token's lifetime.
-        result = file_io._presign_video_clip(clip, validity, cleanup_file_io=self.file_io, **options)
+        # Cleanup may need fresh credentials after the signing token expires.
+        blob = file_io.create_temporary_presigned_blob(
+            table_root, descriptor, validity, cleanup_file_io=self.file_io, **options)
         if not self._has_remaining_lifetime(token, lifetime):
-            result[1]()
-            raise ValueError("REST credential lifetime cannot cover the requested video URL.")
-        return result
+            blob.close()
+            raise ValueError("REST credential lifetime cannot cover the requested blob URL.")
+        return blob
 
-    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+    def create_blob_presigned_url(self, table_root, descriptor, validity, *, endpoint=None) -> str:
         if table_root != self.path:
             raise ValueError("Table root does not match RESTTokenFileIO bound table root.")
         if not isinstance(validity, timedelta):
@@ -273,22 +274,17 @@ class RESTTokenFileIO(FileIO):
         if validity <= timedelta(0) or validity.microseconds != 0:
             raise ValueError("Blob presigned URL validity must be positive whole seconds.")
         validity_millis = int(validity.total_seconds() * 1000)
-        file_io, signing_token = self._file_io_with_token(validity_millis)
-        url = file_io.create_blob_presigned_url(
-            table_root, descriptor, validity)
-        if self._has_remaining_lifetime(signing_token, validity_millis):
-            return url
-
-        # The first call materialized the range. Refresh and sign the cached
-        # object again so the returned URL has the requested lifetime.
-        file_io, signing_token = self._file_io_with_token(validity_millis)
-        url = file_io.create_blob_presigned_url(
-            table_root, descriptor, validity)
-        if not self._has_remaining_lifetime(signing_token, validity_millis):
-            raise ValueError(
-                "Requested presigned URL validity exceeds the remaining "
-                "REST credential lifetime after refresh.")
-        return url
+        # A long copy can consume the token lifetime. Refresh and sign the
+        # cached object once more using the same download endpoint.
+        for _ in range(2):
+            file_io, signing_token = self._file_io_with_token(validity_millis)
+            url = file_io.create_blob_presigned_url(
+                table_root, descriptor, validity, endpoint=endpoint)
+            if self._has_remaining_lifetime(signing_token, validity_millis):
+                return url
+        raise ValueError(
+            "Requested presigned URL validity exceeds the remaining "
+            "REST credential lifetime after refresh.")
 
     def write_parquet(self, path: str, data, compression: str = 'zstd',
                       zstd_level: int = 1, **kwargs):
@@ -330,7 +326,7 @@ class RESTTokenFileIO(FileIO):
         else:
             # Computing a cache key must not install a Python transport. The
             # catalog can still supply the token on a cache miss.
-            from pypaimon.api.auth import AuthProviderFactory
+            from pypaimon.execution.python.rest.auth import AuthProviderFactory
             if not hasattr(self, '_identity_provider'):
                 self._identity_provider = AuthProviderFactory.create_auth_provider(self.properties)
             auth_provider = self._identity_provider

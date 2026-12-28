@@ -61,13 +61,13 @@ class SnapshotManagerTest(unittest.TestCase):
     """Tests for SnapshotManager batch lookahead methods."""
 
     def test_rest_snapshot_response_can_be_empty(self):
-        from pypaimon.api.api_response import GetTableSnapshotResponse
+        from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
         from pypaimon.common.json_util import JSON
         for payload in ('{}', '{"snapshot": null}'):
             self.assertIsNone(JSON.from_json(payload, GetTableSnapshotResponse).get_snapshot())
 
     def test_only_unsupported_rest_snapshot_loader_falls_back(self):
-        from pypaimon.api.rest_exception import NotImplementedException, RESTException
+        from pypaimon.execution.python.rest.rest_exception import NotImplementedException, RESTException
         from pypaimon.snapshot.snapshot_loader import SnapshotLoader
         from pypaimon.snapshot.snapshot_manager import SnapshotManager
         catalog_loader = Mock()

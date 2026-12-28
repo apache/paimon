@@ -81,9 +81,9 @@ class RESTCatalogBranchCRUDTest(RESTBaseTest):
                 self._identifier(), "b1", tag_name="missing")
 
     def test_create_branch_preserves_unknown_missing_resource(self):
-        from pypaimon.api.rest_exception import NoSuchResourceException
+        from pypaimon.execution.python.rest.rest_exception import NoSuchResourceException
 
-        from pypaimon.api.api_response import ErrorResponse
+        from pypaimon.execution.python.rest.api_response import ErrorResponse
 
         error = ErrorResponse('OTHER', 'resource', 'unknown resource missing', 404)
         with patch.object(self.server, '_route_request', return_value=self.server._mock_response(error, 404)):

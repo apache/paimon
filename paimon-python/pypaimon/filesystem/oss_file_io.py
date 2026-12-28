@@ -75,7 +75,7 @@ class OssFileIO(PyArrowFileIO):
         finally:
             session.session.close()
 
-    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+    def create_blob_presigned_url(self, table_root, descriptor, validity, *, endpoint=None) -> str:
         try:
             import oss2
         except ImportError as error:
@@ -96,16 +96,17 @@ class OssFileIO(PyArrowFileIO):
                 descriptor,
                 validity,
                 sse_headers=self._sse_headers(),
+                endpoint=endpoint,
                 has_security_token=bool(
                     self.properties.get(OssOptions.OSS_SECURITY_TOKEN)),
             )
         finally:
             session.session.close()
 
-    def _presign_video_clip(self, clip, validity, **options):
-        from pypaimon.filesystem.oss_blob_presigner import presign_video
-        return presign_video(
-            self, clip, validity, has_security_token=bool(
+    def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
+        from pypaimon.filesystem.oss_blob_presigner import create_temporary_presigned_blob
+        return create_temporary_presigned_blob(
+            self, table_root, descriptor, validity, has_security_token=bool(
                 self.properties.get(OssOptions.OSS_SECURITY_TOKEN)), **options)
 
     def _supports_atomic_write(self, bucket):

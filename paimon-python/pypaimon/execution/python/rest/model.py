@@ -17,8 +17,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 
-from pypaimon.api.api_request import RESTRequest
-from pypaimon.api.api_response import PagedResponse, RESTResponse
+from pypaimon.execution.python.rest.api_request import RESTRequest
+from pypaimon.execution.python.rest.api_response import PagedResponse, RESTResponse
 from pypaimon.catalog.model import (
     Model,
     ModelDefinition,

@@ -25,7 +25,7 @@ from unittest.mock import patch
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.api_response import ErrorResponse
+from pypaimon.execution.python.rest.api_response import ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.read.builder import (_predicate_to_native)
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl

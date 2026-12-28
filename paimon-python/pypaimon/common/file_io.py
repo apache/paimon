@@ -611,21 +611,29 @@ class FileIO(ABC):
                 target_file = f"{target_directory.rstrip('/')}/{file_name}" if target_directory else file_name
                 self.copy_file(source_file, target_file, overwrite)
 
-    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+    def create_blob_presigned_url(self, table_root, descriptor, validity, *, endpoint=None) -> str:
         """Create a temporary URL for a descriptor-backed BLOB.
 
         File systems which support presigning override this method. ``table_root``
         identifies the table which owns ``descriptor`` and ``validity`` is a
         :class:`datetime.timedelta` containing positive whole seconds.
+        The optional endpoint overrides only the signed GET address.
         """
         raise NotImplementedError(
             "{} does not support creating blob presigned URLs.".format(
                 type(self).__name__))
 
-    def _presign_video_clip(self, clip, validity, **options):
-        """Return (URL, cleanup callback, copy plan) for a frame-bounded MP4."""
+    def create_temporary_presigned_blob(self, table_root, descriptor, validity, *,
+                                        header=b"", content_type="application/octet-stream",
+                                        staging_prefix=None, endpoint=None):
+        """Return a private copy with a GET URL. Call close() to remove the copy.
+
+        The optional header precedes the descriptor range. For OSS it forms
+        the first multipart part and must meet the minimum size if data follows.
+        The optional endpoint overrides only the signed GET address.
+        """
         raise NotImplementedError(
-            "{} does not support video clip URLs.".format(type(self).__name__))
+            "{} does not support temporary presigned blobs.".format(type(self).__name__))
 
     def read_overwritten_file_utf8(self, path: str) -> Optional[str]:
         retry_number = 0

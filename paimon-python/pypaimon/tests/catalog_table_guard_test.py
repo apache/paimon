@@ -25,7 +25,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog import Catalog
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange

@@ -62,9 +62,9 @@ class NativeReadBuilder(ReadBuilder):
         return None
 
     @staticmethod
-    def video_indexes(table, split, names):
-        # Core reads video descriptors with the projected control columns.
-        return None
+    def episode_reader():
+        from pypaimon.execution.native.read.episode_reader import EpisodeReader
+        return EpisodeReader
 
     @staticmethod
     def reader_type(read):
@@ -78,7 +78,7 @@ class NativeReadBuilder(ReadBuilder):
     @staticmethod
     def configure_scan(scan):
         from pypaimon.execution.native.read.plan import NativeTableScan
-        return NativeTableScan.prepare
+        return NativeTableScan
 
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
@@ -229,16 +229,16 @@ class RustTable(Table):
         from pypaimon_rust.datafusion import Table
         from pypaimon.execution.native.catalog.rust_catalog import (
             _options_to_native, native_filesystem_path, relative_local_path)
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.native.file_io import RustFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
 
         path = native_filesystem_path(str(table_path).rstrip('/'))
         if relative_local_path(path):
             path = os.path.abspath(path)
-        file_io = FileIO.get(path, Options(file_io_options or {}))
-        options = _options_to_native(file_io.properties.to_map())
-        native = Table.from_path(path, options=options)
+        properties = Options(file_io_options or {})
+        native = Table.from_path(path, options=_options_to_native(properties.to_map()))
+        file_io = RustFileIO(native, properties)
         identifier = Identifier(*native.identifier_parts(), branch=native.branch())
         return cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
                    table_type=native.table_type(), native=native)

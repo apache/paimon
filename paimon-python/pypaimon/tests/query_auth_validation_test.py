@@ -34,7 +34,9 @@ from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.table_scan import TableScan, validate_auth_rules
+from pypaimon.read.table_scan import TableScan
+from pypaimon.execution.python.read.table_scan import PythonTableScan
+from pypaimon.execution.python.read.auth_support import validate_auth_rules
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
@@ -421,7 +423,7 @@ class TestScanValidationWiring(unittest.TestCase):
         fields = [_string_field(0, "id"), _string_field(1, "mail")]
         scan = _make_scan(auth, fields, _FakeTable(fields))
         with self.assertRaises(ValueError) as ctx:
-            scan._authorize()
+            PythonTableScan(scan)._authorize()
         self.assertIn("email", str(ctx.exception))
 
     def test_scan_rejects_mask_reading_a_masked_column(self):
@@ -436,7 +438,7 @@ class TestScanValidationWiring(unittest.TestCase):
         ]
         scan = _make_scan(auth, fields, _FakeTable(fields))
         with self.assertRaises(ValueError) as ctx:
-            scan._authorize()
+            PythonTableScan(scan)._authorize()
         self.assertIn("raw value", str(ctx.exception))
 
     def test_scan_rejects_mask_stale_against_latest_schema_only(self):
@@ -446,7 +448,7 @@ class TestScanValidationWiring(unittest.TestCase):
         scan = _make_scan(
             auth, read_fields, _FakeTable(read_fields, latest_fields=latest_fields))
         with self.assertRaises(ValueError) as ctx:
-            scan._authorize()
+            PythonTableScan(scan)._authorize()
         self.assertIn("email", str(ctx.exception))
 
     def test_scan_rejects_rule_column_renamed_in_read_schema(self):
@@ -456,7 +458,7 @@ class TestScanValidationWiring(unittest.TestCase):
         scan = _make_scan(
             auth, read_fields, _FakeTable(read_fields, latest_fields=latest_fields))
         with self.assertRaises(ValueError) as ctx:
-            scan._authorize()
+            PythonTableScan(scan)._authorize()
         self.assertIn("renamed since", str(ctx.exception))
 
     def test_scan_allows_valid_rules(self):
@@ -467,12 +469,12 @@ class TestScanValidationWiring(unittest.TestCase):
             _string_field(2, "dept"),
         ]
         scan = _make_scan(auth, fields, _FakeTable(fields))
-        self.assertIs(scan._authorize(), auth)
+        self.assertIs(PythonTableScan(scan)._authorize(), auth)
 
     def test_scan_without_rules_skips_validation(self):
         fields = [_string_field(0, "id")]
         scan = _make_scan(TableQueryAuthResult(None, None), fields, _FakeTable(fields))
-        self.assertIsNone(scan._authorize())
+        self.assertIsNone(PythonTableScan(scan)._authorize())
 
     def test_scan_propagates_a_latest_schema_read_failure(self):
         auth = TableQueryAuthResult(None, {"email": _null_mask()})
@@ -480,7 +482,7 @@ class TestScanValidationWiring(unittest.TestCase):
         table = _FakeTable(fields, latest_error=RuntimeError("no schema"))
         scan = _make_scan(auth, fields, table)
         with self.assertRaises(RuntimeError):
-            scan._authorize()
+            PythonTableScan(scan)._authorize()
 
 
 class TestReadValidationWiring(unittest.TestCase):
@@ -756,13 +758,13 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
         self.assertIn("pruned type", str(ctx.exception))
 
     def test_an_unrestricted_result_needs_no_latest_schema(self):
-        from pypaimon.read.table_scan import validate_auth_rules
+        from pypaimon.execution.python.read.auth_support import validate_auth_rules
         table = _FakeTable([_string_field(0, "id")],
                            latest_error=RuntimeError("must not be read"))
         validate_auth_rules(table, TableQueryAuthResult(None, None))
 
     def test_a_filter_only_result_is_still_validated(self):
-        from pypaimon.read.table_scan import validate_auth_rules
+        from pypaimon.execution.python.read.auth_support import validate_auth_rules
         table = _FakeTable([_string_field(0, "id")])
         auth = TableQueryAuthResult([_filter_json("gone", "x")], None)
         with self.assertRaises(ValueError):

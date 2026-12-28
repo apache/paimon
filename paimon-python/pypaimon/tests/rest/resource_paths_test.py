@@ -21,11 +21,11 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from pypaimon.api.auth import DLFAuthProvider
-from pypaimon.api.client import HttpClient
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.token_loader import DLFToken
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.auth import DLFAuthProvider
+from pypaimon.execution.python.rest.client import HttpClient
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.token_loader import DLFToken
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 
 
 class ResourcePathsTest(unittest.TestCase):

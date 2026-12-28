@@ -97,12 +97,13 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
     loader = environment.catalog_loader
     if loader is None:
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.execution.native.file_io import RustFileIO
         from pypaimon.filesystem.local_file_io import LocalFileIO
         from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
         from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
         # A custom environment or FileIO can supply metadata outside the path.
         if (type(environment) is not CatalogEnvironment
-                or type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
+                or type(table.file_io) not in (RustFileIO, LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
             return None
         return _options_to_native(table.file_io.properties.to_map())
     if _catalog_metastore(loader) != 'filesystem':
@@ -167,7 +168,7 @@ def _resolved_schema_json(table, *, for_write=False) -> str:
 
 def _validate_native_fuse_binding(table):
     """Find the catalog table whose construction reproduces the bound FileIO."""
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
+    from pypaimon.filesystem.fuse_support import FusePathResolver
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO

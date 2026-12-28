@@ -526,7 +526,7 @@ def test_iterator_reads_parquet_vector_sidecars_and_keeps_typed_accessors(tmp_pa
 
 @pytest.mark.parametrize('mode', ['native', 'setup-error', 'serialized'])
 def test_iterator_keeps_plan_authorization_across_splits(rest_catalog, mode):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.common.predicate_builder import PredicateBuilder
     from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
     from pypaimon.schema.schema_change import SchemaChange

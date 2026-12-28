@@ -194,7 +194,7 @@ class VideoClip:
             raise ValueError("VideoClip is closed.")
         from pypaimon.multimodal._video_decoder import iter_clip_frames
 
-        reader = iter_clip_frames(self.file_io, self.first_frame, self.frame_count, indices)
+        reader = iter_clip_frames(self.file_io, self.first_frame, self.frame_count, indices, self._table)
         self._readers.add(reader)
         return reader
 
@@ -228,12 +228,13 @@ class VideoClip:
             return build_plan(view, d, self.frame_count, width, height)
 
     def to_presigned_url(self, validity=timedelta(minutes=15), *,
-                         staging_prefix=None, internal=False,
-                         width=None, height=None):
+                         staging_prefix=None, endpoint=None, width=None, height=None):
         """Create a GET URL for this clip. An incompatible boundary raises VideoClipError.
 
         The temporary MP4 is private. By default it is placed beside the source
         object. Use a private same-region staging prefix to override the location.
+        The URL uses the table's configured OSS endpoint unless overridden
+        with a same-region hostname or HTTPS endpoint for the consumer.
         URL expiration does not delete the object. Call close() or use with.
         """
         if self._closed:
@@ -242,14 +243,16 @@ class VideoClip:
             raise TypeError("validity must be a timedelta.")
         if validity <= timedelta(0) or validity.microseconds:
             raise ValueError("validity must contain positive whole seconds.")
-        if not isinstance(internal, bool):
-            raise TypeError("internal must be boolean.")
-        url, cleanup, plan = self.file_io._presign_video_clip(
-            self, validity, staging_prefix=staging_prefix, internal=internal,
-            width=width, height=height)
-        self._cleanup.callback(cleanup)
+        plan = self.plan(width=width, height=height)
+        source = self.first_frame
+        if plan.offset < source.offset or plan.length <= 0 or plan.offset + plan.length > source.offset + source.length:
+            raise ValueError("Copy plan is outside the video payload.")
+        blob = self.file_io.create_temporary_presigned_blob(
+            self.table_root, BlobDescriptor(source.uri, plan.offset, plan.length), validity,
+            header=plan.header, content_type="video/mp4", staging_prefix=staging_prefix, endpoint=endpoint)
+        self._cleanup.callback(blob.close)
         self.last_plan = plan
-        return url
+        return blob.url
 
     def __enter__(self):
         if self._closed:

@@ -30,7 +30,7 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.multimodal.lerobot.episode_clips import append_video_columns
+from pypaimon.multimodal.lerobot.episode_clips import _VideoSpan, append_video_columns
 from pypaimon.multimodal.video_clip import VideoClipDescriptor
 from pypaimon.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.utils.range import Range
@@ -203,6 +203,6 @@ class EpisodeVideoIndex:
                             clip = VideoClipDescriptor.merge(
                                 VideoClipDescriptor(frame, size) for frame, size in index.frame_ranges(lo, hi))
                             heads.append(clip.first_frame.serialize())
-                        spans.append((ep, lo - start, hi - lo, heads))
+                        spans.append(_VideoSpan(ep, lo - start, hi - lo, heads))
                     i += 1
         return append_video_columns(metadata, spans, self.names, columns)

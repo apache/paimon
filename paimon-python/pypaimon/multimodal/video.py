@@ -443,8 +443,7 @@ class _RawVideoRemuxSession:
 
         self._release_active()
 
-        reader = self._raw_table.file_io.uri_reader_factory.create(payload.uri)
-        with Blob.from_descriptor(reader, payload).new_input_stream() as stream:
+        with self._raw_table._open_blob(payload) as stream:
             head = stream.read(64)
             if not _is_raw_annexb_prefix(head):
                 return payload
@@ -1200,7 +1199,7 @@ class VideoFrameCollator:
         file_io = self.file_io
         if self._max_cached_video_files and descriptor.uri.endswith(".video"):
             import pyarrow.fs as pafs
-            from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+            from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
             from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
 
             if type(file_io) is RESTTokenFileIO:

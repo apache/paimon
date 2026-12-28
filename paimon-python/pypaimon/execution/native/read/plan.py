@@ -18,7 +18,6 @@
 """Native batch and streaming planning behind the public scan facade."""
 
 from pypaimon.common.native_support import require_native, unsupported_native
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
@@ -109,12 +108,6 @@ class NativeTableScan:
 
     def __init__(self, scan):
         self._scan = scan
-
-    @classmethod
-    def prepare(cls, scan):
-        if scan.table.options.options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
-            unsupported_native('incremental-to-auto-tag')
-        return cls(scan)
 
     def _has_scanner_hooks(self):
         from pypaimon.read.file_scanner import FileScanner

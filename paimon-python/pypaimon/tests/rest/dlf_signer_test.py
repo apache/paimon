@@ -23,17 +23,17 @@ import re
 import threading
 from datetime import datetime, timedelta, timezone
 
-from pypaimon.api.auth import (
+from pypaimon.execution.python.rest.auth import (
     DLFAuthProvider,
     DLFAuthProviderFactory,
     DLFDefaultSigner,
     DLFOpenApiSigner,
     DLFOpenApiV4Signer,
 )
-from pypaimon.api.auth.dlf_openapi_actions import OPERATIONS, resolve_action
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.token_loader import DLFToken
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.auth.dlf_openapi_actions import OPERATIONS, resolve_action
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.token_loader import DLFToken
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 
 
 class DLFSignerTest(unittest.TestCase):

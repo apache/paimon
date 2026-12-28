@@ -19,8 +19,6 @@ from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.auth_support import (
-    authorize, latest_auth_fields, validate_auth_rules)
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.read.scan_stats import ScanStats
@@ -99,11 +97,6 @@ class TableScan(source.TableScan):
         """
         return self._planner().plan_all()
 
-    def _authorize(self, all_columns=False):
-        request = self._scan_request()
-        return authorize(self.table, self._query_auth_fn, None if all_columns else self._read_type,
-                         request.read_predicate, request.partition_filter)
-
     def scan_with_stats(self) -> Tuple[Plan, Optional[ScanStats]]:
         """Run :meth:`plan` while recording manifest / pruning counters.
 
@@ -139,8 +132,3 @@ class TableScan(source.TableScan):
     def _create_file_scanner(self) -> "FileScanner":
         from pypaimon.read.file_scanner import FileScanner
         return FileScanner(self)
-
-
-__all__ = [
-    "TableScan", "authorize", "latest_auth_fields", "validate_auth_rules",
-]

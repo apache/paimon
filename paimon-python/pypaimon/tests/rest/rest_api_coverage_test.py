@@ -25,9 +25,9 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from pypaimon.api.api_response import SemanticViewDefinition
-from pypaimon.api.model import CreateModelRequest
-from pypaimon.api.rest_api import RESTApi
+from pypaimon.catalog.metadata import SemanticViewDefinition
+from pypaimon.execution.python.rest.model import CreateModelRequest
+from pypaimon.execution.python.rest.rest_api import RESTApi
 from pypaimon.catalog.model import ModelField, ProviderModelDefinition
 from pypaimon.common.identifier import Identifier
 from pypaimon.function.function import FunctionImpl

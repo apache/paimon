@@ -780,7 +780,7 @@ class PythonTableRead:
         post_filter = read.predicate
         filter_read_fields = (file_projection.with_predicate_extra_fields(read, read_fields)
                               if post_filter is not None else read_fields)
-        from pypaimon.read.auth_support import latest_auth_fields, validate_auth_rules
+        from pypaimon.execution.python.read.auth_support import latest_auth_fields, validate_auth_rules
         # a split can carry rules without having been planned by a validating scan
         snapshot = getattr(read, "_auth_schema", None)
         if snapshot is None:
@@ -964,7 +964,7 @@ def _begin_auth_read(self, splits):
     so a per-split refresh would ask the catalog once per worker; a per-reader one would let
     a later read reuse a schema fetched for an earlier one.
     """
-    from pypaimon.read.auth_support import latest_auth_fields
+    from pypaimon.execution.python.read.auth_support import latest_auth_fields
 
     self._auth_schema = None
     for split in splits:

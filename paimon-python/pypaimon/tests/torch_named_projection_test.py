@@ -31,7 +31,7 @@ from torch.utils.data import DataLoader
 
 from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.globalindex.indexed_split import IndexedSplit

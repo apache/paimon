@@ -361,7 +361,7 @@ def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
     scan = table.new_read_builder().new_scan()
     scan._query_auth_fn = object()
     with patch.object(NativeTableScan, 'plan_files', return_value=None), \
-            patch('pypaimon.read.table_scan.authorize', return_value=object()) as authorize, \
+            patch('pypaimon.execution.python.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):
         if isinstance(table, RustTable):
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
@@ -378,7 +378,7 @@ def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
 @pytest.mark.parametrize('policy', ['filter', 'mask', 'denied', 'unrestricted'])
 def test_rest_raw_file_authorization_matches_both_backends(rest_catalog, policy):
     import json
-    from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
     catalog, server = rest_catalog
     catalog.create_table('default.files', Schema.from_pyarrow_schema(SCHEMA), False)
     table = catalog.get_table('default.files')

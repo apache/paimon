@@ -18,7 +18,7 @@
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.rest_exception import NotImplementedException
+from pypaimon.execution.python.rest.rest_exception import NotImplementedException
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import Identifier
 from pypaimon.tests.catalog_errors import raises_catalog_error
@@ -44,7 +44,7 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         return Identifier.from_string(name)
 
     def _make_endpoint_not_implemented(self):
-        from pypaimon.api.api_response import ErrorResponse
+        from pypaimon.execution.python.rest.api_response import ErrorResponse
         response = self.server._mock_response(ErrorResponse(None, None, "partition listing not implemented", 501), 501)
         self.server._table_partitions_handle = lambda *_: response
 

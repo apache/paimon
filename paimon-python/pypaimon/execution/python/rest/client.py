@@ -31,17 +31,13 @@ from urllib3 import Retry
 from urllib3.exceptions import InvalidHeader, ProtocolError, ReadTimeoutError
 from urllib3.util import Timeout
 
-from pypaimon.api.api_response import ErrorResponse
-from pypaimon.api.rest_exception import (AlreadyExistsException,
-                                         BadRequestException,
-                                         ForbiddenException,
-                                         NoSuchResourceException,
-                                         NotAuthorizedException,
-                                         NotImplementedException,
-                                         RESTException,
-                                         ServiceFailureException,
-                                         ServiceUnavailableException)
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.api_response import ErrorResponse
+from pypaimon.execution.python.rest.rest_exception import (
+    AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException,
+    NotAuthorizedException, NotImplementedException, RESTException, ServiceFailureException,
+    ServiceUnavailableException
+)
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 from pypaimon.common import user_agent
 from pypaimon.common.json_util import JSON
 

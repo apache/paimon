@@ -38,11 +38,11 @@ class RejectExecutors(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectExecutors())
 for name in (
-    'pypaimon.multimodal', 'pypaimon.api.rest_api', 'pypaimon.table.table',
+    'pypaimon.multimodal', 'pypaimon.catalog.metadata', 'pypaimon.table.table',
     'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
     'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
     'pypaimon.filesystem.pyarrow_file_io', 'pypaimon.ray.merge_condition',
-    'pypaimon.ray.vector_index_build',
+    'pypaimon.ray.global_index_build',
 ):
     importlib.import_module(name)
 import pypaimon.globalindex as indexes
@@ -111,3 +111,32 @@ assert not any(name.startswith('pypaimon.execution.python') for name in sys.modu
         [sys.executable, '-B', '-c', script, str(tmp_path)], stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, universal_newlines=True, timeout=90)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+def test_rest_catalog_does_not_load_python_transport(tmp_path):
+    from pypaimon.execution.python.rest.api_response import ConfigResponse
+    from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
+    from pypaimon.tests.rest.rest_server import RESTCatalogServer
+
+    server = RESTCatalogServer(str(tmp_path), BearTokenAuthProvider("test-token"),
+                               ConfigResponse(defaults={"prefix": "native-test"}), "warehouse")
+    server.start()
+    try:
+        subprocess.run([sys.executable, '-c', """
+import sys
+import pyarrow as pa
+from pypaimon import CatalogFactory, Schema
+catalog = CatalogFactory.create({
+    'native.enabled': True, 'metastore': 'rest', 'uri': sys.argv[1], 'warehouse': 'warehouse',
+    'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
+catalog.create_database('default', True)
+catalog.create_table('default.demo', Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])), False)
+table = catalog.get_table('default.demo')
+assert catalog.list_tables('default') == ['demo']
+assert catalog.permission_management() is catalog
+assert catalog.policy_management() is catalog
+assert not any(m.startswith('pypaimon.execution.python') for m in sys.modules)
+""", server.get_url()], check=True)
+    finally:
+        server.shutdown()

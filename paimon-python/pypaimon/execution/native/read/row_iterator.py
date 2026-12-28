@@ -20,7 +20,6 @@
 from pypaimon.common.uri_reader import UriReader
 from pypaimon.read.reader.field_indices import (
     blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.row_kind import RowKind
@@ -40,6 +39,7 @@ class _NativeBlobRef(BlobRef):
 
 
 def native_rows(batches, table, fields):
+    from pypaimon_rust.data import iter_rows
     # Descriptor options name source fields. Match their physical identity so
     # duplicate output columns and collision suffixes keep the same accessor.
     source = table.fields
@@ -62,16 +62,7 @@ def native_rows(batches, table, fields):
         descriptor_field_indices={i for i, field in enumerate(fields) if field.id in descriptor_ids},
         vector_field_indices=vector_field_indices(fields))
     for batch in batches:
-        # The caller requests row kind even for snapshot reads, so an empty
-        # user projection still has a physical column preserving its row count.
-        # Use the same MAP/ROW conversion as Python RecordBatchReader, including
-        # NULL containers and list-of-entry dictionaries for MAP values.
-        if len(set(batch.schema.names)) != batch.num_columns:
-            # Arrow permits duplicate result names; Polars requires unique
-            # names. Row access here is positional and retains every copy.
-            batch = batch.rename_columns([str(index) for index in range(batch.num_columns)])
-        rows, _ = RecordBatchReader._batch_rows(batch)
-        for values in rows:
+        for values in iter_rows(batch):
             row.replace(values[1:])
             row.set_row_kind_byte(RowKind.from_string(values[0]).value)
             yield row

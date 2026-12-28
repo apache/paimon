@@ -17,25 +17,20 @@
 
 """Ray shard construction with one driver-side global-index commit."""
 
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
 from pypaimon.ray.search_execution import execution_options
 
 
-def validate_build_options(builder, concurrency, ray_remote_args):
-    if builder._index_type not in VINDEX_IDENTIFIERS:
-        raise ValueError("Ray index building supports only native vector indexes.")
+def validate_build_options(concurrency, ray_remote_args):
     concurrency, options = execution_options(concurrency, ray_remote_args)
     # Retrying a write task can race with a lost worker writing the same file.
     # A failed build can instead be rerun after its uncommitted outputs close.
     if options.get("max_retries", 0) != 0 or options.get("retry_exceptions", False):
         raise ValueError("Ray index building requires max_retries=0 and retry_exceptions=False.")
     options.update(max_retries=0, retry_exceptions=False)
-    if builder._core_options.global_index_row_count_per_shard() <= 0:
-        raise ValueError("Option 'global-index.row-count-per-shard' must be greater than 0.")
     return concurrency, options
 
 
-def build_native_vector_index(table, plan, concurrency, remote_args):
+def build_native_index(table, plan, concurrency, remote_args):
     """Schedule immutable Core tasks; all publication remains with the caller."""
     import ray
 

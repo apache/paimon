@@ -362,7 +362,7 @@ def test_data_evolution_explain_tracks_projection_with_limit(rest_catalog, limit
 
 def test_explain_preserves_the_authorized_plan_and_captured_policy(guarded_table):
     import json
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.common.predicate_builder import PredicateBuilder
     table, server = guarded_table
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(

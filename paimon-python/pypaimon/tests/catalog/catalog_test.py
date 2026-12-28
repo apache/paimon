@@ -22,6 +22,7 @@ import json
 import pickle
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import timedelta
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
@@ -73,7 +74,8 @@ def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalo
     schema = pa.schema([('id', pa.int64()), ('r', pa.struct([('n', pa.int32())]))])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema), False)
     original = catalog.get_table('default.t').table_schema
-    with patch('pypaimon.api.rest_api.RESTApi.alter_table', side_effect=AssertionError('unexpected Python ALTER')):
+    with patch('pypaimon.execution.python.rest.rest_api.RESTApi.alter_table',
+               side_effect=AssertionError('unexpected Python ALTER')):
         catalog.alter_table('default.t', [
             SchemaChange.update_column_default_value(['id'], '42'),
             SchemaChange.update_column_comment('id', 'identifier'),
@@ -110,7 +112,7 @@ def test_rest_commit_without_table_uuid_stays_native(request):
     _write(table, [{'id': 1}])
     latest = table.snapshot_manager().get_latest_snapshot()
     following = replace(latest, id=latest.id + 1, uuid='next-snapshot')
-    with patch('pypaimon.api.rest_api.RESTApi.commit_snapshot',
+    with patch('pypaimon.execution.python.rest.rest_api.RESTApi.commit_snapshot',
                side_effect=AssertionError('unexpected Python commit')):
         assert not cat.commit_snapshot(table.identifier, None, 'wrong-base', following, [])
         assert cat.commit_snapshot(table.identifier, None, latest.uuid, following, [])
@@ -294,6 +296,41 @@ def test_path_table_branch_restores_literal_name(tmp_path):
     assert dev.copy({'branch': None}).uuid() == table.uuid()
 
 
+def test_table_file_io_survives_transfer_without_python_storage(catalog):
+    _create(catalog)
+    with patch('pypaimon.common.file_io.FileIO.get', side_effect=AssertionError('opened Python storage')):
+        table = catalog.get_table('default.t')
+        path = table.location() + '/scratch/data'
+        table.file_io.mkdirs(table.location() + '/scratch')
+        with table.file_io.new_output_stream(path) as stream:
+            stream.write(b'payload')
+        worker = pickle.loads(pickle.dumps(table))
+        with worker.file_io.new_input_stream(path) as stream:
+            assert stream.read() == b'payload'
+        assert worker.file_io.get_file_status(path).size == 7
+        assert worker.file_io.delete(path)
+        assert not table.file_io.exists(path)
+        assert worker.file_io.try_to_write_atomic(path, 'first')
+        assert not table.file_io.try_to_write_atomic(path, 'second')
+        with table.file_io.new_input_stream(path) as stream:
+            assert stream.read() == b'first'
+
+
+def test_table_file_io_presigning_checks_the_blob_location(catalog):
+    from pypaimon.table.row.blob import BlobDescriptor
+
+    _create(catalog)
+    file_io = catalog.get_table('default.t').file_io
+    descriptor = BlobDescriptor('oss://bucket/other/source', 10, 20)
+    with pytest.raises(ValueError, match='under table root'):
+        file_io.create_blob_presigned_url(
+            'oss://bucket/table', descriptor, timedelta(minutes=5), endpoint='download.example.com')
+    with pytest.raises(ValueError, match='under table root'):
+        file_io.create_temporary_presigned_blob(
+            'oss://bucket/table', descriptor, timedelta(minutes=5),
+            header=b'prefix', content_type='application/example', endpoint='download.example.com')
+
+
 def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
     pytest.importorskip('pypaimon_rust.datafusion')
     from pypaimon.table.table import Table
@@ -347,7 +384,7 @@ def test_serialized_table_keeps_its_schema_and_rebuilds_local_resources(catalog)
 
 
 def test_rest_catalog_metadata_reuses_native_transport(transport_server):  # noqa: F811
-    from pypaimon.api.api_response import SemanticViewDefinition
+    from pypaimon.catalog.metadata import SemanticViewDefinition
     from pypaimon.catalog.model import ModelField, ProviderModelDefinition
     from pypaimon.common.identifier import Identifier
     from pypaimon.function.function_change import FunctionChange

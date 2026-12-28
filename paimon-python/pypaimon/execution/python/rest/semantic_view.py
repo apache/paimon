@@ -16,8 +16,8 @@
 
 from dataclasses import dataclass
 
-from pypaimon.api.api_request import RESTRequest
-from pypaimon.api.api_response import SemanticViewDefinition
+from pypaimon.execution.python.rest.api_request import RESTRequest
+from pypaimon.catalog.metadata import SemanticViewDefinition
 
 
 @dataclass
