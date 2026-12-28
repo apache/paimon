@@ -50,6 +50,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.predicate.TextMatch;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -1952,6 +1953,34 @@ public class FullTextSearchBuilderTest extends TableTestBase {
         // Rows 0,1 are in first index file, rows 3,5 are in second
         assertThat(ids).containsAnyOf(0, 1);
         assertThat(ids).containsAnyOf(3, 5);
+    }
+
+    @Test
+    public void testMissingFullTextIndexFactory() throws Exception {
+        createTableDefault();
+        FileStoreTable table = getTableDefault();
+        writeDocuments(table, new String[] {"paimon"});
+
+        // The core tests register "test-fulltext" but have no "full-text" provider.
+        int fieldId = table.rowType().getField(TEXT_FIELD_NAME).id();
+        GlobalIndexMeta meta = new GlobalIndexMeta(0, 0, fieldId, null, null);
+        IndexFileMeta index =
+                new IndexFileMeta(TextMatch.INDEX_TYPE, "full-text.index", 1, 1, meta, null);
+        CommitMessage message =
+                new CommitMessageImpl(
+                        BinaryRow.EMPTY_ROW,
+                        0,
+                        null,
+                        DataIncrement.indexIncrement(Collections.singletonList(index)),
+                        CompactIncrement.emptyIncrement());
+        commitDefault(Collections.singletonList(message));
+
+        FullTextScan scan =
+                table.newFullTextSearchBuilder()
+                        .withQuery(TEXT_FIELD_NAME, matchQuery("paimon"))
+                        .newFullTextScan();
+        assertThatThrownBy(scan::scan)
+                .hasMessageContaining("Can't find global index for type: full-text");
     }
 
     @Test
