@@ -105,7 +105,10 @@ public class AllTableOptionsTable implements ReadonlyTable {
 
     @Override
     public List<String> primaryKeys() {
-        return Collections.singletonList("table_name");
+        return Arrays.asList(
+                TABLE_TYPE.getField(0).name(),
+                TABLE_TYPE.getField(1).name(),
+                TABLE_TYPE.getField(2).name());
     }
 
     @Override
