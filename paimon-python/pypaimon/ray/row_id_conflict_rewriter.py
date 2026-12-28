@@ -27,9 +27,8 @@ from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict
+from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup
 from pypaimon.write.commit_message import CommitMessage
 
 logger = logging.getLogger(__name__)
@@ -190,53 +189,19 @@ def _rewrite_updates(
         ray_remote_args=None,
         deadline=None,
 ) -> Optional[_RewriteResult]:
-    if table.options.deletion_vectors_enabled(False):
-        return None
-    if latest_snapshot.next_row_id is None:
-        return None
     if len(_base_snapshot_ids(update_messages)) != 1:
         return None
     table = table.copy_with_latest_schema()
-    scan_table = table.copy_without_time_travel({
-        CoreOptions.SCAN_SNAPSHOT_ID.key(): str(latest_snapshot.id),
-    })
-    scan_plan = (scan_table.new_read_builder()
-                 .with_partition_filter(_update_partition_filter(table, update_messages))
-                 .new_scan().plan_all())
-    if scan_plan.snapshot_id != latest_snapshot.id:
-        return None
-    plan = table._write.plan_row_id_rewrite(table, update_messages, latest_snapshot, scan_plan)
+    plan = table._write.plan_row_id_rewrite(table, update_messages, latest_snapshot)
     if plan is None:
         return None
-    remaining_messages, file_count, groups = plan
-    rewritten_messages = []
-    for columns, splits, routing_plan in groups:
+    messages = list(plan.remaining_messages)
+    for group in plan.groups:
         _check_commit_deadline(deadline)
-        messages, rewritten_rows, _ = _rewrite_group(
-            table,
-            list(columns),
-            splits,
-            latest_snapshot.id,
-            num_partitions=num_partitions,
-            ray_remote_args=ray_remote_args,
-            scan_plan=routing_plan,
-        )
+        messages.extend(_rewrite_group(table, group, num_partitions=num_partitions,
+                                       ray_remote_args=ray_remote_args))
         _check_commit_deadline(deadline)
-        expected_rows = sum(split.row_count for split in splits)
-        if rewritten_rows != expected_rows:
-            raise RuntimeError(
-                "Distributed row-id conflict rewrite read {} rows from "
-                "staged files, expected {}.".format(
-                    rewritten_rows,
-                    expected_rows,
-                )
-            )
-        rewritten_messages.extend(messages)
-
-    return _RewriteResult(
-        update_messages=remaining_messages + rewritten_messages,
-        rewritten_file_count=file_count,
-    )
+    return _RewriteResult(messages, plan.rewritten_file_count)
 
 
 def _base_snapshot_ids(update_messages: Sequence[CommitMessage]):
@@ -256,30 +221,13 @@ def _check_commit_deadline(deadline):
         return int(remaining * 1000)
 
 
-def _update_partition_filter(table, update_messages):
-    if not table.partition_keys:
-        return None
-    builder = PredicateBuilder(table.partition_keys_fields)
-    partitions = {tuple(message.partition) for message in update_messages}
-    return builder.or_predicates([
-        builder.and_predicates([
-            builder.is_null(key) if value is None else builder.equal(key, value)
-            for key, value in zip(table.partition_keys, partition)
-        ])
-        for partition in partitions
-    ])
-
-
 def _rewrite_group(
         table,
-        columns: List[str],
-        splits,
-        snapshot_id: int,
+        group: RowIdRewriteGroup,
         *,
         num_partitions: Optional[int],
-        scan_plan,
         ray_remote_args=None,
-):
+) -> List[CommitMessage]:
     import ray
 
     from pypaimon.ray.data_evolution_merge_join import (
@@ -292,7 +240,8 @@ def _rewrite_group(
     )
 
     # Match the column order of the shuffle sentinel in distributed_update_apply.
-    read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in columns]
+    splits = group.staged.splits()
+    read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
     provider = PreResolvedSplitProvider(
         table,
         splits,
@@ -308,17 +257,22 @@ def _rewrite_group(
         concurrency=parallelism,
         override_num_blocks=parallelism,
     )
-    return distributed_update_apply(
+    messages, rewritten_rows, _ = distributed_update_apply(
         staged_updates,
         table,
-        columns,
+        group.columns,
         num_partitions=num_partitions,
         ray_remote_args=ray_remote_args,
-        base_snapshot_id=snapshot_id,
+        base_snapshot_id=group.current.snapshot_id,
         estimated_size_bytes=estimated_size_bytes,
         estimated_num_rows=estimated_num_rows,
-        scan_plan=scan_plan,
+        scan_plan=group.current,
     )
+    if rewritten_rows != estimated_num_rows:
+        raise RuntimeError(
+            "Distributed row-id conflict rewrite read {} rows from staged files, expected {}.".format(
+                rewritten_rows, estimated_num_rows))
+    return messages
 
 
 def _find_row_id_conflict(error) -> Optional[RowIdExistenceConflict]:

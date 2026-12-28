@@ -33,9 +33,9 @@ class NativeTableCommit:
         except Exception as error:
             self._raise_commit_error(error)
 
-    def plan_row_id_rewrite(self, messages, plan):
+    def plan_row_id_rewrite(self, messages, snapshot):
         try:
-            return self._native_commit.plan_row_id_rewrite(messages, plan)
+            return self._native_commit.plan_row_id_rewrite(messages, snapshot)
         except Exception as error:
             self._raise_commit_error(error)
 

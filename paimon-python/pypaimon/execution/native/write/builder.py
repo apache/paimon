@@ -153,21 +153,23 @@ def create_row_id_plan_execution(table, plan):
     return NativeRowIdPlan(table, plan, native=create_native_row_id_plan(table, plan))
 
 
-def plan_row_id_rewrite(table, messages, latest, plan):
+def plan_row_id_rewrite(table, messages, snapshot):
     from contextlib import closing
+    from pypaimon.execution.native.metadata import _native_snapshot
     from pypaimon.execution.native.read.plan import _from_native_plan
     from pypaimon.execution.native.write.native_commit import (
         from_native_commit_messages, prepare_native_row_id_conflict_check)
-    from pypaimon.execution.native.write.row_id_plan import native_plan
+    from pypaimon.write.row_id_conflict import RowIdRewriteGroup, RowIdRewritePlan
 
     commit, converted = prepare_native_row_id_conflict_check(table, messages)
     with closing(commit):
-        result = commit.plan_row_id_rewrite(converted, native_plan(table, plan))
-    if result is None:
+        plan = commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
+    if plan is None:
         return None
-    groups = [(columns, _from_native_plan(table, staged).splits(), _from_native_plan(table, targets))
-              for columns, staged, targets in result.groups]
-    return from_native_commit_messages(table, result.remaining), result.file_count, groups
+    groups = [RowIdRewriteGroup(group.columns, _from_native_plan(table, group.staged),
+                                _from_native_plan(table, group.current)) for group in plan.groups]
+    return RowIdRewritePlan(from_native_commit_messages(table, plan.remaining_messages),
+                            plan.rewritten_file_count, groups)
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):

@@ -126,11 +126,12 @@ def _read_projected(read, split, batch, paths):
     from pypaimon.execution.native.read import table_read as native
 
     builder = Mock()
-    builder.new_read.return_value.read_arrow.return_value = [batch]
+    stream = builder.new_read.return_value.read_arrow.return_value
+    stream.project.return_value = [batch]
     with patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
             patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder) as configure:
         result = read.to_arrow([split])
-    builder.with_output_projection.assert_called_once_with(paths, result.schema)
+    stream.project.assert_called_once_with(paths, result.schema)
     assert configure.call_args.kwargs['read_type'] == read.read_type
     assert configure.call_args.kwargs['include_row_kind'] == read.include_row_kind
     return result
@@ -432,6 +433,7 @@ def test_read_bridge_transports_current_ordered_api(ordered):
     with patch.object(native.native_builder, '_native_read_builder', return_value=builder):
         result = native.native_read(read, splits, parallelism=2, **kwargs)
     assert result is reader.read_arrow.return_value
+    result.project.assert_not_called()
     builder.with_limit.assert_called_once_with(2)
     builder.with_read_type.assert_called_once()
     reader.read_arrow.assert_called_once_with(splits, parallelism=2, ordered=bool(ordered))

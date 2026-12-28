@@ -19,17 +19,23 @@
 
 """Plan distributed row-ID recovery for the Python file store."""
 
+from bisect import bisect_left
 from dataclasses import dataclass, replace
 from typing import Dict, List, Tuple
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.execution.python.write.row_id_plan import row_id_groups
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+from pypaimon.read.plan import Plan
 from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import RowType, collect_field_ids
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_id_conflict import check_row_id_conflicts, validate_row_id_update_fields
+from pypaimon.write.row_id_conflict import (
+    RowIdRewriteGroup, RowIdRewritePlan, check_row_id_conflicts, validate_row_id_update_fields)
 
 
 @dataclass(frozen=True)
@@ -39,7 +45,9 @@ class _StagedFile:
     file: DataFileMeta
 
 
-def plan_row_id_rewrite(table, update_messages, latest_snapshot, scan_plan):
+def plan_row_id_rewrite(table, update_messages, latest_snapshot):
+    if table.options.deletion_vectors_enabled(False) or latest_snapshot.next_row_id is None:
+        return None
     if any(message.deleted_files or message.changelog_files for message in update_messages):
         return None
     baseline = next(message.check_from_snapshot for message in update_messages
@@ -48,7 +56,15 @@ def plan_row_id_rewrite(table, update_messages, latest_snapshot, scan_plan):
     if base_snapshot is None:
         return None
     _validate_update_fields(table, update_messages)
-    current_splits = list(scan_plan.splits())
+    scan_table = table.copy_without_time_travel({
+        CoreOptions.SCAN_SNAPSHOT_ID.key(): str(latest_snapshot.id),
+    })
+    scan_plan = (scan_table.new_read_builder()
+                 .with_partition_filter(_update_partition_filter(table, update_messages))
+                 .new_scan().plan_all())
+    if scan_plan.snapshot_id != latest_snapshot.id:
+        return None
+    current_splits = scan_plan.splits()
     current_files = [
         (split, file)
         for split in current_splits
@@ -119,23 +135,40 @@ def plan_row_id_rewrite(table, update_messages, latest_snapshot, scan_plan):
             table, candidate.file)), []).append(
             candidate
         )
+    targets = row_id_groups(scan_plan)
     tasks = []
     for columns, files in groups.items():
-        partitions = {(tuple(item.message.partition), item.message.bucket) for item in files}
-        # Keep complete splits, including concurrent partial-column files and
-        # dedicated files, from the same snapshot used by the conflict check.
-        routing_plan = scan_plan._with_splits([
-            split for split in current_splits
-            if (tuple(split.partition.values), split.bucket) in partitions
-        ])
+        # Send complete file groups for intersecting anchors only.
+        ranges = Range.sort_and_merge_overlap([item.file.row_id_range() for item in files])
+        ends = [r.to for r in ranges]
+        current = []
+        for start, end, split in targets:
+            index = bisect_left(ends, start)
+            if index < len(ranges) and ranges[index].from_ <= end:
+                current.append(split)
         splits = [
             DataSplit(files=[item.file],
                       partition=GenericRow(list(item.message.partition), table.partition_keys_fields),
                       bucket=item.message.bucket, raw_convertible=True)
             for item in files
         ]
-        tasks.append((list(columns), splits, routing_plan))
-    return remaining_messages, len(candidates), tasks
+        tasks.append(RowIdRewriteGroup(list(columns), Plan(splits, latest_snapshot.id),
+                                       scan_plan._with_splits(current)))
+    return RowIdRewritePlan(remaining_messages, len(candidates), tasks)
+
+
+def _update_partition_filter(table, update_messages):
+    if not table.partition_keys:
+        return None
+    builder = PredicateBuilder(table.partition_keys_fields)
+    partitions = {tuple(message.partition) for message in update_messages}
+    return builder.or_predicates([
+        builder.and_predicates([
+            builder.is_null(key) if value is None else builder.equal(key, value)
+            for key, value in zip(table.partition_keys, partition)
+        ])
+        for partition in partitions
+    ])
 
 
 def _validate_update_fields(table, update_messages):

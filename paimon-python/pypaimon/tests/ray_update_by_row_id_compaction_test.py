@@ -343,7 +343,6 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def test_recovery_reuses_scoped_complete_routing_groups(self):
         from pypaimon.common.predicate_builder import PredicateBuilder
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.read.table_scan import TableScan
         from pypaimon.write.row_id_plan import CapturedRowIdPlan
 
         target = 'default.tbl_' + uuid.uuid4().hex[:8]
@@ -373,19 +372,17 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
             commit.commit(concurrent)
         finally:
             commit.close()
-        latest = table.snapshot_manager().get_latest_snapshot().id
         plan = table.new_read_builder().new_scan().plan_all()
         expected_files = {}
         for split in plan.splits():
             expected_files.setdefault(tuple(split.partition.values), set()).update(
                 file.file_name for file in split.files)
-        original_plan, original_put = TableScan.plan_all, ray.put
-        planned, routed = [], []
 
-        def track_plan(scan):
-            result = original_plan(scan)
-            planned.append({tuple(split.partition.values) for split in result.splits()})
-            return result
+        # A later append in the same bucket is outside both compacted groups.
+        self._write(target, pa.table({'id': [17], 'name': ['a'], 'age': [170]}, schema=self.pa_schema))
+        latest = table.snapshot_manager().get_latest_snapshot().id
+        original_put = ray.put
+        routed = []
 
         def track_put(value, *args, **kwargs):
             if isinstance(value, CapturedRowIdPlan):
@@ -399,13 +396,12 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 routed.append(partition)
             return original_put(value, *args, **kwargs)
 
-        with patch.object(TableScan, 'plan_all', new=track_plan), patch.object(ray, 'put', new=track_put):
+        with patch.object(ray, 'put', new=track_put):
             _commit_update_messages(table, messages, num_partitions=2)
-        self.assertEqual(planned, [{('a',), (None,), ('b',)}])
         self.assertCountEqual(routed, [('a',), (None,)])
         read = table.new_read_builder().with_projection(['id', 'name', 'age', '_ROW_ID'])
         rows = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('_ROW_ID').to_pydict()
-        expected_ids = list(range(1, 17))
+        expected_ids = list(range(1, 18))
         expected_ages = [value * 10 for value in expected_ids]
         expected_ids[0], expected_ids[4] = 1000, 888
         expected_ages[0], expected_ages[4], expected_ages[8] = 99, 2000, 77
@@ -446,7 +442,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
 
         def slow_rewrite(*args, **kwargs):
             result = original(*args, **kwargs)
-            rewritten.extend(result[0])
+            rewritten.extend(result)
             clock.monotonic.return_value += 0.25
             return result
 

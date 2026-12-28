@@ -33,15 +33,23 @@ def native_read(read, splits, *, schema=None, parallelism=1, ordered=False, blob
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
         read_type=read.read_type, include_row_kind=read.include_row_kind)
-    paths = ([[field.name] for field in read.read_type] if read.output_projection is None else
-             [path for _, path in read.output_projection.columns])
-    if read.include_row_kind:
-        paths.insert(0, ['rowkind'])
-    builder.with_output_projection(paths, read._arrow_schema(splits) if schema is None else schema)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     reader = builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
-    return reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    batches = reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    return project_reader(batches, read, schema, splits)
+
+
+def project_reader(reader, read, schema, splits=None):
+    if read.output_projection is None:
+        if not read.include_row_kind or read._row_kind_column == 'rowkind':
+            return reader
+        paths = [[field.name] for field in read.read_type]
+    else:
+        paths = [path for _, path in read.output_projection.columns]
+    if read.include_row_kind:
+        paths.insert(0, ['rowkind'])
+    return reader.project(paths, read._arrow_schema(splits) if schema is None else schema)
 
 
 class NativeTableRead:

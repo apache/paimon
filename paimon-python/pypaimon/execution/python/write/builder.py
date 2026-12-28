@@ -150,9 +150,9 @@ def create_row_id_plan_execution(table, plan):
     return PythonRowIdPlan(plan)
 
 
-def plan_row_id_rewrite(table, messages, latest, plan):
+def plan_row_id_rewrite(table, messages, snapshot):
     from pypaimon.execution.python.write.row_id_rewrite import plan_row_id_rewrite as plan_rewrite
-    return plan_rewrite(table, messages, latest, plan)
+    return plan_rewrite(table, messages, snapshot)
 
 
 def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot):
