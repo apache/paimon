@@ -112,7 +112,7 @@ def test_explicit_python_reader_preserves_public_load_hook():
 
 
 @pytest.mark.parametrize('phase', ['prepare', 'load', 'query', 'metric', 'close'])
-def test_native_reader_errors_never_select_python(phase):
+def test_reader_errors_never_select_python(phase):
     failure = OSError('Native ' + phase + ' failed')
     backend = Mock()
     method = {'load': '_ensure_loaded', 'query': '_run_search', 'metric': 'vector_metric', 'close': 'close'}

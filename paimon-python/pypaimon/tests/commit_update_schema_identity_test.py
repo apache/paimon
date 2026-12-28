@@ -24,7 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.runtime import (native_runtime_available)
+from pypaimon.table.rust_table import RustTable
+from pypaimon.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.tests.global_index_update_action_test import _index_entry
@@ -32,21 +33,20 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.python.write.global_index_update_checker import scan_global_index_entries
 
 pytestmark = pytest.mark.execution_defaults
-_ENGINES = [False, pytest.param(True, marks=[pytest.mark.native_plan, pytest.mark.skipif(
-    not native_runtime_available(), reason='pypaimon-rust not installed')])]
 
 
 def _seed_indexes(catalog, table, entries):
     # These synthetic index entries contain no source-file metadata. Publish
     # them with the fixture writer, then test the selected committer separately.
     fixture = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
-    _commit(fixture.get_table(table.identifier), [CommitMessage((), 0, [], index_adds=entries)], False)
+    _commit(fixture.get_table(table.identifier), [CommitMessage((), 0, [], index_adds=entries)])
 
 
-def _commit(table, messages, native):
+def _commit(table, messages):
     commit = table.new_batch_write_builder().new_commit()
     try:
-        other = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit' if native else
+        other = ('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit'
+                 if isinstance(table, RustTable) else
                  'pypaimon.execution.native.write.native_commit.create_native_commit')
         with patch(other, side_effect=AssertionError('Unexpected commit backend')):
             commit.commit(messages)
@@ -54,15 +54,14 @@ def _commit(table, messages, native):
         commit.close()
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('evolution,stale_handle,keep_baseline', [
     ('rename', False, True), ('drop_readd', False, True),
     ('drop_readd', True, True), ('drop_readd', False, False), ('complete_row', False, True)])
 @pytest.mark.parametrize('action', ['THROW_ERROR', 'DROP_PARTITION_INDEX', 'IGNORE'])
 def test_commit_resolves_updated_index_columns_by_file_schema(
-        native_rest_catalog, native, evolution, stale_handle, keep_baseline, action):
-    catalog = native_rest_catalog if native else CatalogFactory.create({
-        **native_rest_catalog.context.options.to_map(), 'native.enabled': False})
+        rest_client, evolution, stale_handle, keep_baseline, action):
+    catalog = rest_client if isinstance(rest_client, RustCatalog) else CatalogFactory.create({
+        **rest_client.context.options.to_map(), 'native.enabled': False})
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.identity', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
@@ -72,7 +71,7 @@ def test_commit_resolves_updated_index_columns_by_file_schema(
     writer = original.new_batch_write_builder().new_write()
     try:
         writer.write_arrow(pa.table({'id': [1], 'value': [10]}, schema=schema))
-        _commit(original, writer.prepare_commit(), native)
+        _commit(original, writer.prepare_commit())
     finally:
         writer.close()
     if evolution == 'rename':
@@ -111,12 +110,12 @@ def test_commit_resolves_updated_index_columns_by_file_schema(
     if dropped_update or action == 'THROW_ERROR':
         error = 'cannot restore a dropped field' if dropped_update else 'globally indexed columns'
         with pytest.raises(Exception, match=error):
-            _commit(target, messages, native)
+            _commit(target, messages)
         assert latest.snapshot_manager().get_latest_snapshot().id == before.id
         expected_indexes = ['identity.index']
         expected_value = None if dropped_update else 10
     else:
-        _commit(target, messages, native)
+        _commit(target, messages)
         after = latest.snapshot_manager().get_latest_snapshot()
         assert after.id == before.id + 1
         expected_indexes = [] if action == 'DROP_PARTITION_INDEX' else ['identity.index']
@@ -137,12 +136,11 @@ def test_commit_resolves_updated_index_columns_by_file_schema(
         assert all(not latest.file_io.exists(file.file_path) for message in messages for file in message.new_files)
 
 
-@pytest.mark.parametrize('native', _ENGINES)
 @pytest.mark.parametrize('action', ['THROW_ERROR', 'DROP_PARTITION_INDEX', 'IGNORE'])
 @pytest.mark.parametrize('deleted', ['affected', 'other', 'both'])
-def test_explicit_index_deletion_does_not_exempt_other_indexes(native_rest_catalog, native, action, deleted):
-    catalog = native_rest_catalog if native else CatalogFactory.create({
-        **native_rest_catalog.context.options.to_map(), 'native.enabled': False})
+def test_explicit_index_deletion_does_not_exempt_other_indexes(rest_client, action, deleted):
+    catalog = rest_client if isinstance(rest_client, RustCatalog) else CatalogFactory.create({
+        **rest_client.context.options.to_map(), 'native.enabled': False})
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.index_deletes', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
@@ -152,7 +150,7 @@ def test_explicit_index_deletion_does_not_exempt_other_indexes(native_rest_catal
     writer = table.new_batch_write_builder().new_write()
     try:
         writer.write_arrow(pa.table({'id': [1], 'value': [10]}, schema=schema))
-        _commit(table, writer.prepare_commit(), native)
+        _commit(table, writer.prepare_commit())
     finally:
         writer.close()
     affected = _index_entry('affected.index', (), table.fields[1].id)
@@ -167,11 +165,11 @@ def test_explicit_index_deletion_does_not_exempt_other_indexes(native_rest_catal
     target = table
     if action == 'THROW_ERROR' and deleted == 'other':
         with pytest.raises(Exception, match='globally indexed columns'):
-            _commit(target, messages, native)
+            _commit(target, messages)
         assert table.snapshot_manager().get_latest_snapshot().id == before.id
         expected_indexes, expected_value = ['affected.index', 'other.index'], 10
     else:
-        _commit(target, messages, native)
+        _commit(target, messages)
         expected_indexes = ['other.index'] if deleted == 'affected' else (
             ['affected.index'] if deleted == 'other' and action == 'IGNORE' else [])
         expected_value = 11

@@ -37,6 +37,7 @@ from pypaimon.multimodal.lerobot.metadata import (
 from pypaimon.multimodal.table import _target_schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.blob import Blob
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.lerobot_aggregate_test import assert_dataset_uuids, rows, source
 from pypaimon.tests.lerobot_aggregate_test import ray_cluster  # noqa: F401
 
@@ -398,16 +399,16 @@ def test_lost_dataset_commit_response_preserves_published_first_import(tmp_path)
     assert_dataset_uuids(conn, "empty", 1)
 
 
-@pytest.mark.python_commit
+@pytest.mark.python_only
 @pytest.mark.parametrize("append_only", [False, True])
 @pytest.mark.parametrize("outcome", [
     "delayed", "published", "published-retry", "fence-rejected", "fence-lost-response", "rollback-failed",
 ])
-def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, native_rest_catalog, append_only, outcome):
+def test_initial_recovery_fences_delayed_dataset_commit(tmp_path, rest_client, append_only, outcome):
     from pypaimon.multimodal.connection import MultimodalConnection
     from pypaimon.multimodal.lerobot.dataset import _read_arrow
 
-    conn, uri = precreated(tmp_path, connection=MultimodalConnection(native_rest_catalog))
+    conn, uri = precreated(tmp_path, connection=MultimodalConnection(rest_client))
     if append_only:
         for component in ("episodes", "datasets"):
             name = conn._identifier("empty_" + component)
@@ -646,7 +647,7 @@ def test_missing_companions_are_rejected(tmp_path, missing):
     conn, uri = precreated(tmp_path)
     conn.drop_table("empty_" + missing)
     before = set(conn.catalog.list_tables("default"))
-    with pytest.raises(TableNotExistException):
+    with raises_catalog_error(conn.catalog, TableNotExistException, 404):
         conn.load_from_lerobot("empty", uri, append=True)
     assert set(conn.catalog.list_tables("default")) == before
 

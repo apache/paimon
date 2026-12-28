@@ -477,7 +477,7 @@ def test_export_lance_rejects_variant_but_allows_projection(conn, tmp_path):
     assert _rows(path) == [{"id": 1}]
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize("failure", ["read", "write", "blob"])
 def test_export_lance_closes_source_on_failure(conn, tmp_path, failure):
     from pypaimon.execution.python.read.table_read import PythonTableRead
@@ -568,7 +568,7 @@ def test_export_lance_failed_later_blob_batch_never_publishes_partial_dataset(co
             lance.dataset(str(path))
 
 
-@pytest.mark.python_plan
+@pytest.mark.python_only
 @pytest.mark.parametrize("view", ["latest", "stable_tag"])
 def test_export_lance_rebinds_predicates_after_schema_reordering(conn, tmp_path, view):
     from copy import deepcopy

@@ -27,7 +27,8 @@ from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.read.plan import Plan
-from pypaimon.read.scan_request import ScanRequest, apply_push_down_limit
+from pypaimon.read.scan_request import ScanRequest
+from pypaimon.execution.python.read.scanner.file_scanner import apply_push_down_limit
 from pypaimon.read.table_scan import TableScan
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
@@ -86,7 +87,7 @@ def test_request_recaptures_external_configuration_and_authorization_changes():
     assert len(before.read_type) == 1 and len(after.read_type) == 2
 
 
-def test_native_prepare_observes_the_latest_public_scanner_configuration():
+def test_prepare_observes_the_latest_public_scanner_configuration():
     scan = _scan()
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
         assert NativeTableScan(scan).plan().snapshot_id == 7
@@ -99,7 +100,7 @@ def test_native_prepare_observes_the_latest_public_scanner_configuration():
         assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
 
 
-def test_native_planner_receives_limit_with_shard_and_keeps_the_result():
+def test_planner_receives_limit_with_shard_and_keeps_the_result():
     class Scan:
         table = SimpleNamespace(options=CoreOptions(Options({})))
 

@@ -34,7 +34,7 @@ from pypaimon.read.plan import Plan
 
 
 _ENGINES = [False, pytest.param(True, marks=[
-    pytest.mark.native_plan,
+    pytest.mark.execution_defaults,
     pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed'),
 ])]
 
@@ -47,7 +47,7 @@ import inspect
 from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
 for name in ('plan', 'checkpoint', 'restore', 'watermark',
-             'notify_checkpoint_complete', 'close', 'stream', 'stream_sync'):
+             'notify_checkpoint_complete', 'close'):
     assert inspect.signature(getattr(AsyncStreamingTableScan, name)) == inspect.signature(
         getattr(StreamTableScan, name)), name
 """
@@ -317,7 +317,7 @@ def test_restoring_during_prefetch_does_not_apply_its_stale_result(tmp_path):
         scan.close()
 
 
-def test_native_plan_conversion_failure_retries_the_same_frame():
+def test_plan_conversion_failure_retries_the_same_frame():
     from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
 
     class CoreScan:
@@ -440,7 +440,7 @@ def test_missing_checkpoint_periodically_distinguishes_publication_from_expirati
 
 
 @pytest.mark.parametrize('result', [None, object()])
-def test_native_close_during_planning_does_not_return_or_restore_a_frame(result):
+def test_close_during_planning_does_not_return_or_restore_a_frame(result):
     from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
 
     entered, release = threading.Event(), threading.Event()

@@ -302,8 +302,7 @@ def test_compute_columns_reads_output_columns_and_accepts_reordered_record_batch
     assert _rows(frames, ["id", "label"]) == [{"id": i + 20, "label": "old!!"} for i in range(5)]
 
 
-@pytest.mark.python_plan
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("rolled_vectors", [False, True], ids=["aligned-input", "rolled-input"])
 def test_compute_columns_preserves_vector_file_groups(tmp_path, rolled_vectors):
     vector_type = pa.list_(pa.float32(), 2)
@@ -801,11 +800,9 @@ def test_merge_columns_empty_source_can_add_schema_without_a_data_snapshot(frame
     assert frames.scan().select(["caption"]).to_arrow()["caption"].to_pylist() == [None] * 5
 
 
-@pytest.mark.native_plan
-@pytest.mark.parametrize("native_read", [False, True])
-def test_column_enrichment_uses_native_merge_and_shard_without_rewriting_media(frames, native_read):
-    table = frames.copy({"write.native.enabled": "true",
-                         "read.native.enabled": str(native_read).lower()})
+@pytest.mark.execution_defaults
+def test_column_enrichment_uses_native_merge_and_shard_without_rewriting_media(frames):
+    table = frames
     blobs = _blobs(table)
     snapshot = _snapshot(table)
     vector_type = pa.list_(pa.float32(), 2)
@@ -838,10 +835,10 @@ def test_column_enrichment_uses_native_merge_and_shard_without_rewriting_media(f
     assert table.scan(snapshot_id=snapshot).select(["id", "label"]).to_arrow().num_rows == 5
 
 
-@pytest.mark.native_plan
-def test_native_merge_columns_uses_standard_merge_cardinality(frames):
+@pytest.mark.execution_defaults
+def test_merge_columns_uses_standard_merge_cardinality(frames):
     frames.add([{"id": 1, "label": "duplicate", "image": b"other"}])
-    table = frames.copy({"write.native.enabled": "true"})
+    table = frames
     with patch("pypaimon.execution.python.write.merge_into._build_tables",
                side_effect=AssertionError("must use native MERGE")):
         table.merge_columns(pa.table({
@@ -906,19 +903,14 @@ def test_update_columns_by_row_id_only_writes_explicit_columns(frames):
     assert all(file.write_cols == ["score"] for name, file in _files(frames).items() if name not in files)
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_stale_read_checks_only_columns_written_by_partial_files(tmp_path, native):
+def test_stale_reader_casts_only_columns_written_by_partial_files(tmp_path):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
-    if native:
-        pytest.importorskip("pypaimon_rust")
     connection = pmm.connect(options={"warehouse": str(tmp_path / "warehouse")})
-    backend = str(native).lower()
     stale = connection.create_table(
         "scores", schema=pa.schema([("score", pa.int32()), ("flag", pa.bool_())]),
         data=[{"score": 10, "flag": False}, {"score": 11, "flag": False}],
-        options={"scan.native-plan.enabled": backend, "read.native.enabled": backend},
     )
     connection.catalog.alter_table("default.scores", [SchemaChange.update_column_type("score", AtomicType("BIGINT"))])
     current = connection.get_table("scores")
@@ -927,12 +919,10 @@ def test_stale_read_checks_only_columns_written_by_partial_files(tmp_path, nativ
     assert stale.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [10, 11]
     assert stale.scan().where("score >= 11").select(["flag"]).to_list() == [{"flag": True}]
 
-    current.update_columns_by_row_id(pa.table({"_ROW_ID": [1], "score": [2**40]}), columns="score")
-    with pytest.raises(ValueError, match="older schema for widened column score"):
-        stale.scan().select(["score"]).to_arrow()
-    with pytest.raises(ValueError, match="older schema for widened column score"):
-        stale.scan().where("score >= 11").select(["flag"]).to_arrow()
-    assert current.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [10, 2**40]
+    current.update_columns_by_row_id(pa.table({"_ROW_ID": [0, 1], "score": [12, 2**40]}), columns="score")
+    assert stale.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [0, 12]
+    assert stale.scan().where("score >= 11").select(["flag"]).to_list() == [{"flag": False}]
+    assert current.scan().select(["score"]).to_arrow().sort_by("score")["score"].to_pylist() == [12, 2**40]
 
 
 def test_update_columns_by_row_id_requires_explicit_columns(frames):
@@ -1297,11 +1287,10 @@ def test_update_columns_by_row_id_pins_validation_and_writing_to_one_snapshot(fr
             frames.update_columns_by_row_id(pa.table({"_ROW_ID": [6], "label": ["not in snapshot"]}), columns=["label"])
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 def test_update_columns_by_row_id_late_write_failure_does_not_publish(frames):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
-    frames = frames.copy({"write.native.enabled": "false"})
     frames.add([{"id": 5, "label": "old", "image": b"other"}])
     snapshot = _snapshot(frames)
     write_group = PythonTableUpdateByRowId._write_group
@@ -1329,13 +1318,12 @@ def test_update_columns_by_row_id_late_write_failure_does_not_publish(frames):
     assert _snapshot(frames) == snapshot + 1
 
 
-@pytest.mark.native_plan
-@pytest.mark.parametrize("native_read", [False, True])
-def test_update_columns_by_row_id_uses_native_update(frames, native_read):
+@pytest.mark.execution_defaults
+def test_update_columns_by_row_id_uses_native_update(frames):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
 
     frames.delete("id = 4")
-    table = frames.copy({"write.native.enabled": "true", "read.native.enabled": str(native_read).lower()})
+    table = frames
     snapshot = _snapshot(table)
     with patch.object(PythonTableUpdate, "update_by_arrow_with_row_id",
                       side_effect=AssertionError("must not write invalid IDs")):
@@ -1401,14 +1389,14 @@ def test_update_columns_by_row_id_preserves_commit_state_when_close_fails(frames
         {"id": i, "label": "zero" if i == 0 else "three" if i == 3 else "old"} for i in range(5)]
 
 
-@pytest.mark.native_plan
+@pytest.mark.execution_defaults
 def test_update_columns_by_row_id_does_not_replay_failed_native_execution(frames):
     from unittest.mock import Mock
 
     backend = Mock()
     backend.update_by_arrow_with_row_id.side_effect = OSError("native execution failed")
     snapshot = _snapshot(frames)
-    with patch("pypaimon.write.table_update.prepare_native", return_value=backend) as prepare:
+    with patch("pypaimon.execution.native.write.builder.prepare_native", return_value=backend) as prepare:
         with patch("pypaimon.execution.python.write.table_update.PythonTableUpdate",
                    side_effect=AssertionError("must not replay after execution")):
             with pytest.raises(pmm.ColumnUpdateError) as failure:

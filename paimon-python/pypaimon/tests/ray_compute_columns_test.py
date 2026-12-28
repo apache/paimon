@@ -23,6 +23,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray import compute_columns as ray_compute
 from pypaimon.read.table_scan import TableScan
@@ -73,7 +74,7 @@ def _prepare_without_replanning(context, splits):
     from pypaimon.ray.compute_columns import _prepare_shard
 
     other = ("pypaimon.write.table_update.create_python_shard_updator"
-             if context[0].options.native_write_enabled()
+             if is_rust_table(context[0])
              else "pypaimon.execution.native.write.native_update.create_native_shard_updator")
     with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
@@ -195,7 +196,7 @@ def vector_frames(tmp_path, request):
     return table
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("vector_frames", [False], indirect=True)
 def test_vector_update_keeps_one_file_per_group(vector_frames, ray_cluster):
     table = vector_frames
@@ -219,7 +220,7 @@ def test_vector_update_keeps_one_file_per_group(vector_frames, ray_cluster):
     assert sorted((file.first_row_id, file.row_count) for file in new_files) == [(0, 6), (6, 6)]
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 @pytest.mark.parametrize("vector_frames", [True], indirect=True)
 @pytest.mark.parametrize("columns", [["id"], ["embedding"], ["id", "embedding"]])
 def test_recompute_with_vector_files_inside_normal_ranges(vector_frames, ray_cluster, columns):
@@ -353,7 +354,7 @@ def test_worker_write_failure_preserves_phase_and_cause(frames, ray_cluster, mon
     def prepare_with_failing_writer(context, splits):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        if context[0].options.native_write_enabled():
+        if is_rust_table(context[0]):
             from pypaimon.execution.native.write.native_update import NativeShardTableUpdator as Updater
         else:
             from pypaimon.execution.python.write.table_update import ShardTableUpdator as Updater

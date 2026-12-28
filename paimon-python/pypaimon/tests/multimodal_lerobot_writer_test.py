@@ -30,6 +30,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.multimodal.lerobot import PaimonLeRobotWriter
 from pypaimon.multimodal.lerobot.metadata import _append_arrow, _overwrite_arrow
 from pypaimon.multimodal.lerobot.writer import _aggregate_stats, _read_arrow
@@ -90,7 +91,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_selects_companion_writers_on_create_and_reopen(self):
         features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
         get_table = self.connection.catalog.get_table
@@ -108,7 +109,7 @@ class PaimonLeRobotWriterTest(unittest.TestCase):
         def record_commit(owner, messages, *args, **kwargs):
             name = owner.table.identifier.get_object_name()
             if name.endswith(("_episodes", "_datasets")) and any(not m.is_empty() for m in messages):
-                self.assertFalse(owner.table.options.native_commit_enabled())
+                self.assertFalse(is_rust_table(owner.table))
                 companion_commits.append(name)
             return commit(owner, messages, *args, **kwargs)
 

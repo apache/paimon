@@ -28,11 +28,8 @@ from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 from pypaimon.write.table_write import BatchTableWrite
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
-def _table(tmp_path, options=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+def _table(tmp_path, options=None, *, native=False):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.data', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('value', pa.string())]),
@@ -77,9 +74,9 @@ def test_public_writer_keeps_dynamic_batch_hooks(tmp_path, input_method, overrid
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).to_pylist() == data.to_pylist()
 
 
-def test_native_adapter_owns_only_one_backend(tmp_path):
+def test_adapter_owns_only_one_backend(tmp_path):
     core = Mock()
-    writer = NativeBatchTableWrite(_table(tmp_path), 'job', None, core)
+    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     for name in ('_python_writer', '_new_python_writer', '_switch_to_python',
                  'file_store_write', 'row_key_extractor'):
         assert not hasattr(writer, name)
@@ -90,7 +87,7 @@ def test_native_adapter_owns_only_one_backend(tmp_path):
     core.close.assert_called_once_with()
 
 
-@pytest.mark.python_write
+@pytest.mark.python_only
 def test_invalid_blob_configuration_keeps_the_configured_consumer(tmp_path):
     table = _table(tmp_path)
     writer = table.new_batch_write_builder().new_write()
@@ -114,9 +111,9 @@ def test_invalid_blob_configuration_keeps_the_configured_consumer(tmp_path):
 
 
 @pytest.mark.parametrize('row_bridge', [False, True])
-def test_native_uri_reader_factory_validation_precedes_core_configuration(tmp_path, row_bridge):
+def test_uri_reader_factory_validation_precedes_core_configuration(tmp_path, row_bridge):
     core = Mock()
-    writer = NativeBatchTableWrite(_table(tmp_path), 'job', None, core)
+    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     factory = Mock()
     if row_bridge:
         writer._blob_rows = Mock()
@@ -137,9 +134,9 @@ def test_native_uri_reader_factory_validation_precedes_core_configuration(tmp_pa
     'file_store_write', 'row_key_extractor', 'table_pyarrow_schema',
     'restore_snapshot_id', 'batch_committed',
 ])
-def test_native_facade_does_not_expose_execution_state(tmp_path, attribute):
+def test_facade_does_not_expose_execution_state(tmp_path, attribute):
     core = Mock()
-    writer = NativeBatchTableWrite(_table(tmp_path), 'job', None, core)
+    writer = NativeBatchTableWrite(_table(tmp_path, native=True), 'job', None, core)
     try:
         with patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                    side_effect=AssertionError('attribute inspection selected Python')):
@@ -153,7 +150,7 @@ def test_native_facade_does_not_expose_execution_state(tmp_path, attribute):
     core.close.assert_called_once_with()
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_python_delete_matching_uses_python_reader(tmp_path):
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true',
                               'deletion-vectors.enabled': 'true'})

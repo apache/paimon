@@ -295,8 +295,8 @@ class AudioBlobReader:
         table = getattr(table, "raw_table", table)
         if not hasattr(table, "table_path") or not hasattr(table, "file_io"):
             raise TypeError("AudioBlobReader requires a table.")
-        from pypaimon.table.rust_table import RustTable
-        self._table = table if isinstance(table, RustTable) else None
+        from pypaimon.table.table_factory import as_rust_table
+        self._table = as_rust_table(table)
         self._file_io = table.file_io
         self._table_root = table.table_path
         if header_cache_size < 0 or stream_buffer_bytes <= 0:

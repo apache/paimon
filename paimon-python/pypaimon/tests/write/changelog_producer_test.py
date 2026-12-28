@@ -27,7 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import DataField, AtomicType
 from pypaimon.write.commit_message import CommitMessage
 
@@ -337,7 +337,7 @@ class ChangelogProducerTest(unittest.TestCase):
         table_write.close()
         table_commit.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_failed_changelog_write_leaves_nothing_to_commit(self):
         """A data file and its changelog are committed together or not at all.
 

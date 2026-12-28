@@ -27,7 +27,7 @@ from datetime import datetime
 import pytest
 
 
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 _CASES = {
     'UTC': [('2024-01-02T12:34:56.789', '2024-01-02T12:34:56.789'),
             ('1970-01-01T00:00:00.000', '1970-01-01T00:00:00.000'),
@@ -96,12 +96,12 @@ server = RESTCatalogServer(sys.argv[1], BearTokenAuthProvider('test-token'),
 server.start()
 try:
     catalog = CatalogFactory.create({'metastore': 'rest', 'uri': server.get_url(), 'warehouse': 'warehouse',
+                                     'native.enabled': sys.argv[2],
                                       'token.provider': 'bear', 'token': 'test-token', 'data-token.enabled': 'false'})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('pt', pa.string())])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt'], options={
-        'write.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-        'commit.native.enabled': sys.argv[2], 'write-only': 'true'}), False)
+        'write-only': 'true'}), False)
     table = catalog.get_table('default.t')
     captured = []
     original = server._table_commit_handle

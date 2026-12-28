@@ -32,6 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.split_read import (SplitRead)
@@ -198,7 +199,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         for file_meta in all_files:
             self.assertEqual([], self._row_sidecar_files(file_meta))
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_row_sidecar_serves_sparse_row_id_read(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -444,7 +445,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
             {'k': [10, 20], 'v': ['new1', 'new2']}, schema=pa_schema)
         self.assertEqual(actual, expect)
 
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_parquet_append_new_rows(self):
         """Append new rows (new first_row_id) with column subsets, merge-read all."""
         pa_schema = pa.schema([
@@ -541,7 +542,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         self.assertEqual(actual.column('id').to_pylist(), [1, 2, 3])
         self.assertEqual(actual.column('payload').to_pylist(), blobs)
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_blob_abort_preserves_prepared_files_until_committer_aborts(self):
         pa_schema = pa.schema([
             ('id', pa.int32()),
@@ -911,7 +912,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
     # Vector (vortex) file format for embedding columns
     # ------------------------------------------------------------------
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_abort_preserves_prepared_files_until_committer_aborts(self):
         pa_schema = pa.schema([
             ('id', pa.int64()),
@@ -960,7 +961,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
                 f"Expected abort to delete {file_meta.file_name}",
             )
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_vector_close_failure_preserves_prepared_files(self):
         from unittest.mock import patch
 
@@ -1418,7 +1419,7 @@ class DataEvolutionFormatsTest(unittest.TestCase):
         from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.read.split import DataSplit
 
-        native = table.options.native_read_enabled() and native_runtime_available()
+        native = is_rust_table(table) and native_runtime_available()
 
         def read_splits(reader, splits):
             if not native:

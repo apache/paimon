@@ -447,11 +447,16 @@ public class FilesTable implements ReadonlyTable {
                                                             .branchTable(fb)
                                                     : storeTable;
                                     SchemaManager branchSchemaManager = branchTable.schemaManager();
+                                    Map<Long, TableSchema> schemaCache = new HashMap<>();
+                                    Function<Long, TableSchema> schemas =
+                                            id ->
+                                                    schemaCache.computeIfAbsent(
+                                                            id, branchSchemaManager::schema);
                                     SimpleStatsEvolutions evolutions =
                                             new SimpleStatsEvolutions(
-                                                    sid -> branchSchemaManager.schema(sid).fields(),
+                                                    sid -> schemas.apply(sid).fields(),
                                                     branchTable.schema().id());
-                                    return new BranchSchemaContext(branchSchemaManager, evolutions);
+                                    return new BranchSchemaContext(schemas, evolutions);
                                 });
                 iteratorList.add(
                         Iterators.transform(
@@ -463,7 +468,7 @@ public class FilesTable implements ReadonlyTable {
                                                 branchContext.keyConverters,
                                                 file,
                                                 branchContext.simpleStatsEvolutions,
-                                                branchContext.schemaManager)));
+                                                branchContext.schemas)));
             }
             Iterator<InternalRow> rows = Iterators.concat(iteratorList.iterator());
 
@@ -488,9 +493,8 @@ public class FilesTable implements ReadonlyTable {
                 Function<Long, RowDataToObjectArrayConverter> keyConverters,
                 DataFileMeta file,
                 SimpleStatsEvolutions simpleStatsEvolutions,
-                SchemaManager branchSchemaManager) {
-            StatsLazyGetter statsGetter =
-                    new StatsLazyGetter(file, simpleStatsEvolutions, branchSchemaManager);
+                Function<Long, TableSchema> schemas) {
+            StatsLazyGetter statsGetter = new StatsLazyGetter(file, simpleStatsEvolutions, schemas);
             @SuppressWarnings("unchecked")
             Supplier<Object>[] fields =
                     new Supplier[] {
@@ -556,13 +560,13 @@ public class FilesTable implements ReadonlyTable {
 
     private static class BranchSchemaContext {
 
-        private final SchemaManager schemaManager;
+        private final Function<Long, TableSchema> schemas;
         private final SimpleStatsEvolutions simpleStatsEvolutions;
         private final Function<Long, RowDataToObjectArrayConverter> keyConverters;
 
         private BranchSchemaContext(
-                SchemaManager schemaManager, SimpleStatsEvolutions simpleStatsEvolutions) {
-            this.schemaManager = schemaManager;
+                Function<Long, TableSchema> schemas, SimpleStatsEvolutions simpleStatsEvolutions) {
+            this.schemas = schemas;
             this.simpleStatsEvolutions = simpleStatsEvolutions;
             Map<Long, RowDataToObjectArrayConverter> keyConverterMap = new HashMap<>();
             this.keyConverters =
@@ -570,7 +574,7 @@ public class FilesTable implements ReadonlyTable {
                             keyConverterMap.computeIfAbsent(
                                     schemaId,
                                     k -> {
-                                        TableSchema dataSchema = schemaManager.schema(schemaId);
+                                        TableSchema dataSchema = schemas.apply(schemaId);
                                         RowType keysType =
                                                 dataSchema.logicalTrimmedPrimaryKeysType();
                                         return keysType.getFieldCount() > 0
@@ -585,7 +589,7 @@ public class FilesTable implements ReadonlyTable {
 
         private final DataFileMeta file;
         private final SimpleStatsEvolutions simpleStatsEvolutions;
-        private final SchemaManager schemaManager;
+        private final Function<Long, TableSchema> schemas;
 
         private Map<String, Long> lazyNullValueCounts;
         private Map<String, Object> lazyLowerValueBounds;
@@ -594,16 +598,16 @@ public class FilesTable implements ReadonlyTable {
         private StatsLazyGetter(
                 DataFileMeta file,
                 SimpleStatsEvolutions simpleStatsEvolutions,
-                SchemaManager schemaManager) {
+                Function<Long, TableSchema> schemas) {
             this.file = file;
             this.simpleStatsEvolutions = simpleStatsEvolutions;
-            this.schemaManager = schemaManager;
+            this.schemas = schemas;
         }
 
         private void initialize() {
             List<String> writeCols = file.writeCols();
             if (writeCols == null) {
-                TableSchema fileSchema = schemaManager.schema(file.schemaId());
+                TableSchema fileSchema = schemas.apply(file.schemaId());
                 List<DataField> physicalFields = fileSchema.dataFileSchema(null).fields();
                 if (physicalFields.size() != fileSchema.fields().size()) {
                     writeCols =

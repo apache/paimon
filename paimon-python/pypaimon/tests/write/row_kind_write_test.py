@@ -22,45 +22,35 @@ import pyarrow as pa
 import pytest
 from unittest.mock import patch
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
-@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)],
-                ids=['python', 'native'])
-def native_write(request):
-    return request.param
-
-
-def _table(tmp_path, native_write, options=None, with_op=False):
+def _table(tmp_path, options=None, with_op=False):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int64()), ('value', pa.int64())])
     if with_op:
         schema = schema.append(pa.field('op', pa.string()))
-    config = {'bucket': '1', 'changelog-producer': 'input',
-              'write.native.enabled': str(native_write).lower(),
-              'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}
+    config = {'bucket': '1', 'changelog-producer': 'input'}
     config.update(options or {})
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options=config), False)
     return catalog.get_table('default.t')
 
 
-def _write(table, rows, native_write, stream=False):
+def _write(table, rows, stream=False):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
-    if native_write:
+    if isinstance(table, RustTable):
         assert isinstance(writer, NativeTableWrite)
     try:
         for values, kind in rows:
             writer.write_row(GenericRow(values, table.fields, kind))
-        if native_write:
+        if isinstance(table, RustTable):
             assert writer._native_writer is not None
         if stream:
             commit.commit(writer.prepare_commit(1), 1)
@@ -84,12 +74,12 @@ def _rows(table, changelog=False):
 
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('bucket', ['1', '-1'])
-def test_internal_row_kinds_reach_data_and_input_changelog(tmp_path, native_write, stream, bucket):
-    table = _table(tmp_path, native_write, {'bucket': bucket})
+def test_internal_row_kinds_reach_data_and_input_changelog(tmp_path, stream, bucket):
+    table = _table(tmp_path, {'bucket': bucket})
     _write(table, [
         ([1, 10], RowKind.INSERT), ([1, 20], RowKind.UPDATE_AFTER),
         ([2, 30], RowKind.DELETE), ([3, 40], RowKind.UPDATE_BEFORE),
-        ([4, 50], RowKind.INSERT)], native_write, stream)
+        ([4, 50], RowKind.INSERT)], stream)
     assert _rows(table) == [(1, 20), (4, 50)]
     assert _rows(table, True) == [
         ('+I', 1, 10), ('+I', 4, 50), ('+U', 1, 20),
@@ -101,28 +91,28 @@ def test_internal_row_kinds_reach_data_and_input_changelog(tmp_path, native_writ
     ({'ignore-update-before': 'true'}, [('+I', 1, 10), ('+U', 3, 40), ('-D', 1, 20)]),
 ])
 def test_internal_row_kinds_are_filtered_before_dynamic_bucket_assignment(
-        tmp_path, native_write, options, expected):
+        tmp_path, options, expected):
     options = dict(options, bucket='-1')
-    table = _table(tmp_path, native_write, options)
+    table = _table(tmp_path, options)
     _write(table, [
         ([1, 10], RowKind.INSERT), ([1, 20], RowKind.DELETE),
-        ([2, 30], RowKind.UPDATE_BEFORE), ([3, 40], RowKind.UPDATE_AFTER)], native_write)
+        ([2, 30], RowKind.UPDATE_BEFORE), ([3, 40], RowKind.UPDATE_AFTER)])
     assert _rows(table, True) == expected
 
 
-def test_rowkind_field_overrides_internal_row_kind(tmp_path, native_write):
-    table = _table(tmp_path, native_write, {'rowkind.field': 'op'}, with_op=True)
+def test_rowkind_field_overrides_internal_row_kind(tmp_path):
+    table = _table(tmp_path, {'rowkind.field': 'op'}, with_op=True)
     _write(table, [
         ([1, 10, '+I'], RowKind.DELETE),
-        ([2, 20, '-D'], RowKind.INSERT)], native_write)
+        ([2, 20, '-D'], RowKind.INSERT)])
     assert _rows(table) == [(1, 10, '+I')]
     assert _rows(table, True) == [('+I', 1, 10, '+I'), ('-D', 2, 20, '-D')]
 
 
 @pytest.mark.parametrize('row_first', [False, True])
 @pytest.mark.parametrize('producer', ['none', 'input'])
-def test_mixed_arrow_and_row_writes_preserve_kinds(tmp_path, native_write, row_first, producer):
-    table = _table(tmp_path, native_write, {'changelog-producer': producer})
+def test_mixed_arrow_and_row_writes_preserve_kinds(tmp_path, row_first, producer):
+    table = _table(tmp_path, {'changelog-producer': producer})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     schema = pa.schema([('id', pa.int64()), ('value', pa.int64())])
@@ -135,7 +125,7 @@ def test_mixed_arrow_and_row_writes_preserve_kinds(tmp_path, native_write, row_f
             writer.write_arrow(pa.Table.from_pydict(
                 {'id': [1], 'value': [10]}, schema=schema))
             writer.write_row(GenericRow([1, 20], table.fields, RowKind.DELETE))
-        if native_write:
+        if isinstance(table, RustTable):
             assert isinstance(writer, NativeTableWrite)
             assert writer._native_writer is not None
         commit.commit(writer.prepare_commit())
@@ -148,8 +138,9 @@ def test_mixed_arrow_and_row_writes_preserve_kinds(tmp_path, native_write, row_f
 
 
 @pytest.mark.parametrize('failure', ['later_changelog', 'data_after_changelogs'])
+@pytest.mark.python_only
 def test_input_changelog_retry_preserves_published_chunks_and_all_inputs(tmp_path, failure):
-    table = _table(tmp_path, False)
+    table = _table(tmp_path)
     builder = table.new_stream_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:

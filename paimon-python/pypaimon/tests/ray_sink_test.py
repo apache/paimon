@@ -245,22 +245,12 @@ class RaySinkTest(unittest.TestCase):
         if result:
             self.assertTrue(all(isinstance(msg, CommitMessage) for msg in result))
 
-        # Test that write creates WriteBuilder on worker (not using driver's builder)
-        with patch.object(self.table, 'new_batch_write_builder') as mock_builder:
-            mock_write_builder = Mock()
-            mock_write_builder.overwrite.return_value = mock_write_builder
-            mock_write = Mock()
-            mock_write.prepare_commit.return_value = []
-            mock_write_builder.new_write.return_value = mock_write
-            mock_builder.return_value = mock_write_builder
-
-            data_table = pa.table({
-                'id': [1],
-                'name': ['Alice'],
-                'value': [1.1]
-            })
-            datasink.write([data_table], ctx)
-            mock_builder.assert_called_once()
+        # Workers share the driver's commit user and create their own writers.
+        builder = datasink._writer_builder
+        with patch.object(self.table, 'new_batch_write_builder', side_effect=AssertionError('new commit user')), \
+                patch.object(builder, 'new_write', wraps=builder.new_write) as new_write:
+            datasink.write([single_block], ctx)
+            new_write.assert_called_once_with()
 
         partition_datasink = PaimonDatasink(
             self.table, static_partition={'dt': '2024-01-01'})
@@ -287,42 +277,22 @@ class RaySinkTest(unittest.TestCase):
         with self.assertRaises(Exception):
             datasink.write([invalid_table], ctx)
 
-        with patch.object(self.table, 'new_batch_write_builder') as mock_builder:
-            mock_write_builder = Mock()
-            mock_write_builder.overwrite.return_value = mock_write_builder
-            mock_write = Mock()
-            mock_write.write_arrow.side_effect = Exception("Write error")
-            mock_write_builder.new_write.return_value = mock_write
-            mock_builder.return_value = mock_write_builder
+        with patch.object(builder, 'new_write') as new_write:
+            writer = new_write.return_value
+            writer.write_arrow.side_effect = RuntimeError("Write error")
+            with self.assertRaisesRegex(RuntimeError, "Write error"):
+                datasink.write([single_block], ctx)
+            writer.abort.assert_called_once()
+            writer.close.assert_not_called()
 
-            data_table = pa.table({
-                'id': [1],
-                'name': ['Alice'],
-                'value': [1.1]
-            })
-            with self.assertRaises(Exception):
-                datasink.write([data_table], ctx)
-            mock_write.abort.assert_called_once()
-            mock_write.close.assert_not_called()
-
-        with patch.object(self.table, 'new_batch_write_builder') as mock_builder:
-            mock_write_builder = Mock()
-            mock_write_builder.overwrite.return_value = mock_write_builder
-            mock_write = Mock()
-            mock_write.prepare_commit.return_value = [Mock(spec=CommitMessage)]
-            mock_write.close.side_effect = Exception("Close error")
-            mock_write_builder.new_write.return_value = mock_write
-            mock_builder.return_value = mock_write_builder
-
-            data_table = pa.table({
-                'id': [1],
-                'name': ['Alice'],
-                'value': [1.1]
-            })
-            with self.assertRaises(Exception):
-                datasink.write([data_table], ctx)
-            mock_write.prepare_commit.assert_called_once()
-            mock_write.abort.assert_called_once()
+        with patch.object(builder, 'new_write') as new_write:
+            writer = new_write.return_value
+            writer.prepare_commit.return_value = [Mock(spec=CommitMessage)]
+            writer.close.side_effect = RuntimeError("Close error")
+            with self.assertRaisesRegex(RuntimeError, "Close error"):
+                datasink.write([single_block], ctx)
+            writer.prepare_commit.assert_called_once()
+            writer.abort.assert_called_once()
 
     def test_postpone_worker_uses_driver_bucket_plan_without_manifest_scan(self):
         from pypaimon.write.postpone_bucket import (
@@ -366,7 +336,7 @@ class RaySinkTest(unittest.TestCase):
         self.assertEqual({0, 1}, {message.bucket for message in messages})
         self.assertEqual({2}, {message.total_buckets for message in messages})
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_write_failure_preserves_prepared_dedicated_files(self):
         from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
 

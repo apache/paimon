@@ -28,12 +28,12 @@ from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.common.predicate import Predicate
 from pypaimon.globalindex import ScoredGlobalIndexResult
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
-from pypaimon.manifest.simple_stats_evolutions import SimpleStatsEvolutions
+from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField
 from pypaimon.read.plan import Plan
 from pypaimon.read.push_down_utils import (
@@ -43,7 +43,7 @@ from pypaimon.read.push_down_utils import (
     trim_and_transform_predicate)
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
-    apply_push_down_limit, has_non_partition_filter, validate_chunk_shuffle_compat,
+    has_non_partition_filter, validate_chunk_shuffle_compat,
     normalize_row_ranges, scan_partition_predicate, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
@@ -233,7 +233,7 @@ class FileScanner:
         is_streaming: bool = False,
         file_creation_time_millis: Optional[int] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.manifest_scanner = manifest_scanner
@@ -1048,3 +1048,32 @@ class FileScanner:
             deletion_files[data_file_name] = deletion_file
 
         return deletion_files
+
+
+def apply_push_down_limit(
+        splits: List[DataSplit], *, limit, data_evolution,
+        deletion_vectors_enabled, non_partition_filter,
+        auth_has_non_partition_filter, explicit_partition_filter,
+        predicate) -> List[DataSplit]:
+    """Apply Java's DV-aware metadata LIMIT only when no row filter remains."""
+    if limit is None:
+        return splits
+    if data_evolution and deletion_vectors_enabled:
+        return splits
+    if (non_partition_filter or auth_has_non_partition_filter
+            # An explicit selector replaces ordinary partition pruning.
+            # Count rows only after the reader has checked the full filter.
+            or (explicit_partition_filter and predicate is not None)):
+        return splits
+
+    scanned_row_count = 0
+    limited_splits: List[DataSplit] = []
+    for split in splits:
+        merged = split.merged_row_count()
+        if merged is None:
+            return splits
+        limited_splits.append(split)
+        scanned_row_count += merged
+        if scanned_row_count >= limit:
+            return limited_splits
+    return splits

@@ -70,7 +70,7 @@ def _with_snapshot(table, builder, *, search=None):
         return builder.with_snapshot(None)
 
     from pypaimon_rust.datafusion import Snapshot
-    from pypaimon.catalog.rust_catalog import _ProcessLocalHandles
+    from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
     from pypaimon.common.json_util import JSON
 
     # Share Rust's metadata verification across stages, never across processes.

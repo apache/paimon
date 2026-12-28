@@ -55,9 +55,11 @@ from pypaimon.utils.range import Range
 
 
 def _search_table(schema):
+    from pypaimon.execution.python.read.search import factories
     return SimpleNamespace(
+        _search=factories,
         fields=schema.fields, primary_keys=schema.primary_keys, partition_keys=schema.partition_keys,
-        options=CoreOptions(Options(schema.options), native_execution=False), table_schema=schema)
+        options=CoreOptions(Options(schema.options)), table_schema=schema)
 
 
 class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
@@ -497,7 +499,6 @@ class PrimaryKeyIndexDefinitionsTest(unittest.TestCase):
         self.assertEqual("from-snapshot", copied_options[0]["scan.mode"])
         self.assertEqual("17", copied_options[0]["scan.snapshot-id"])
         self.assertIsNone(copied_options[0]["scan.tag-name"])
-        self.assertNotIn("scan.native-plan.enabled", copied_options[0])
 
     def test_pk_index_source_policy_matches_java(self):
         compact = SimpleNamespace(file_source=1, level=1)

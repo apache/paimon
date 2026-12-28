@@ -23,6 +23,8 @@ from unittest.mock import patch
 
 import pytest
 
+from pypaimon.table.table_factory import is_rust_table
+from pypaimon.tests.table_utils import rust_table
 from pypaimon.execution.python.read.search import hybrid_search
 from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
 from pypaimon.tests import operation_backend_isolation_test as operations
@@ -33,13 +35,11 @@ _hybrid = operations._hybrid
 _InlineExecutor = operations._InlineExecutor
 _forbid_native = retention._forbid_native
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _python_result(table, routes=2, executor=None):
-    table = table.copy_without_time_travel({
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+    table = table.copy_without_time_travel({})
     return _hybrid(table, routes).execute(executor)
 
 
@@ -80,8 +80,7 @@ def test_super_delegation_keeps_default_phases_on_python(search_table, distribut
         actual = builder.execute(executor)
     _assert_result(actual, expected)
     assert builder._hook_calls == [('routes', builder), ('rank', builder)]
-    assert not search_table.options.native_read_enabled()
-    assert not search_table.options.native_plan_enabled()
+    assert not is_rust_table(search_table)
 
 
 @pytest.mark.parametrize('phase', ['rank', 'route_builders'])
@@ -112,7 +111,7 @@ def test_local_worker_delegates_saved_child_and_route_execution(search_table):
     _assert_result(actual, expected)
     assert child._hook_calls == [('execute_local', child)]
     assert route._hook_calls == [('execute_local', route)]
-    assert all(not item.search_builder._table.options.native_read_enabled() for item in routes)
+    assert all(not is_rust_table(item.search_builder._table) for item in routes)
 
 
 def test_task_worker_factory_hooks_delegating_to_default_keep_python(search_table):
@@ -134,7 +133,7 @@ def test_task_worker_factory_hooks_delegating_to_default_keep_python(search_tabl
         assert sorted(name for name, _ in child._hook_calls) == [
             'new_vector_search_read', 'new_vector_search_scan']
         assert all(owner is child for _, owner in child._hook_calls)
-        assert not child._table.options.native_read_enabled()
+        assert not is_rust_table(child._table)
 
 
 def test_failed_python_hook_does_not_change_standalone_phase_selection(search_table):
@@ -152,25 +151,24 @@ def test_failed_python_hook_does_not_change_standalone_phase_selection(search_ta
     assert caught.value is failure
     assert len(received) == 1
     assert received[0].result.results().to_list() == [0, 1]
-    builder = _hybrid(search_table.copy({'read.native.enabled': 'true'}), 1)
+    builder = _hybrid(rust_table(search_table), 1)
     expected_rank, expected_routes = object(), object()
     # Load the hybrid module before mocking the capability functions it imports.
     from pypaimon.execution.native.read import native_hybrid_search
-    with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True), \
-            patch.object(native_hybrid_search, 'rank_hybrid_results',
-                         return_value=expected_rank) as native_rank, \
+    with patch.object(native_hybrid_search, 'rank_hybrid_results',
+                      return_value=expected_rank) as native_rank, \
             patch.object(native_hybrid_search, 'try_native_hybrid_routes',
                          return_value=expected_routes) as native_routes:
         assert builder.rank([]) is expected_rank
         assert builder.route_builders() is expected_routes
     native_rank.assert_called_once_with(builder, [])
     native_routes.assert_called_once_with(builder)
-    assert not search_table.options.native_read_enabled()
+    assert not is_rust_table(search_table)
 
 
 def test_active_python_hook_does_not_change_another_threads_phase_selection(search_table):
     builder = _hybrid(search_table, 1)
-    standalone = _hybrid(search_table.copy({'read.native.enabled': 'true'}), 1)
+    standalone = _hybrid(rust_table(search_table), 1)
     expected = _python_result(search_table, routes=1)
     saved = builder.rank
     entered, release = Event(), Event()
@@ -195,8 +193,7 @@ def test_active_python_hook_does_not_change_another_threads_phase_selection(sear
         return expected_routes
 
     from pypaimon.execution.native.read import native_hybrid_search
-    with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=True), \
-            patch.object(native_hybrid_search, 'rank_hybrid_results', side_effect=native_rank) as rank, \
+    with patch.object(native_hybrid_search, 'rank_hybrid_results', side_effect=native_rank) as rank, \
             patch.object(native_hybrid_search, 'try_native_hybrid_routes', side_effect=native_routes) as routes, \
             ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(builder.execute_local)
@@ -210,4 +207,4 @@ def test_active_python_hook_does_not_change_another_threads_phase_selection(sear
     _assert_result(actual, expected)
     rank.assert_called_once_with(standalone, [])
     routes.assert_called_once_with(standalone)
-    assert not search_table.options.native_read_enabled()
+    assert not is_rust_table(search_table)

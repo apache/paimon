@@ -108,6 +108,7 @@ paimon table read mydb.users -w "email IS NOT NULL"
 ```
 
 Literal values are automatically cast to the appropriate Python type based on the table schema (e.g., `INT` fields cast to `int`, `DOUBLE` to `float`).
+For a `TIMESTAMP` column, use a date alone for midnight or a date and time such as `created_at >= '2024-01-01T12:30:00.123456'`, with a space or `T` separator, up to six fractional digits, and no time zone offset.
 
 Output:
 ```
@@ -630,7 +631,7 @@ paimon table list-partitions mydb.orders
 
 **Options:**
 
-- `--pattern, -p`: Partition name pattern to filter partitions
+- `--pattern, -p` filters partition names in REST catalogs. Filesystem catalogs return all partitions and reject this option.
 - `--format, -f`: Output format: `table` (default) or `json`
 
 **Examples:**
@@ -639,7 +640,7 @@ paimon table list-partitions mydb.orders
 # List all partitions
 paimon table list-partitions mydb.orders
 
-# List partitions matching a pattern
+# List partitions matching a pattern in a REST catalog
 paimon table list-partitions mydb.orders --pattern "dt=2024*"
 
 # Output as JSON (for programmatic use)

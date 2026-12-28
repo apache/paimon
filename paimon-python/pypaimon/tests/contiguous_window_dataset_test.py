@@ -865,7 +865,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
             [[b"episode-b-0"], [b"episode-b-1"]] * 2,
             [sample["payload"] for sample in samples])
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_window_ranges_do_not_need_a_second_predicate_scan(self):
         table = self.conn.create_table(
             "sparse_reads", schema=self._schema(), options=_TABLE_OPTIONS)
@@ -925,7 +925,7 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"masks \['episode'\]"):
             self._dataset(table)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_reads_only_the_files_and_row_ranges_a_window_touches(self):
         table = self.conn.create_table(
             "many_files", schema=self._schema(), options=_TABLE_OPTIONS)

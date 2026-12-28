@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
-from pypaimon.tests.native_blob_uri_reader_test import Factory
+from pypaimon.tests.write.blob_uri_reader_test import Factory
 from pypaimon.tests.write.write_factory_reconfiguration_test import _ENGINES, _read, _table, _write
 
 

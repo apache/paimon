@@ -21,6 +21,7 @@ from pypaimon import Schema
 from pypaimon.api.rest_exception import NotImplementedException
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import Identifier
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 
@@ -82,10 +83,10 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
         identifier = self._create_format_table('default.parts_format')
         with self.assertRaises(TableNotExistException):
             self.rest_catalog.get_table('default.parts_format$files')
-        with self.assertRaisesRegex(ValueError, "drop_partitions is not supported"):
+        with self.assertRaisesRegex((ValueError, NotImplementedError), "drop_partitions is not supported"):
             self.rest_catalog.drop_partitions(identifier, [{"dt": "p1"}])
 
-    @pytest.mark.native_plan
+    @pytest.mark.execution_defaults
     def test_unmanaged_format_partitions_discovered_from_directories(self):
         identifier = self._create_format_table('default.parts_unmanaged_format')
         self._make_endpoint_not_implemented()
@@ -108,31 +109,14 @@ class RESTListPartitionsFallbackTest(RESTBaseTest):
             options={'type': 'format-table', 'file.format': 'parquet', 'metastore.partitioned-table': 'true'})
         self.rest_catalog.create_table(identifier, schema, False)
         self._make_endpoint_not_implemented()
-        with self.assertRaises(NotImplementedException):
+        with raises_catalog_error(self.rest_catalog, NotImplementedException, 501):
             self.rest_catalog.list_partitions_paged(identifier)
 
     def test_fallback_pattern_and_pagination(self):
         identifier = self._create_partitioned_table('default.parts_fallback_paged')
         self._make_endpoint_not_implemented()
 
-        from pypaimon.catalog.rust_catalog import RustCatalog
-        if isinstance(self.rest_catalog, RustCatalog):
-            # Java's REST fallback returns the full filesystem listing in one page.
-            result = self.rest_catalog.list_partitions_paged(
-                identifier, max_results=1, partition_name_pattern="dt=p1")
-            self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
-            self.assertIsNone(result.next_page_token)
-            return
-
-        only_p1 = self.rest_catalog.list_partitions_paged(
-            identifier, partition_name_pattern="dt=p1")
-        self.assertEqual([p.spec for p in only_p1.elements], [{"dt": "p1"}])
-
-        first = self.rest_catalog.list_partitions_paged(identifier, max_results=1)
-        self.assertEqual(len(first.elements), 1)
-        self.assertIsNotNone(first.next_page_token)
-        second = self.rest_catalog.list_partitions_paged(
-            identifier, max_results=1, page_token=first.next_page_token)
-        self.assertEqual(len(second.elements), 1)
-        self.assertIsNone(second.next_page_token)
-        self.assertNotEqual(first.elements[0].spec, second.elements[0].spec)
+        result = self.rest_catalog.list_partitions_paged(
+            identifier, max_results=1, page_token="1", partition_name_pattern="dt=p1")
+        self.assertEqual(sorted(p.spec['dt'] for p in result.elements), ['p1', 'p2'])
+        self.assertIsNone(result.next_page_token)

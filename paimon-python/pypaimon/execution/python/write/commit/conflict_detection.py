@@ -21,8 +21,8 @@ Conflict detection for commit operations.
 
 import bisect
 
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.schema.data_types import RowType

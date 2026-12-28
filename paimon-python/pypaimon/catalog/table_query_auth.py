@@ -84,16 +84,6 @@ def _check_not_renamed(
             .format(rule, field, renamed.name))
 
 
-def reject_search_under_query_auth(table) -> None:
-    """Reject Python searches on protected tables. Core handles native searches."""
-    from pypaimon.table.table import Table
-
-    if isinstance(table, Table) and not table.options.native_read_enabled() and table.options.query_auth_enabled:
-        raise ValueError(
-            "Search is not supported on a query-auth table: the index ranks raw values, "
-            "which a column mask invalidates.")
-
-
 class TableQueryAuthResult:
 
     def __init__(self, filter: Optional[List[str]], column_masking: Optional[Dict[str, str]]):

@@ -18,6 +18,7 @@
 from pathlib import Path
 from dataclasses import replace
 
+import pickle
 import pyarrow as pa
 import pytest
 
@@ -131,9 +132,6 @@ class TestTimeTravelSchemaEvolution:
         table = self._create(fields, {
             'row-tracking.enabled': 'false',
             'data-evolution.enabled': 'false',
-            'scan.native-plan.enabled': 'false',
-            'read.native.enabled': 'false',
-            'write.native.enabled': 'false',
         })
         self._write(table, row)
         table.create_tag('base', 1)
@@ -376,11 +374,11 @@ class TestTimeTravelSchemaEvolution:
         assert main.table_schema.options['file.compression'] == 'none'
 
     @pytest.mark.parametrize('external', [False, True])
-    def test_branch_copy_loads_rest_branch_metadata(self, native_rest_catalog, external):
+    def test_branch_copy_loads_rest_branch_metadata(self, rest_client, external):
         from pypaimon.common.file_io import FileIO
         from pypaimon.schema.schema_manager import SchemaManager
 
-        catalog = native_rest_catalog
+        catalog = rest_client
         name = 'default.branch_copy'
         fields = [DataField(0, 'id', AtomicType('INT'))]
         options = {}
@@ -406,10 +404,14 @@ class TestTimeTravelSchemaEvolution:
         assert switched.file_io is main.file_io
         assert switched.catalog_environment.identifier == direct.identifier
         assert switched.catalog_environment.uuid is None
-        assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
+        if isinstance(catalog, RustCatalog):
+            assert switched._native.branch() == 'dev'
+            assert switched._native.uuid() == direct._native.uuid()
+        else:
+            assert switched.catalog_environment.rest_table_response == main.catalog_environment.rest_table_response
 
-    def test_branch_copy_rejects_relocated_rest_table(self, native_rest_catalog):
-        catalog = native_rest_catalog
+    def test_branch_copy_rejects_relocated_rest_table(self, rest_client):
+        catalog = rest_client
         name = 'default.relocated'
         fields = [DataField(0, 'id', AtomicType('INT'))]
         catalog.create_table(name, Schema(fields=fields), False)
@@ -580,7 +582,7 @@ class TestTimeTravelSchemaEvolution:
         for value in ('payload_v2', None):
             configured = current.copy({'vector-field': value})
             pinned = configured.copy_with_snapshot(current.snapshot(1))
-            worker = pinned.metadata_reader().pinned_view().restore(current)
+            worker = pickle.loads(pickle.dumps(pinned))
             for source in (configured, worker):
                 _, captured = source.metadata_reader().snapshot_view(1)
                 assert captured.table_schema.options.get('vector-field') == value

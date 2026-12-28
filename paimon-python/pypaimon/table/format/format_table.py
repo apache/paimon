@@ -45,7 +45,7 @@ class Format(str, Enum):
 
 
 class FormatTable(SimpleTable):
-    is_format_table = True
+    _table_type_name = "format-table"
 
     def __init__(
         self,

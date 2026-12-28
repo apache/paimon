@@ -17,6 +17,7 @@
 
 """Batch startup modes based on data-file and snapshot creation times."""
 
+import pickle
 import json
 from contextlib import closing
 from dataclasses import replace
@@ -25,6 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.data.timestamp import Timestamp
 
 
@@ -32,7 +34,7 @@ SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 _CREATION_STEP_MILLIS = 3_600_000
 
 
-@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.native_plan)])
+@pytest.fixture(params=[False, pytest.param(True, marks=pytest.mark.execution_defaults)])
 def native_plan(request):
     if request.param:
         pytest.importorskip('pypaimon_rust.datafusion')
@@ -93,7 +95,7 @@ def _read(catalog, options):
     builder = table.new_read_builder()
     scan = builder.new_scan()
     plan = scan.plan()
-    if table.options.native_plan_enabled():
+    if is_rust_table(table):
         assert scan._execution._is_native
         files = scan._execution.plan_files(False, False)
         assert files is not None
@@ -157,7 +159,7 @@ def test_pin_preserves_scan_boundaries_after_new_commit(catalog, staged):
     for view in pinned:
         assert read_ids(view) == [2]
         assert read_ids(view.copy({'read.parallelism': '1'}).pin_read_view()) == [2]
-        assert read_ids(view.metadata_reader().pinned_view().restore(catalog.get_table('default.t'))) == [2]
+        assert read_ids(pickle.loads(pickle.dumps(view))) == [2]
 
 
 def test_from_file_creation_time_reads_only_new_files(catalog, staged):

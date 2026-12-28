@@ -69,22 +69,19 @@ class Table(ABC):
     options: TableOptions
     # A system table may expose logical keys without doing primary-key merges.
     is_primary_key_table: bool = False
-    is_file_store_table: bool = False
-    is_format_table: bool = False
-    is_object_table: bool = False
+    # Canonical catalog name, usable without importing the optional Rust SDK.
+    _table_type_name = "table"
 
-    def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment, *, native):
+    def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.schema.schema_manager import SchemaManager
         self.file_io = file_io
         self.identifier = identifier
         self.table_path = table_path
         self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
 
-        self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
-        self._set_schema(table_schema, native)
+        self._set_schema(table_schema)
 
-    def _set_schema(self, table_schema, native):
+    def _set_schema(self, table_schema):
         from pypaimon.common.options.options import Options
         self.table_schema = table_schema
         self.fields = table_schema.fields
@@ -97,7 +94,7 @@ class Table(ABC):
         self.trimmed_primary_keys = [pk for pk in self.primary_keys if pk not in self.partition_keys]
         self.trimmed_primary_keys_fields = [self.field_dict[name] for name in self.trimmed_primary_keys]
 
-        self.options = TableOptions(Options(table_schema.options), native_execution=native)
+        self.options = TableOptions(Options(table_schema.options))
         self.cross_partition_update = self.table_schema.cross_partition_update()
         self.is_primary_key_table = bool(self.primary_keys)
         self.total_buckets = self.options.bucket()
@@ -168,8 +165,7 @@ class Table(ABC):
         return self.metadata_reader()._create_external_paths()
 
     def _require_file_store(self, operation):
-        if not self.is_file_store_table:
-            raise self._unsupported(operation)
+        raise self._unsupported(operation)
 
     def _unsupported(self, operation: str) -> NotImplementedError:
         return NotImplementedError("%s does not support %s." % (type(self).__name__, operation))
@@ -206,19 +202,13 @@ class Table(ABC):
         raise self._unsupported("physical metadata inspection")
 
     def manifest_list_reader(self) -> "ManifestListReader":
-        self._require_file_store("manifest list reads")
-        from pypaimon.manifest.manifest_list_manager import ManifestListManager
-        return ManifestListManager(self)
+        raise self._unsupported("manifest list reads")
 
     def manifest_file_reader(self) -> "ManifestFileReader":
-        self._require_file_store("manifest file reads")
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-        return ManifestFileManager(self)
+        raise self._unsupported("manifest file reads")
 
     def index_manifest_file_reader(self) -> "IndexManifestFileReader":
-        self._require_file_store("index manifest reads")
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
-        return IndexManifestFile(self)
+        raise self._unsupported("index manifest reads")
 
     def rollback_to(self, target: Union[int, str]) -> None:
         """Roll back to a snapshot ID or tag name."""
@@ -363,9 +353,3 @@ class Table(ABC):
 
     def new_snapshot_commit(self):
         return self.metadata_reader().new_snapshot_commit()
-
-    def _with_schema(self, schema: "TableSchema") -> "Table":
-        view = type(self)(self.file_io, self.identifier, self.location(), schema, self.catalog_environment)
-        view._applied_dynamic_options = {
-            key: schema.options.get(key) for key in getattr(self, '_applied_dynamic_options', ())}
-        return view

@@ -25,10 +25,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.rust_table import RustTable
 from pypaimon.write.row_id_plan import capture_row_id_plan
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -115,21 +115,43 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     assert submitted == plan.row_id_plan.first_row_ids
 
 
-def test_native_captured_plan_does_not_construct_python_index(table):
+@pytest.mark.execution_defaults
+def test_unchanged_plan_retains_native_splits(table):
+    if not isinstance(table, RustTable):
+        pytest.skip("Requires Rust splits")
+    from pypaimon.execution.native.write.row_id_plan import native_plan
+
+    _append(table, [1, 2])
+    plan = table.new_read_builder().new_scan().plan_all()
+    with patch('pypaimon.read.split_serializer.serialize_split_v1',
+               side_effect=AssertionError('re-encoded a native split')):
+        captured = capture_row_id_plan(table, plan)
+        assert len(captured.groups) == 1
+        assert native_plan(captured.table, captured.plan).snapshot_id() == 1
+
+    split = captured.plan.splits()[0]
+    split.total_buckets = 17
+    restored = native_plan(captured.table, captured.plan).splits()[0]
+    assert restored.total_buckets() == 17
+
+
+@pytest.mark.execution_defaults
+def test_captured_plan_does_not_construct_python_index(table):
     _append(table, [1, 2])
     plan = table.new_read_builder().new_scan().plan_all()
     split = plan.splits()[0]
     native_plan = Mock()
     native_plan.groups.return_value = [(0, 1, split)]
-    table = table.copy_without_time_travel({'write.native.enabled': 'true'})
+    table = table.copy_without_time_travel({})
     with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan', return_value=native_plan), \
             patch('pypaimon.execution.native.write.row_id_plan.python_groups',
                   return_value=[(0, 1, split)]) as core_groups, \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_splits',
                   side_effect=AssertionError('Python index loaded')):
         captured = capture_row_id_plan(table, plan)
-    core_groups.assert_called_once_with(captured.table, native_plan)
-    assert captured.first_row_id_index[0][1] == split.files
+        core_groups.assert_not_called()
+        assert captured.first_row_id_index[0][1] == split.files
+        core_groups.assert_called_once_with(captured.table, native_plan)
     assert captured.for_split(split).plan.splits() == [split]
     assert pickle.loads(pickle.dumps(captured)).snapshot_id == plan.snapshot_id
 
@@ -150,14 +172,14 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     assert operation.writer is update.new_update_by_row_id.return_value
 
 
+@pytest.mark.execution_defaults
 def test_planned_native_authorization_error_is_not_replayed(table):
     from pypaimon.write.table_update_by_row_id import create_row_id_update_execution
     _append(table, [1])
     captured = capture_row_id_plan(table)
     failure = PermissionError('worker grant denied')
-    with patch.object(table.options, 'native_write_enabled', return_value=True), \
-            patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
-                  side_effect=failure), \
+    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
+               side_effect=failure), \
             patch('pypaimon.write.table_update_by_row_id.create_python_row_id_update',
                   side_effect=AssertionError('Python replay')):
         with pytest.raises(PermissionError) as raised:
@@ -195,6 +217,7 @@ def test_captured_split_requires_the_complete_group(table):
         captured.for_split(split)
 
 
+@pytest.mark.execution_defaults
 def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.plan import Plan
@@ -205,7 +228,7 @@ def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
     original = plan.splits()[0]
     indexed = Plan([IndexedSplit(original, [Range(1, 1)])], plan.snapshot_id)
     native = object()
-    table = table.copy_without_time_travel({'write.native.enabled': 'true'})
+    table = table.copy_without_time_travel({})
 
     def prepare(table, routing):
         assert routing.snapshot_id == plan.snapshot_id
@@ -216,14 +239,15 @@ def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
             patch('pypaimon.execution.native.write.row_id_plan.python_groups',
                   return_value=[(0, 1, original)]) as core_groups:
         captured = capture_row_id_plan(table, indexed)
-    core_groups.assert_called_once_with(captured.table, native)
+        core_groups.assert_not_called()
+        assert captured.groups == [(0, 1, original)]
+        core_groups.assert_called_once_with(captured.table, native)
     assert captured.plan.splits() == [original]
     # Normalization does not mutate the read plan used to refine the predicate.
     assert indexed.splits()[0].row_ranges() == [Range(1, 1)]
 
 
-@pytest.mark.parametrize('native', [False, True])
-def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table, native):
+def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.plan import Plan
@@ -235,23 +259,23 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table, nat
     original = plan.splits()[0]
     grant = TableQueryAuthResult(['restricted-row-filter'], {})
     indexed = Plan([QueryAuthSplit(IndexedSplit(original, [Range(1, 1)]), grant)], plan.snapshot_id)
-    table = table.copy_without_time_travel({'write.native.enabled': str(native).lower()})
+    table = table.copy_without_time_travel({})
     with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
-               return_value=object() if native else None) as prepare, \
+               return_value=object() if isinstance(table, RustTable) else None) as prepare, \
             patch('pypaimon.execution.native.write.row_id_plan.python_groups',
                   return_value=[(0, 1, QueryAuthSplit(original, grant))]) as native_groups:
         captured = capture_row_id_plan(table, indexed)
-    assert prepare.call_count == int(native)
-    routed = (prepare.call_args[0][1] if native else captured.plan).splits()[0]
+        group = captured.groups[0][2]
+    assert prepare.call_count == int(isinstance(table, RustTable))
+    routed = (prepare.call_args[0][1] if isinstance(table, RustTable) else captured.plan).splits()[0]
     assert isinstance(routed, QueryAuthSplit)
     assert routed.auth_result is grant
     assert routed.split is original
-    assert native_groups.call_count == int(native)
+    assert native_groups.call_count == int(isinstance(table, RustTable))
     complete = captured.plan.splits()[0]
     assert isinstance(complete, QueryAuthSplit)
     assert complete.auth_result is grant
     assert complete.split is original
-    group = captured.groups[0][2]
     assert isinstance(group, QueryAuthSplit)
     assert group.auth_result is grant
     # A same-name caller split cannot replace the captured grant or snapshot.
@@ -263,7 +287,7 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table, nat
 @pytest.mark.parametrize('layout', ['external', 'dedicated'])
 @pytest.mark.parametrize('authorized', [False, True])
 @pytest.mark.parametrize('bucket_path', [None, '', 'memory:/foreign/bucket-0'])
-def test_native_mutation_transport_retains_canonical_bucket_and_external_layout(
+def test_mutation_transport_retains_canonical_bucket_and_external_layout(
         table, layout, authorized, bucket_path):
     from dataclasses import replace
     from pypaimon.catalog.table_query_auth import TableQueryAuthResult

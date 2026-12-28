@@ -47,7 +47,7 @@ class FileStoreWrite:
     """Base class for file store write operations."""
 
     def __init__(self, table, commit_user):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
         from pypaimon.common.options.core_options import MergeEngine
         from pypaimon.read.merge_engine_support import check_sequence_field_supported
 
@@ -158,12 +158,12 @@ class FileStoreWrite:
             else:
                 data = row_values_to_arrow_table(
                     values_by_name, self.table.table_schema.fields, column_names)
-                from pypaimon.write.row_kind import with_row_kind
+                from pypaimon.execution.python.write.row_kind import with_row_kind
                 data = with_row_kind(self.table, data, row)
         elif writer is None or not hasattr(writer, 'write_row'):
             data = row_values_to_arrow_table(
                 values_by_name, self.table.table_schema.fields, column_names)
-            from pypaimon.write.row_kind import with_row_kind
+            from pypaimon.execution.python.write.row_kind import with_row_kind
             data = with_row_kind(self.table, data, row)
 
         self._check_runtime_bucket(partition, bucket, total_buckets)

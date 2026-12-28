@@ -353,7 +353,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
             table.new_read_builder().new_read()
         self.assertIn('fields.ts.aggregate-function', str(ctx.exception))
 
-    @pytest.mark.python_write
+    @pytest.mark.usefixtures("python_catalog")
     def test_sequence_group_still_rejected(self):
         """Top-level sequence.field is supported, but per-field
         sequence-group is not -- it must still be rejected. The shared
@@ -396,7 +396,7 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
             [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'high'}],
         )
 
-    @pytest.mark.python_read
+    @pytest.mark.usefixtures("python_catalog")
     def test_complex_type_sequence_field_rejected(self):
         """A complex (non-atomic) sequence field is valid in Java (handled
         via RecordComparator) but unimplemented in pypaimon's atomic-only

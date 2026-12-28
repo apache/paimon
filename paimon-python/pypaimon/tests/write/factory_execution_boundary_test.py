@@ -23,13 +23,13 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.write.table_update import ShardTableUpdator
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture
@@ -39,8 +39,7 @@ def table(tmp_path):
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.data', Schema.from_pyarrow_schema(schema, options={
         'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
+        'deletion-vectors.enabled': 'true',
     }), False)
     table = catalog.get_table('default.data')
     builder = table.new_batch_write_builder()
@@ -51,12 +50,12 @@ def table(tmp_path):
     finally:
         writer.close()
         commit.close()
-    return table.copy({'write.native.enabled': 'true'})
+    return table
 
 
 @pytest.mark.parametrize('operation', ['row-id', 'delete', 'shard'])
 def test_explicit_python_factory_keeps_captured_state_and_committable_results(table, operation):
-    with patch('pypaimon.write.table_update.prepare_native',
+    with patch('pypaimon.execution.native.write.builder.prepare_native',
                side_effect=AssertionError('Selected Python operation reopened Native')):
         if operation == 'row-id':
             updater = TableUpdateByRowId._from_python(table, 'writer', BATCH_COMMIT_IDENTIFIER)
@@ -101,17 +100,15 @@ def test_explicit_python_factory_keeps_captured_state_and_committable_results(ta
 def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selection):
     from pypaimon.execution.python.write.table_write import PythonTableWrite
     from pypaimon.common import native_support
-    from pypaimon.write import table_write
+    from pypaimon.execution.python.write import builder as table_write
     from pypaimon.write.table_write import BatchTableWrite
 
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': selection == 'unsupported-table'})
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int32()), ('value', pa.string())])
     catalog.create_table('default.dynamic', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'], options={
             'bucket': '-1', 'dynamic-bucket.target-row-num': '1',
-            'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
         }), False)
     table = catalog.get_table('default.dynamic')
     builder = table.new_batch_write_builder()
@@ -124,8 +121,6 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
         commit.close()
     snapshot = table.snapshot_manager().get_latest_snapshot()
     assert snapshot is not None
-    table = table.copy({
-        'write.native.enabled': 'true', 'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true'})
 
     with patch.object(native_support, 'try_prepare_native',
                       wraps=native_support.try_prepare_native) as native_preparation, \
@@ -134,7 +129,7 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             patch('pypaimon.execution.native.read.plan.native_plan',
                   side_effect=AssertionError('Selected Python writer entered Native')) as native_plan:
         if selection == 'explicit-python':
-            writer = table_write.create_python_write(table, 'selected-python')
+            writer = table_write.new_writer(table, 'selected-python')
         else:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):
                 BatchTableWrite(table, 'selected-python')
@@ -142,7 +137,7 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
             native_plan.assert_not_called()
             return
         assert isinstance(writer._execution, PythonTableWrite)
-        assert table.options.native_write_enabled()
+        assert not is_rust_table(table)
         try:
             # Restoring the existing key must use the historical HASH index;
             # assigning a new key also validates all live data buckets.
@@ -158,6 +153,6 @@ def test_selected_python_writer_keeps_dynamic_metadata_in_python(tmp_path, selec
         commit.commit(messages)
     finally:
         commit.close()
-    read = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'}).new_read_builder()
+    read = table.new_read_builder()
     assert read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id').to_pylist() == [
         {'id': 1, 'value': 'new'}, {'id': 2, 'value': 'other'}]

@@ -27,7 +27,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from pypaimon.common import native_support
-from pypaimon.write import table_write
+from pypaimon.execution.python.write import builder as table_write
 
 
 @pytest.mark.parametrize('result', [None, [], False, 0])
@@ -58,15 +58,16 @@ def test_fork_error_is_never_retried_by_python():
     assert caught.value is failure
 
 
-def test_native_write_error_cannot_trigger_python_replay():
+def test_write_error_cannot_trigger_python_replay():
     failure = OSError('write may already have created a file')
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
+    table = SimpleNamespace(options=SimpleNamespace())
     native = SimpleNamespace(table=table, commit_user='writer', static_partition=None,
                              stream=False, write_arrow_batch=Mock(side_effect=failure))
     with patch('pypaimon.read.merge_engine_support.check_sequence_field_supported'), \
             patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=native), \
-            patch.object(table_write, 'create_python_write') as python_write:
-        writer = table_write.new_native_write(table, 'writer')
+            patch.object(table_write, 'new_writer') as python_write:
+        from pypaimon.execution.native.write.builder import new_writer
+        writer = new_writer(table, 'writer')
         with pytest.raises(OSError) as caught:
             writer.write_arrow_batch('batch')
         assert caught.value is failure
@@ -75,14 +76,15 @@ def test_native_write_error_cannot_trigger_python_replay():
         python_write.assert_not_called()
 
 
-def test_native_row_id_updater_keeps_the_public_return_type():
+def test_row_id_updater_keeps_the_public_return_type():
     from pypaimon.execution.native.write.native_update import NativeTableUpdateByRowId
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
     native = object.__new__(NativeTableUpdateByRowId)
     with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
                return_value=native):
-        table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
+        from pypaimon.execution.native.write import builder
+        table = SimpleNamespace(_write=builder)
         from pypaimon.write.table_update import StreamTableUpdate
         result = StreamTableUpdate(table, 'writer').new_update_by_row_id(1)
     assert result is native
@@ -96,7 +98,8 @@ def test_merge_failure_never_replays_python(phase):
     from pypaimon.table.data_evolution_merge_into import merge_into
 
     failure = RuntimeError('source input may already have been consumed')
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: True))
+    from pypaimon.execution.native.write import builder
+    table = SimpleNamespace(_write=builder)
     native = SimpleNamespace(prepare_commit=Mock(side_effect=failure))
     with patch('pypaimon.execution.native.write.native_merge_into.create_native_merge_into',
                side_effect=failure if phase == 'prepare' else None, return_value=native), \
@@ -107,7 +110,7 @@ def test_merge_failure_never_replays_python(phase):
     python_merge.assert_not_called()
 
 
-def test_native_writer_has_no_backend_switch():
+def test_writer_has_no_backend_switch():
     from pypaimon.execution.native.write.native_write import NativeTableWrite
     assert not hasattr(NativeTableWrite, '_switch_to_python')
     assert not hasattr(table_write, 'switch_writer_to_python')

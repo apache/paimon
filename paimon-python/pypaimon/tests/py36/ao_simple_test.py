@@ -27,6 +27,7 @@ from pypaimon.catalog.catalog_exception import (DatabaseAlreadyExistException,
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
 from pypaimon.filesystem.oss_file_io import OssFileIO
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.py36.pyarrow_compat import table_sort_by
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
@@ -341,57 +342,27 @@ class AOSimpleTest(RESTBaseTest):
         self.assertEqual(len(actual), 1)
 
     def test_create_drop_database_table(self):
-        # test create database
-        self.rest_catalog.create_database("db1", False)
+        catalog = self.rest_catalog
+        catalog.create_database("db1", False)
+        with raises_catalog_error(catalog, DatabaseAlreadyExistException, 409, match="db1"):
+            catalog.create_database("db1", False)
+        catalog.create_database("db1", True)
 
-        with self.assertRaises(DatabaseAlreadyExistException) as context:
-            self.rest_catalog.create_database("db1", False)
+        schema = Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt'])
+        catalog.create_table("db1.tbl1", schema, False)
+        with raises_catalog_error(catalog, TableAlreadyExistException, 409, match=r"db1\.tbl1"):
+            catalog.create_table("db1.tbl1", schema, False)
+        catalog.create_table("db1.tbl1", schema, True)
 
-        self.assertEqual("db1", context.exception.database)
+        catalog.drop_table("db1.tbl1", False)
+        with raises_catalog_error(catalog, TableNotExistException, 404, match=r"db1\.tbl1"):
+            catalog.drop_table("db1.tbl1", False)
+        catalog.drop_table("db1.tbl1", True)
 
-        try:
-            self.rest_catalog.create_database("db1", True)
-        except DatabaseAlreadyExistException:
-            self.fail("create_database with ignore_if_exists=True should not raise DatabaseAlreadyExistException")
-
-        # test create table
-        self.rest_catalog.create_table("db1.tbl1",
-                                       Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt']),
-                                       False)
-        with self.assertRaises(TableAlreadyExistException) as context:
-            self.rest_catalog.create_table("db1.tbl1",
-                                           Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt']),
-                                           False)
-        self.assertEqual("db1.tbl1", context.exception.identifier.get_full_name())
-
-        try:
-            self.rest_catalog.create_table("db1.tbl1",
-                                           Schema.from_pyarrow_schema(self.pa_schema, partition_keys=['dt']),
-                                           True)
-        except TableAlreadyExistException:
-            self.fail("create_table with ignore_if_exists=True should not raise TableAlreadyExistException")
-
-        # test drop table
-        self.rest_catalog.drop_table("db1.tbl1", False)
-        with self.assertRaises(TableNotExistException) as context:
-            self.rest_catalog.drop_table("db1.tbl1", False)
-        self.assertEqual("db1.tbl1", context.exception.identifier.get_full_name())
-
-        try:
-            self.rest_catalog.drop_table("db1.tbl1", True)
-        except TableNotExistException:
-            self.fail("drop_table with ignore_if_not_exists=True should not raise TableNotExistException")
-
-        # test drop database
-        self.rest_catalog.drop_database("db1", False)
-        with self.assertRaises(DatabaseNotExistException) as context:
-            self.rest_catalog.drop_database("db1", False)
-        self.assertEqual("db1", context.exception.database)
-
-        try:
-            self.rest_catalog.drop_database("db1", True)
-        except DatabaseNotExistException:
-            self.fail("drop_database with ignore_if_not_exists=True should not raise DatabaseNotExistException")
+        catalog.drop_database("db1", False)
+        with raises_catalog_error(catalog, DatabaseNotExistException, 404, match="db1"):
+            catalog.drop_database("db1", False)
+        catalog.drop_database("db1", True)
 
     def test_initialize_oss_fs_pyarrow_lt_7(self):
         props = {

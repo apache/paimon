@@ -26,6 +26,7 @@ import pytest
 from types import SimpleNamespace
 
 from pypaimon import Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.api.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.catalog.table_query_auth import (
@@ -38,10 +39,6 @@ from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.table_scan import TableScan
-from pypaimon.tests import native_plan_rest_test
-
-
-rest_catalog = native_plan_rest_test.rest_catalog
 
 
 class _FakeField:
@@ -77,14 +74,15 @@ class _FakeTable:
     def __init__(self, identifier=None):
         self.identifier = identifier or Identifier("db", "table")
         self.options = SimpleNamespace(
-            native_plan_enabled=lambda: False, native_read_enabled=lambda: False, query_auth_enabled=False)
+            query_auth_enabled=False)
 
 
 class _FakeScan(TableScan):
     def __init__(self, plan, identifier=None, auth_result=None):
+        from pypaimon.execution.python.read.table_scan import PythonTableScan
+        self._planner_type = PythonTableScan
         self._plan = plan
         self._query_auth_fn = None
-        self._planner_type = None
         self.table = _FakeTable(identifier)
         self.file_scanner = _FakeFileScanner(plan)
         self._auth_result = auth_result
@@ -523,7 +521,7 @@ def test_query_auth_cannot_be_disabled_dynamically(rest_catalog, copy_method, en
         read = copied.new_read_builder()
         result = read.new_read().to_arrow(read.new_scan().plan().splits())
         assert result.to_pydict() == {"dept": ["eng"], "secret": [None]}
-        if not copied.options.native_read_enabled():
+        if not is_rust_table(copied):
             with pytest.raises(ValueError, match="Search is not supported on a query-auth table"):
                 copied.new_vector_search_builder().new_vector_search_scan()
     assert table.options.query_auth_enabled

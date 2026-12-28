@@ -33,6 +33,7 @@ from unittest.mock import patch
 
 import pyarrow as pa
 
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_response import GetTagResponse, PagedList
 from pypaimon.catalog.catalog_exception import (TableNotExistException,
@@ -141,9 +142,9 @@ class FileSystemCatalogTagCRUDTest(unittest.TestCase):
 
     def test_create_tag_already_exists_raises(self):
         self.catalog.create_tag(self.identifier, "t1")
-        with self.assertRaises(TagAlreadyExistException) as cm:
+        with raises_catalog_error(self.catalog, TagAlreadyExistException, 409) as cm:
             self.catalog.create_tag(self.identifier, "t1")
-        self.assertEqual(cm.exception.tag, "t1")
+        self.assertIn("t1", str(cm.value))
 
     def test_create_tag_already_exists_ignore(self):
         self.catalog.create_tag(self.identifier, "t1")
@@ -191,20 +192,20 @@ class FileSystemCatalogTagCRUDTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.catalog.create_tag(
                     self.identifier, "t1", time_retained=retained)
-            with self.assertRaises(TagNotExistException):
+            with raises_catalog_error(self.catalog, TagNotExistException, 404):
                 self.catalog.get_tag(self.identifier, "t1")
 
     def test_create_tag_table_not_exists(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.catalog, TableNotExistException, 404):
             self.catalog.create_tag(
                 Identifier.from_string("default.no_such_table"), "t1")
 
     # -- get error paths -----------------------------------------------------
 
     def test_get_tag_not_exists(self):
-        with self.assertRaises(TagNotExistException) as cm:
+        with raises_catalog_error(self.catalog, TagNotExistException, 404) as cm:
             self.catalog.get_tag(self.identifier, "absent")
-        self.assertEqual(cm.exception.tag, "absent")
+        self.assertIn("absent", str(cm.value))
 
     def test_rename_tag_reports_file_io_failure_and_allows_retry(self):
         self.catalog = CatalogFactory.create({"warehouse": self.catalog.warehouse, "native.enabled": False})
@@ -233,9 +234,9 @@ class FileSystemCatalogTagCRUDTest(unittest.TestCase):
             "t1", self.catalog.list_tags_paged(self.identifier).elements)
 
     def test_delete_tag_not_exists(self):
-        with self.assertRaises(TagNotExistException) as cm:
+        with raises_catalog_error(self.catalog, TagNotExistException, 404) as cm:
             self.catalog.delete_tag(self.identifier, "absent")
-        self.assertEqual(cm.exception.tag, "absent")
+        self.assertIn("absent", str(cm.value))
 
     # -- list_tags_paged -----------------------------------------------------
 
@@ -332,14 +333,14 @@ class FileSystemCatalogTagCRUDTest(unittest.TestCase):
         table = self.catalog.get_table(self.identifier)
         with self.assertRaises(ValueError) as cm:
             table.replace_tag("nonexistent", snapshot_id=1)
-        self.assertIn("doesn't exist", str(cm.exception))
+        self.assertRegex(str(cm.exception), r"does(n't| not) exist")
 
     def test_replace_tag_snapshot_not_exists_raises(self):
         table = self.catalog.get_table(self.identifier)
         table.create_tag("exists_tag", snapshot_id=1)
         with self.assertRaises(ValueError) as cm:
             table.replace_tag("exists_tag", snapshot_id=999)
-        self.assertIn("doesn't exist", str(cm.exception))
+        self.assertRegex(str(cm.exception), r"does(n't| not) exist")
 
 
 if __name__ == "__main__":

@@ -152,8 +152,8 @@ class PaimonDatasink(_DatasinkBase):
         table_write = None
 
         try:
-            # Two-phase Format writes need the driver's commit_user on every task.
-            writer_builder = self._writer_builder if self.table.is_format_table else None
+            # Keep the driver's commit user across tasks. Postpone writers need the worker's bucket plan.
+            writer_builder = self._writer_builder if self._postpone_bucket_plan is None else None
             if writer_builder is None:
                 writer_builder = (self.table.new_postpone_fixed_bucket_write_builder()
                                   if self._postpone_bucket_plan is not None
@@ -250,7 +250,9 @@ class PaimonDatasink(_DatasinkBase):
             table_commit = self._writer_builder.new_commit()
             recorder = _SnapshotIdRecorder()
             # Only snapshot-producing commits report a snapshot ID.
-            if self.table.is_file_store_table and hasattr(table_commit, "add_commit_callback"):
+            from pypaimon.table.format.format_table import FormatTable
+            if (self.table._table_type_name != FormatTable._table_type_name
+                    and hasattr(table_commit, "add_commit_callback")):
                 table_commit.add_commit_callback(recorder)
             table_commit.commit(messages)
             if recorder.snapshot_id is not None:

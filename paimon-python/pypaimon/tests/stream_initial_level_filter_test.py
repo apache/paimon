@@ -24,8 +24,8 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 
 
 def _initial_level_table(tmp_path, levels):

@@ -23,17 +23,19 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
+from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal import source_col
 from pypaimon.common.json_util import JSON
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon import Schema as PaimonSchema
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
+from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
 from pypaimon.utils.range import Range
 
 try:
@@ -146,7 +148,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(["id", "content", "embedding", "payload"],
                          [field.name for field in table.raw_table.fields])
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_add_video_column_to_existing_images(self):
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange
@@ -211,7 +213,7 @@ class MultimodalTableTest(unittest.TestCase):
         current = self.conn.get_table("evolved_video")
         self.assertEqual([None] * 4, [row["video"] for row in current.scan().to_list()])
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_add_video_column_validation(self):
         from pypaimon.schema.data_types import AtomicType
         from pypaimon.schema.schema_change import SchemaChange as C
@@ -472,6 +474,7 @@ class MultimodalTableTest(unittest.TestCase):
             table.add_video(descriptor, source_fps=24)
         self.assertEqual(24, len(table.scan().to_list()))
 
+    @pytest.mark.python_only
     def test_auto_video_raw_hevc_remote_descriptor(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -489,6 +492,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertTrue(stream.closed)
         self.assertEqual(24, len(table.scan().to_list()))
 
+    @pytest.mark.python_only
     def test_auto_video_raw_hevc_forward_only(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -641,6 +645,7 @@ class MultimodalTableTest(unittest.TestCase):
                 stat.assert_not_called()
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
+    @pytest.mark.python_only
     def test_auto_video_local_uri_changes_use_fileio_path(self):
         from pathlib import PurePosixPath, PureWindowsPath
         from types import SimpleNamespace
@@ -675,7 +680,7 @@ class MultimodalTableTest(unittest.TestCase):
                 self.assertTrue(source.closed)
         self.assertIsNone(table.raw_table.snapshot_manager().get_latest_snapshot())
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_auto_video_remote_uri_and_descriptor(self):
         from pathlib import Path
         from unittest.mock import Mock
@@ -1155,7 +1160,7 @@ class MultimodalTableTest(unittest.TestCase):
             self.assertEqual(open(video_path, "rb").read(), payload)
             self.assertGreater(len(ContainerFrameIndex(io.BytesIO(payload), len(payload)).keyframes), 1)
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_video_write_apis_preserve_payload(self):
         from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
@@ -1264,7 +1269,7 @@ class MultimodalTableTest(unittest.TestCase):
             table.raw_table.snapshot_manager().get_latest_snapshot()
         )
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_replace_video_updates_only_matching_frame_rows(self):
         from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
@@ -1634,7 +1639,7 @@ class MultimodalTableTest(unittest.TestCase):
         store.delete_object("images/cat.jpg")
         self.assertEqual([], store.list_objects(prefix="images/"))
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_blob_store_list_reads_batches_and_stops_at_limit(self):
         from pypaimon.read.table_read import TableRead
 
@@ -1801,7 +1806,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(external_path, store.head_object("videos/1").descriptor.uri)
         self.assertEqual(data, store.get_object("videos/2").read())
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_blob_store_managed_object_reads_through_fuse_file_io(self):
         from pypaimon.common.file_io import FileIO
         from pypaimon.filesystem.local_file_io import FuseLocalFileIO
@@ -1953,8 +1958,8 @@ class MultimodalTableTest(unittest.TestCase):
 
         self.assertEqual(expected.identifier, actual.identifier)
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             raced = self.conn.create_table(
                 "existing",
                 schema=_schema({
@@ -2001,8 +2006,8 @@ class MultimodalTableTest(unittest.TestCase):
             return original_get(name)
 
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             with patch.object(
                     self.conn,
                     "get_table",
@@ -2021,8 +2026,8 @@ class MultimodalTableTest(unittest.TestCase):
         winner = self.conn.create_table("winner", schema=schema)
 
         with patch(
-                "pypaimon.multimodal.connection._table_exists",
-                return_value=False):
+                "pypaimon.multimodal.connection.get_table_if_exists",
+                side_effect=[None, DEFAULT], wraps=get_table_if_exists):
             actual = self.conn.create_table(
                 "winner",
                 data=pa.table({"id": [1, 2, 3]}),
@@ -2168,7 +2173,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(1, result.num_rows)
         self.assertEqual([1], result["id"].to_pylist())
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_scan_to_arrow_forwards_blob_parallelism(self):
         users = self.conn.create_table(
             "serial_blob_users", data=[{"id": 1}],
@@ -2189,7 +2194,7 @@ class MultimodalTableTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "blob_parallelism must be >= 1"):
             users.scan().to_arrow(blob_parallelism=0)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_scan_to_arrow_batch_reader(self):
         users = self.conn.create_table(
             "batch_users",
@@ -2332,8 +2337,6 @@ class MultimodalTableTest(unittest.TestCase):
             options=_PARQUET_OPTIONS,
         )
         python_images = images.copy({
-            "scan.native-plan.enabled": "false",
-            "read.native.enabled": "false",
             "blob-as-descriptor": "false",
         })
         requested = [0, 1, 0]
@@ -3167,7 +3170,7 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(
             [], list(obs.scan().where("clip = 'none'").stream_blobs("image")))
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_scan_stream_blobs_closes_underlying_iterator(self):
         table = self.conn.create_table(
             "stream_cleanup", schema=_schema({
@@ -3795,14 +3798,14 @@ class MultimodalTableTest(unittest.TestCase):
             users.copy({"row-tracking.enabled": "false"}).update(
                 where="_ROW_ID = %s" % row_id, values={"label": "new"})
 
-    @pytest.mark.native_plan
+    @pytest.mark.execution_defaults
     def test_update_by_row_id_uses_native_predicate_update(self):
         from pypaimon.execution.python.write.table_update import PythonTableUpdate
 
         users = self.conn.create_table(
             "users", schema=_schema({"id": pa.int32(), "label": pa.string()}),
             data=[{"id": 7, "label": "first"}, {"id": 7, "label": "second"}],
-            options=dict(_PARQUET_OPTIONS, **{"write.native.enabled": "true"}))
+            options=dict(_PARQUET_OPTIONS, **{}))
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
         with patch.object(PythonTableUpdate, "_execute_predicate_update",
@@ -3813,7 +3816,7 @@ class MultimodalTableTest(unittest.TestCase):
             {row["_ROW_ID"]: row["label"]
              for row in users.scan().select(["label"]).with_row_id().to_list()})
 
-    @pytest.mark.native_plan
+    @pytest.mark.execution_defaults
     @pytest.mark.execution_defaults
     def test_update_by_row_id_never_replays_native_failures(self):
         pytest.importorskip("pypaimon_rust")
@@ -3824,13 +3827,12 @@ class MultimodalTableTest(unittest.TestCase):
             data=[{"id": 7, "label": "first"}, {"id": 7, "label": "second"}], options=_PARQUET_OPTIONS)
         row_ids = {row["label"]: row["_ROW_ID"]
                    for row in users.scan().select(["label"]).with_row_id().to_list()}
-        from pypaimon.write.table_update import prepare_native
-        prepare = Mock(wraps=prepare_native)
-        with patch("pypaimon.write.table_update.prepare_native", prepare):
+        from pypaimon.execution.native.write import native_update
+        with patch.object(native_update, "create_native_predicate_update",
+                          wraps=native_update.create_native_predicate_update) as prepare:
             users.update(where="_ROW_ID = %s" % row_ids["second"], values={"label": "updated"})
         prepare.assert_called_once()
-        self.assertEqual("predicate_update", prepare.call_args[0][0])
-        predicate = prepare.call_args[0][4]
+        predicate = prepare.call_args[0][2]
         self.assertEqual("_ROW_ID", predicate.field)
         self.assertEqual([row_ids["second"]], predicate.literals)
         expected = {row_ids["first"]: "first", row_ids["second"]: "updated"}
@@ -3841,7 +3843,7 @@ class MultimodalTableTest(unittest.TestCase):
         backend = Mock()
         error = OSError("native execution failed")
         backend.update.side_effect = error
-        with patch("pypaimon.write.table_update.prepare_native", return_value=backend), patch(
+        with patch.object(native_update, "create_native_predicate_update", return_value=backend), patch(
                 "pypaimon.execution.python.write.table_update.PythonTableUpdate",
                 side_effect=AssertionError("must not replay a failed Native update")):
             with self.assertRaises(OSError) as failure:
@@ -4614,8 +4616,8 @@ class MultimodalTableTest(unittest.TestCase):
 
             def execute_batch_local(self):
                 return [
-                    GlobalIndexResult.from_range(Range(0, 0)),
-                    GlobalIndexResult.from_range(Range(2, 2)),
+                    DictBasedScoredIndexResult({0: 1.0}),
+                    DictBasedScoredIndexResult({2: 1.0}),
                 ]
 
         patcher = patch.object(type(docs.raw_table), "new_batch_vector_search_builder",

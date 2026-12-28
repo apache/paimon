@@ -29,7 +29,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.catalog.catalog_exception import TableNotExistException
+from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.multimodal.lerobot.aggregate import (
     _CONTROLS, _READ_CONTROL_STATS_COLUMN, _READ_CONTROL_STATS_DESCRIPTION,
@@ -209,10 +209,7 @@ def merge_lerobot_datasets(connection, table_name, source_table, *, dataset_ids=
 
 
 def _source_tables(connection, name, tag):
-    try:
-        candidate = connection.catalog.get_table(connection._identifier(name))
-    except TableNotExistException:
-        candidate = None
+    candidate = get_table_if_exists(connection.catalog, connection._identifier(name))
     if candidate is not None and all(candidate.options().get(key)
                                      for key in _COMPANION_OPTION_KEYS.values()):
         frames = connection.get_table(name).raw_table

@@ -144,8 +144,8 @@ class VideoClip:
         if frame_count is not None and (type(frame_count) is not int or frame_count <= 0):
             raise ValueError("frame_count must be a positive integer or None for the remaining frames.")
         _validate_extent(descriptor)
-        from pypaimon.table.rust_table import RustTable
-        self._table = table if isinstance(table, RustTable) else None
+        from pypaimon.table.table_factory import as_rust_table
+        self._table = as_rust_table(table)
         self.table_root = str(table.location())
         self.file_io = table.file_io
         table_relative_path(self.table_root, descriptor.uri)

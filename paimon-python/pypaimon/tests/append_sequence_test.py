@@ -26,7 +26,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 
 # The ranges come from the Python writer; the native writer is paimon-rust's.
-pytestmark = [pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 PA_SCHEMA = pa.schema([('a', pa.int32())])
 

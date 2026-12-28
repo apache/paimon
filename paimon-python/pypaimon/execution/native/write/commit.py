@@ -73,13 +73,10 @@ class NativeTableCommit:
 def prepare_native_commit(owner, messages):
     """Prepare the wire bridge before any snapshot mutation starts."""
     from pypaimon.execution.native.write.native_commit import (
-        create_native_commit, native_messages_supported,
-        to_native_commit_messages,
+        create_native_commit, to_native_commit_messages,
     )
     from pypaimon.table.sink import BatchTableCommit
 
-    if not owner.table.is_format_table and not native_messages_supported(owner.table, messages):
-        return None
     if owner._execution is None:
         batch = isinstance(owner, BatchTableCommit)
         native = create_native_commit(owner.table, owner.commit_user, owner.overwrite_partition, batch=batch)

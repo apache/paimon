@@ -26,6 +26,7 @@ from decimal import Decimal
 import pandas as pd
 import pyarrow as pa
 from parameterized import parameterized
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
@@ -279,7 +280,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         ]
         for column, value in rejected:
             with self.subTest(column=column, value=value):
-                with self.assertRaisesRegex(RuntimeError, 'Unsupported default value'):
+                with self.assertRaisesRegex((RuntimeError, ValueError), 'Unsupported default value'):
                     self.catalog.alter_table(table_name, [
                         SchemaChange.update_column_default_value([column], value)])
         self.assertEqual(0, self.catalog.get_table(table_name).table_schema.id)
@@ -865,7 +866,7 @@ class JavaPyReadWriteTest(unittest.TestCase):
         self.assertGreater(len(rows_new), 0,
                            "after DROP_PARTITION_INDEX, new value should read")
 
-        from pypaimon.manifest.index_manifest_file import IndexManifestFile
+        from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
         snap = table_after.snapshot_manager().get_latest_snapshot()
         entries = (IndexManifestFile(table_after).read(snap.index_manifest)
                    if snap.index_manifest else [])
@@ -1044,13 +1045,18 @@ class JavaPyReadWriteTest(unittest.TestCase):
         table = self.catalog.get_table(
             f'default.mixed_test_append_tablej_{file_format}_gz')
         read_builder = table.new_read_builder()
-        table_scan = read_builder.new_scan()
-        table_read = read_builder.new_read()
-        splits = table_scan.plan().splits()
-        with self.assertRaises(NotImplementedError) as ctx:
-            table_read.to_arrow(splits)
-        self.assertIn(file_format, str(ctx.exception))
-        self.assertIn("not yet supported", str(ctx.exception))
+        splits = read_builder.new_scan().plan().splits()
+        reader = read_builder.new_read()
+        if not is_rust_table(table):
+            with self.assertRaisesRegex(NotImplementedError, f"Reading '{file_format}' format is not yet supported"):
+                reader.to_arrow(splits)
+            return
+        result = reader.to_arrow(splits)
+        self.assertEqual(table_sort_by(result, 'id').to_pydict(), {
+            'id': [1, 2, 3],
+            'name': ['Apple', 'Banana', 'Carrot'],
+            'value': [1.5, 0.8, 0.6],
+        })
 
     def test_read_vector_append_table(self):
         table = self.catalog.get_table('default.mixed_test_vector_append_tablej_avro')

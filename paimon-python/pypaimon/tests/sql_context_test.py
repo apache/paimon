@@ -27,7 +27,7 @@ from pypaimon.schema.schema_change import SchemaChange
 
 SQLContext = pytest.importorskip('pypaimon_rust.datafusion').SQLContext
 
-pytestmark = pytest.mark.native_plan
+pytestmark = pytest.mark.execution_defaults
 
 
 WAREHOUSE = os.environ.get("PAIMON_TEST_WAREHOUSE", "/tmp/paimon-warehouse")
@@ -163,7 +163,7 @@ def test_rename_ignores_trailing_sequence_separator(tmp_path):
 def test_rename_sequence_field_rejects_empty_name(tmp_path):
     catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
     before = _read_sequence_field_table(options, "ts")
-    with pytest.raises(RuntimeError, match="non-whitespace character"):
+    with pytest.raises(ValueError, match="non-whitespace character"):
         catalog.alter_table("db.t", [
             SchemaChange.rename_column("ts", " ts"),
             SchemaChange.rename_column(" ts", ""),
@@ -220,10 +220,7 @@ def test_rename_control_character_column_preserves_python_sequence_order(tmp_pat
         SchemaChange.rename_column(other_column, " ts"),
         SchemaChange.rename_column(" ts", "backup"),
     ])
-    table = catalog.get_table("db.t").copy({
-        "scan.native-plan.enabled": "false",
-        "read.native.enabled": "false",
-    })
+    table = catalog.get_table("db.t")
     read = table.new_read_builder().with_projection(["ts", "amount"])
     splits = read.new_scan().plan().splits()
     assert read.new_read().to_arrow(splits).to_pylist() == [{"ts": 10, "amount": 100}]
@@ -231,7 +228,7 @@ def test_rename_control_character_column_preserves_python_sequence_order(tmp_pat
 
 def test_rename_sequence_field_rejects_unrepresentable_control_character(tmp_path):
     catalog, options = _create_sequence_field_table(tmp_path, "t0, ts")
-    with pytest.raises(RuntimeError, match="Cannot represent column"):
+    with pytest.raises(ValueError, match="Cannot represent column"):
         catalog.alter_table("db.t", [
             SchemaChange.rename_column("ts", " ts"),
             SchemaChange.rename_column(" ts", "\x1cstamp"),

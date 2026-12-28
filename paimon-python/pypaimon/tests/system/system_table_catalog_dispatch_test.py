@@ -30,6 +30,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
+from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.catalog.rust_catalog import RustCatalog
@@ -109,14 +110,14 @@ class FilesystemCatalogSystemTableDispatchTest(unittest.TestCase):
             self.catalog.get_table("db.t$definitely_not_a_system_table")
 
     def test_system_table_request_for_missing_base_propagates_table_not_exist(self):
-        with self.assertRaises(TableNotExistException):
+        with raises_catalog_error(self.catalog, TableNotExistException, 404):
             self.catalog.get_table("db.does_not_exist$snapshots")
 
     def test_query_auth_rejects_physical_metadata_tables(self):
         fields = self.catalog.get_table("db.t").fields
         self.catalog.create_table(
             "db.auth", Schema(fields=fields, options={"query-auth.enabled": "true"}), False)
-        for name in ("files", "file_key_ranges", "file_indexes", "binlog", "statistics", "FILES"):
+        for name in ("files", "file_key_ranges", "row_ranges", "file_indexes", "binlog", "statistics", "FILES"):
             with self.subTest(name=name):
                 with self.assertRaises(NotImplementedError) as cm:
                     self.catalog.get_table("db.auth$" + name)
@@ -206,7 +207,7 @@ class RestCatalogSystemTableDispatchTest(unittest.TestCase):
 
     def test_query_auth_rejects_physical_metadata_tables(self):
         catalog, _ = self._build_catalog({"query-auth.enabled": "true"})
-        for name in ("files", "file_key_ranges", "file_indexes", "binlog", "statistics"):
+        for name in ("files", "file_key_ranges", "row_ranges", "file_indexes", "binlog", "statistics"):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(NotImplementedError, "not supported on a query-auth table"):
                     catalog.get_table("db.t$" + name)

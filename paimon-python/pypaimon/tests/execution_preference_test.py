@@ -22,15 +22,13 @@ from unittest.mock import patch
 
 import pytest
 
-from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.options.options import Options
 from pypaimon.read.plan import Plan
 from pypaimon.write.row_id_plan import create_row_id_plan_execution
 
 
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize("enabled", [True, False])
-def test_native_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
+def test_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     import pyarrow as pa
     from pypaimon import CatalogFactory, Schema, Table
     from pypaimon.catalog.rust_catalog import RustCatalog
@@ -43,19 +41,14 @@ def test_native_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
     catalog.create_database("default", True)
     catalog.create_table("default.t", Schema.from_pyarrow_schema(pa.schema([("id", pa.int64())])), False)
     original = catalog.get_table("default.t")
-    overrides = {key: str(not enabled).lower() for key in (
-        "read.native.enabled", "write.native.enabled", "scan.native-plan.enabled", "commit.native.enabled")}
-    tables = [original, original.copy(overrides), Table.from_path(original.location(), {"native.enabled": enabled})]
-    assert original.copy({"native.enabled": not enabled}).options.native_enabled() == enabled
+    tables = [original, original.copy({"read.batch-size": "32"}),
+              Table.from_path(original.location(), {"native.enabled": enabled})]
+    assert isinstance(original.copy({"native.enabled": not enabled}), RustTable) == enabled
     if enabled:
         tables.append(catalog.catalog_loader().load().get_table("default.t"))
     for table in tables:
         assert isinstance(table, RustTable) == enabled
         assert "native.enabled" not in table.options()
-        assert table.options.native_plan_enabled() == enabled
-        assert table.options.native_read_enabled() == enabled
-        assert table.options.native_write_enabled() == enabled
-        assert table.options.native_commit_enabled() == enabled
         if not enabled:
             from pypaimon.execution.native.table import _native_table
             from pypaimon.execution.native.write.native_commit import create_native_write_table
@@ -68,9 +61,8 @@ def test_native_enabled_selects_the_table_and_all_operations(tmp_path, enabled):
 def test_python_write_preference_keeps_row_id_routing_in_python():
     from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 
-    table = SimpleNamespace(options=CoreOptions(Options({'native.enabled': 'false'})))
-    assert not table.options.native_read_enabled()
-    assert not table.options.native_plan_enabled()
+    from pypaimon.execution.python.write import builder
+    table = SimpleNamespace(_write=builder)
     with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
                side_effect=AssertionError('Python write preference selected Native row-ID routing')):
         execution = create_row_id_plan_execution(table, Plan([], 7))

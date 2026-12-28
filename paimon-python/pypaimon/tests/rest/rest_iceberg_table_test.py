@@ -71,7 +71,7 @@ class RESTIcebergTableTest(RESTBaseTest):
         self.rest_catalog.create_table(table_name, schema, False)
 
         with self.assertRaisesRegex(
-                ValueError,
+                (ValueError, NotImplementedError),
                 "drop_partitions is not supported for table type 'IcebergTable'",
         ):
             self.rest_catalog.drop_partitions(

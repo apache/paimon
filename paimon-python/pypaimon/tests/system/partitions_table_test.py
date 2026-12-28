@@ -29,7 +29,7 @@ from pypaimon import CatalogFactory, Schema
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
-from pypaimon.manifest.index_manifest_file import IndexManifestFile
+from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.system.partitions_table import PartitionsTable
@@ -198,7 +198,7 @@ class PartitionsTableTest(unittest.TestCase):
     def test_creation_times_use_java_gap_and_overlap_resolution(self):
         import os
         import time
-        from pypaimon.table.system.system_table import metadata_epoch_millis, metadata_local_millis
+        from pypaimon.execution.python.read.system.timestamps import metadata_epoch_millis, metadata_local_millis
         original = os.environ.get('TZ')
         try:
             os.environ['TZ'] = 'America/New_York'

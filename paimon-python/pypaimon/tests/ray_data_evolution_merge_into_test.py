@@ -33,8 +33,9 @@ import pytest
 import ray
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.tests import native_authorized_update_test as auth_test
+from pypaimon.tests.write import authorized_update_test as auth_test
 from pypaimon.tests.commit_utils import python_commit
 from pypaimon.ray import (
     WhenMatched, WhenNotMatched, merge_into, read_paimon,
@@ -51,7 +52,6 @@ _SKIP_CONDITION = not _HAS_DATAFUSION
 _SKIP_REASON = "pypaimon[datafusion] is required for condition expressions"
 
 _TEST_NUM_PARTITIONS = 2
-rest_catalog = auth_test.rest_catalog
 
 
 class RayDataEvolutionMergeIntoTest(unittest.TestCase):
@@ -170,8 +170,8 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
     def _reassign_partition_row_ids(self, table, partition_value):
         """Commit the metadata-only OVERWRITE produced by row-id reassignment."""
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
         from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         latest = table.snapshot_manager().get_latest_snapshot()
@@ -3299,7 +3299,8 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             callable_input_columns=plan.callable_input_columns,
         )
         batch_sizes = []
-        real_build_transform = join_module._build_matched_transform
+        transforms = context.table._write.merge_transforms()
+        real_build_transform = transforms._build_matched_transform
 
         def tracked_build_transform(*args, **kwargs):
             real_transform = real_build_transform(*args, **kwargs)
@@ -3313,7 +3314,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         messages = []
         try:
             with patch.object(
-                    join_module,
+                    transforms,
                     '_build_matched_transform',
                     side_effect=tracked_build_transform,
             ):
@@ -4507,9 +4508,8 @@ def test_merge_authorizes_named_source_separately(rest_catalog, policy):
     assert auth_test._files(table) == before
 
 
-@pytest.mark.parametrize('native', auth_test._ENGINES)
 @pytest.mark.parametrize('seed', [False, True])
-def test_merge_with_full_source_and_target_grants(rest_catalog, seed, native):
+def test_merge_with_full_source_and_target_grants(rest_catalog, seed):
     catalog, server = rest_catalog
     table = auth_test._table(catalog, seed=seed)
     options = {key: value for key, value in table.table_schema.options.items()
@@ -4521,7 +4521,7 @@ def test_merge_with_full_source_and_target_grants(rest_catalog, seed, native):
     assert source.snapshot_manager().get_latest_snapshot() is None
     rows = [dict(id=2, value=22, name='B'), dict(id=4, value=40, name='d')]
     auth_test._append(source, rows)
-    catalog_options = {**catalog.context.options.to_map(), 'native.enabled': native}
+    catalog_options = {**catalog.context.options.to_map(), 'native.enabled': is_rust_table(table)}
 
     ray.init(ignore_reinit_error=True, num_cpus=4)
     try:
@@ -4634,7 +4634,9 @@ class TargetProjectionTest(unittest.TestCase):
                 'pypaimon.ray.ray_paimon.read_paimon',
                 return_value=target_ds,
         ):
+            from pypaimon.execution.python.write import merge_transform
             out = build_matched_update_ds(
+                transforms=merge_transform,
                 target_identifier='default.target',
                 source_ds=source_ds,
                 target_on=['id'],
@@ -4704,7 +4706,9 @@ class TargetProjectionTest(unittest.TestCase):
                 'ray.data.context.DataContext.get_current',
                 side_effect=AssertionError('must use target Dataset context'),
         ):
+            from pypaimon.execution.python.write import merge_transform
             build_matched_update_ds(
+                transforms=merge_transform,
                 target_identifier='default.target',
                 source_ds=source_ds,
                 target_on=['id'],
@@ -4747,7 +4751,9 @@ class TargetProjectionTest(unittest.TestCase):
         source_renamed.repartition.return_value = repartitioned
         repartitioned.map_batches.return_value = result
 
+        from pypaimon.execution.python.write import merge_transform
         out = build_not_matched_insert_ds(
+            transforms=merge_transform,
             target_identifier='default.target',
             source_ds=source_ds,
             target_on=['id'],

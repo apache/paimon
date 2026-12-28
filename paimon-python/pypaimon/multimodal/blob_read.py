@@ -20,8 +20,8 @@
 
 def open_blob(table, descriptor):
     """Open a bounded stream using the storage of the selected table."""
-    from pypaimon.table.rust_table import RustTable
-    if isinstance(table, RustTable):
+    from pypaimon.table.table_factory import as_rust_table
+    if as_rust_table(table) is not None:
         return table._open_blob(descriptor)
     from pypaimon.table.row.blob import Blob
     reader = table.file_io.uri_reader_factory.create(descriptor.uri)
@@ -108,11 +108,11 @@ def fetch_blob_bodies(
 
 def _read_descriptors(source, descriptors, parallelism, stream):
     """Keep table-owned credentials and caches when fetching descriptor bytes."""
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.table.table_factory import as_rust_table
     from pypaimon.table.table import Table
     if not descriptors:
         return []
-    if isinstance(source, RustTable):
+    if as_rust_table(source) is not None:
         from pypaimon.execution.native.read.blob_batch import read_descriptors
         return read_descriptors(source, descriptors, parallelism, stream)
 

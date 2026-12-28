@@ -174,9 +174,11 @@ class ReadBuilder(source.ReadBuilder):
         As with Java's PartitionPredicate, only partition fields are allowed.
         Ordinary row predicates remain independent and are checked by the reader.
         """
-        if isinstance(partition_filter, dict) and self.table.is_format_table:
-            self._partition_filter = dict(partition_filter) or None
-            return self
+        if isinstance(partition_filter, dict):
+            from pypaimon.table.format.format_table import FormatTable
+            if self.table._table_type_name == FormatTable._table_type_name:
+                self._partition_filter = dict(partition_filter) or None
+                return self
         if partition_filter is not None and (
                 not self.table.partition_keys
                 or not predicate_matches_physical_names(partition_filter)

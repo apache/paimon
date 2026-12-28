@@ -147,7 +147,6 @@ abstract class PaimonSQLFunctionTestBase extends PaimonSparkTestWithRestCatalogB
   }
 
   test("Paimon SQL Function: SQL configs captured at creation time") {
-    assume(gteqSpark4_1)
     withUserDefinedFunction("div_func" -> false) {
       // Create with ANSI enabled — division by zero should throw at query time.
       sql("SET spark.sql.ansi.enabled=true")
@@ -165,6 +164,19 @@ abstract class PaimonSQLFunctionTestBase extends PaimonSparkTestWithRestCatalogB
           e.getMessage.contains("DIVIDE_BY_ZERO"))
 
       sql("RESET spark.sql.ansi.enabled")
+    }
+  }
+
+  test("Paimon SQL Function: session time zone captured at creation time") {
+    withUserDefinedFunction("hour_of" -> false) {
+      withSparkSQLConf("spark.sql.session.timeZone" -> "Asia/Kathmandu") {
+        sql("CREATE FUNCTION hour_of(t TIMESTAMP) RETURNS INT RETURN hour(t)")
+        checkAnswer(sql("SELECT hour_of(timestamp_seconds(0))"), Row(5))
+      }
+
+      withSparkSQLConf("spark.sql.session.timeZone" -> "UTC") {
+        checkAnswer(sql("SELECT hour_of(timestamp_seconds(0))"), Row(5))
+      }
     }
   }
 

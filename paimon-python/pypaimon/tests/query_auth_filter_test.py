@@ -50,8 +50,7 @@ def table(request, tmp_path):
     catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
     fields = pa.schema([('id', pa.int32()), ('secret', pa.string()), ('salt', pa.string())])
-    options = {'file.format': 'parquet', 'write.native.enabled': 'false',
-               'source.split.target-size': '1 b', 'source.split.open-file-cost': '1 b'}
+    options = {'file.format': 'parquet', 'source.split.target-size': '1 b', 'source.split.open-file-cost': '1 b'}
     if request.param == 'data-evolution':
         options.update({'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true'})
     primary_key = 'primary-key' in request.param
@@ -157,7 +156,6 @@ def test_limit_is_applied_after_masked_filter(table):
 
 def test_plan_all_authorizes_every_column_before_exposing_inventory(table):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
-    table = table.copy({'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false'})
     selected = []
 
     def auth(select):
@@ -413,7 +411,7 @@ def test_chunk_shuffle_keeps_safe_authorized_chunks(table, with_partition_filter
 def table_from_rows(tmp_path, fields, rows, primary_keys=None):
     catalog = CatalogFactory.create({'native.enabled': False, 'warehouse': str(tmp_path / 'warehouse')})
     catalog.create_database('db', True)
-    options = {'file.format': 'parquet', 'write.native.enabled': 'false'}
+    options = {'file.format': 'parquet'}
     if primary_keys:
         options['bucket'] = '1'
     catalog.create_table('db.t', Schema.from_pyarrow_schema(

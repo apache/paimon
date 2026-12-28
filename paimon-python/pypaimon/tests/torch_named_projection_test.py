@@ -29,36 +29,21 @@ pytest.importorskip('torch')
 
 from torch.utils.data import DataLoader
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.api.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.datasource.torch_dataset import TorchDataset, row_ranges_for_split
 from pypaimon.read.table_read import TableRead
-from pypaimon.tests import native_plan_rest_test
 from pypaimon.utils.range import Range
 
 
-rest_catalog = native_plan_rest_test.rest_catalog
-
-
-@pytest.fixture(params=['python', 'native'])
-def read_backend(request, monkeypatch):
-    from pypaimon.common.options.config import CatalogOptions
-    from pypaimon.common.options.config_options import ConfigOptions
-    if request.param == 'native' and not native_runtime_available():
-        pytest.skip('pypaimon-rust not installed')
-    enabled = ConfigOptions.key('native.enabled').boolean_type().default_value(request.param == 'native')
-    monkeypatch.setattr(CatalogOptions, 'NATIVE_ENABLED', enabled)
-    return request.param
-
-
 @contextmanager
-def _read_with_backend(table, backend):
+def _check_reader(table):
     with ExitStack() as stack:
-        if backend == 'native':
+        if isinstance(table, RustTable):
             for method in ('_materialize', 'read_batches', 'read_rows'):
                 stack.enter_context(patch.object(
                     PythonTableRead, method, side_effect=AssertionError('Python reader fallback')))
@@ -66,9 +51,9 @@ def _read_with_backend(table, backend):
 
 
 @pytest.fixture(params=['append', 'pk', 'row_tracking', 'data_evolution'])
-def projected_table(tmp_path, request, read_backend):
+def projected_table(tmp_path, request):
     table = _create_projected_table(tmp_path, request.param)
-    with _read_with_backend(table, read_backend) as table:
+    with _check_reader(table) as table:
         yield table, request.param
 
 
@@ -80,10 +65,6 @@ def _create_projected_table(tmp_path, mode):
     ])
     options = {
         'bucket': '1' if mode == 'pk' else '-1',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
-        'write.native.enabled': 'false',
-        'commit.native.enabled': 'false',
         'read.batch-size': '2',
         'read.parallelism': '1',
     }
@@ -272,7 +253,7 @@ def test_lazy_named_columns_respect_deletion_vectors(projected_table):
 
 
 @pytest.mark.parametrize('projected_table', ['data_evolution'], indirect=True)
-@pytest.mark.parametrize('read_backend', ['python'], indirect=True)
+@pytest.mark.python_only
 @pytest.mark.parametrize('masked_column', ['id', '_ROW_ID'])
 def test_named_columns_respect_masking(projected_table, masked_column):
     table, _ = projected_table
@@ -291,7 +272,7 @@ def test_named_columns_respect_masking(projected_table, masked_column):
 
 
 @pytest.mark.parametrize('projected_table', ['data_evolution'], indirect=True)
-@pytest.mark.parametrize('read_backend', ['python'], indirect=True)
+@pytest.mark.python_only
 def test_lazy_named_columns_with_dataloader_workers(projected_table):
     table, _ = projected_table
     builder = table.new_read_builder().with_projection({'_ROW_ID': 'id', 'id_copy': 'id'})
@@ -311,7 +292,7 @@ def test_lazy_named_columns_with_dataloader_workers(projected_table):
 
 @pytest.mark.parametrize('filtered', [False, True])
 @pytest.mark.parametrize('limit', [None, 1, 3])
-def test_lazy_named_columns_after_column_update(tmp_path, read_backend, filtered, limit):
+def test_lazy_named_columns_after_column_update(tmp_path, filtered, limit):
     table = _create_projected_table(tmp_path, 'data_evolution')
     builder = table.new_batch_write_builder()
     messages = builder.new_update().with_update_type(['v']).update_by_arrow_with_row_id(
@@ -322,7 +303,7 @@ def test_lazy_named_columns_after_column_update(tmp_path, read_backend, filtered
     finally:
         commit.close()
 
-    with _read_with_backend(table, read_backend) as table:
+    with _check_reader(table) as table:
         projection = {'_ROW_ID': 'id', 'position': '_ROW_ID', 'value': 'v', 'value_copy': 'v'}
         builder = table.new_read_builder().with_projection(projection)
         if filtered:
@@ -347,19 +328,12 @@ def test_lazy_named_columns_after_column_update(tmp_path, read_backend, filtered
 @pytest.mark.parametrize('limit', [None, 0, 1, 3])
 @pytest.mark.parametrize('plan_before_limit', [False, True])
 @pytest.mark.parametrize('user_filter', [False, True])
-@pytest.mark.parametrize('read_backend,mode', [
-    # Native authorization rejects the internal row-ID reads needed by lazy datasets.
-    ('python', 'append'), ('native', 'append'), ('python', 'data_evolution'),
-], indirect=['read_backend'])
-def test_named_columns_rest_filter_and_limit(rest_catalog, read_backend, mode, limit, plan_before_limit, user_filter):
+@pytest.mark.parametrize('mode', ['append', pytest.param('data_evolution', marks=pytest.mark.python_only)])
+def test_named_columns_rest_filter_and_limit(rest_catalog, mode, limit, plan_before_limit, user_filter):
     catalog, server = rest_catalog
-    if read_backend == 'python':
-        catalog = CatalogFactory.create({**catalog.context.options.to_map(), 'native.enabled': False})
     schema = pa.schema([('id', pa.int64()), ('v', pa.int64())])
     options = {
         'query-auth.enabled': 'true',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         'read.parallelism': '1', 'source.split.target-size': '1b',
     }
     if mode == 'data_evolution':
@@ -381,7 +355,7 @@ def test_named_columns_rest_filter_and_limit(rest_catalog, read_backend, mode, l
         'transform': {'name': 'FIELD_REF', 'fieldRef': {'name': 'v', 'type': 'BIGINT', 'index': 1}},
     })
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(filter=[policy])
-    with _read_with_backend(table, read_backend) as table:
+    with _check_reader(table) as table:
         projection = {'_ROW_ID': 'id', 'id_copy': 'id'}
         builder = table.new_read_builder().with_projection(projection)
         if user_filter:

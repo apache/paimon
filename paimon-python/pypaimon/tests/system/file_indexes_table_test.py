@@ -211,8 +211,8 @@ def test_file_filter_is_local_to_the_scan(catalog):
     builder.with_filter(pb.equal('partition', pa.scalar('{a/b}')))
     scan = builder.new_scan()
     all_splits = table.new_read_builder().new_scan().plan().splits()
-    assert all_splits[0].row_count == 8
-    assert scan.plan().splits()[0].row_count == 4
+    assert all_splits[0].row_count == scan.plan().splits()[0].row_count == 1
+    assert table.new_read_builder().new_read().to_arrow(all_splits).num_rows == 8
     assert builder.new_read().to_arrow(all_splits).column('partition').to_pylist() == ['{a/b}'] * 4
 
     # Arrow can compare UTF-8 bytes with strings even though Python considers them unequal.
@@ -267,11 +267,11 @@ def test_external_index_at_root(catalog, tmp_path, monkeypatch):
         _read(catalog)
 
 
-def test_rest_catalog_with_native_read_enabled(native_rest_catalog):
-    _create_table(native_rest_catalog)
-    with _commit_file(native_rest_catalog) as file:
+def test_rest_catalog_with_native_read_enabled(rest_client):
+    _create_table(rest_client)
+    with _commit_file(rest_client) as file:
         file.embedded_index = V2
-    builder = native_rest_catalog.get_table('db.t$file_indexes').new_read_builder()
+    builder = rest_client.get_table('db.t$file_indexes').new_read_builder()
     predicate = builder.new_predicate_builder().equal('index_type', 'bloom-filter')
     builder.with_filter(predicate).with_projection(['column_name', 'index_size_in_bytes'])
     result = builder.new_read().to_arrow(builder.new_scan().plan().splits())

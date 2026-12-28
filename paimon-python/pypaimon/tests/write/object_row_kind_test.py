@@ -31,13 +31,10 @@ from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 @pytest.fixture(
     params=[
-        pytest.param(False, marks=pytest.mark.python_write, id='python'),
-        pytest.param(True, marks=pytest.mark.native_plan, id='native'),
+        pytest.param(False, marks=pytest.mark.python_only, id='python'),
+        pytest.param(True, marks=pytest.mark.execution_defaults, id='native'),
     ]
 )
 def native(request):
@@ -57,10 +54,6 @@ def make_table(tmp_path, native, bucket='1', options=None, partition=False):
     settings = {
         'bucket': bucket,
         'file.format': 'parquet',
-        'write.native.enabled': str(native).lower(),
-        'commit.native.enabled': 'false',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
     }
     settings.update(options or {})
     # The explicit-null fixture exercises Python metadata. Rust options are string pairs.

@@ -28,10 +28,7 @@ import numpy as np
 import pyarrow as pa
 from packaging.version import Version
 
-from pypaimon.catalog.catalog_exception import (
-    DatabaseNotExistException,
-    TableNotExistException,
-)
+from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
@@ -318,10 +315,9 @@ class PaimonLeRobotWriter:
                 % sorted(reserved_options))
         create_options.update(_managed_table_options(
             connection._identifier(table_name)))
-        try:
-            self._table = connection.get_table(table_name)
-            created = False
-        except (DatabaseNotExistException, TableNotExistException):
+        self._table = get_table_if_exists(connection, table_name)
+        created = self._table is None
+        if created:
             if "subtask_index" in self.features \
                     and requested_subtasks is None:
                 raise ValueError(
@@ -332,7 +328,6 @@ class PaimonLeRobotWriter:
                 schema=self._source_schema,
                 options=create_options,
             )
-            created = True
         self._target_schema = _target_schema(self._table.raw_table)
         _validate_lerobot_schema(
             self._source_schema, self._target_schema, table_name)

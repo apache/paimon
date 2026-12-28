@@ -79,7 +79,7 @@ def test_overwrite_null_partition_and_filter(rest):
     assert df.where(daft.col("pt").is_null()).select("id").to_pydict() == {"id": [2]}
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 def test_legacy_format_file_without_partition_directory(rest):
     # Older Python writers stopped constructing the path at the first null key.
     catalog, options = rest
@@ -125,8 +125,8 @@ def test_format_task_preserves_layout_and_discards_retried_append(rest):
 @pytest.mark.parametrize("precision,unit,ticks", [
     (3, "us", 3723123000),
     # Java and Rust store Parquet TIME as milliseconds. Python also preserves finer units.
-    pytest.param(6, "us", 3723123456, marks=pytest.mark.python_write),
-    pytest.param(9, "ns", 3723123456789, marks=pytest.mark.python_write),
+    pytest.param(6, "us", 3723123456, marks=pytest.mark.python_only),
+    pytest.param(9, "ns", 3723123456789, marks=pytest.mark.python_only),
 ])
 def test_format_time_precision_roundtrip(rest, precision, unit, ticks):
     from pypaimon.schema.data_types import AtomicType, DataField
@@ -236,7 +236,7 @@ def test_format_worker_restores_removed_option(rest):
 @pytest.mark.parametrize("dtype,value", [
     (pa.binary(), b"abc"),
     (pa.time64("us"), 123000),
-    pytest.param(pa.time64("us"), 123456, marks=pytest.mark.python_write),
+    pytest.param(pa.time64("us"), 123456, marks=pytest.mark.python_only),
 ])
 def test_format_partition_filter_uses_physical_values(rest, dtype, value):
     catalog, options = rest

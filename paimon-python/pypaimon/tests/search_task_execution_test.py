@@ -72,7 +72,7 @@ def test_hybrid_execute_without_scheduler_retains_a_local_instance_override():
 
 
 @pytest.mark.parametrize('family', ['single', 'batch', 'full-text'])
-def test_native_search_schedules_opaque_tasks_without_constructing_python_reader(family):
+def test_search_schedules_opaque_tasks_without_constructing_python_reader(family):
     table = SimpleNamespace(options=SimpleNamespace(
         options=SimpleNamespace(to_map=lambda: {}), data_evolution_enabled=lambda: True))
     plan = object()
@@ -104,7 +104,7 @@ def test_native_search_schedules_opaque_tasks_without_constructing_python_reader
 
 
 @pytest.mark.parametrize('values', [[], [(1, b'wrong-order')], [(0, b'ok'), (0, b'duplicate')]])
-def test_native_task_adapter_rejects_missing_or_misordered_results(values):
+def test_task_adapter_rejects_missing_or_misordered_results(values):
     executor = MapExecutor(lambda tasks, ordered: iter(values))
     with pytest.raises(ValueError, match='Search task executor'):
         list(native_task_executor(object(), executor)(b'context', [b'one-task']))

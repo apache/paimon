@@ -32,7 +32,7 @@ from parameterized import parameterized
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -233,7 +233,7 @@ class ReaderBasicTest(unittest.TestCase):
         ('full',),
         ('none',),
     ])
-    @pytest.mark.python_plan
+    @pytest.mark.usefixtures("python_catalog")
     def test_full_data_types(self, stats_mode):
         simple_pa_schema = pa.schema([
             ('f0', pa.int8()),

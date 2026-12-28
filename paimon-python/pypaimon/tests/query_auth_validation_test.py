@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.common.options import CoreOptions, Options
 from pypaimon.read.query_auth_split import QueryAuthSplit
@@ -115,7 +116,6 @@ class _FakeTable:
 
 def _make_scan(auth_result, read_type, table):
     scan = TableScan.__new__(TableScan)
-    scan._planner_type = None
     scan._execution = None
     scan.predicate = None
     scan.partition_predicate = None
@@ -803,13 +803,14 @@ def _exploding_metadata_reader():
     return SimpleNamespace(latest_schema=boom)
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
 
     def _table(self, cached, latest):
         return SimpleNamespace(
+            _read_builder_type=PythonReadBuilder,
             fields=cached, options=CoreOptions(Options({})),
-            is_primary_key_table=False, is_object_table=False,
+            is_primary_key_table=False,
             metadata_reader=_exploding_metadata_reader,
             catalog_environment=_CountingCatalog(latest))
 
@@ -862,7 +863,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
             read.to_arrow([QueryAuthSplit(object(), auth)], parallelism=1)
         self.assertEqual(table.catalog_environment.get_table_calls, 3)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_a_read_without_rules_never_asks_the_catalog(self):
         fields = [_string_field(0, "id"), _string_field(1, "email")]
         table = self._table(fields, fields)
@@ -880,14 +881,15 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
         pickle.dumps(read._auth_schema)
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class TestReaderAppliesTheRules(unittest.TestCase):
 
     def _read(self, fields, data, latest=None, projected=None):
         latest_schema = SimpleNamespace(fields=fields if latest is None else latest)
         metadata = SimpleNamespace(latest_schema=lambda: latest_schema)
         table = SimpleNamespace(
-            fields=fields, options=CoreOptions(Options({})), is_primary_key_table=False, is_object_table=False,
+            _read_builder_type=PythonReadBuilder,
+            fields=fields, options=CoreOptions(Options({})), is_primary_key_table=False,
             metadata_reader=lambda: metadata)
         read = TableRead(table, None, fields if projected is None else projected)
 

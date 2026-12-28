@@ -211,7 +211,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
             CatalogOptions.METASTORE.key(): "rest",
         }))
         with mock.patch(
-                "pypaimon.catalog.rest.rest_catalog.RESTApi") as rest_api:
+                "pypaimon.execution.python.catalog.rest_catalog.RESTApi") as rest_api:
             rest_api.return_value.options = context.options
 
             catalog = RESTCatalog(context)

@@ -65,6 +65,11 @@ class LocalFileIO(FileIO):
         self.filesystem = PaimonLocalFileSystem()
         self.uri_reader_factory = UriReaderFactory(self.properties)
     
+    def __reduce__(self):
+        if type(self) is LocalFileIO:
+            return LocalFileIO, (self.path, self.properties)
+        return super().__reduce__()
+
     @staticmethod
     def create():
         return LocalFileIO()

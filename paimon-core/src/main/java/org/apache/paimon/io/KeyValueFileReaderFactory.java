@@ -34,6 +34,7 @@ import org.apache.paimon.io.cache.FileReadCache;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.partition.PartitionUtils;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.reader.EmptyFileRecordReader;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
@@ -138,12 +139,11 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
     protected FileRecordReader<KeyValue> createRecordReader(
             DataFileMeta file,
             FileRecordReader<InternalRow> fileRecordReader,
-            boolean overrideSequenceWithSnapshotId)
+            boolean overrideSequenceWithSnapshotId,
+            @Nullable DeletionVector deletionVector)
             throws IOException {
-        Optional<DeletionVector> deletionVector = dvFactory.create(file.fileName());
-        if (deletionVector.isPresent() && !deletionVector.get().isEmpty()) {
-            fileRecordReader =
-                    new ApplyDeletionVectorReader(fileRecordReader, deletionVector.get());
+        if (deletionVector != null && !deletionVector.isEmpty()) {
+            fileRecordReader = new ApplyDeletionVectorReader(fileRecordReader, deletionVector);
         }
 
         return new KeyValueDataFileRecordReader(
@@ -158,6 +158,11 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
     private FileRecordReader<KeyValue> createRecordReader(
             DataFileMeta file, boolean reuseFormat, @Nullable Integer orcPoolSize)
             throws IOException {
+        DeletionVector deletionVector = dvFactory.create(file.fileName()).orElse(null);
+        if (deletionVector != null && skipFullyDeletedFile(file, deletionVector)) {
+            return new EmptyFileRecordReader<>();
+        }
+
         String formatIdentifier = DataFilePathFactory.formatIdentifier(file.fileName());
         long schemaId = file.schemaId();
 
@@ -214,7 +219,16 @@ public class KeyValueFileReaderFactory implements FileReaderFactory<KeyValue> {
             overrideSequenceWithSnapshotId = file.fileSource().get() == FileSource.APPEND;
         }
 
-        return createRecordReader(file, fileRecordReader, overrideSequenceWithSnapshotId);
+        return createRecordReader(
+                file, fileRecordReader, overrideSequenceWithSnapshotId, deletionVector);
+    }
+
+    /**
+     * Whether the file can be skipped without opening it because the deletion vector deletes all of
+     * its rows.
+     */
+    protected boolean skipFullyDeletedFile(DataFileMeta file, DeletionVector deletionVector) {
+        return deletionVector.isRangeDeleted(0, file.rowCount());
     }
 
     public static Builder builder(

@@ -16,6 +16,7 @@
 # under the License.
 
 import re
+from datetime import datetime
 from typing import List, Optional
 
 import pyarrow as pa
@@ -106,7 +107,9 @@ def _list_data_files_recursive(
 
 def _partition_token(value, data_type):
     try:
-        scalar = pa.scalar(str(value)).cast(data_type)
+        # Arrow infers microseconds for datetime subclasses such as pandas.Timestamp.
+        plain_datetime = type(value) is datetime and value.tzinfo is None
+        scalar = pa.scalar(value if plain_datetime else str(value)).cast(data_type)
     except (ValueError, NotImplementedError):
         if not (pa.types.is_timestamp(data_type) and data_type.tz):
             raise
@@ -123,7 +126,11 @@ def _partition_matches(actual, expected, data_type, recheck, default_partition):
     if actual is None:
         # A legacy file can contain the literal string used by a later null
         # marker. Let the row predicate distinguish the two in that directory.
-        return expected is None or (recheck and str(expected) == default_partition)
+        if recheck and isinstance(expected, datetime):
+            # The parser may have changed the spelling of a literal timestamp marker.
+            actual = default_partition
+        else:
+            return expected is None or (recheck and str(expected) == default_partition)
     if expected is None:
         return False
     if str(actual) == str(expected):

@@ -21,7 +21,6 @@ from typing import Dict
 from pypaimon.common.options import Options
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
 from pypaimon.common.options.config import CatalogOptions
 
 
@@ -30,20 +29,31 @@ class _CatalogRegistry(MutableMapping):
 
     def __init__(self):
         self._lazy = object()
-        self._entries = {"filesystem": FileSystemCatalog, "jdbc": self._lazy, "rest": self._lazy}
+        self._entries = dict.fromkeys(("filesystem", "jdbc", "rest"), self._lazy)
 
     def __getitem__(self, key):
         entry = self._entries[key]
-        if entry is not self._lazy:
-            return entry
+        return self._builtin(key) if entry is self._lazy else entry
+
+    @staticmethod
+    def _builtin(key):
+        if key == "filesystem":
+            from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
+            return FileSystemCatalog
         if key == "jdbc":
             from pypaimon.catalog.jdbc_catalog import JdbcCatalog
             return JdbcCatalog
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         return RESTCatalog
 
     def __setitem__(self, key, value):
+        # Restoring the registry from a copy must also restore native selection.
+        if key in ("filesystem", "rest") and value is self._builtin(key):
+            value = self._lazy
         self._entries[key] = value
+
+    def is_builtin(self, key):
+        return self._entries[key] is self._lazy
 
     def __delitem__(self, key):
         del self._entries[key]
@@ -68,58 +78,39 @@ class CatalogFactory:
     CATALOG_REGISTRY = _CatalogRegistry()
 
     @staticmethod
-    def _rust_catalog(catalog_class, context, config_required):
-        # Only the two built-in registrations opt in. A replacement in the
-        # registry must keep its own construction and routing semantics.
-        if not context.options.get(CatalogOptions.NATIVE_ENABLED):
-            return None
-        metastore = context.options.get(CatalogOptions.METASTORE)
-        if metastore == "rest":
-            from pypaimon.catalog.rest.rest_catalog import RESTCatalog
-            if catalog_class is not RESTCatalog:
-                return None
-        elif metastore != "filesystem" or catalog_class is not FileSystemCatalog:
-            return None
-
-        from pypaimon.catalog.rust_catalog import RustCatalog
-        return RustCatalog.create(context, config_required)
-
-    @staticmethod
     def create(catalog_options: Dict) -> Catalog:
-        identifier = catalog_options.get(CatalogOptions.METASTORE.key(), "filesystem")
-        catalog_class = CatalogFactory.CATALOG_REGISTRY.get(identifier)
-        if catalog_class is None:
-            raise ValueError("Unknown catalog identifier: {}. "
-                             "Available types: {}".format(identifier, list(CatalogFactory.CATALOG_REGISTRY.keys())))
         options = Options(catalog_options)
-        if identifier in ("filesystem", "rest"):
-            context = CatalogContext.create_from_options(options)
-            catalog = CatalogFactory._rust_catalog(catalog_class, context, True)
-            if catalog is not None:
-                return catalog
-            if identifier == "rest":
-                return catalog_class(context)
-        if identifier == "jdbc":
-            return catalog_class(CatalogContext.create_from_options(options))
-        return catalog_class(options)
+        return CatalogFactory._create(options, None, True)
 
     @staticmethod
     def create_from_context(
             context: CatalogContext,
             config_required: bool = True
     ) -> Catalog:
-        identifier = context.options.get(CatalogOptions.METASTORE)
-        catalog_class = CatalogFactory.CATALOG_REGISTRY.get(identifier)
-        if catalog_class is None:
+        return CatalogFactory._create(context.options, context, config_required)
+
+    @staticmethod
+    def _create(options, context, config_required):
+        registry = CatalogFactory.CATALOG_REGISTRY
+        identifier = options.get(CatalogOptions.METASTORE)
+        if identifier not in registry:
             raise ValueError(
-                "Unknown catalog identifier: {}. Available types: {}".format(
-                    identifier, list(CatalogFactory.CATALOG_REGISTRY.keys())))
-        if identifier in ("filesystem", "rest"):
-            catalog = CatalogFactory._rust_catalog(catalog_class, context, config_required)
-            if catalog is not None:
-                return catalog
+                "Unknown catalog identifier: {}. Available types: {}".format(identifier, list(registry)))
+
+        # Choose Rust before resolving a lazy Python catalog class. Custom
+        # registrations always use their own constructors.
+        if (identifier in ("filesystem", "rest") and registry.is_builtin(identifier)
+                and options.get(CatalogOptions.NATIVE_ENABLED)):
+            from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+            return RustCatalog.create(context or CatalogContext.create_from_options(options), config_required)
+
+        catalog_class = registry[identifier]
+        if context is None:
+            if identifier in ("rest", "jdbc"):
+                return catalog_class(CatalogContext.create_from_options(options))
+            return catalog_class(options)
         if identifier == "filesystem":
-            return catalog_class(context.options, context)
+            return catalog_class(options, context)
         if identifier == "rest":
             return catalog_class(context, config_required=config_required)
         return catalog_class(context)

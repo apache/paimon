@@ -31,16 +31,12 @@ from pypaimon.read.plan import Plan
 from pypaimon.utils.range import Range
 
 
-pytestmark = pytest.mark.mixed_execution
-
-
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'native.enabled': True, 'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
     catalog.create_table('default.lazy_execution', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32())]), options={
-            'scan.native-plan.enabled': 'true', 'read.native.enabled': 'true',
             'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
         }), False)
     return catalog.get_table('default.lazy_execution')
@@ -48,15 +44,13 @@ def table(tmp_path):
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
 @pytest.mark.parametrize('unrestricted_auth', [False, True])
-def test_native_scan_does_not_construct_python_executors(table, method, unrestricted_auth):
+def test_scan_does_not_construct_python_executors(table, method, unrestricted_auth):
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.table_scan.FileScanner',
                 'pypaimon.execution.python.read.table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.scanner.file_scanner.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
         stack.enter_context(patch.object(NativeTableScan, '_native_plan_supported', return_value=True))
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
@@ -73,7 +67,7 @@ def test_native_scan_does_not_construct_python_executors(table, method, unrestri
     assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
 
 
-def test_native_preparation_failure_does_not_construct_python_scanner(table):
+def test_preparation_failure_does_not_construct_python_scanner(table):
     with patch('pypaimon.execution.python.read.table_scan.FileScanner', wraps=FileScanner) as create, \
             patch('pypaimon.execution.native.read.plan.NativeTableScan._native_plan_supported', return_value=True), \
             patch('pypaimon.execution.native.read.plan.native_plan', side_effect=RuntimeError('prepare')):
@@ -89,7 +83,7 @@ def test_native_preparation_failure_does_not_construct_python_scanner(table):
 
 @pytest.mark.parametrize('method', ['plan', 'plan_all', 'scan_with_stats'])
 @pytest.mark.parametrize('window', ['100,100', '100,200'])
-def test_native_timestamp_scan_delegates_snapshot_selection_and_authorization(table, method, window):
+def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, method, window):
     table = table.copy({'incremental-between-timestamp': window, 'query-auth.enabled': 'true'})
     with ExitStack() as stack:
         stack.enter_context(patch.object(
@@ -123,7 +117,7 @@ def test_explicit_scanner_access_and_mutation_remain_visible_to_native(table):
 
 
 @pytest.mark.parametrize('end', ['close', 'error'])
-def test_native_read_never_initializes_or_replays_python_read(table, end):
+def test_read_never_initializes_or_replays_python_read(table, end):
     events = []
     batch = pa.record_batch([pa.array([1], type=pa.int32())], names=['id'])
 
@@ -153,15 +147,13 @@ def test_native_read_never_initializes_or_replays_python_read(table, end):
     assert events == ['closed']
 
 
-def test_native_stream_scan_does_not_construct_python_executors(table):
+def test_stream_scan_does_not_construct_python_executors(table):
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.streaming_table_scan.FileScanner',
                 'pypaimon.execution.python.read.streaming_table_scan.ManifestListManager',
                 'pypaimon.execution.python.read.streaming_table_scan.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch(
-            'pypaimon.execution.native.runtime.native_runtime_available', return_value=True))
         core = stack.enter_context(patch(
             'pypaimon.execution.native.read.streaming_table_scan.native_stream_scan')).return_value
         expected = Plan([], 7)
@@ -172,7 +164,7 @@ def test_native_stream_scan_does_not_construct_python_executors(table):
         core.plan.assert_called_once()
 
 
-def test_native_stream_propagates_setup_failure(table):
+def test_stream_propagates_setup_failure(table):
     with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan',
                side_effect=RuntimeError('prepare')) as native:
         with pytest.raises(RuntimeError, match='prepare'):
@@ -180,13 +172,12 @@ def test_native_stream_propagates_setup_failure(table):
         native.assert_called_once()
 
 
-def test_native_setup_failure_does_not_allocate_python_resources(table):
+def test_setup_failure_does_not_allocate_python_resources(table):
     from pypaimon.execution.python.read.merge_engine_support import check_supported
     from pypaimon.execution.python.read.split_read import RawFileSplitRead
 
     table = table.copy({
-        'data-evolution.enabled': 'false', 'row-tracking.enabled': 'false',
-        'write.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        'data-evolution.enabled': 'false', 'row-tracking.enabled': 'false'})
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:

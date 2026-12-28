@@ -26,7 +26,7 @@ from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.table.row.blob import BlobViewStruct
 from pypaimon.tests import multimodal_lance_test as lance_tests
 
-pytestmark = pytest.mark.python_read
+pytestmark = pytest.mark.python_only
 conn = lance_tests.conn
 
 

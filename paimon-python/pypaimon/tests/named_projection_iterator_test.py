@@ -31,7 +31,7 @@ from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.row_kind import RowKind
 
 
-pytestmark = pytest.mark.python_read
+pytestmark = pytest.mark.python_only
 
 
 @pytest.fixture(params=['append', 'pk'])
@@ -47,8 +47,7 @@ def projected_table(tmp_path, request):
     catalog.create_table('db.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if request.param == 'pk' else None,
         options={'bucket': '1' if request.param == 'pk' else '-1',
-                 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-                 'write.native.enabled': 'false', 'read.batch-size': '2'}), False)
+                 'read.batch-size': '2'}), False)
     table = catalog.get_table('db.t')
     rows = [
         {'id': 1, 'v': 10, 'profile': {'city': 'Hangzhou'},
@@ -180,9 +179,10 @@ def test_named_iterator_is_lazy_and_closes_reader(projected_table, consume):
 
 
 @pytest.mark.parametrize('stop', ['exhaust', 'close', 'limit', 'zero_limit'])
+@pytest.mark.execution_defaults
 def test_named_iterator_adapts_native_batches(projected_table, stop):
     table, _ = projected_table
-    builder = table.copy({'read.native.enabled': 'true'}).new_read_builder().with_projection({
+    builder = table.new_read_builder().with_projection({
         'city': 'profile.city', 'key': 'id', 'source': "attributes['source']",
         'copy': 'profile.city', 'rowkind': 'id',
     })
@@ -270,7 +270,7 @@ def test_variant_iterator_and_torch_rows_require_native(tmp_path, function, nest
     fields = [DataField(0, 'id', AtomicType('BIGINT')),
               DataField(1, 'profile', RowType(True, [payload])) if nested else payload]
     catalog.create_table('db.t', Schema(fields, options={
-        'bucket': '-1', 'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'}), False)
+        'bucket': '-1'}), False)
     source = 'profile.payload' if nested else 'payload'
     projection = {'x': "%s(%s, '$.x', 'float')" % (function, source)}
     if mixed:
