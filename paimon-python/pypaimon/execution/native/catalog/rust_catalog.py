@@ -37,14 +37,13 @@ from pypaimon.catalog.catalog_utils import (
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.common.file_io import FileIO
+from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
-from pypaimon.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.schema.table_schema import TableSchema
@@ -150,16 +149,9 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         self._rest = loader.metastore == 'rest'
         self.catalog_options = self.context.options
         self.warehouse = self.catalog_options.get(CatalogOptions.WAREHOUSE)
-        self._cache_manager = CachingFileIO.create_cache_manager(self.catalog_options)
-        if self._rest:
-            self.data_token_enabled = self.catalog_options.get(CatalogOptions.DATA_TOKEN_ENABLED)
-            self._fuse_resolver = None
-            if self.catalog_options.get(FuseOptions.FUSE_ENABLED):
-                from pypaimon.filesystem.fuse_support import FusePathResolver
-                self._fuse_resolver = FusePathResolver(self.catalog_options, self)
-        else:
+        if not self._rest:
             self.catalog_context = self.context
-            self.file_io = self.file_io_from_options(self.warehouse)
+            self.file_io = RustFileIO(self._native, self.catalog_options)
 
     @property
     def _native(self):
@@ -258,35 +250,14 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
             environment = CatalogEnvironment(
                 identifier, native.uuid(), None if standalone else self._loader,
                 supports_version_management=True, catalog_context=self.context)
-            file_io = self.file_io_from_options(path) if external else self._data_io(native, path, identifier)
         else:
             # Retain the warehouse URI for local paths, including the file: scheme.
             if (not relative_local_path(native_filesystem_path(self.warehouse))
                     and kind not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)):
                 path = self.get_table_path(identifier)
             environment = CatalogEnvironment(identifier=identifier, catalog_loader=self._loader)
-            file_io = self.file_io
-        return RustTable(file_io, identifier, path, schema, environment, table_type=kind, native=native)
-
-    def file_io_from_options(self, table_path: str) -> FileIO:
-        return CachingFileIO.wrap_with_caching_if_needed(
-            FileIO.get(table_path, self.context.options), self.context.options,
-            self._cache_manager)
-
-    def _data_io(self, native, path, identifier):
-        from pypaimon.execution.native.file_io import TableFileIO
-
-        def token_io():
-            return CachingFileIO.wrap_with_caching_if_needed(
-                TableFileIO(native, self.context.options), self.context.options, self._cache_manager)
-
-        if self._fuse_resolver is not None:
-            return self._fuse_resolver.get_file_io(
-                path, identifier, self.data_token_enabled, rest_token_file_io_factory=token_io,
-                default_file_io_factory=lambda: self.file_io_from_options(path))
-        if self.data_token_enabled:
-            return token_io()
-        return self.file_io_from_options(path)
+        return RustTable(RustFileIO(native, self.catalog_options), identifier, path, schema, environment,
+                         table_type=kind, native=native)
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
         return TableSchema.from_json(self._native.get_table(identifier_pair(identifier)).schema_json())
@@ -652,11 +623,10 @@ def native_file_io_supported(file_io, *, rest=False):
         if any(name in vars(file_io) for name in hooks):
             return False
         file_io = file_io._delegate
-    types = (LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
+    types = (RustFileIO, LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
     if rest:
-        from pypaimon.execution.native.file_io import TableFileIO
         from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-        types += (FuseLocalFileIO, TableFileIO)
+        types += (FuseLocalFileIO,)
     return type(file_io) in types and not any(name in vars(file_io) for name in hooks)
 
 

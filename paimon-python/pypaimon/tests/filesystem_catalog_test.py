@@ -144,6 +144,7 @@ class FileSystemCatalogTest(unittest.TestCase):
     def test_s3_filesystem_catalog_with_paimon_options(self):
         with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({
+                "native.enabled": False,
                 "warehouse": "s3://bucket/warehouse",
                 "s3.endpoint": "http://localhost:9000",
                 "s3.access-key": "access-key",
@@ -166,6 +167,7 @@ class FileSystemCatalogTest(unittest.TestCase):
     def test_s3_filesystem_catalog_with_legacy_options(self):
         with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({
+                "native.enabled": False,
                 "warehouse": "s3://bucket/warehouse",
                 "fs.s3.endpoint": "http://localhost:9000",
                 "fs.s3.accessKeyId": "access-key",

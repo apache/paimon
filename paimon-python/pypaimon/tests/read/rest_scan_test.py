@@ -145,7 +145,6 @@ def test_rest_reuses_data_token_across_scans_and_worker_restore(
 
     from pypaimon.execution.python.rest.rest_token import RESTToken
     from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
 
     source, server, _ = rest_source
     catalog, _ = rest_catalog
@@ -167,10 +166,12 @@ def test_rest_reuses_data_token_across_scans_and_worker_restore(
         worker = pickle.loads(pickle.dumps(table))
         assert worker.new_read_builder().new_scan().plan().snapshot_id == 2
         assert load.call_count == 1
-        assert isinstance(worker.file_io, CachingFileIO) == local_cache
         root = worker.table_path + '/schema'
         path = root + '/schema-0'
         assert worker.file_io.exists(path)
+        assert worker.file_io.get_file_status(root).is_dir
+        with pytest.raises(FileNotFoundError):
+            worker.file_io.get_file_status(root + '/missing')
         assert worker.file_io.get_file_status(path).size > 0
         assert 'schema-0' in {item.base_name for item in worker.file_io.list_status(root)}
         with worker.file_io.new_input_stream(path) as stream:

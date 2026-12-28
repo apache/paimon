@@ -295,6 +295,22 @@ def test_path_table_branch_restores_literal_name(tmp_path):
     assert dev.copy({'branch': None}).uuid() == table.uuid()
 
 
+def test_table_file_io_survives_transfer_without_python_storage(catalog):
+    _create(catalog)
+    with patch('pypaimon.common.file_io.FileIO.get', side_effect=AssertionError('opened Python storage')):
+        table = catalog.get_table('default.t')
+        path = table.location() + '/scratch/data'
+        table.file_io.mkdirs(table.location() + '/scratch')
+        with table.file_io.new_output_stream(path) as stream:
+            stream.write(b'payload')
+        worker = pickle.loads(pickle.dumps(table))
+        with worker.file_io.new_input_stream(path) as stream:
+            assert stream.read() == b'payload'
+        assert worker.file_io.get_file_status(path).size == 7
+        assert worker.file_io.delete(path)
+        assert not table.file_io.exists(path)
+
+
 def test_open_by_path_retains_native_file_io_and_table_identity(tmp_path):
     pytest.importorskip('pypaimon_rust.datafusion')
     from pypaimon.table.table import Table

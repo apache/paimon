@@ -1199,10 +1199,10 @@ class VideoFrameCollator:
         file_io = self.file_io
         if self._max_cached_video_files and descriptor.uri.endswith(".video"):
             import pyarrow.fs as pafs
-            from pypaimon.filesystem.token_file_io import TokenFileIO
+            from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
             from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
 
-            if isinstance(file_io, TokenFileIO):
+            if type(file_io) is RESTTokenFileIO:
                 file_io = file_io.file_io()
             # Arrow may raise ImportError for missing optional backends.
             if isinstance(file_io, PyArrowFileIO) and isinstance(

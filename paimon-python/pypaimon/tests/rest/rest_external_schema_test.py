@@ -224,7 +224,7 @@ def test_other_tables_do_not_read_filesystem_schema(catalog, table_type):
     rest, server = catalog
     options = {} if table_type is None else {'type': table_type, 'path': 's3://unused/table'}
     provided = Schema(fields=[DataField(0, 'id', AtomicType('INT'))], options=options)
-    with patch.object(rest, 'file_io_from_options', side_effect=AssertionError('Unexpected filesystem lookup')), \
+    with patch('pypaimon.common.file_io.FileIO.get', side_effect=AssertionError('Unexpected filesystem lookup')), \
             patch.object(server, '_tables_handle', wraps=server._tables_handle) as create:
         rest.create_table('default.other', provided, False)
         sent = JSON.from_json(create.call_args[0][1], CreateTableRequest).schema

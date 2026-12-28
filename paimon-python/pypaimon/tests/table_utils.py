@@ -17,12 +17,14 @@
 
 """Open the same metadata with each implementation for interoperability tests."""
 
+from pypaimon.common.file_io import FileIO
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.table.rust_table import RustTable
 
 
 def python_table(table):
-    return FileStoreTable(table.file_io, table.identifier, table.table_path,
+    file_io = FileIO.get(table.table_path, table.file_io.properties)
+    return FileStoreTable(file_io, table.identifier, table.table_path,
                           table.table_schema, table.catalog_environment)
 
 
