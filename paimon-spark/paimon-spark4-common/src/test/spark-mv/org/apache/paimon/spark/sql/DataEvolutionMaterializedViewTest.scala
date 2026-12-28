@@ -20,7 +20,7 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.{CoreOptions, Snapshot, TableType}
 import org.apache.paimon.append.dataevolution.{DataEvolutionCompactCoordinator, DataEvolutionCompactionCommitPreparation}
-import org.apache.paimon.catalog.Identifier
+import org.apache.paimon.catalog.{DelegateCatalog, FileSystemCatalog, Identifier}
 import org.apache.paimon.data.{BinaryString, GenericRow, InternalRow}
 import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.format.blob.BlobFileFormat.isBlobFile
@@ -40,6 +40,7 @@ import org.apache.paimon.utils.DataEvolutionUtils
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.parser.extensions.PaimonParseException
+import org.apache.spark.sql.connector.catalog.{Identifier => SparkIdentifier, Table}
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable.ArrayBuffer
@@ -1093,6 +1094,93 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     reject("cannot skip lost or corrupt", "scan.ignore-corrupt-files" -> "true")
   }
 
+  test("create and refresh a materialized view with comments and table properties") {
+    val catalogName = "mv_metadata_options"
+    withOptionsDatabase(catalogName) {
+      val optionsCatalog =
+        spark.sessionState.catalogManager.currentCatalog.asInstanceOf[SparkCatalog]
+      sql(s"CREATE TABLE metric_events (k INT, v INT) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql(s"CREATE TABLE metric_dim (k INT, label STRING) TBLPROPERTIES ($dataEvolutionOptions)")
+      sql("INSERT INTO metric_events VALUES (1, 10), (1, 20), (2, 40)")
+      sql("INSERT INTO metric_dim VALUES (1, 'A'), (2, 'B')")
+      val definition = "SELECT k, AVG(v) AS mean_v FROM metric_events GROUP BY k"
+
+      val rejected = "CREATE MATERIALIZED VIEW rejected_mv"
+      Seq(
+        "'comment'='reserved'" -> "does not support property 'comment'",
+        "'scan.snapshot-id'='1'" -> "can only be used as a dynamic option",
+        "'bucket'='2'" -> "requires 'bucket' to be -1",
+        "'scan.mode'='latest-delta'" -> "current branch head",
+        "'snapshot.num-retained.min'='0'" -> "should be at least 1"
+      ).foreach {
+        case (property, message) =>
+          failWith(message)(sql(s"$rejected TBLPROPERTIES ($property) AS $definition"))
+          assertMissing(optionsCatalog, dbName0, "rejected_mv")
+      }
+      withSparkSQLConf(
+        s"spark.paimon.$catalogName.$dbName0.rejected_mv.scan.ignore-lost-files" -> "true") {
+        failWith("cannot skip lost or corrupt")(sql(s"$rejected AS $definition"))
+        assertMissing(optionsCatalog, dbName0, "rejected_mv")
+      }
+
+      val literal = "${mv_test_number}"
+      val comment = s"daily $literal"
+      withSparkSQLConf("spark.sql.variable.substitute" -> "true", "mv_test_number" -> "7") {
+        sql(s"""CREATE MATERIALIZED VIEW metric_mv PARTITIONED BY (k) COMMENT '$comment'
+               |TBLPROPERTIES ('biz.team'='search', 'biz.token'='$literal', 'file.format'='OrC')
+               |AS $definition""".stripMargin)
+      }
+      checkAnswer(sql("SELECT * FROM metric_mv"), Seq(Row(1, 15.0), Row(2, 40.0)))
+      val mv = table("metric_mv")
+      assert(mv.partitionKeys().asScala.toSeq == Seq("k"))
+      checkFormat(mv, "orc")
+      val metadata = mv.schema().options().asScala.toMap
+      assert(requiredOptions.forall { case (key, value) => metadata(key) == value })
+      assert(metadata("materialized-table.definition-query") == definition)
+      assert(metadata("biz.team") == "search" && metadata("biz.token") == literal)
+      assert(mv.schema().comment() == comment)
+      assert(loaded(optionsCatalog, dbName0, "metric_mv").properties().get("comment") == comment)
+      assert(sql("DESCRIBE TABLE EXTENDED metric_mv").collect().exists {
+        row => row.getString(0) == "Comment" && row.getString(1) == comment
+      })
+      val shown = sql("SHOW TBLPROPERTIES metric_mv").collect()
+      assert(shown.contains(Row("biz.team", "search")))
+      assert(!shown.exists(_.getString(0) == "comment"))
+
+      sql(s"""CREATE MATERIALIZED VIEW no_comment_mv TBLPROPERTIES ('scan.bucket'='0')
+             |AS $definition""".stripMargin)
+      assert(!loaded(optionsCatalog, dbName0, "no_comment_mv").properties().containsKey("comment"))
+      val noComment = table("no_comment_mv")
+      assert(noComment.schema().options().get("scan.bucket") == "0")
+      checkFormat(noComment, "row")
+      sql(s"CREATE MATERIALIZED VIEW empty_comment_mv COMMENT '' AS $definition")
+      assert(loaded(optionsCatalog, dbName0, "empty_comment_mv").properties().get("comment") == "")
+
+      val groupedDefinition =
+        s"""SELECT g.k, g.n, d.label
+           |FROM (SELECT k, COUNT(*) AS n FROM $catalogName.$dbName0.metric_events GROUP BY k) g
+           |JOIN $catalogName.$dbName0.metric_dim d ON g.k = d.k""".stripMargin
+      sql(s"""CREATE MATERIALIZED VIEW grouped_mv COMMENT 'group counts'
+             |TBLPROPERTIES ('biz.team'='analytics', 'file.format'='OrC')
+             |AS $groupedDefinition""".stripMargin)
+      checkFormat(table("grouped_mv"), "orc")
+      val intermediate = table("grouped_mv__mv_groups")
+      checkFormat(intermediate, "orc")
+      assert(!intermediate.comment().isPresent)
+      assert(!intermediate.schema().options().containsKey("biz.team"))
+      checkAnswer(sql("SELECT * FROM grouped_mv"), Seq(Row(1, 2L, "A"), Row(2, 1L, "B")))
+
+      val first = head(mv).id()
+      sql("INSERT INTO metric_events VALUES (1, 30)")
+      sql("REFRESH MATERIALIZED VIEW metric_mv")
+      val refreshed = table("metric_mv")
+      assert(head(refreshed).id() > first)
+      checkAnswer(sql("SELECT * FROM metric_mv"), Seq(Row(1, 20.0), Row(2, 40.0)))
+      assert(refreshed.schema().options().asScala.toMap == metadata)
+      assert(refreshed.schema().comment() == comment)
+    }
+  }
+
   private val scalarProjection = "id, x * 2 AS score, ds"
 
   private def createScalarMaterialization(partitioned: Boolean): Unit = {
@@ -1207,5 +1295,66 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
           manifest.read(meta.fileName(), meta.fileSize(), null, null, _ => true, _ => true).asScala)
       .map(_.file())
       .toList
+  }
+
+  private def withOptionsDatabase(catalogName: String)(test: => Unit): Unit = {
+    withTempDir {
+      warehouse =>
+        val prefix = s"spark.sql.catalog.$catalogName"
+        withSparkSQLConf(
+          prefix -> classOf[SparkCatalog].getName,
+          s"$prefix.warehouse" -> warehouse.getCanonicalPath,
+          s"$prefix.table-default.file.format" -> "row",
+          s"$prefix.table-default.bucket" -> "4",
+          s"$prefix.table-default.deletion-vectors.enabled" -> "false"
+        ) {
+          val manager = spark.sessionState.catalogManager
+          val originalCatalog = manager.currentCatalog.name()
+          val originalNamespace = manager.currentNamespace
+          try {
+            sql(s"CREATE DATABASE IF NOT EXISTS $catalogName.$dbName0")
+            sql(s"USE $catalogName.$dbName0")
+            test
+          } finally {
+            manager.setCurrentCatalog(originalCatalog)
+            manager.setCurrentNamespace(originalNamespace)
+          }
+        }
+    }
+  }
+
+  private def loaded(catalog: SparkCatalog, db: String, name: String): Table =
+    catalog.loadTable(SparkIdentifier.of(Array(db), name))
+
+  private def assertMissing(catalog: SparkCatalog, db: String, name: String): Unit = {
+    val filesystem =
+      DelegateCatalog.rootCatalog(catalog.paimonCatalog()).asInstanceOf[FileSystemCatalog]
+    val path = filesystem.getTableLocation(Identifier.create(db, name))
+    assert(!catalog.tableExists(SparkIdentifier.of(Array(db), name)))
+    assert(!fileIO.exists(path), s"Table directory survived: $path")
+  }
+
+  private val requiredOptions = Map(
+    "bucket" -> "-1",
+    "row-tracking.enabled" -> "true",
+    "data-evolution.enabled" -> "true",
+    "deletion-vectors.enabled" -> "true")
+
+  private def head(table: FileStoreTable): Snapshot = table.snapshotManager().latestSnapshot()
+
+  private def failWith(fragment: String)(operation: => Any): Unit = {
+    val error = intercept[Exception](operation)
+    val messages = Iterator
+      .iterate[Throwable](error)(_.getCause)
+      .takeWhile(_ != null)
+      .flatMap(e => Option(e.getMessage))
+      .mkString("\n")
+    assert(messages.contains(fragment), messages)
+  }
+
+  private def checkFormat(table: FileStoreTable, expected: String): Unit = {
+    assert(table.coreOptions().fileFormatString() == expected)
+    val formats = deltaFiles(table, head(table)).map(_.fileFormat()).toSet
+    assert(formats == Set(expected))
   }
 }

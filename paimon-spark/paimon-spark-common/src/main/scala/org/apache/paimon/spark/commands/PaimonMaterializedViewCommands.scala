@@ -43,7 +43,9 @@ case class CreatePaimonMaterializedViewCommand(
       ident,
       definition,
       partitionColumns,
-      ifNotExists)
+      ifNotExists,
+      comment,
+      properties)
     Nil
   }
 }

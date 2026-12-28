@@ -102,7 +102,9 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
       identifier: Identifier,
       definition: String,
       partitionColumns: Seq[String],
-      ifNotExists: Boolean): Unit = {
+      ifNotExists: Boolean,
+      comment: Option[String] = None,
+      properties: Map[String, String] = Map.empty): Unit = {
     if (catalog.tableExists(identifier) || viewExists(catalog, identifier)) {
       if (ifNotExists) return
       throw new TableAlreadyExistsException(identifier)
@@ -125,18 +127,15 @@ private[spark] object SparkMaterializedView extends ExpressionHelper {
     }
     require(partitionNames.distinct.size == partitionNames.size, "Duplicate partition columns.")
     val partitions = partitionNames.map(PaimonUtils.identityTransform).toArray
-    val properties = Map(
+    val normalizedProperties = validateAndNormalizeProperties(properties)
+    val tableProperties = normalizedProperties ++ Map(
       TableCatalog.PROP_PROVIDER -> SparkSource.NAME,
       TYPE.key() -> TableType.MATERIALIZED_TABLE.toString,
-      BUCKET.key() -> "-1",
-      ROW_TRACKING_ENABLED.key() -> "true",
-      DATA_EVOLUTION_ENABLED.key() -> "true",
-      DELETION_VECTORS_ENABLED.key() -> "true",
       MATERIALIZED_TABLE_DEFINITION_QUERY.key() -> definition
-    )
+    ) ++ comment.map(TableCatalog.PROP_COMMENT -> _).toMap
     val staged =
       try {
-        catalog.stageCreate(identifier, query.backingSchema, partitions, properties.asJava)
+        catalog.stageCreate(identifier, query.backingSchema, partitions, tableProperties.asJava)
       } catch {
         case _: TableAlreadyExistsException if ifNotExists => return
       }
