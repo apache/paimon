@@ -1001,18 +1001,9 @@ public class SchemaValidation {
             List<String> required = options.mapSharedShreddingRequiredKeys(fieldName);
             if (options.mapSharedShreddingColumnPlacementPolicy(fieldName)
                     == MapSharedShreddingColumnPlacementPolicy.DEDICATED) {
-                int rows =
-                        options.toConfiguration().get(CoreOptions.MAP_SHARED_SHREDDING_INFER_ROWS);
-                checkArgument(rows >= 0, "map.shared-shredding.infer-rows must be non-negative.");
                 checkArgument(
-                        options.toConfiguration()
-                                        .get(CoreOptions.MAP_SHARED_SHREDDING_INFER_MEMORY)
-                                        .getBytes()
-                                > 0,
-                        "map.shared-shredding.infer-memory must be positive.");
-                checkArgument(
-                        rows > 0 || !required.isEmpty(),
-                        "Dedicated column '%s' needs required-keys when sampling is disabled.",
+                        !required.isEmpty(),
+                        "Dedicated column '%s' needs required-keys.",
                         fieldName);
                 checkArgument(
                         required.size() <= maxColumns,

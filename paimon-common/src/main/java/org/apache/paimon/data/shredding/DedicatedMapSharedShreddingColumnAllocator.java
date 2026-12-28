@@ -18,30 +18,21 @@
 
 package org.apache.paimon.data.shredding;
 
-import org.apache.paimon.data.DataGetters;
-import org.apache.paimon.data.InternalArray;
-import org.apache.paimon.data.InternalMap;
-import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.types.InternalRowToSizeVisitor;
-import org.apache.paimon.types.MapType;
-import org.apache.paimon.types.RowType;
-
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.function.BiFunction;
+
+import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Reserves the first dictionary IDs for the file's dedicated keys, in column order. */
 final class DedicatedMapSharedShreddingColumnAllocator extends MapSharedShreddingColumnAllocator {
 
-    private final int dedicatedCount;
-
     DedicatedMapSharedShreddingColumnAllocator(
             int numColumns, MapSharedShreddingFieldDict dict, List<String> keys) {
         super(numColumns);
+        checkArgument(
+                !keys.isEmpty() && keys.size() == numColumns,
+                "Dedicated placement requires one column per required key.");
         keys.forEach(dict::getOrAssign);
-        dedicatedCount = keys.size();
     }
 
     @Override
@@ -49,7 +40,7 @@ final class DedicatedMapSharedShreddingColumnAllocator extends MapSharedShreddin
         int[] mapping = emptyColumnMapping();
         List<Integer> overflow = new ArrayList<>();
         for (int id : fieldIds) {
-            if (id < dedicatedCount) {
+            if (id < numColumns) {
                 mapping[id] = id;
             } else {
                 overflow.add(id);
@@ -58,41 +49,5 @@ final class DedicatedMapSharedShreddingColumnAllocator extends MapSharedShreddin
         RowAllocation allocation = new RowAllocation(mapping, overflow);
         commitRow(allocation, fieldIds);
         return allocation;
-    }
-
-    static List<String> selectKeys(
-            RowType type,
-            String field,
-            List<String> required,
-            int maxColumns,
-            List<InternalRow> rows) {
-        if (rows.isEmpty() || required.size() == maxColumns) {
-            return required;
-        }
-        int index = type.getFieldIndex(field);
-        MapType mapType = (MapType) type.getTypeAt(index);
-        BiFunction<DataGetters, Integer, Integer> size =
-                mapType.getValueType().accept(new InternalRowToSizeVisitor());
-        // Stable sorting preserves first occurrence for keys with the same total value size.
-        Map<String, Long> sizes = new LinkedHashMap<>();
-        for (InternalRow row : rows) {
-            if (row.isNullAt(index)) {
-                continue;
-            }
-            InternalMap map = row.getMap(index);
-            InternalArray keys = map.keyArray();
-            InternalArray values = map.valueArray();
-            for (int i = 0; i < map.size(); i++) {
-                sizes.merge(keys.getString(i).toString(), (long) size.apply(values, i), Long::sum);
-            }
-        }
-        required.forEach(sizes::remove);
-        List<String> selected = new ArrayList<>(required);
-        sizes.entrySet().stream()
-                .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
-                .limit(maxColumns - required.size())
-                .map(Map.Entry::getKey)
-                .forEach(selected::add);
-        return selected;
     }
 }

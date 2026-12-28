@@ -1255,12 +1255,13 @@ class SchemaValidationTest {
         options.put("fields.metrics.map.storage-layout", "shared-shredding");
         options.put("fields.metrics.map.shared-shredding.column-placement-policy", "dedicated");
         options.put("fields.metrics.map.shared-shredding.max-columns", "1");
-        options.put("map.shared-shredding.infer-rows", "0");
         Runnable validate =
                 () ->
                         validateTableSchema(
                                 new TableSchema(
                                         1, fields, 0, emptyList(), emptyList(), options, ""));
+        assertThatThrownBy(validate::run).hasMessageContaining("needs required-keys");
+        options.put("fields.metrics.map.shared-shredding.required-keys", " , ");
         assertThatThrownBy(validate::run).hasMessageContaining("needs required-keys");
         options.put("fields.metrics.map.shared-shredding.required-keys", "a,b");
         assertThatThrownBy(validate::run).hasMessageContaining("exceeds max-columns");

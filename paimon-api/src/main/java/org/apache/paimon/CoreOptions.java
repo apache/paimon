@@ -113,20 +113,6 @@ public class CoreOptions implements Serializable {
     public static final String MAP_SHARED_SHREDDING_REQUIRED_KEYS =
             "map.shared-shredding.required-keys";
 
-    public static final ConfigOption<Integer> MAP_SHARED_SHREDDING_INFER_ROWS =
-            key("map.shared-shredding.infer-rows")
-                    .intType()
-                    .defaultValue(10000)
-                    .withDescription(
-                            "Maximum rows sampled per file for dedicated MAP columns. Set to zero to use only required keys.");
-
-    public static final ConfigOption<MemorySize> MAP_SHARED_SHREDDING_INFER_MEMORY =
-            key("map.shared-shredding.infer-memory")
-                    .memoryType()
-                    .defaultValue(MemorySize.ofMebiBytes(64))
-                    .withDescription(
-                            "Stop sampling dedicated MAP columns when buffered binary rows reach this size.");
-
     public static final String FILE_INDEX = "file-index";
 
     public static final String COLUMNS = "columns";
@@ -6409,8 +6395,7 @@ public class CoreOptions implements Serializable {
                 "lru",
                 "Reuse physical columns for recently seen keys and evict the least recently used "
                         + "column when necessary."),
-        DEDICATED(
-                "dedicated", "Reserve one column per required or sampled key for the entire file.");
+        DEDICATED("dedicated", "Reserve one column per required key for the entire file.");
 
         private final String value;
         private final String description;

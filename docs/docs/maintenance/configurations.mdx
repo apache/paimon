@@ -58,27 +58,19 @@ CREATE TABLE events (
     'fields.attrs.map.storage-layout' = 'shared-shredding',
     'fields.attrs.map.shared-shredding.column-placement-policy' = 'dedicated',
     'fields.attrs.map.shared-shredding.max-columns' = '8',
-    'fields.attrs.map.shared-shredding.required-keys' = 'user_id,device_id',
-    'map.shared-shredding.infer-rows' = '10000',
-    'map.shared-shredding.infer-memory' = '64 mb'
+    'fields.attrs.map.shared-shredding.required-keys' = 'user_id,device_id'
 );
 ```
 
-The writer reserves the first two columns for `user_id` and `device_id`, even when
-the sample omits them. It fills up to six more columns with keys ranked by the
-total estimated size of their values in the sample. Ties follow first appearance.
-Other keys go to the overflow map. Missing keys leave their columns unused in that
-row. The row mapping distinguishes a missing key from a key with a null value.
+The writer reserves exactly two columns, one for `user_id` and one for `device_id`.
+All other keys go to the overflow map. A missing key leaves its column unused in
+that row. The row mapping distinguishes a missing key from a key with a null value.
 
-- Omit `required-keys` to select all dedicated keys by sampling. The comma-separated
-  list trims whitespace and ignores duplicates. Required keys count toward
-  `max-columns` (default 256).
-- Set `map.shared-shredding.infer-rows` to `0` to use only the required keys.
-  Each dedicated MAP then needs at least one required key.
-- Dedicated MAPs share the same sample at the start of each file. Sampling ends
-  after the first row that reaches either table limit or when the file closes.
-  The byte limit measures buffered binary rows, excluding ranking and writer overhead.
-  Other MAP columns can independently use the default `lru` policy.
+Each `dedicated` MAP requires a non-empty `required-keys` list. The writer trims
+whitespace and ignores empty entries and duplicates, preserving the order of the
+first occurrence of each key. The number of distinct keys must fit within
+`max-columns` (default 256). Other MAP columns can independently use the default
+`lru` policy.
 
 ### CatalogOptions
 

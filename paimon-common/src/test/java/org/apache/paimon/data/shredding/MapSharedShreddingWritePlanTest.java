@@ -29,7 +29,6 @@ import org.apache.paimon.types.RowType;
 
 import org.junit.jupiter.api.Test;
 
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -177,37 +176,34 @@ class MapSharedShreddingWritePlanTest {
     }
 
     @Test
-    void testDedicatedSelectsByValueBytesPerFile() {
+    void testDedicatedColumnsAcrossFiles() {
         RowType type =
                 DataTypes.ROW(
                         DataTypes.FIELD(
-                                0, "tags", DataTypes.MAP(DataTypes.STRING(), DataTypes.STRING())));
-        MapSharedShreddingWritePlanFactory factory = createFactory(type, 2, "dedicated");
-        assertThat(factory.shouldInferWritePlan()).isTrue();
-        InternalRow first = GenericRow.of(stringKeyMap("a", BinaryString.fromString("x")));
-        ShreddingWritePlan previous = factory.createWritePlan(Collections.singletonList(first));
-        previous.toPhysicalRow(first).getRow(0, 3);
+                                0,
+                                "tags",
+                                DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT())));
+        Options options = new Options();
+        options.setString("fields.tags.map.storage-layout", "shared-shredding");
+        options.setString("fields.tags.map.shared-shredding.column-placement-policy", "dedicated");
+        options.setString("fields.tags.map.shared-shredding.required-keys", "b, a, b");
+        MapSharedShreddingWritePlanFactory factory =
+                new MapSharedShreddingWritePlanFactory(type, options);
+        assertThat(factory.shouldInferWritePlan()).isFalse();
+        ShreddingWritePlan previous = factory.createWritePlan(Collections.emptyList());
+        InternalRow first =
+                previous.toPhysicalRow(GenericRow.of(stringKeyMap("a", 1))).getRow(0, 4);
+        assertThat(first.isNullAt(1)).isTrue();
+        assertThat(first.getInt(2)).isEqualTo(1);
         factory.onFileCompleted(previous);
 
-        InternalRow second =
-                GenericRow.of(
-                        stringKeyMap(
-                                "a",
-                                BinaryString.fromString("x"),
-                                "b",
-                                BinaryString.fromString("long"),
-                                "c",
-                                BinaryString.fromString("abc")));
-        ShreddingWritePlan plan = factory.createWritePlan(Arrays.asList(first, second));
-        InternalRow map = plan.toPhysicalRow(second).getRow(0, 4);
-        assertThat(map.getString(1).toString()).isEqualTo("long");
-        assertThat(map.getString(2).toString()).isEqualTo("abc");
-        assertThat(map.getMap(3).size()).isOne();
-        InternalRow later =
-                plan.toPhysicalRow(GenericRow.of(stringKeyMap("c", BinaryString.fromString("z"))))
+        ShreddingWritePlan plan = factory.createWritePlan(Collections.emptyList());
+        InternalRow map =
+                plan.toPhysicalRow(GenericRow.of(stringKeyMap("a", 2, "c", 3, "b", 4)))
                         .getRow(0, 4);
-        assertThat(later.isNullAt(1)).isTrue();
-        assertThat(later.getString(2).toString()).isEqualTo("z");
+        assertThat(map.getInt(1)).isEqualTo(4);
+        assertThat(map.getInt(2)).isEqualTo(2);
+        assertThat(map.getMap(3)).isEqualTo(intKeyMap(2, 3));
     }
 
     private static MapSharedShreddingWritePlanFactory createFactory(

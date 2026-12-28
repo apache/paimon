@@ -18,9 +18,7 @@
 
 package org.apache.paimon.format.shredding;
 
-import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
-import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.shredding.ShreddingWritePlan;
 import org.apache.paimon.format.BundleFormatWriter;
 import org.apache.paimon.format.FormatWriter;
@@ -46,8 +44,7 @@ public class InferShreddingWritePlanWriter implements BundleFormatWriter {
 
     @Nullable private FormatWriter actualWriter;
     private boolean planFinalized = false;
-    @Nullable private InternalRowSerializer serializer;
-    private long bufferedBytes;
+    private long totalBufferedRowCount = 0;
 
     public InferShreddingWritePlanWriter(
             SupportsShreddingWritePlan writerFactory,
@@ -59,24 +56,15 @@ public class InferShreddingWritePlanWriter implements BundleFormatWriter {
         this.out = out;
         this.compression = compression;
         this.bufferedRows = new ArrayList<>();
-        if (writePlanFactory.inferBufferBytes() != Long.MAX_VALUE) {
-            serializer = new InternalRowSerializer(writePlanFactory.logicalRowType());
-        }
     }
 
     @Override
     public void addElement(InternalRow row) throws IOException {
         if (!planFinalized) {
-            if (serializer == null) {
-                bufferedRows.add(
-                        InternalRowUtils.copyInternalRow(row, writePlanFactory.logicalRowType()));
-            } else {
-                BinaryRow copy = serializer.toBinaryRow(row).copy();
-                bufferedRows.add(copy);
-                bufferedBytes += copy.getSizeInBytes();
-            }
-            if (bufferedRows.size() >= writePlanFactory.inferBufferRowCount()
-                    || bufferedBytes >= writePlanFactory.inferBufferBytes()) {
+            bufferedRows.add(
+                    InternalRowUtils.copyInternalRow(row, writePlanFactory.logicalRowType()));
+            totalBufferedRowCount++;
+            if (totalBufferedRowCount >= writePlanFactory.inferBufferRowCount()) {
                 finalizePlanAndFlush();
             }
             return;
@@ -135,6 +123,5 @@ public class InferShreddingWritePlanWriter implements BundleFormatWriter {
             actualWriter.addElement(row);
         }
         bufferedRows.clear();
-        serializer = null;
     }
 }

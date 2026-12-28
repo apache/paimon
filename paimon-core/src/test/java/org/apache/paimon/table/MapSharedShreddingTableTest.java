@@ -76,6 +76,7 @@ import java.util.stream.Stream;
 
 import static org.apache.paimon.deletionvectors.DeletionVectorsIndexFile.DELETION_VECTORS_INDEX;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Table-level tests for MAP shared-shredding. */
 public class MapSharedShreddingTableTest extends TableTestBase {
@@ -201,6 +202,47 @@ public class MapSharedShreddingTableTest extends TableTestBase {
                 .containsEntry(2, javaMapOf());
     }
 
+    @ParameterizedTest
+    @CsvSource({"parquet,lru", "parquet,dedicated", "orc,lru", "orc,dedicated"})
+    public void testRejectNullMapValue(String format, String policy) throws Exception {
+        Table table = createNonNullStringMapTable(format, policy);
+        Map<BinaryString, BinaryString> map = new LinkedHashMap<>();
+        map.put(BinaryString.fromString("key"), null);
+        assertThatThrownBy(() -> write(table, GenericRow.of(new GenericMap(map))))
+                .hasStackTraceContaining("Shared-shredding MAP values cannot be null");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"parquet,lru", "parquet,dedicated", "orc,lru", "orc,dedicated"})
+    public void testRejectNullMapKey(String format, String policy) throws Exception {
+        Table table = createNonNullStringMapTable(format, policy);
+        Map<BinaryString, BinaryString> map = new LinkedHashMap<>();
+        map.put(null, BinaryString.fromString("val"));
+        assertThatThrownBy(() -> write(table, GenericRow.of(new GenericMap(map))))
+                .hasStackTraceContaining("Shared-shredding MAP keys cannot be null");
+    }
+
+    private Table createNonNullStringMapTable(String format, String policy) throws Exception {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column(
+                                "metrics",
+                                DataTypes.MAP(
+                                        DataTypes.STRING().notNull(), DataTypes.STRING().notNull()))
+                        .option("bucket", "-1")
+                        .option("file.format", format)
+                        .option("fields.metrics.map.storage-layout", "shared-shredding")
+                        .option("fields.metrics.map.shared-shredding.max-columns", "2")
+                        .option(
+                                "fields.metrics.map.shared-shredding.column-placement-policy",
+                                policy);
+        if (policy.equals("dedicated")) {
+            schema.option("fields.metrics.map.shared-shredding.required-keys", "key");
+        }
+        catalog.createTable(identifier(format), schema.build(), false);
+        return catalog.getTable(identifier(format));
+    }
+
     private Schema.Builder nonNullMapSchema(String format, int maxColumns) {
         return Schema.newBuilder()
                 .column("id", DataTypes.INT())
@@ -216,8 +258,8 @@ public class MapSharedShreddingTableTest extends TableTestBase {
     }
 
     @ParameterizedTest
-    @CsvSource({"parquet,2,64mb", "orc,2,64mb", "parquet,0,64mb", "orc,10000,1b"})
-    public void testDedicatedColumns(String format, int inferRows, String memory) throws Exception {
+    @ValueSource(strings = {"parquet", "orc"})
+    public void testDedicatedColumns(String format) throws Exception {
         createTable(format, 2, "metrics", "labels");
         catalog.alterTable(
                 identifier(format),
@@ -226,10 +268,7 @@ public class MapSharedShreddingTableTest extends TableTestBase {
                                 "fields.metrics.map.shared-shredding.column-placement-policy",
                                 "dedicated"),
                         SchemaChange.setOption(
-                                "fields.metrics.map.shared-shredding.required-keys", "key1, key1"),
-                        SchemaChange.setOption(
-                                "map.shared-shredding.infer-rows", String.valueOf(inferRows)),
-                        SchemaChange.setOption("map.shared-shredding.infer-memory", memory)),
+                                "fields.metrics.map.shared-shredding.required-keys", "key1, key1")),
                 false);
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier(format));
         write(
@@ -243,13 +282,8 @@ public class MapSharedShreddingTableTest extends TableTestBase {
         MapSharedShreddingFieldMeta meta = readSharedShreddingFieldMeta(table, file, "metrics");
         assertThat(meta.fieldToColumns().get(meta.nameToId().get("key1"))).containsExactly(0);
         assertThat(meta.overflowFieldSet()).contains(meta.nameToId().get("cold"));
-        if (inferRows == 0) {
-            assertThat(meta.numColumns()).isOne();
-            assertThat(meta.overflowFieldSet()).contains(meta.nameToId().get("key2"));
-        } else {
-            assertThat(meta.numColumns()).isEqualTo(2);
-            assertThat(meta.fieldToColumns().get(meta.nameToId().get("key2"))).containsExactly(1);
-        }
+        assertThat(meta.numColumns()).isOne();
+        assertThat(meta.overflowFieldSet()).contains(meta.nameToId().get("key2"));
         assertThat(readSharedShreddingFieldMeta(table, file, "labels").overflowFieldSet())
                 .isEmpty();
         RowType value = DataTypes.ROW(DataTypes.FIELD(0, "0", DataTypes.BIGINT()));
