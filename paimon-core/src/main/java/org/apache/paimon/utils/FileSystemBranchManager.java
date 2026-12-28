@@ -151,13 +151,12 @@ public class FileSystemBranchManager implements BranchManager {
         boolean evolution =
                 new CoreOptions(schemaManager.latest().get().options()).dataEvolutionEnabled();
         try (Closeable ignored = evolution ? guardTagOperation(fileIO, tablePath, false) : null) {
-            Tag tag = tagManager.getOrThrow(tagName);
-            Snapshot snapshot = tag.trimToSnapshot();
+            Snapshot snapshot = tagManager.getOrThrow(tagName).trimToSnapshot();
             // Copy the corresponding tag, snapshot and schema files into the branch directory
-            tag.copyToBranch(
-                    fileIO,
+            fileIO.copyFile(
                     tagManager.tagPath(tagName),
-                    tagManager.copyWithBranch(branchName).tagPath(tagName));
+                    tagManager.copyWithBranch(branchName).tagPath(tagName),
+                    true);
             Path branchSnapshotPath =
                     snapshotManager.copyWithBranch(branchName).snapshotPath(snapshot.id());
             if (snapshotManager.snapshotExists(snapshot.id())) {

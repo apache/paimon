@@ -18,6 +18,7 @@
 
 package org.apache.paimon.append.dataevolution;
 
+import org.apache.paimon.Changelog;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
@@ -70,11 +71,10 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.TraceableFileIO;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.ResourceLock;
-import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -89,7 +89,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.TimeZone;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
@@ -889,43 +888,73 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    @ResourceLock(Resources.TIME_ZONE)
     public void testNoTtlAfterRepack(boolean dryRun) throws Exception {
-        FileStoreTable table = writeVersions(false);
-        table.createTag("release");
-        update(table, "c", 400);
-        compactAndExpire(table);
-        Path path = table.tagManager().tagPath("release");
+        FileStoreTable main = writeBase(false);
+        main.createTag("base");
+        main.createBranch("dev", "base");
+        FileStoreTable dev = main.switchToBranch("dev");
+        update(dev, "b", 100);
+        update(dev, "c", 200);
+        update(dev, "b", 300);
+        dev.createTag("release");
+        update(dev, "c", 400);
+        compactAndExpire(dev);
+        Path path = dev.tagManager().tagPath("release");
         Files.setLastModifiedTime(
                 Paths.get(path.toUri().getPath()),
-                FileTime.from(Instant.parse("2020-10-01T00:00:00Z")));
-        TimeZone original = TimeZone.getDefault();
-        try {
-            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-            assertThat(new TagRepacker(table).repack(null, dryRun)).isOne();
+                FileTime.from(Instant.parse("2020-01-01T00:00:00Z")));
+        assertThat(new TagRepacker(dev).repack("release", dryRun)).isOne();
+        main.branchManager().fastForward("dev");
+        FileStoreTable published = reopen(main);
+        assertThat(published.tagManager().tagExists("release")).isTrue();
+        assertThat(
+                        TagTimeExpire.create(
+                                        published.snapshotManager(),
+                                        published.tagManager(),
+                                        Collections.emptyList())
+                                .withOlderThanTime(LocalDateTime.of(2021, 1, 1, 0, 0))
+                                .expire())
+                .isEmpty();
+    }
 
-            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
-            TagTimeExpire expire =
-                    TagTimeExpire.create(
-                            table.snapshotManager(), table.tagManager(), Collections.emptyList());
-            // The original mtime is 08:00 in Shanghai, before and after repacking.
-            LocalDateTime cutoff = LocalDateTime.of(2020, 10, 1, 4, 0);
-            assertThat(expire.withOlderThanTime(cutoff).expire()).isEmpty();
-            table.createBranch("dev", "release");
-            FileStoreTable dev = table.switchToBranch("dev");
-            assertThat(
-                            TagTimeExpire.create(
-                                            dev.snapshotManager(),
-                                            dev.tagManager(),
-                                            Collections.emptyList())
-                                    .withOlderThanTime(cutoff.plusHours(5))
-                                    .expire())
-                    .isEmpty();
-            assertThat(expire.withOlderThanTime(cutoff.plusHours(5)).expire())
-                    .containsExactly("release");
-        } finally {
-            TimeZone.setDefault(original);
-        }
+    @ParameterizedTest
+    @ValueSource(strings = {"tag", "branch-tag", "snapshot", "changelog"})
+    public void testMissingRepackReference(String kind) throws Exception {
+        FileStoreTable table = writeBase(false);
+        table.createTag("A");
+        table.createBranch("dev", "A");
+        FileStoreTable dev = table.switchToBranch("dev");
+        Snapshot snapshot = dev.snapshotManager().latestSnapshot();
+        dev.changelogManager().commitChangelog(new Changelog(snapshot), snapshot.id());
+        update(table, "b", 100);
+        update(table, "c", 200);
+        update(table, "b", 300);
+        table.createTag("B");
+        update(table, "c", 400);
+        compactAndExpire(table);
+        assertThat(new TagRepacker(table).repack("B", true)).isOne();
+
+        Map<String, Path> paths = new HashMap<>();
+        paths.put("tag", table.tagManager().tagPath("A"));
+        paths.put("branch-tag", dev.tagManager().tagPath("A"));
+        paths.put("snapshot", dev.snapshotManager().snapshotPath(snapshot.id()));
+        paths.put("changelog", dev.changelogManager().longLivedChangelogPath(snapshot.id()));
+        Path target = table.tagManager().tagPath("B");
+        String original = table.fileIO().readFileUtf8(target);
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public SeekableInputStream newInputStream(Path path) throws IOException {
+                        if (path.toUri().getPath().equals(paths.get(kind).toUri().getPath())) {
+                            throw new FileNotFoundException("Missing reference");
+                        }
+                        return super.newInputStream(path);
+                    }
+                };
+        TagRepacker repacker = new TagRepacker(FileStoreTableFactory.create(io, table.location()));
+        assertThatThrownBy(() -> repacker.repack("B", false))
+                .hasStackTraceContaining("Missing reference");
+        assertThat(table.fileIO().readFileUtf8(target)).isEqualTo(original);
     }
 
     @ParameterizedTest

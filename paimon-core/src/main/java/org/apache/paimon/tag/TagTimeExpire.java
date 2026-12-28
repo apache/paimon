@@ -18,6 +18,7 @@
 
 package org.apache.paimon.tag;
 
+import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.table.sink.TagCallback;
 import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.Pair;
@@ -60,25 +61,21 @@ public class TagTimeExpire {
             LocalDateTime createTime = tag.getTagCreateTime();
             Duration timeRetained = tag.getTagTimeRetained();
             if (createTime == null || timeRetained == null) {
-                if (olderThanTime == null) {
-                    continue;
-                }
-                Long mtime = tag.originalMtimeMillis();
-                if (mtime == null) {
+                if (olderThanTime != null) {
+                    FileStatus tagFileStatus;
                     try {
-                        mtime =
-                                snapshotManager
-                                        .fileIO()
-                                        .getFileStatus(tagManager.tagPath(tagName))
-                                        .getModificationTime();
+                        tagFileStatus =
+                                snapshotManager.fileIO().getFileStatus(tagManager.tagPath(tagName));
                     } catch (IOException e) {
                         LOG.warn(
                                 "Tag path {} not exist, skip expire it.",
                                 tagManager.tagPath(tagName));
                         continue;
                     }
+                    createTime = DateTimeUtils.toLocalDateTime(tagFileStatus.getModificationTime());
+                } else {
+                    continue;
                 }
-                createTime = DateTimeUtils.toLocalDateTime(mtime);
             }
             boolean isReachTimeRetained =
                     timeRetained != null

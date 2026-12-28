@@ -192,7 +192,8 @@ The procedure checks all branches and skips files referenced by another tag, a r
 or a retained changelog.
 
 `obsolete_file_references` counts references removed or proposed for removal. The procedure
-preserves tagged data and retention and does not delete files.
+preserves tagged data and does not delete files. Rewriting a tag refreshes its modification
+time, which can delay expiration by `older_than` for tags without a TTL.
 
 Use `dry_run => false` only for file-based tags on storage that supports atomic overwrites.
 The procedure updates tag files directly and does not notify a REST catalog that manages tags.

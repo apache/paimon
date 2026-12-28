@@ -29,7 +29,6 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonGet
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonInclude;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.annotation.JsonProperty;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 
 import javax.annotation.Nullable;
 
@@ -45,7 +44,6 @@ import java.util.Objects;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class Tag extends Snapshot {
 
-    static final String FIELD_ORIGINAL_MTIME_MILLIS = "originalMtimeMillis";
     private static final String FIELD_TAG_CREATE_TIME = "tagCreateTime";
     private static final String FIELD_TAG_TIME_RETAINED = "tagTimeRetained";
 
@@ -58,27 +56,6 @@ public class Tag extends Snapshot {
     @JsonProperty(FIELD_TAG_TIME_RETAINED)
     @Nullable
     private final Duration tagTimeRetained;
-
-    @JsonInclude(JsonInclude.Include.NON_NULL)
-    @JsonProperty(FIELD_ORIGINAL_MTIME_MILLIS)
-    @Nullable
-    private Long originalMtimeMillis;
-
-    @Nullable
-    Long originalMtimeMillis() {
-        return originalMtimeMillis;
-    }
-
-    public void copyToBranch(FileIO io, Path source, Path target) throws IOException {
-        if (originalMtimeMillis == null) {
-            io.copyFile(source, target, true);
-            return;
-        }
-        // The copy has its own mtime. Preserve all other fields, including unknown ones.
-        ObjectNode copy = JsonSerdeUtil.fromJson(io.readFileUtf8(source), ObjectNode.class);
-        copy.remove(FIELD_ORIGINAL_MTIME_MILLIS);
-        io.writeFile(target, JsonSerdeUtil.toJson(copy), true);
-    }
 
     @JsonCreator
     public Tag(
@@ -213,7 +190,7 @@ public class Tag extends Snapshot {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), tagCreateTime, tagTimeRetained, originalMtimeMillis);
+        return Objects.hash(super.hashCode(), tagCreateTime, tagTimeRetained);
     }
 
     @Override
@@ -229,8 +206,7 @@ public class Tag extends Snapshot {
         }
         Tag that = (Tag) o;
         return Objects.equals(tagCreateTime, that.tagCreateTime)
-                && Objects.equals(tagTimeRetained, that.tagTimeRetained)
-                && Objects.equals(originalMtimeMillis, that.originalMtimeMillis);
+                && Objects.equals(tagTimeRetained, that.tagTimeRetained);
     }
 
     // =================== Utils for reading =========================

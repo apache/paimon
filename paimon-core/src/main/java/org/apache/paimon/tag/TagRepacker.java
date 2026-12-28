@@ -41,6 +41,7 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -48,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 
 import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
@@ -90,7 +92,15 @@ public final class TagRepacker {
             return 0;
         }
         TagManager tags = table.tagManager();
-        SortedMap<Snapshot, List<String>> groups = tags.tags();
+        // Missing metadata must abort planning. The maintenance listing helpers skip missing
+        // entries, which could make a shared file appear exclusive to one tag.
+        SortedMap<Snapshot, List<String>> groups =
+                new TreeMap<>(Comparator.comparingLong(Snapshot::id));
+        for (String name : tags.tagNames(ignored -> true)) {
+            Snapshot snapshot =
+                    Tag.tryFromPath(table.fileIO(), tags.tagPath(name)).trimToSnapshot();
+            groups.computeIfAbsent(snapshot, ignored -> new ArrayList<>()).add(name);
+        }
         Map<Snapshot, Path> targets = new LinkedHashMap<>();
         for (Map.Entry<Snapshot, List<String>> group : groups.entrySet()) {
             Snapshot snapshot = group.getKey();
@@ -135,10 +145,14 @@ public final class TagRepacker {
         for (String branch : branches) {
             FileStoreTable source = table.switchToBranch(branch);
             if (!branch.equals(table.snapshotManager().branch())) {
-                source.tagManager().tagObjects().forEach(tag -> collect.accept(tag.getLeft()));
+                for (Path path : source.tagManager().tagPaths(ignored -> true)) {
+                    collect.accept(Tag.tryFromPath(source.fileIO(), path));
+                }
             }
-            source.snapshotManager().safelyGetAllSnapshots().forEach(collect);
-            source.changelogManager().safelyGetAllChangelogs().forEach(collect);
+            for (Path path : source.snapshotManager().snapshotPaths(ignored -> true)) {
+                collect.accept(SnapshotManager.tryFromPath(source.fileIO(), path));
+            }
+            source.changelogManager().changelogs().forEachRemaining(collect);
         }
 
         // Different manifests can reference the same physical file after manifest compaction.
@@ -188,12 +202,6 @@ public final class TagRepacker {
         Pair<String, Long> list = lists.write(rewritten);
         ObjectNode tag =
                 JsonSerdeUtil.fromJson(table.fileIO().readFileUtf8(path), ObjectNode.class);
-        // Preserve the original instant so expiration can apply its own time zone.
-        if (!tag.hasNonNull("tagCreateTime") && !tag.hasNonNull(Tag.FIELD_ORIGINAL_MTIME_MILLIS)) {
-            tag.put(
-                    Tag.FIELD_ORIGINAL_MTIME_MILLIS,
-                    table.fileIO().getFileStatus(path).getModificationTime());
-        }
         long removedRows =
                 obsolete.stream().map(active::get).mapToLong(ManifestEntry::rowCount).sum();
         tag.put("totalRecordCount", snapshot.totalRecordCount() - removedRows);
