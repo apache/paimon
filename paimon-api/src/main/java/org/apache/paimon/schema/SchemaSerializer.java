@@ -84,11 +84,6 @@ public class SchemaSerializer
 
         generator.writeNumberField("timeMillis", tableSchema.timeMillis());
 
-        if (tableSchema.statsCompatibleFromSchemaId() != tableSchema.id()) {
-            generator.writeNumberField(
-                    "statsCompatibleFromSchemaId", tableSchema.statsCompatibleFromSchemaId());
-        }
-
         generator.writeEndObject();
     }
 
@@ -143,14 +138,6 @@ public class SchemaSerializer
 
         long timeMillis = node.get("timeMillis") == null ? 0 : node.get("timeMillis").asLong();
 
-        JsonNode statsCompatibleFromNode = node.get("statsCompatibleFromSchemaId");
-        Long statsCompatibleFromSchemaId =
-                statsCompatibleFromNode != null
-                                && statsCompatibleFromNode.isIntegralNumber()
-                                && statsCompatibleFromNode.canConvertToLong()
-                        ? statsCompatibleFromNode.asLong()
-                        : null;
-
         return new TableSchema(
                 version,
                 id,
@@ -160,7 +147,6 @@ public class SchemaSerializer
                 primaryKeys,
                 options,
                 comment,
-                timeMillis,
-                statsCompatibleFromSchemaId);
+                timeMillis);
     }
 }

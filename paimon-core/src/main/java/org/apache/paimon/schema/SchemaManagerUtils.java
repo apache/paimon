@@ -482,22 +482,7 @@ final class SchemaManagerUtils {
                 oldOptions.get(strategy), newTableSchema.options().get(strategy));
         SchemaValidation.validateGeneratedColumnEvolution(oldTableSchema, newTableSchema);
         SchemaValidation.validateTableSchema(newTableSchema);
-        if (isStatsCompatible(oldTableSchema, newTableSchema)) {
-            return newTableSchema.withStatsCompatibleFromSchemaId(
-                    oldTableSchema.statsCompatibleFromSchemaId());
-        }
         return newTableSchema;
-    }
-
-    /**
-     * Statistics remain valid across a schema change that keeps the data structure (fields, primary
-     * keys, partition keys, and field ID allocation), such as option or table comment changes.
-     */
-    private static boolean isStatsCompatible(TableSchema oldSchema, TableSchema newSchema) {
-        return oldSchema.fields().equals(newSchema.fields())
-                && oldSchema.primaryKeys().equals(newSchema.primaryKeys())
-                && oldSchema.partitionKeys().equals(newSchema.partitionKeys())
-                && oldSchema.highestFieldId() == newSchema.highestFieldId();
     }
 
     private static Map<String, String> applyRenameColumnToSequenceGroupDeleteOption(

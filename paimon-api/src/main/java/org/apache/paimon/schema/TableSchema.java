@@ -78,8 +78,6 @@ public class TableSchema implements Serializable {
 
     private final long timeMillis;
 
-    private final @Nullable Long statsCompatibleFromSchemaId;
-
     public TableSchema(
             long id,
             List<DataField> fields,
@@ -110,30 +108,6 @@ public class TableSchema implements Serializable {
             Map<String, String> options,
             @Nullable String comment,
             long timeMillis) {
-        this(
-                version,
-                id,
-                fields,
-                highestFieldId,
-                partitionKeys,
-                primaryKeys,
-                options,
-                comment,
-                timeMillis,
-                null);
-    }
-
-    public TableSchema(
-            int version,
-            long id,
-            List<DataField> fields,
-            int highestFieldId,
-            List<String> partitionKeys,
-            List<String> primaryKeys,
-            Map<String, String> options,
-            @Nullable String comment,
-            long timeMillis,
-            @Nullable Long statsCompatibleFromSchemaId) {
         this.version = version;
         this.id = id;
         this.fields = Collections.unmodifiableList(new ArrayList<>(fields));
@@ -143,12 +117,6 @@ public class TableSchema implements Serializable {
         this.options = options;
         this.comment = comment;
         this.timeMillis = timeMillis;
-        this.statsCompatibleFromSchemaId =
-                statsCompatibleFromSchemaId != null
-                                && statsCompatibleFromSchemaId >= 0
-                                && statsCompatibleFromSchemaId < id
-                        ? statsCompatibleFromSchemaId
-                        : null;
 
         // try to trim to validate primary keys
         trimmedPrimaryKeys();
@@ -286,28 +254,6 @@ public class TableSchema implements Serializable {
         return timeMillis;
     }
 
-    /**
-     * Earliest schema ID whose table statistics remain compatible with this schema. Defaults to
-     * {@link #id()} when unset.
-     */
-    public long statsCompatibleFromSchemaId() {
-        return statsCompatibleFromSchemaId == null ? id : statsCompatibleFromSchemaId;
-    }
-
-    public TableSchema withStatsCompatibleFromSchemaId(@Nullable Long statsCompatibleFromSchemaId) {
-        return new TableSchema(
-                version,
-                id,
-                fields,
-                highestFieldId,
-                partitionKeys,
-                primaryKeys,
-                options,
-                comment,
-                timeMillis,
-                statsCompatibleFromSchemaId);
-    }
-
     public RowType logicalRowType() {
         return new RowType(fields);
     }
@@ -424,8 +370,7 @@ public class TableSchema implements Serializable {
                 primaryKeys,
                 newOptions,
                 comment,
-                timeMillis,
-                statsCompatibleFromSchemaId);
+                timeMillis);
     }
 
     @Override
@@ -448,22 +393,13 @@ public class TableSchema implements Serializable {
                 && Objects.equals(primaryKeys, tableSchema.primaryKeys)
                 && Objects.equals(options, tableSchema.options)
                 && Objects.equals(comment, tableSchema.comment)
-                && timeMillis == tableSchema.timeMillis
-                && Objects.equals(
-                        statsCompatibleFromSchemaId, tableSchema.statsCompatibleFromSchemaId);
+                && timeMillis == tableSchema.timeMillis;
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(
-                version,
-                fields,
-                partitionKeys,
-                primaryKeys,
-                options,
-                comment,
-                timeMillis,
-                statsCompatibleFromSchemaId);
+                version, fields, partitionKeys, primaryKeys, options, comment, timeMillis);
     }
 
     public static List<DataField> newFields(RowType rowType) {
