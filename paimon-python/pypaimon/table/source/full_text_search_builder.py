@@ -78,6 +78,8 @@ class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
         self._filter = None
 
     def with_limit(self, limit: int) -> 'FullTextSearchBuilder':
+        if limit <= 0:
+            raise ValueError("Limit must be positive, set via with_limit()")
         self._limit = limit
         return self
 
