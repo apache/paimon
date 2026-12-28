@@ -250,8 +250,8 @@ public class SparkConnectorOptions {
                                     + "Skips the shuffle if this count is no greater than the existing input partition count. "
                                     + "Does not change the number of scan tasks.");
 
-    public static final ConfigOption<Long> READ_PARQUET_TARGET_ROWS_PER_TASK =
-            key("read.parquet.target-rows-per-task")
+    public static final ConfigOption<Long> READ_TARGET_ROWS_PER_TASK =
+            key("read.target-rows-per-task")
                     .longType()
                     .defaultValue(0L)
                     .withDescription(

@@ -27,7 +27,7 @@ abstract class AppendRangeScanTestBase extends PaimonSparkTestBase {
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.default.parallelism", "4")
 
-  private val target = "spark.paimon.read.parquet.target-rows-per-task"
+  private val target = "spark.paimon.read.target-rows-per-task"
 
   test("split only large single-file tasks and restore the original layout on reset") {
     withTable("t") {

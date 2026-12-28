@@ -148,9 +148,9 @@ task and restore the default after the query. Quote keys containing hyphens with
 backticks for `RESET`.
 
 ```sql
-SET `spark.paimon.read.parquet.target-rows-per-task`=500000;
+SET `spark.paimon.read.target-rows-per-task`=500000;
 -- Run the query here.
-RESET `spark.paimon.read.parquet.target-rows-per-task`;
+RESET `spark.paimon.read.target-rows-per-task`;
 ```
 
 Each eligible single-file split can produce up to 16 tasks, bounded by Spark's default

@@ -75,7 +75,7 @@ abstract class PaimonBaseScan(table: InnerTable)
     }
 
     val packed = super.getInputPartitions(splits)
-    val option = SparkConnectorOptions.READ_PARQUET_TARGET_ROWS_PER_TASK
+    val option = SparkConnectorOptions.READ_TARGET_ROWS_PER_TASK
     val target = OptionUtils.getOptionString(option).toLong
     require(target >= 0, s"spark.paimon.${option.key()} must be non-negative")
 
