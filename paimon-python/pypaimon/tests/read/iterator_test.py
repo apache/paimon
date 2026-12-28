@@ -301,6 +301,23 @@ def test_iterator_preserves_all_row_kinds_and_hides_transport_column(tmp_path, l
     assert batches.closed == (limit != 0)
 
 
+@pytest.mark.parametrize('mode', ['append', 'de', 'pk'])
+def test_row_kind_transport_preserves_user_aliases(tmp_path, mode):
+    table, _ = _table(tmp_path, mode)
+    aliases = {'rowkind': 'id', '_rowkind': 'profile.score'}
+    builder = table.new_read_builder().with_projection(aliases)
+    splits = builder.new_scan().plan().splits()
+    expected = [(1, 7), (2, None), (3, None)]
+    rows = _rows(builder.new_read(), splits)
+    assert sorted(rows) == [(values, RowKind.INSERT) for values in expected]
+
+    stream = table.new_stream_read_builder().with_include_row_kind().with_projection(aliases)
+    result = stream.new_read().to_arrow(splits)
+    assert result.column_names == ['_row_kind', 'rowkind', '_rowkind']
+    assert result.column(0).to_pylist() == ['+I'] * 3
+    assert sorted(zip(result.column(1).to_pylist(), result.column(2).to_pylist())) == expected
+
+
 @pytest.mark.parametrize('mode', ['append', 'pk'])
 @pytest.mark.parametrize('projection', [
     ['profile.score', 'id'], ["attrs['a']", 'id'], ['profile', 'profile.score', 'id'],

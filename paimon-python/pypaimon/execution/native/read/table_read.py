@@ -42,14 +42,20 @@ def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=
 
 def project_reader(reader, read):
     if read.output_projection is None:
-        if not read.include_row_kind or read._row_kind_column == 'rowkind':
-            return reader
-        columns = [field.name for field in read.read_type]
-    else:
-        columns = read.output_projection.columns
+        return reader
+    columns = read.output_projection.columns
+    if all(path == [name] for name, path in columns):
+        names = [name for name, _ in columns]
+        return reader.project(['rowkind', *names] if read.include_row_kind else names)
+
+    aliases = {name: path[0] if len(path) == 1 else tuple(path) for name, path in columns}
     if read.include_row_kind:
-        columns = [(read._row_kind_column, 'rowkind'), *columns]
-    return reader.project(columns)
+        # The leading transport field must not overwrite a user's alias.
+        kind = read._row_kind_column
+        while kind in aliases:
+            kind = '_' + kind
+        aliases = {kind: 'rowkind', **aliases}
+    return reader.project(aliases)
 
 
 class NativeTableRead:
@@ -114,6 +120,8 @@ class NativeTableRead:
             for batch in batches:
                 if batch.num_rows == 0:
                     continue
+                if read.include_row_kind and batch.schema.field(0).name != read._row_kind_column:
+                    batch = batch.rename_columns([read._row_kind_column, *batch.schema.names[1:]])
                 yield read._try_to_pad_batch_by_schema(batch, schema)
         except BaseException as error:
             failure = error

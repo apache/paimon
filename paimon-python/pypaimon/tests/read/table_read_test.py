@@ -166,8 +166,8 @@ def test_read_returns_named_variant_expression_columns():
         pa.array([1.25, 2.5, None], type=pa.float32()),
         pa.array([None, None, None], type=pa.float32())
     ], names=['identifier', 'ratio', 'missing'])
-    result = _read_projected(read, split, batch, [
-        ('identifier', ['id']), ('ratio', ['payload', '0']), ('missing', ['payload', '1'])])
+    result = _read_projected(read, split, batch, {
+        'identifier': 'id', 'ratio': ('payload', '0'), 'missing': ('payload', '1')})
 
     assert result.column_names == ['identifier', 'ratio', 'missing']
     assert result.schema.field('ratio').type == pa.float32()
@@ -271,8 +271,8 @@ def test_read_flattens_nested_rows_and_map_keys_with_parent_nulls():
         pa.array([7, None, None], type=pa.int32()),
         pa.array([10, None, None], type=pa.int32()),
     ], names=['payload_score', 'attrs_selected'])
-    result = _read_projected(read, split, batch, [
-        ('payload_score', ['payload', 'details', 'score']), ('attrs_selected', ['attrs', 'selected'])])
+    result = _read_projected(read, split, batch, {
+        'payload_score': ('payload', 'details', 'score'), 'attrs_selected': ('attrs', 'selected')})
 
     assert result.to_pydict() == {
         'payload_score': [7, None, None],
@@ -288,10 +288,12 @@ def test_read_preserves_physical_row_kinds():
     batch = pa.record_batch([
         pa.array(['+I', '-U', '+U', '-D']),
         pa.array([1, 2, 3, 4], type=pa.int32()),
-    ], names=['_row_kind', 'id'])
-    result = _read_projected(read, split, batch, [('_row_kind', 'rowkind'), 'id'])
+    ], names=['rowkind', 'id'])
+    read.output_projection = OutputProjection([('id', ['id']), ('id', ['id'])])
+    batch = batch.select([0, 1, 1])
+    result = _read_projected(read, split, batch, ['rowkind', 'id', 'id'])
 
-    assert result.schema.names == ['_row_kind', 'id']
+    assert result.schema.names == ['_row_kind', 'id', 'id']
     assert result.column('_row_kind').to_pylist() == ['+I', '-U', '+U', '-D']
 
 
