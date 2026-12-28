@@ -22,6 +22,8 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.TestAppendFileStore;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.deletionvectors.ChainDeletionVectorsIndexFile;
+import org.apache.paimon.deletionvectors.ChainDvDependencyFingerprint;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -124,6 +126,21 @@ public class IndexFileHandlerTest {
 
         handler.deleteIndexFile(entry);
 
+        assertThat(handler.existsIndexFile(entry)).isFalse();
+    }
+
+    @Test
+    void testPartitionLevelChainDvIndex() {
+        ChainDeletionVectorsIndexFile index = handler.chainDvIndex(BinaryRow.EMPTY_ROW);
+        ChainDvDependencyFingerprint fingerprint =
+                new ChainDvDependencyFingerprint(null, -1, 2, Collections.emptyList());
+        IndexFileMeta meta = index.write(Collections.emptyMap(), fingerprint);
+        IndexManifestEntry entry =
+                new IndexManifestEntry(FileKind.ADD, BinaryRow.EMPTY_ROW, -1, meta);
+        assertThat(handler.filePath(entry)).isEqualTo(index.path(meta));
+        assertThat(handler.existsIndexFile(entry)).isTrue();
+        assertThat(index.readFooter(meta).dependencyFingerprint()).isEqualTo(fingerprint);
+        handler.deleteIndexFile(entry);
         assertThat(handler.existsIndexFile(entry)).isFalse();
     }
 
