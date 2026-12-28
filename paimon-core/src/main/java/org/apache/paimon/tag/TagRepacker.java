@@ -31,6 +31,7 @@ import org.apache.paimon.manifest.ManifestList;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.utils.DataEvolutionUtils;
+import org.apache.paimon.utils.FileSystemBranchManager;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.SnapshotManager;
@@ -40,6 +41,7 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.node.Obje
 
 import javax.annotation.Nullable;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -51,6 +53,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
 
+import static org.apache.paimon.catalog.Identifier.DEFAULT_MAIN_BRANCH;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.types.VectorType.isVectorStoreFile;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
@@ -77,6 +80,16 @@ public final class TagRepacker {
 
     /** Returns the number of references removed (or removable), not the number of orphan files. */
     public long repack(@Nullable String tagName, boolean dryRun) throws IOException {
+        try (Closeable ignored =
+                dryRun
+                        ? null
+                        : FileSystemBranchManager.guardTagOperation(
+                                table.fileIO(), table.location(), true)) {
+            return repackTags(tagName, dryRun);
+        }
+    }
+
+    private long repackTags(@Nullable String tagName, boolean dryRun) throws IOException {
         SnapshotManager snapshots = table.snapshotManager();
         Long earliest = snapshots.earliestSnapshotId();
         if (earliest == null) {
@@ -97,7 +110,8 @@ public final class TagRepacker {
                             .orElse(null);
             if (target == null
                     || target.id() >= earliest
-                    || snapshots.snapshotExists(target.id())) {
+                    || snapshots.snapshotExists(target.id())
+                    || shared(target, otherBranchManifests())) {
                 return 0;
             }
             for (Snapshot earlier : groups.headMap(target).keySet()) {
@@ -106,6 +120,7 @@ public final class TagRepacker {
             return repack(target, tags.tagPath(tagName), dryRun, retained);
         }
 
+        Set<String> otherBranches = otherBranchManifests();
         long removed = 0;
         for (Map.Entry<Snapshot, List<String>> group : groups.entrySet()) {
             Snapshot snapshot = group.getKey();
@@ -113,13 +128,44 @@ public final class TagRepacker {
             if (snapshot.id() >= earliest) {
                 break;
             }
-            if (group.getValue().size() != 1 || snapshots.snapshotExists(snapshot.id())) {
+            if (group.getValue().size() != 1
+                    || snapshots.snapshotExists(snapshot.id())
+                    || shared(snapshot, otherBranches)) {
                 retained.addAll(retainedFiles(snapshot));
                 continue;
             }
             removed += repack(snapshot, tags.tagPath(group.getValue().get(0)), dryRun, retained);
         }
         return removed;
+    }
+
+    private Set<String> otherBranchManifests() throws IOException {
+        Set<String> names = new HashSet<>();
+        Set<String> branches = new HashSet<>(table.branchManager().branches());
+        branches.add(DEFAULT_MAIN_BRANCH);
+        branches.remove(table.snapshotManager().branch());
+        for (String branch : branches) {
+            SnapshotManager snapshots = table.snapshotManager().copyWithBranch(branch);
+            snapshots
+                    .snapshotIdStream()
+                    .map(snapshots::snapshot)
+                    .forEach(snapshot -> retainManifests(snapshot, names));
+            table.tagManager()
+                    .copyWithBranch(branch)
+                    .tagObjects()
+                    .forEach(tag -> retainManifests(tag.getLeft(), names));
+        }
+        return names;
+    }
+
+    private void retainManifests(Snapshot snapshot, Set<String> names) {
+        lists.readAllManifests(snapshot).forEach(meta -> names.add(meta.fileName()));
+    }
+
+    private boolean shared(Snapshot snapshot, Set<String> names) {
+        return !names.isEmpty()
+                && lists.readAllManifests(snapshot).stream()
+                        .anyMatch(meta -> names.contains(meta.fileName()));
     }
 
     private Set<String> retainedFiles(Snapshot snapshot) {

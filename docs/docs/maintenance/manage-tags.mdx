@@ -187,7 +187,8 @@ CALL sys.repack_tags(table => 'db.events', tag => 'release', dry_run => false);
 ```
 
 Only expired snapshots older than the earliest retained snapshot qualify, and each must
-have exactly one tag on the branch. A newer Parquet partial write must cover the same
+have exactly one tag on the branch. Tags sharing manifests with another branch are skipped.
+A newer Parquet partial write must cover the same
 rows and columns under the same schema.
 
 The procedure preserves tagged data and retention. It removes references without deleting
@@ -196,8 +197,10 @@ files. `obsolete_file_references` may count the same file across multiple tags.
 Use `dry_run => false` only for file-based tags on storage that supports atomic overwrites.
 The procedure updates tag files directly and does not notify a REST catalog that manages tags.
 
-Pause tag reads and changes, snapshot expiration and orphan cleanup. Verify tagged reads
-before resuming cleanup.
+Pause tag reads and changes, branch changes, snapshot expiration and orphan cleanup.
+Apply requires consistent directory listings. File-system clients coordinate branch creation
+from tags through `branch/.tag-operations`. After a crash, remove a stale marker only after
+confirming its operation has stopped. Verify tagged reads before resuming cleanup.
 
 ## Delete Tags
 

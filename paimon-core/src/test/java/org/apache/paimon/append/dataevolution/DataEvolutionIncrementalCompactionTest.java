@@ -89,6 +89,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.TimeZone;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 
@@ -914,6 +915,87 @@ public class DataEvolutionIncrementalCompactionTest extends TableTestBase {
         } finally {
             TimeZone.setDefault(original);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testRepackSkipsSharedBranchManifests(boolean keepTag) throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("release");
+        table.createBranch("dev", "release");
+        FileStoreTable dev = table.switchToBranch("dev");
+        List<InternalRow> expected = read(table);
+        if (keepTag) {
+            update(dev, "c", 500);
+            compactAndExpire(dev);
+            dev = dev.copy(Collections.singletonMap("scan.tag-name", "release"));
+        } else {
+            dev.deleteTag("release");
+        }
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+
+        TagRepacker repacker = new TagRepacker(reopen(table));
+        assertThat(repacker.repack(null, true)).isZero();
+        assertThat(repacker.repack("release", false)).isZero();
+        compactAndExpire(table);
+        assertThat(read(dev)).containsExactlyInAnyOrderElementsOf(expected);
+
+        table.branchManager().dropBranch("dev");
+        table.createBranch("unrelated");
+        assertThat(repacker.repack(null, false)).isOne();
+    }
+
+    @Test
+    public void testBranchCreationDuringRepack() throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("release");
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+        Path path = table.tagManager().tagPath("release");
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public void overwriteFileUtf8(Path target, String content) throws IOException {
+                        if (target.equals(path)) {
+                            CompletableFuture<Void> create =
+                                    CompletableFuture.runAsync(
+                                            () -> table.createBranch("dev", "release"));
+                            assertThatThrownBy(create::join)
+                                    .hasRootCauseInstanceOf(IllegalStateException.class)
+                                    .hasMessageContaining("repack");
+                        }
+                        super.overwriteFileUtf8(target, content);
+                    }
+                };
+        FileStoreTable other = FileStoreTableFactory.create(io, table.location());
+        assertThat(new TagRepacker(other).repack(null, false)).isOne();
+        table.createBranch("dev", "release");
+        assertThat(read(table.switchToBranch("dev"))).hasSize(ROW_COUNT);
+    }
+
+    @Test
+    public void testRepackDuringBranchCreation() throws Exception {
+        FileStoreTable table = writeVersions(false);
+        table.createTag("release");
+        update(table, "c", 400);
+        expireOldSnapshots(table);
+        Path path = table.tagManager().tagPath("release");
+        LocalFileIO io =
+                new LocalFileIO() {
+                    @Override
+                    public void copyFile(Path source, Path target, boolean overwrite)
+                            throws IOException {
+                        if (source.equals(path)) {
+                            assertThatThrownBy(() -> new TagRepacker(table).repack(null, false))
+                                    .hasMessageContaining("branch");
+                        }
+                        super.copyFile(source, target, overwrite);
+                    }
+                };
+        FileStoreTable other = FileStoreTableFactory.create(io, table.location());
+        other.createBranch("dev", "release");
+        assertThat(new TagRepacker(table).repack(null, false)).isZero();
     }
 
     @Test
