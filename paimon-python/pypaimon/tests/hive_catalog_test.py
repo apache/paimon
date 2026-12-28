@@ -91,6 +91,43 @@ def fake_connection(self, endpoint):
     return Connection()
 
 
+def _write(table, data):
+    writer_builder = table.new_batch_write_builder()
+    writer, committer = writer_builder.new_write(), writer_builder.new_commit()
+    try:
+        writer.write_arrow(data)
+        committer.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        committer.close()
+
+
+def test_hive_catalog_rejects_fallback_branch(tmp_path):
+    warehouse = str(tmp_path / 'warehouse')
+    filesystem = CatalogFactory.create({'warehouse': warehouse, 'native.enabled': 'false'})
+    filesystem.create_database('db', False)
+    filesystem.create_table('db.t', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64()), ('p', pa.string())]), partition_keys=['p']), False)
+    main = filesystem.get_table('db.t')
+    main.branch_manager().create_branch('fb')
+    _write(main, pa.table({'id': [1], 'p': ['1']}))
+    _write(filesystem.get_table('db.t$branch_fb'), pa.table({'id': [2], 'p': ['2']}))
+
+    options = {'metastore': 'hive', 'warehouse': warehouse, 'uri': 'thrift://localhost:9083'}
+    with patch.object(HiveCatalog, '_metastore', fake_connection):
+        catalog = CatalogFactory.create(options)
+        catalog._test_metastore = FakeMetastore(main.table_path)
+        for name, expected in [('db.t', 1), ('db.t$branch_fb', 2)]:
+            builder = catalog.get_table(name).new_read_builder()
+            rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+            assert rows.column('id').to_pylist() == [expected]
+
+        fallback = CatalogFactory.create({**options, 'scan.fallback-branch': 'fb'})
+        fallback._test_metastore = catalog._test_metastore
+        with pytest.raises(ValueError, match='Unsupported CoreOption.*scan.fallback-branch'):
+            fallback.get_table('db.t')
+
+
 @pytest.mark.parametrize('properties_location', [False, True])
 @pytest.mark.parametrize('cache_enabled', [False, True])
 @pytest.mark.parametrize('file_format', ['parquet', 'avro'])
@@ -103,14 +140,7 @@ def test_hive_catalog_reads_registered_table(tmp_path, properties_location, cach
     filesystem.create_table('db.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32())]), options={'file.format': file_format}), False)
     source = filesystem.get_table('db.t')
-    writer_builder = source.new_batch_write_builder()
-    writer, committer = writer_builder.new_write(), writer_builder.new_commit()
-    try:
-        writer.write_arrow(pa.table({'id': pa.array([1, 2], type=pa.int32())}))
-        committer.commit(writer.prepare_commit())
-    finally:
-        writer.close()
-        committer.close()
+    _write(source, pa.table({'id': pa.array([1, 2], type=pa.int32())}))
 
     options = {'metastore': 'hive', 'warehouse': str(tmp_path / 'unused'),
                'uri': 'thrift://localhost:9083'}

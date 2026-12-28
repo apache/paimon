@@ -25,7 +25,7 @@ from pypaimon.catalog.catalog_exception import DatabaseNotExistException, TableN
 from pypaimon.catalog.database import Database
 from pypaimon.common.file_io import _is_local_path
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.options import Options
+from pypaimon.common.options import CoreOptions, Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.time_utils import parse_duration
 from pypaimon.filesystem.caching_file_io import CachingFileIO
@@ -166,6 +166,8 @@ class HiveCatalog(Catalog):
 
     def get_table(self, identifier: Union[str, Identifier]):
         identifier = self._identifier(identifier)
+        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
+            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
         if identifier.is_system_table():
             from pypaimon.table.system import system_table_loader
             base_identifier = Identifier.create(
