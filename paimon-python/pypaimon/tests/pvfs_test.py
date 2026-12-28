@@ -143,6 +143,21 @@ class PVFSTest(unittest.TestCase):
                          {expected[0]: b'a.csv', expected[1]: b'b.csv'})
         self.assertEqual(self.pvfs.cat(f"{root}/a.csv"), b'a.csv')
 
+    @parameterized.expand([('file:',), ('file://',)])
+    def test_local_table_listing(self, scheme):
+        root = f"pvfs://{self.catalog}/{self.database}/{self.table}"
+        self.pvfs.mkdir(root)
+        directory = self.temp_path / self.catalog / self.database / self.table
+        self.server.table_path_overrides[f"{self.database}.{self.table}"] = f"{scheme}{directory}"
+        (directory / 'data.csv').write_bytes(b'1,2')
+
+        path = f"{root}/data.csv"
+        self.assertIn(path, self.pvfs.ls(root, detail=False))
+        self.assertIn(path, [entry['name'] for entry in self.pvfs.ls(root)])
+        self.assertEqual(self.pvfs.info(path)['name'], path)
+        self.assertTrue(self.pvfs.exists(path))
+        self.assertEqual(self.pvfs.cat_file(path), b'1,2')
+
     def test_walk_literal_brackets(self):
         root = f"pvfs://{self.catalog}/{self.database}/{self.table}"
         self.pvfs.mkdir(root)
