@@ -214,10 +214,12 @@ class RaySinkTest(unittest.TestCase):
                 'extra': pa.table({'id': ids, 'v': values, 'other': values}),
                 'reordered': pa.table({'v': values, 'id': ids}),
                 'duplicate': pa.Table.from_arrays([ids, values, values], names=['id', 'v', 'v'])}.items():
-            with self.subTest(name), self.assertRaisesRegex(ValueError, "Input schema isn't consistent"):
+            # The native backend reports some column mismatches in its own words
+            with self.subTest(name), self.assertRaisesRegex(
+                    ValueError, "Input schema isn't consistent|invalid for write batch"):
                 self._write_blocks('columns_' + name, fields, block)
 
-        with self.assertRaisesRegex(ValueError, 'contains NULL'):
+        with self.assertRaisesRegex(ValueError, 'contains NULL|[Nn]on-nullable'):
             self._write_blocks('nested_null', [('id', pa.int32()), (
                 'v', pa.struct([pa.field('a', pa.int32(), nullable=False)]))],
                 pa.table({'id': ids, 'v': pa.array([{'a': None}], pa.struct([('a', pa.int64())]))}))
