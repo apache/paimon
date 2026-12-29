@@ -43,6 +43,8 @@ import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.SnapshotManager;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -76,6 +78,27 @@ public class TableScanTest extends ScannerTestBase {
 
         createAppendOnlyTable();
         assertThat(table.newScan()).isInstanceOf(AppendBatchTableScan.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDropStatsWithShard(boolean streaming) throws Exception {
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                StreamTableCommit commit = table.newCommit(commitUser)) {
+            write.write(rowData(1, 10, 100L));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        ReadBuilder builder = table.newReadBuilder().withShard(0, 2);
+        TableScan scan = streaming ? builder.newStreamScan() : builder.newScan();
+        DataSplit split = (DataSplit) scan.plan().splits().get(0);
+        DataFileMeta file = split.dataFiles().get(0);
+        assertThat(file.valueStats()).isNotEqualTo(SimpleStats.EMPTY_STATS);
+
+        builder.dropStats();
+        scan = streaming ? builder.newStreamScan() : builder.newScan();
+        DataSplit stripped = (DataSplit) scan.plan().splits().get(0);
+        assertThat(stripped.dataFiles()).containsExactly(file.copyWithoutStats());
     }
 
     @Test
