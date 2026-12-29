@@ -219,6 +219,7 @@ public class AggregationFieldsTableTest extends TableTestBase {
                         .option("merge-engine", "aggregation")
                         .option("bucket", "1")
                         .option("deletion-vectors.enabled", "true")
+                        .option("fields.price.usd.aggregate-function", "sum")
                         .option("global-index.btree.index-columns", "price.usd")
                         .option("fields.price.usd.index-options", "{\"block-size\":\"64 kb\"}")
                         .option("fields.price.usd.stats-mode", "none")
@@ -227,11 +228,12 @@ public class AggregationFieldsTableTest extends TableTestBase {
         catalog.createTable(identifier("orders"), schema, false);
 
         List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
-        assertThat(rows).hasSize(4);
-        for (InternalRow row : rows) {
-            assertThat(row.getString(2).toString()).isEqualTo("[]");
-            assertThat(row.getString(3).toString()).isEqualTo("[]");
-        }
+        assertThat(rows)
+                .extracting(row -> row.getString(2).toString())
+                .containsExactly("[]", "[]", "[sum]", "[]");
+        assertThat(rows)
+                .extracting(row -> row.getString(3).toString())
+                .containsExactly("[]", "[]", "[fields.price.usd.aggregate-function]", "[]");
     }
 
     @Test
@@ -271,6 +273,34 @@ public class AggregationFieldsTableTest extends TableTestBase {
         expectRow = getExpectedResult(schemaManagerBranch);
         result = read(branchAggregationFieldsTable);
         assertThat(result).containsExactlyElementsOf(expectRow);
+    }
+
+    @Test
+    public void testDottedColumnOptions() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .column("amount.usd", DataTypes.INT())
+                        .column("amount.usd.sum", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.amount.aggregate-function", "max")
+                        .option("fields.amount.usd.aggregate-function", "sum")
+                        .option("fields.amount.usd.sum.fail-on-overflow", "true")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).isEqualTo("[max]");
+        assertThat(rows.get(1).getString(3).toString())
+                .isEqualTo("[fields.amount.aggregate-function]");
+        assertThat(rows.get(2).getString(2).toString()).contains("sum", "true");
+        assertThat(rows.get(2).getString(3).toString())
+                .contains(
+                        "fields.amount.usd.aggregate-function",
+                        "fields.amount.usd.sum.fail-on-overflow");
+        assertThat(rows.get(3).getString(3).toString()).isEqualTo("[]");
     }
 
     @Test

@@ -75,6 +75,21 @@ public class AggregationFieldsTable implements ReadonlyTable {
 
     public static final String AGGREGATION_FIELDS = "aggregation_fields";
 
+    private static final List<String> AGGREGATION_OPTION_SUFFIXES =
+            Arrays.asList(
+                    "." + CoreOptions.AGG_FUNCTION,
+                    "." + CoreOptions.IGNORE_RETRACT,
+                    "." + CoreOptions.SUM_FAIL_ON_OVERFLOW,
+                    "." + CoreOptions.PRODUCT_FAIL_ON_OVERFLOW,
+                    "." + CoreOptions.DISTINCT,
+                    "." + CoreOptions.COUNT_LIMIT,
+                    "." + CoreOptions.NESTED_KEY,
+                    "." + CoreOptions.NESTED_SEQUENCE_FIELD,
+                    "." + CoreOptions.NESTED_KEY_NULL_STRATEGY,
+                    "." + CoreOptions.LIST_AGG_DELIMITER,
+                    "." + CoreOptions.MERGE_MAP_TS_FIELD,
+                    "." + CoreOptions.MERGE_MAP_OVERWRITE_ON_EQUAL_TS);
+
     public static final RowType TABLE_TYPE =
             new RowType(
                     Arrays.asList(
@@ -307,12 +322,23 @@ public class AggregationFieldsTable implements ReadonlyTable {
 
         for (Map.Entry<String, String> entry : inputMap.entrySet()) {
             String[] keys = entry.getKey().split("\\.");
-            if (keys.length > 2 && keys[0].equals("fields")) {
-                String fieldKey = keys[1];
+            if (keys.length > 2 && keys[0].equals(CoreOptions.FIELDS_PREFIX)) {
+                String fieldKey = keys.length == 3 ? keys[1] : fieldName(entry.getKey(), keys[1]);
                 String content = contentSelector.apply(entry);
                 fieldMultimap.put(fieldKey, content);
             }
         }
         return fieldMultimap;
+    }
+
+    private static String fieldName(String key, String firstSegment) {
+        // Both the column name and the option (e.g. sum.fail-on-overflow) can contain dots.
+        for (String suffix : AGGREGATION_OPTION_SUFFIXES) {
+            if (key.endsWith(suffix)) {
+                return key.substring(
+                        CoreOptions.FIELDS_PREFIX.length() + 1, key.length() - suffix.length());
+            }
+        }
+        return firstSegment;
     }
 }
