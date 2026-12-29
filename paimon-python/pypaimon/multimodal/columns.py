@@ -35,7 +35,6 @@ from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.data_evolution_merge_into import WhenMatched, source_col
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
 from pypaimon.write.row_input import normalize_row_ids
 from pypaimon.write.update_validation import check_update_access
 
@@ -282,8 +281,8 @@ def update_columns_by_row_id(owner, data, *, columns):
         table = raw.copy_with_snapshot(operation.snapshot)
         read = table.new_read_builder().with_projection([row_id])
         # Read only the requested row IDs, retaining deletion-vector filtering.
-        plan = read.new_scan().with_row_ranges(Range.to_ranges(row_ids.to_pylist())).plan_all()
-        visible = read.new_read().to_arrow(plan.splits())[row_id]
+        plan = read.new_scan().with_row_ranges(row_ids).plan_all()
+        visible = read.new_read().to_arrow(plan)[row_id]
         missing = pc.is_null(pc.index_in(row_ids, value_set=visible))
         if pc.any(missing).as_py():
             raise ValueError("Row IDs not found or deleted: %s" % row_ids.filter(missing).to_pylist())

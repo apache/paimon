@@ -164,7 +164,7 @@ def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     assert loader.load().catalog_loader() is loader
     with ThreadPoolExecutor(max_workers=4) as pool:
         handles = list(pool.map(lambda _: _native_table(table), range(8)))
-    assert all(t is handles[0] for t in handles)
+    assert all(t is table._native for t in handles)
     with patch('pypaimon_rust.datafusion.PaimonCatalog', side_effect=AssertionError('rebuilt catalog')) as create:
         _write(table, [{'id': 1}])
         assert _read(table) == [1]
@@ -220,8 +220,10 @@ def test_copy_keeps_resolved_table_across_serialization(catalog):
         assert view._native is _native_table(view)
         assert _read(view) == [1]
         assert _native_table(view.copy({})) is _native_table(view)
-        worker = pickle.loads(pickle.dumps(view))
-        assert _native_table(worker) is worker._native
+        with patch.object(RustCatalogLoader, 'native_catalog', side_effect=AssertionError('rebound catalog')):
+            worker = pickle.loads(pickle.dumps(view))
+            assert _native_table(worker) is worker._native
+            assert _native_table(worker.copy({})) is worker._native
         assert _read(worker) == [1]
     assert _read(table) == [1, 2]
 

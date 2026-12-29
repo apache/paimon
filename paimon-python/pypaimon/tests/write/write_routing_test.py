@@ -18,7 +18,8 @@
 """Existing writer APIs stay native without changing query-read policies."""
 
 import json
-from contextlib import ExitStack
+import os
+from contextlib import ExitStack, nullcontext
 from types import ModuleType
 from unittest.mock import Mock, patch
 
@@ -67,25 +68,35 @@ def _writer(table, native_writer, partition=None):
 
 
 @native
-@pytest.mark.parametrize('impl', [None, 'legacy', 'jindo', 'cpp'])
+@pytest.mark.parametrize('impl,missing', [
+    (None, False), ('legacy', False), ('jindo', True), ('cpp', True), ('jindo', False), ('cpp', False)
+])
 @pytest.mark.parametrize('guarded', [False, True])
 @pytest.mark.execution_defaults
-def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl):
+def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl, missing, tmp_path):
     import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
+    from urllib.parse import unquote
 
     from pypaimon.execution.python.rest.rest_token import RESTToken
     from pypaimon.execution.native.table import _native_table
 
+    sdk = impl in ('jindo', 'cpp')
+    if sdk:
+        env = 'PAIMON_JINDO_SDK_LIBRARY' if impl == 'jindo' else 'OSS_CPP_BRIDGE_LIBRARY'
+        library = str(tmp_path / 'missing.so') if missing else os.getenv(env)
+        if not library:
+            pytest.skip(f'Set {env} to test OSS uploads')
     uploads = {}
 
     class Store(BaseHTTPRequestHandler):
         def do_PUT(self):
-            uploads[self.path] = (self.headers.get('x-oss-security-token'),
-                                  self.rfile.read(int(self.headers['Content-Length'])))
+            data = self.rfile.read(int(self.headers['Content-Length']))
+            uploads[unquote(self.path)] = (self.headers.get('x-oss-security-token'), data)
             self.send_response(200)
             self.send_header('ETag', '"test"')
+            self.send_header('Content-Length', '0')
             self.end_headers()
 
         def log_message(self, *args):
@@ -94,22 +105,26 @@ def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl):
     catalog, server = rest_catalog
     original = _table(catalog, 'data-evolution', guarded=guarded)
     # OpenDAL prepends the bucket to the endpoint, forming 127.0.0.1.
-    server.table_path_overrides[original.identifier.get_full_name()] = 'oss://127/segment'
+    # Native SDKs use path-style access, making a backend switch observable.
+    bucket, host = ('bucket', '127.0.0.1') if sdk else ('127', '0.0.1')
+    server.table_path_overrides[original.identifier.get_full_name()] = f'oss://{bucket}/segment'
     options = dict(catalog.context.options.to_map(), **{'data-token.enabled': 'true'})
     if impl is not None:
         options['fs.oss.impl'] = impl
+    if impl == 'jindo':
+        options.update({'fs.jindo.library.path': library, 'fs.oss.second.level.domain.enable': 'true'})
+    elif impl == 'cpp':
+        options.update({'fs.oss.cpp.library.path': library, 'fs.oss.cpp.path-style': 'true'})
     with ThreadingHTTPServer(('127.0.0.1', 0), Store) as store, \
             patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
                   side_effect=AssertionError('Python commit')):
         server.set_table_token(original.identifier, RESTToken({
-            'fs.oss.endpoint': 'http://0.0.1:%s' % store.server_port,
+            'fs.oss.endpoint': f'http://{host}:{store.server_port}',
             'fs.oss.accessKeyId': 'test-ak', 'fs.oss.accessKeySecret': 'test-sk',
             'fs.oss.securityToken': 'test-token', 'fs.oss.region': 'cn-hangzhou',
-            'fs.oss.cpp.library.path': '/unused/oss-cpp.so',
         }, int(time.time() * 1000) + 7_200_000))
         table = CatalogFactory.create(options).get_table(original.identifier).copy({'write-only': 'true'})
         if guarded:
-            # Warm the pinned read cache before the authorization-aware writer uses it.
             table = table._copy_with_snapshot(None)
         handle = _native_table(table)
         assert handle is table._native
@@ -117,23 +132,30 @@ def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl):
         thread = Thread(target=store.serve_forever, args=(0.01,), daemon=True)
         thread.start()
         try:
-            builder = table.new_batch_write_builder()
-            writer, commit = builder.new_write(), builder.new_commit()
-            try:
-                assert isinstance(writer, NativeTableWrite)
-                writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='p', value='test')], schema=SCHEMA))
-                commit.commit(writer.prepare_commit())
-            finally:
-                writer.close()
-                commit.close()
+            expected = 'Jindo' if impl == 'jindo' else 'fs.oss.cpp.library.path'
+            with pytest.raises(ValueError, match=expected) if missing else nullcontext():
+                builder = table.new_batch_write_builder()
+                writer, commit = builder.new_write(), builder.new_commit()
+                try:
+                    assert isinstance(writer, NativeTableWrite)
+                    writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='p', value='test')], schema=SCHEMA))
+                    commit.commit(writer.prepare_commit())
+                finally:
+                    writer.close()
+                    commit.close()
         finally:
             store.shutdown()
             thread.join()
         assert table.catalog_environment.catalog_loader.context().options.to_map().get('fs.oss.impl') == impl
         assert _native_table(table) is handle
+        if missing:
+            assert not uploads
+            return
         assert original.snapshot_manager().get_latest_snapshot().id == 1
         assert any(path.endswith('.parquet') and body.startswith(b'PAR1') for path, (_, body) in uploads.items())
-        assert any(path.startswith('/segment/manifest/') for path in uploads)
+        prefix = '/bucket/segment/' if sdk else '/segment/'
+        assert all(path.startswith(prefix) for path in uploads)
+        assert any(path.startswith(prefix + 'manifest/') for path in uploads)
         assert all(token == 'test-token' for token, _ in uploads.values())
 
 

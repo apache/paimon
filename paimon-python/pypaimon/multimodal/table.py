@@ -648,6 +648,7 @@ class MultimodalTable:
             fn,
             file_io=self.raw_table.file_io,
             all_blob_columns=_blob_columns(self.raw_table),
+            descriptor_columns=self.raw_table.options.blob_descriptor_fields(),
             map_blob_columns=[field.name for field in self.raw_table.fields
                               if is_map_blob_type(field.type)],
             array_blob_columns=[field.name for field in self.raw_table.fields

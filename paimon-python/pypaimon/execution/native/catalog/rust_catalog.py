@@ -19,8 +19,6 @@
 
 import json
 import os
-from threading import Lock
-from types import SimpleNamespace
 from typing import Dict, List, Optional, Union
 from urllib.parse import urlsplit
 
@@ -57,42 +55,13 @@ def _identifier(value):
     return value if isinstance(value, Identifier) else Identifier.from_string(value)
 
 
-class _ProcessLocalHandles:
-    """Keep one handle for the current binding in this process."""
-
-    def __init__(self):
-        self._states = {}
-
-    def __getstate__(self):
-        return {}
-
-    def __setstate__(self, state):
-        self.__init__()
-
-    def get_or_create(self, key, create, *, options=()):
-        # Do not acquire an inherited lock or serialize native clients to workers.
-        pid = os.getpid()
-        states = self._states
-        state = states.get(pid)
-        if state is None:
-            state = states.setdefault(pid, SimpleNamespace(lock=Lock(), key=None, options=(), handle=None))
-            self._states = {pid: state}
-        with state.lock:
-            if state.handle is None or state.key != key or state.options != options:
-                captured = tuple(values.copy() for values in options)
-                state.handle = create()
-                state.key = key
-                state.options = captured
-            return state.handle
-
-
 class RustCatalogLoader(CatalogLoader):
-    """Carry resolved catalog options to workers without serializing clients or locks."""
+    """The Rust catalog restores its own clients when unpickled on a worker."""
 
     def __init__(self, context, config_required):
         self.metastore = context.options.get(CatalogOptions.METASTORE)
         self._context = context
-        self._handles = _ProcessLocalHandles()
+        self._catalog = None
         if self.metastore == 'rest' and config_required:
             from pypaimon_rust.datafusion import PaimonCatalog
             catalog = PaimonCatalog(self._translate_options(), config_required=True)
@@ -100,16 +69,8 @@ class RustCatalogLoader(CatalogLoader):
             self._bind(catalog)
 
     def _bind(self, catalog):
-        self._handles.get_or_create(None, lambda: catalog, options=(self._context.options.to_map(),))
-
-    def __getstate__(self):
-        # Pickle shares the catalog with its tables, including across copies.
-        return self._context, self.native_catalog()
-
-    def __setstate__(self, state):
-        context, catalog = state
-        self.__init__(context, config_required=False)
-        self._bind(catalog)
+        self._properties = self._context.options.to_map().copy()
+        self._catalog = catalog
 
     def context(self):
         return self._context
@@ -124,14 +85,13 @@ class RustCatalogLoader(CatalogLoader):
         return options
 
     def native_catalog(self):
-        def create():
+        if self._catalog is None or self._properties != self._context.options.to_map():
             from pypaimon_rust.datafusion import PaimonCatalog
             effective = self._translate_options()
             if self.metastore == 'filesystem':
                 effective['warehouse'] = native_filesystem_path(effective['warehouse'])
-            return PaimonCatalog(effective, config_required=False)
-
-        return self._handles.get_or_create(None, create, options=(self._context.options.to_map(),))
+            self._bind(PaimonCatalog(effective, config_required=False))
+        return self._catalog
 
     def load(self):
         return RustCatalog(self)

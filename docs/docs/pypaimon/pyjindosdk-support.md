@@ -25,10 +25,11 @@ pip install pyjindosdk
 With Python execution (`native.enabled=false`), PyPaimon selects PyJindoSDK
 automatically when it is installed.
 
-Native execution uses OpenDAL for OSS by default. Set `fs.oss.impl=jindo`
-to use Jindo for native reads or `fs.oss.impl=cpp` to use the C++ reader.
-Rust uses OpenDAL for writes and commits with the endpoint and credentials
-from the catalog or REST data token. You can keep PyJindoSDK installed.
+Native execution uses OpenDAL's built-in OSS service by default. Set
+`fs.oss.impl=jindo` to use Jindo for reads, writes and commits. Install a
+write-capable JindoSDK on every worker. Rust uses the endpoint and credentials
+from the catalog or REST data token. To select OpenDAL explicitly, set
+`fs.oss.impl=legacy`.
 
 With multiprocessing, use `spawn` or initialize PyPaimon inside each worker.
 JindoSDK state created before `fork` cannot be reused.

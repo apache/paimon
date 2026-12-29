@@ -104,14 +104,14 @@ def _read(table, descriptors=False, predicate=None):
 
 
 @native_required
-def test_cached_reads_reuse_handles_and_keep_split_files_lazy(source):
+def test_reads_use_the_owned_table_and_keep_split_files_lazy(source):
     from pypaimon.execution.native.metadata import _native_snapshot
     from pypaimon.execution.native.read.split_adapter import plan_split
 
     loader = source.catalog_environment.catalog_loader
-    first = source._native_table()
     with patch.object(loader, 'native_catalog', side_effect=AssertionError('Rebound the Rust table')):
-        assert source._native_table() is first
+        assert source._native_table() is source._native
+        assert source.copy({})._native_table() is source._native
         snapshot = source.resolve_snapshot()
         split = source.new_read_builder().new_scan().plan().splits()[0]
     with patch('pypaimon.execution.native.metadata.JSON.to_json',
@@ -218,7 +218,7 @@ def test_warm_table_does_not_authorize_caller_supplied_query_auth(source):
 
 
 @pytest.mark.parametrize('changed', ['path', 'identifier', 'schema', 'options', 'file_io'])
-def test_resolved_table_identity_changes_invalidate_cache(changed):
+def test_manual_table_tracks_changes_to_explicit_inputs(changed):
     table = RustTable(LocalFileIO(), Identifier('d', 't'), '/tmp/native-cache-table', TableSchema())
     create = Mock(side_effect=lambda *args, **kwargs: object())
     with patch('pypaimon_rust.datafusion.Table', SimpleNamespace(from_resolved_schema=create)):
@@ -231,7 +231,7 @@ def test_resolved_table_identity_changes_invalidate_cache(changed):
         elif changed == 'schema':
             table.table_schema = TableSchema(1, [DataField(0, 'new', AtomicType('INT'))])
         elif changed == 'options':
-            table = table.copy_without_time_travel({'read.batch-size': '2'})
+            table.table_schema.options['read.batch-size'] = '2'
         else:
             table.file_io = LocalFileIO()
         assert _native_table(table) is not first
@@ -258,7 +258,7 @@ def test_windows_absolute_paths_are_cacheable(path):
     from pypaimon.execution.python.filesystem.binding import PythonFileIOBinding
 
     with patch('pypaimon.execution.python.filesystem.binding.os.path.isabs', side_effect=ntpath.isabs):
-        assert PythonFileIOBinding.storage_cache_key(path, {}) == ()
+        assert PythonFileIOBinding.storage_identity(path, {}) == ()
 
 
 def test_jindo_environment_binding_is_not_reused_after_change(monkeypatch):

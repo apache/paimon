@@ -44,9 +44,10 @@ from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.rust_table import RustTable
 
 handle = Mock()
-handle._with_catalog.return_value = handle
+handle.branch.return_value = 'main'
 table = RustTable(RustFileIO(handle, Options({})), Identifier('db', 't'), '/db/t', TableSchema(), native=handle)
 assert table._native_table() is handle
+handle._with_catalog.assert_not_called()
 assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,

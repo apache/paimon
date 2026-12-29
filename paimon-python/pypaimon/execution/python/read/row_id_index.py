@@ -132,9 +132,13 @@ class PythonRowIdReadIndex:
             raise RuntimeError("Row ids %s disappeared from the read result" % missing)
         return indices
 
-    def select(self, row_ids):
+    def select(self, row_ids, *, exact=False):
         # Older PyArrow scalars do not implement int().
         ids = row_ids.to_pylist() if isinstance(row_ids, (pa.Array, pa.ChunkedArray)) else [int(i) for i in row_ids]
+        if exact:
+            for row_id in ids:
+                if row_id < 0 or row_id not in self:
+                    raise KeyError("Row ID outside Dataset: %s" % row_id)
         ranges = Range.to_ranges(ids)
         return select_indexed_splits(self.splits, self.ranges, self.index, ranges)
 

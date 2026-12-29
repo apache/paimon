@@ -54,7 +54,7 @@ def test_ray_applies_exact_row_filter_before_worker_top_k(table, ray_cluster, ba
         def checked(context, split, scalar_filter=None):
             # These patches run in the actual Ray worker, not on the driver.
             original = AbstractVectorSearchReadImpl._matching_candidate_rows
-            arrow_read = TableRead._new_arrow_batch_reader
+            arrow_read = TableRead._to_managed_arrow_batch_reader
             observed = []
 
             def no_vectors(read, *args, **kwargs):
@@ -67,7 +67,7 @@ def test_ray_applies_exact_row_filter_before_worker_top_k(table, ray_cluster, ba
                 assert all(split.row_range_start <= row_id <= split.row_range_end for row_id in candidates)
                 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
                     DataEvolutionGlobalIndexScanner)
-                with patch.object(TableRead, "_new_arrow_batch_reader", no_vectors), \
+                with patch.object(TableRead, "_to_managed_arrow_batch_reader", no_vectors), \
                         patch.object(DataEvolutionGlobalIndexScanner, "create",
                                      wraps=DataEvolutionGlobalIndexScanner.create) as scan:
                     result = original(reader, candidates, snapshot)

@@ -830,155 +830,25 @@ class PlanTest(unittest.TestCase):
         environment = CatalogEnvironment(
             identifier=identifier, uuid='uuid', catalog_loader=loader,
             supports_version_management=True)
-        table = RustTable(Mock(), identifier, 'oss://bucket/t', TableSchema(), environment)
-        resolved = '{"id": 2, "options": {"blob-as-descriptor": "true"}}'
-        native_table = Mock()
-        native_table.branch.return_value = 'dev'
-        fake_df = ModuleType('pypaimon_rust.datafusion')
-        fake_df.Table = Mock()
-        fake_df.PaimonCatalog = Mock()
-        catalog = fake_df.PaimonCatalog.return_value
-        table._native = native_table
-        native_table._with_catalog.return_value = native_table
-        fake_module = ModuleType('pypaimon_rust')
-        fake_module.datafusion = fake_df
-        self._modules.setitem(sys.modules, 'pypaimon_rust', fake_module)
-        self._modules.setitem(sys.modules, 'pypaimon_rust.datafusion', fake_df)
-        with patch('pypaimon.execution.native.table._resolved_schema_json', return_value=resolved):
+        from pypaimon.execution.native.file_io import RustFileIO
+        native = Mock()
+        native.branch.return_value = 'dev'
+        table = RustTable(RustFileIO(native, Options({})), identifier, 'oss://bucket/t',
+                          TableSchema(), environment, native=native)
+        builder = native.new_read_builder.return_value
+        with patch.object(loader, 'native_catalog', side_effect=AssertionError('reopened catalog')), \
+                patch('pypaimon.execution.native.table._resolved_schema_json',
+                      side_effect=AssertionError('rebuilt schema')):
             for _ in range(3):
-                self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
-            builder = native_table.new_read_builder.return_value
+                self.assertIs(_native_read_builder(table), builder)
             builder.with_snapshot.assert_not_called()
             table._read_snapshot = None
             self.assertIs(_native_read_builder(table), builder.with_snapshot.return_value)
             builder.with_snapshot.assert_called_once_with(None)
             del table._read_snapshot
-            self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
-        fake_df.PaimonCatalog.assert_called_once_with(
-            loader._translate_options(), config_required=False)
-        self.assertEqual(fake_df.PaimonCatalog.call_args[0][0]['fs.oss.impl'], 'cpp')
-        catalog.get_table.assert_not_called()
-        native_table._with_catalog.assert_called_once_with(catalog, branch='dev', schema_json=resolved)
-        native_table.copy_with_resolved_schema.assert_not_called()
-        self.assertEqual(native_table.new_read_builder.call_count, 5)
-
-    def test_process_local_handles_invalidation_and_serialization(self):
-        import pickle
-        from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
-
-        create = Mock(side_effect=object)
-        cache = _ProcessLocalHandles()
-        original = cache.get_or_create('first', create)
-        self.assertIs(cache.get_or_create('first', create), original)
-        replacement = cache.get_or_create('second', create)
-        self.assertIsNot(replacement, original)
-        restored = pickle.loads(pickle.dumps(cache))
-        self.assertEqual(restored._states, {})
-        self.assertIsNot(restored.get_or_create('second', create), replacement)
-        with patch('pypaimon.execution.native.catalog.rust_catalog.os.getpid', return_value=-1):
-            self.assertIsNot(cache.get_or_create('second', create), replacement)
-
-    def test_process_local_handles_lifetime_and_concurrent_access(self):
-        import gc
-        import weakref
-        from concurrent.futures import ThreadPoolExecutor
-        from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
-
-        class NativeTable:
-            pass
-
-        create = Mock(side_effect=NativeTable)
-        cache = _ProcessLocalHandles()
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            tables = list(pool.map(lambda _: cache.get_or_create('first', create), range(8)))
-        self.assertTrue(all(table is tables[0] for table in tables))
-        create.assert_called_once()
-        reference = weakref.ref(tables[0])
-        del tables
-        gc.collect()
-        self.assertIsNotNone(reference())
-        del cache
-        gc.collect()
-        self.assertIsNone(reference())
-
-    def test_process_local_handles_concurrent_first_access_after_fork(self):
-        import multiprocessing
-        import os
-        from threading import Event, Lock, Thread, current_thread
-        from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
-
-        if 'fork' not in multiprocessing.get_all_start_methods():
-            self.skipTest('fork required')
-        context = multiprocessing.get_context('fork')
-        create = Mock(side_effect=object)
-        cache = _ProcessLocalHandles()
-        held, release = Event(), Event()
-
-        def hold_parent_lock():
-            with cache._states[os.getpid()].lock:
-                held.set()
-                release.wait()
-
-        def child(connection):
-            creating, resume = Event(), Event()
-            results = []
-            create.reset_mock()
-
-            def new_lock():
-                if current_thread().name == 'first':
-                    creating.set()
-                    assert resume.wait(5)
-                return Lock()
-
-            def access():
-                results.append(cache.get_or_create('first', create))
-
-            with patch('pypaimon.execution.native.catalog.rust_catalog.Lock', side_effect=new_lock):
-                first = Thread(target=access, name='first', daemon=True)
-                second = Thread(target=access, name='second', daemon=True)
-                first.start()
-                assert creating.wait(5)
-                second.start()
-                second.join(2)
-                second_completed = not second.is_alive()
-                resume.set()
-                first.join(2)
-                connection.send((second_completed, not first.is_alive(),
-                                 len(results) == 2 and results[0] is results[1],
-                                 create.call_count))
-            connection.close()
-
-        cache.get_or_create('first', create)
-        holder = Thread(target=hold_parent_lock, daemon=True)
-        holder.start()
-        self.assertTrue(held.wait(5))
-        receiving, sending = context.Pipe(duplex=False)
-        process = context.Process(target=child, args=(sending,))
-        try:
-            process.start()
-            sending.close()
-            self.assertTrue(receiving.poll(10), 'child deadlocked on inherited lock')
-            self.assertEqual(receiving.recv(), (True, True, True, 1))
-            process.join(5)
-            self.assertEqual(process.exitcode, 0)
-        finally:
-            if process.is_alive():
-                process.terminate()
-                process.join(5)
-            receiving.close()
-            sending.close()
-            release.set()
-            holder.join(5)
-
-    def test_process_local_handles_retries_failed_construction(self):
-        from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
-
-        native_table = object()
-        create = Mock(side_effect=[RuntimeError('unavailable'), native_table])
-        cache = _ProcessLocalHandles()
-        with self.assertRaisesRegex(RuntimeError, 'unavailable'):
-            cache.get_or_create('first', create)
-        self.assertIs(cache.get_or_create('first', create), native_table)
+            self.assertIs(_native_read_builder(table), builder)
+        native._with_catalog.assert_not_called()
+        self.assertEqual(native.new_read_builder.call_count, 5)
 
     def test_plan_keeps_split_and_delays_file_conversion(self):
         keys = [object()]

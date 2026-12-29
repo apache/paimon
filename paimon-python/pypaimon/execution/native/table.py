@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Bind a Python table view to its Rust handle in the current process."""
+"""Use the Rust table directly and resolve manually supplied views when needed."""
 
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.native_support import python_file_io, unsupported_native
@@ -57,35 +57,38 @@ def _native_table(table):
     if loader is not None and type(loader) is not RustCatalogLoader:
         unsupported_native('this catalog or FileIO')
 
-    source, properties, storage = table.identifier, None, ()
-    if type(table.file_io) is not RustFileIO:
-        source, properties, storage = python_file_io(table.file_io).resolve(table)
-    elif loader is None and table._native is None:
-        properties = table.file_io.properties.to_map()
-    schema, branch = table.table_schema, table.current_branch()
+    native, branch = table._native, table.current_branch()
+    source = table.identifier
+    python_io = type(table.file_io) is not RustFileIO
+    if python_io:
+        binding = python_file_io(table.file_io)
+        if loader is None:
+            return binding.standalone_table(table, _standalone_table)
+        source = binding.fuse_identifier(table, rest=loader.metastore == 'rest') or source
 
-    def load():
-        catalog = loader.native_catalog() if loader else None
-        if table._native is not None:
-            changed = table._native_schema != (schema, schema.options)
-            return table._native._with_catalog(
-                catalog, branch=branch, schema_json=_resolved_schema_json(table) if changed else None)
-        encoded = _resolved_schema_json(table)
-        if catalog is not None:
-            path = native_filesystem_path(table.table_path) if loader.metastore == 'filesystem' else table.table_path
-            return catalog.table_from_resolved_schema(
-                (source.get_database_name(), source.get_object_name()), path, encoded, branch=branch)
-        from pypaimon_rust.datafusion import Table
-        # Paths without a catalog identity may contain a literal "$branch_".
-        identity = env.identifier
-        return Table.from_resolved_schema(
-            table.table_path, encoded, branch=branch, database=identity and identity.get_database_name(),
-            table=identity and identity.get_table_name(), options=_options_to_native(properties))
-
-    options = loader.context().options.to_map() if loader else properties
-    key = (table._native, loader, table.file_io, table.table_path, table.identifier, source, env.uuid, schema, storage)
-    native = load() if storage is None else table._native_handle.get_or_create(
-        key, load, options=(schema.options, options) if options is not None else (schema.options,))
+    if native is not None:
+        changed = table._native_schema != (table.table_schema, table.table_schema.options)
+        if not python_io and not changed and native.branch() == branch:
+            return native
+        catalog = loader.native_catalog() if python_io else None
+        encoded = _resolved_schema_json(table) if changed else None
+        native = native._with_catalog(catalog, branch=branch, schema_json=encoded)
+    elif loader is None:
+        return _standalone_table(table, table.file_io.properties.to_map())
+    else:
+        path = native_filesystem_path(table.table_path) if loader.metastore == 'filesystem' else table.table_path
+        native = loader.native_catalog().table_from_resolved_schema(
+            (source.get_database_name(), source.get_object_name()), path, _resolved_schema_json(table), branch=branch)
     if branch != 'main' and native.branch() != branch:
         raise RuntimeError("Native table did not resolve the requested branch")
     return native
+
+
+def _standalone_table(table, properties):
+    from pypaimon_rust.datafusion import Table
+    # Paths without a catalog identity may contain a literal "$branch_".
+    identity = table.catalog_environment.identifier
+    return Table.from_resolved_schema(
+        table.table_path, _resolved_schema_json(table), branch=table.current_branch(),
+        database=identity and identity.get_database_name(), table=identity and identity.get_table_name(),
+        options=_options_to_native(properties))

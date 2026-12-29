@@ -740,6 +740,22 @@ def test_add_columns_keeps_published_schema_if_schema_response_is_lost(frames):
     assert "feature" in frames.catalog.get_table(frames.identifier).field_names
 
 
+def test_scan_accepts_flat_and_chunked_row_ids(frames):
+    read = frames.raw_table.new_read_builder().with_projection(["_ROW_ID"])
+    ids = pa.array([4, 0, 4], type=pa.int64())
+    for selection in (ids, pa.chunked_array([ids]), pa.chunked_array([ids[:1], ids[1:]])):
+        scan = read.new_scan().with_row_ranges(selection)
+        assert sorted(read.new_read().to_arrow(scan.plan_all())["_ROW_ID"].to_pylist()) == [0, 4]
+        scan.file_scanner.with_row_ranges(selection)
+        assert sorted(read.new_read().to_arrow(scan.plan())["_ROW_ID"].to_pylist()) == [0, 4]
+
+    assert not read.new_scan().with_row_ranges(ids[:0]).plan_all().splits()
+    with pytest.raises(ValueError, match="null"):
+        read.new_scan().with_row_ranges(pa.array([1, None]))
+    with pytest.raises(TypeError, match="int64"):
+        read.new_scan().with_row_ranges(ids.cast(pa.int32()))
+
+
 def test_schema_only_projection_retains_live_rows_and_row_id_filters(frames):
     frames.delete("id = 1")
     frames.add_columns(pa.schema([("feature", pa.int64())]))

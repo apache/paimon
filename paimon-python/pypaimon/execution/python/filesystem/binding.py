@@ -44,17 +44,26 @@ class PythonFileIOBinding:
         kind = type(self.delegate)
         return kind in _SCHEMA_FILE_IO or kind is OssFileIO or (rest and kind is FuseLocalFileIO)
 
-    def resolve(self, table):
-        """Return the source identifier, standalone properties and storage cache key."""
-        loader = table.catalog_environment.catalog_loader
-        if loader is not None:
-            source = self.fuse_identifier(table, rest=loader.metastore == 'rest')
-            return source or table.identifier, None, ()
+    def standalone_table(self, table, create):
+        """A manually supplied FileIO can change credentials independently of the table."""
         if type(self.file_io) not in _SCHEMA_FILE_IO:
             from pypaimon.common.native_support import unsupported_native
             unsupported_native('this catalog or FileIO')
         properties = self.file_io.properties.to_map()
-        return table.identifier, properties, self.storage_cache_key(table.table_path, properties)
+        storage = self.storage_identity(table.table_path, properties)
+        if storage is None:
+            return create(table, properties)
+        identity = (self.file_io, table.identifier, table.table_path, storage)
+        schema = table.table_schema
+        if (table._native is not None and table._native_schema == (schema, schema.options)
+                and getattr(table, '_standalone_binding', None) == (identity, properties)):
+            return table._native
+        properties = properties.copy()
+        native = create(table, properties)
+        table._native = native
+        table._native_schema = (schema, schema.options.copy())
+        table._standalone_binding = (identity, properties)
+        return native
 
     def fuse_identifier(self, table, *, rest):
         if not isinstance(self.delegate, FuseLocalFileIO):
@@ -74,7 +83,7 @@ class PythonFileIOBinding:
             return table._native.uuid()
 
     @staticmethod
-    def storage_cache_key(path, options):
+    def storage_identity(path, options):
         """Only local paths and explicitly credentialed OSS clients can be reused."""
         if os.path.isabs(path):
             return ()
