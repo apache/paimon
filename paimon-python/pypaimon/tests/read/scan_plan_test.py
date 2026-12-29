@@ -705,7 +705,7 @@ class PlanTest(unittest.TestCase):
         })
 
     @patch(
-        'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True)
+        'pypaimon.common.jindo.JINDO_AVAILABLE', True)
     def test_plan_prefers_installed_jindo_for_oss(self):
         table = Mock(table_path='oss://bucket/table')
         table.catalog_environment.catalog_loader = _rust_loader(
@@ -717,7 +717,7 @@ class PlanTest(unittest.TestCase):
         })
 
     @patch(
-        'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', False)
+        'pypaimon.common.jindo.JINDO_AVAILABLE', False)
     def test_plan_uses_opendal_without_jindo(self):
         table = Mock(table_path='oss://bucket/table')
         table.catalog_environment.catalog_loader = _rust_loader(
@@ -728,7 +728,7 @@ class PlanTest(unittest.TestCase):
         })
 
     @patch(
-        'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True)
+        'pypaimon.common.jindo.JINDO_AVAILABLE', True)
     def test_plan_respects_explicit_legacy_oss(self):
         table = Mock(table_path='oss://bucket/table')
         table.catalog_environment.catalog_loader = _rust_loader(
@@ -754,7 +754,7 @@ class PlanTest(unittest.TestCase):
             table.catalog_environment.catalog_loader = _rust_loader(
                 CatalogContext.create_from_options(options))
             with patch.object(OssFileIO, '_initialize_oss_fs'), patch(
-                    'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True):
+                    'pypaimon.common.jindo.JINDO_AVAILABLE', True):
                 table.file_io = OssFileIO(table.table_path, options)
                 native_options = _catalog_options(table)
             for key, value in options.to_map().items():

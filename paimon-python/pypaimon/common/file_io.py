@@ -30,6 +30,10 @@ from pypaimon.common.options import Options
 _LOG = logging.getLogger(__name__)
 
 
+class LegacyOssDirectoryListingError(RuntimeError):
+    """Raised when legacy PyArrow OSS cannot enumerate a directory."""
+
+
 def _is_local_path(path):
     from urllib.parse import urlparse
 
@@ -439,59 +443,5 @@ class FileIO(ABC):
         - PyArrowFileIO for other remote file systems (s3://, gs://, ...),
           and for HDFS when explicitly requested via hdfs.client.impl=pyarrow
         """
-        import os as _os
-        from urllib.parse import urlparse
-
-        from pypaimon.common.options.config import CatalogOptions
-
-        opts = catalog_options or Options({})
-        if opts.get(CatalogOptions.RESOLVING_FILE_IO_ENABLED):
-            from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-            return ResolvingFileIO(opts)
-
-        uri = urlparse(path)
-        scheme = uri.scheme
-
-        if _is_local_path(path):
-            from pypaimon.filesystem.local_file_io import LocalFileIO
-            return LocalFileIO(path, catalog_options)
-
-        if scheme in ("hdfs", "viewfs"):
-            from pypaimon.common.options.config import HdfsOptions
-            impl_source = "hdfs.client.impl option"
-            # Treat an empty option value the same as "unset" so callers can
-            # blank it out (common in templated configs) without tripping
-            # the unsupported-impl branch.
-            impl_value = opts.to_map().get(HdfsOptions.HDFS_CLIENT_IMPL.key())
-            if not impl_value:
-                impl_value = _os.environ.get("PYPAIMON_HDFS_IMPL")
-                impl_source = "PYPAIMON_HDFS_IMPL env var"
-            if not impl_value:
-                impl_value = HdfsOptions.HDFS_CLIENT_IMPL.default_value()
-                impl_source = "default"
-            impl = impl_value.lower()
-            if impl == "native":
-                try:
-                    from pypaimon.filesystem.hdfs_native_file_io import \
-                        HdfsNativeFileIO
-                    return HdfsNativeFileIO(path, opts)
-                except (ImportError, RuntimeError) as e:
-                    fallback = opts.get(HdfsOptions.HDFS_CLIENT_FALLBACK_TO_PYARROW)
-                    if not fallback:
-                        raise
-                    logging.getLogger(__name__).warning(
-                        "Native HDFS backend init failed, falling back to "
-                        "pyarrow: %s", e,
-                    )
-            elif impl != "pyarrow":
-                raise ValueError(
-                    f"Unsupported hdfs.client.impl '{impl_value}' "
-                    f"(from {impl_source}). Supported: 'native', 'pyarrow'."
-                )
-
-        if scheme == "oss":
-            from pypaimon.filesystem.oss_file_io import OssFileIO
-            return OssFileIO(path, opts)
-
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-        return PyArrowFileIO(path, opts)
+        from pypaimon.execution.python.filesystem.factory import create_file_io
+        return create_file_io(path, catalog_options)

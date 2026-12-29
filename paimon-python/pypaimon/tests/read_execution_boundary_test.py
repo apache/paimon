@@ -96,10 +96,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
 
         class RejectPythonRead(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname.startswith('pypaimon.execution.python') or fullname in {
-                    'pypaimon.filesystem.local_file_io', 'pypaimon.filesystem.pyarrow_file_io',
-                    'pypaimon.filesystem.resolving_file_io', 'pypaimon.filesystem.caching_file_io',
-                }:
+                if fullname.startswith(('pypaimon.execution.python', 'pypaimon.filesystem.')):
                     raise AssertionError('Python execution imported: ' + fullname)
 
         sys.meta_path.insert(0, RejectPythonRead())

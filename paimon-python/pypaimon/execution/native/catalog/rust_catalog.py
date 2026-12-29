@@ -563,7 +563,7 @@ def native_filesystem_path(path):
     # Python accepts encoded file URIs as warehouse/table roots. Rust FileIO
     # treats '%' literally to preserve partition values such as pt=a%2Fb.
     if path.startswith('file:') and ('%' in path or not path.startswith('file:/')):
-        from pypaimon.filesystem.uri_utils import local_path
+        from pypaimon.common.uri_utils import local_path
         return str(local_path(path))
     return path
 
@@ -580,11 +580,11 @@ def native_file_io_supported(file_io, *, rest=False):
     if type(file_io) is RustFileIO:
         return not any(name in vars(file_io) for name in hooks)
 
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.filesystem.local_file_io import LocalFileIO
-    from pypaimon.filesystem.oss_file_io import OssFileIO
-    from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-    from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+    from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+    from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+    from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
+    from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
 
     if type(file_io) is CachingFileIO:
         if any(name in vars(file_io) for name in hooks):
@@ -592,7 +592,7 @@ def native_file_io_supported(file_io, *, rest=False):
         file_io = file_io._delegate
     types = (RustFileIO, LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
     if rest:
-        from pypaimon.filesystem.local_file_io import FuseLocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
         types += (FuseLocalFileIO,)
     return type(file_io) in types and not any(name in vars(file_io) for name in hooks)
 

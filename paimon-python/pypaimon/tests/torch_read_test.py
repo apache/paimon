@@ -991,7 +991,7 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(expected[1], restored[1])
 
         # Exercise the OSS scheduling policy using the same local payloads.
-        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(io)), \
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(io)), \
                 patch('os.sched_getaffinity', return_value={0, 1}, create=True), \
                 patch.object(io, 'read_blobs_concurrent', wraps=io.read_blobs_concurrent) as fetch:
             auto = read.to_torch(splits)
@@ -1139,7 +1139,7 @@ class TorchReadTest(unittest.TestCase):
             dataset.close()
 
         # Use the real local BLOBs with automatic OSS scheduling.
-        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(table.file_io)), \
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(table.file_io)), \
                 patch('os.sched_getaffinity', return_value={0, 1}, create=True):
             self.assertEqual(rows[1], dataset[1])
             parent_cache = dataset._scalar_cache

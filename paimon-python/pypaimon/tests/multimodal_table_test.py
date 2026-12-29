@@ -904,7 +904,7 @@ class MultimodalTableTest(unittest.TestCase):
                 states = [SimpleNamespace(st_mode=0o100644, st_dev=1, st_ino=2,
                                           st_size=5, st_mtime_ns=i, st_ctime_ns=i) for i in (1, 2)]
                 with patch.object(os, "name", platform), \
-                        patch("pypaimon.filesystem.uri_utils.Path",
+                        patch("pypaimon.common.uri_utils.Path",
                               PureWindowsPath if platform == "nt" else PurePosixPath), \
                         patch("os.stat", side_effect=states) as stat, \
                         patch.object(factory, "create", return_value=reader), \

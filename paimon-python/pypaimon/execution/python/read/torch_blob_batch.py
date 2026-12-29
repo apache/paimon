@@ -40,7 +40,7 @@ def _range_session(dataset):
     with range_read_session.SESSION_INIT_LOCK:
         session = getattr(dataset, '_io_session', None)
         if session is None or session.pid != pid:
-            from pypaimon.filesystem.oss_file_io import OssFileIO
+            from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
             read = getattr(dataset, 'table_read', None)
             auto_oss = (read is not None and dataset._blob_parallelism is None
                         and isinstance(read.table.file_io, OssFileIO))

@@ -52,7 +52,7 @@ def _uninstall_fake_hdfs_native():
     sys.modules.pop("hdfs_native.fsspec", None)
     # Also drop the cached HdfsNativeFileIO so a re-import sees the new fake
     sys.modules.pop(
-        "pypaimon.filesystem.hdfs_native_file_io", None)
+        "pypaimon.execution.python.filesystem.hdfs_native_file_io", None)
 
 
 class HdfsOptionsTest(unittest.TestCase):
@@ -92,7 +92,7 @@ class HdfsNativeFileIORoutingTest(unittest.TestCase):
     def test_explicit_pyarrow_routes_to_pyarrow(self):
         # No hdfs-native module needed; should go straight to pyarrow.
         with patch(
-            "pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
+            "pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
             return_value=None,
         ):
             fio = FileIO.get(
@@ -105,7 +105,7 @@ class HdfsNativeFileIORoutingTest(unittest.TestCase):
         # Simulate the missing optional SDK even when it is installed locally.
         _uninstall_fake_hdfs_native()
         with patch.dict(sys.modules, {"hdfs_native": None}), patch(
-            "pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
+            "pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
             return_value=None,
         ):
             fio = FileIO.get("hdfs://ns/foo", Options({}))
@@ -130,7 +130,7 @@ class HdfsNativeFileIORoutingTest(unittest.TestCase):
     def test_env_var_override_when_option_absent(self):
         _install_fake_hdfs_native()
         with patch(
-            "pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
+            "pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO.__init__",
             return_value=None,
         ):
             with patch.dict(os.environ, {"PYPAIMON_HDFS_IMPL": "pyarrow"}):
@@ -235,7 +235,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
         _, kwargs = self._client_cls.call_args
         self.assertEqual(kwargs.get("config_dir"), "/opt/conf")
 
-    @patch("pypaimon.filesystem._kerberos.subprocess.run")
+    @patch("pypaimon.execution.python.filesystem._kerberos.subprocess.run")
     def test_kerberos_principal_keytab_triggers_kinit(self, mock_kinit):
         mock_kinit.return_value = MagicMock()
         with tempfile.NamedTemporaryFile(suffix=".keytab") as keytab_file:
@@ -261,7 +261,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
             })
         self.assertIn("must be both set or both unset", str(ctx.exception))
 
-    @patch("pypaimon.filesystem._kerberos.subprocess.run")
+    @patch("pypaimon.execution.python.filesystem._kerberos.subprocess.run")
     def test_kerberos_preserves_FILE_prefix_on_krb5ccname(self, mock_kinit):
         # If KRB5CCNAME had a `FILE:` qualifier, the rewrite after kinit
         # must keep it so GSSAPI cache-type detection isn't perturbed.
@@ -277,9 +277,9 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
                 self.assertEqual(
                     os.environ["KRB5CCNAME"], "FILE:/tmp/kc_test")
 
-    @patch("pypaimon.filesystem._kerberos.get_ticket_cache_path",
+    @patch("pypaimon.execution.python.filesystem._kerberos.get_ticket_cache_path",
            return_value="/tmp/freshly_kinit_cache")
-    @patch("pypaimon.filesystem._kerberos.subprocess.run")
+    @patch("pypaimon.execution.python.filesystem._kerberos.subprocess.run")
     def test_kerberos_warns_when_overwriting_different_cache(
         self, mock_kinit, _mock_cache,
     ):
@@ -292,7 +292,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
                             {"KRB5CCNAME": "/tmp/some_other_cache"},
                             clear=True):
                 with self.assertLogs(
-                    "pypaimon.filesystem.hdfs_native_file_io",
+                    "pypaimon.execution.python.filesystem.hdfs_native_file_io",
                     level="WARNING",
                 ) as log_ctx:
                     self._make("hdfs://ns1/foo", {
@@ -305,9 +305,9 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
                     log_ctx.output,
                 )
 
-    @patch("pypaimon.filesystem._kerberos.get_ticket_cache_path",
+    @patch("pypaimon.execution.python.filesystem._kerberos.get_ticket_cache_path",
            return_value="/tmp/kc_test")
-    @patch("pypaimon.filesystem._kerberos.subprocess.run")
+    @patch("pypaimon.execution.python.filesystem._kerberos.subprocess.run")
     def test_kerberos_no_warning_when_cache_unchanged(
         self, mock_kinit, _mock_cache,
     ):
@@ -321,7 +321,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
                 # assertNoLogs is 3.10+; patch warning explicitly so older
                 # interpreters keep working too.
                 logger = _logging.getLogger(
-                    "pypaimon.filesystem.hdfs_native_file_io")
+                    "pypaimon.execution.python.filesystem.hdfs_native_file_io")
                 with patch.object(logger, "warning") as warn:
                     self._make("hdfs://ns1/foo", {
                         "security.kerberos.login.principal": "user@REALM",

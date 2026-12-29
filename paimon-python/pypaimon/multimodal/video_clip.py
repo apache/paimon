@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Iterable, Iterator, Optional
 from urllib.parse import urlsplit
 
 from pypaimon.common.file_io import FileIO
-from pypaimon.filesystem.uri_utils import table_relative_path
+from pypaimon.common.uri_utils import table_relative_path
 from pypaimon.multimodal._video_clip_mp4 import VideoClipError, build_plan
 from pypaimon.table.row.blob import BlobDescriptor, OffsetInputStream, VideoFrameDescriptor
 

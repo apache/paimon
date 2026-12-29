@@ -43,7 +43,7 @@ class RustFileIO(FileIO):
     def to_filesystem_path(self, path):
         path = str(path)
         if path.startswith('file:'):
-            from pypaimon.filesystem.uri_utils import local_path
+            from pypaimon.common.uri_utils import local_path
             return str(local_path(path))
         return path
 

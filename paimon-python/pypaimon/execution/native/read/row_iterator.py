@@ -37,12 +37,13 @@ class _NativeBlobRef(BlobRef):
 
 def native_blob_ref(table, descriptor, ref=None):
     if ref is not None:
-        from pypaimon.filesystem.local_file_io import LocalFileIO
         reader = ref.uri_reader
-        if not (type(reader) is HttpUriReader or
-                (type(reader) is NativeUriReader and reader.file_io is table.file_io) or
-                (type(reader) is FileUriReader and
-                 (reader.file_io is table.file_io or type(reader.file_io) is LocalFileIO))):
+        supported = type(reader) is HttpUriReader or (
+            type(reader) in (FileUriReader, NativeUriReader) and reader.file_io is table.file_io)
+        if not supported and type(reader) is FileUriReader:
+            from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+            supported = type(reader.file_io) is LocalFileIO
+        if not supported:
             raise NotImplementedError("Custom audio URI readers require native.enabled=false.")
     return _NativeBlobRef(NativeUriReader(table.file_io), descriptor)
 

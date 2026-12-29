@@ -155,7 +155,7 @@ class MultimodalTable:
             from pypaimon.multimodal.blob_read import open_blob
             from pypaimon.table.row.blob import BlobDescriptor
             from pypaimon.common.file_io import _is_local_path
-            from pypaimon.filesystem.uri_utils import local_path
+            from pypaimon.common.uri_utils import local_path
             from pypaimon.multimodal.video import (
                 _inspect_video_frames, _require_video_av, _raw_video_time_base, _remux_raw_hevc,
             )

@@ -557,7 +557,7 @@ class PythonTableRead:
                 or split.is_streaming or any(split.data_deletion_files or ())):
             return None
 
-        from pypaimon.filesystem.oss_file_io import OssFileIO
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
         # Limit a candidate file to at most 512 KiB of integer values.
         if (type(table.file_io) is not OssFileIO
                 or any(f.external_path is not None or f.row_count * len(fields) > 65536 for f in split.files)):

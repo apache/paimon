@@ -29,6 +29,11 @@ and `table.branch_manager()` to share the table's backend and branch. The existi
 manager imports and direct constructors remain available for compatibility.
 Constructing a manager directly from a Python `FileIO` uses the Python implementation.
 
+Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
+Existing imports such as `from pypaimon.filesystem.local_file_io import LocalFileIO`
+and pickles using those paths remain supported. The fsspec entry point stays
+at `pypaimon.filesystem.pvfs`.
+
 Native writers and bucket routers accept chunked `pyarrow.Table` inputs directly.
 Existing `RecordBatch` inputs and custom `write_arrow_batch` hooks are supported.
 For row-ID updates, pass the scan plan directly to reuse the captured Rust splits.

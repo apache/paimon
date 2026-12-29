@@ -72,9 +72,7 @@ def _catalog_options(table) -> dict:
         raise ValueError("native_plan requires an exact built-in catalog loader")
     normalized = loader.native_options()
     if str(getattr(table, 'table_path', '')).startswith('oss://'):
-        from pypaimon.filesystem.jindo_file_system_handler import (
-            JINDO_AVAILABLE,
-        )
+        from pypaimon.common.jindo import JINDO_AVAILABLE
         impl = normalized.get(OssOptions.OSS_IMPL.key())
         if JINDO_AVAILABLE and (impl is None or impl.lower() == 'jindo'):
             normalized[OssOptions.OSS_IMPL.key()] = 'jindo'
@@ -101,9 +99,9 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
         if type(environment) is not CatalogEnvironment:
             return None
         if type(table.file_io) is not RustFileIO:
-            from pypaimon.filesystem.local_file_io import LocalFileIO
-            from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-            from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+            from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+            from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
+            from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
             if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
                 return None
         return _options_to_native(table.file_io.properties.to_map())
@@ -172,10 +170,10 @@ def _validate_native_fuse_binding(table):
     if type(table.file_io) is RustFileIO:
         return
 
-    from pypaimon.filesystem.fuse_support import FusePathResolver
+    from pypaimon.execution.python.filesystem.fuse_support import FusePathResolver
     from pypaimon.common.identifier import Identifier
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO
+    from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO
 
     file_io = table.file_io
     if type(file_io) is CachingFileIO:

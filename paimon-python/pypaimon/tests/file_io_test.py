@@ -39,7 +39,7 @@ class FileIOFactoryTest(unittest.TestCase):
         paths = [r"C:\warehouse", "C:/warehouse", r"d:\warehouse", "D:/warehouse",
                  "C:warehouse", "C:", r"C:\data set\episode%23#copy.txt"]
         with patch.object(os, "name", "nt"), \
-                patch('pypaimon.filesystem.local_file_io.LocalFileIO') as local_io:
+                patch('pypaimon.execution.python.filesystem.local_file_io.LocalFileIO') as local_io:
             for location in paths:
                 with self.subTest(location=location):
                     self.assertIs(FileIO.get(location, options), local_io.return_value)
@@ -49,7 +49,7 @@ class FileIOFactoryTest(unittest.TestCase):
         options = Options({})
         paths = ["warehouse", "./warehouse", "/tmp/warehouse", "file:///tmp/warehouse",
                  "file:///C:/warehouse", r"\\server\share\warehouse", "//server/share/warehouse"]
-        with patch('pypaimon.filesystem.local_file_io.LocalFileIO') as local_io:
+        with patch('pypaimon.execution.python.filesystem.local_file_io.LocalFileIO') as local_io:
             for location in paths:
                 with self.subTest(location=location):
                     self.assertIs(FileIO.get(location, options), local_io.return_value)
@@ -58,7 +58,7 @@ class FileIOFactoryTest(unittest.TestCase):
     def test_drive_letters_are_not_local_schemes_on_posix(self):
         options = Options({})
         with patch.object(os, "name", "posix"), \
-                patch('pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO') as remote_io:
+                patch('pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO') as remote_io:
             for location in [r"C:\warehouse", "C:/warehouse", "x:relative"]:
                 with self.subTest(location=location):
                     self.assertIs(FileIO.get(location, options), remote_io.return_value)
@@ -67,7 +67,7 @@ class FileIOFactoryTest(unittest.TestCase):
     def test_remote_uris_are_not_windows_drive_paths(self):
         options = Options({})
         with patch.object(os, "name", "nt"), \
-                patch('pypaimon.filesystem.pyarrow_file_io.PyArrowFileIO') as remote_io:
+                patch('pypaimon.execution.python.filesystem.pyarrow_file_io.PyArrowFileIO') as remote_io:
             for location in ["c://server/warehouse", "s3://bucket/warehouse",
                              "gs://bucket/warehouse", "custom://server/warehouse"]:
                 with self.subTest(location=location):
@@ -656,8 +656,8 @@ class HdfsFileIOTest(unittest.TestCase):
         file_io.properties = Options({})
         return file_io
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_viewfs_uses_default_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -665,8 +665,8 @@ class HdfsFileIOTest(unittest.TestCase):
             self._make_file_io()._initialize_hdfs_fs('viewfs', 'clusterName')
         mock_hadoop_fs.assert_called_once_with(host='default', port=0, user='hadoop')
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_viewfs_without_netloc_uses_default_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -674,8 +674,8 @@ class HdfsFileIOTest(unittest.TestCase):
             self._make_file_io()._initialize_hdfs_fs('viewfs', '')
         mock_hadoop_fs.assert_called_once_with(host='default', port=0, user='hadoop')
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_hdfs_with_port_uses_explicit_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -683,8 +683,8 @@ class HdfsFileIOTest(unittest.TestCase):
             self._make_file_io()._initialize_hdfs_fs('hdfs', 'namenode:8020')
         mock_hadoop_fs.assert_called_once_with(host='namenode', port=8020, user='hadoop')
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_hdfs_ha_nameservice_without_port_uses_default_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
@@ -692,8 +692,8 @@ class HdfsFileIOTest(unittest.TestCase):
             self._make_file_io()._initialize_hdfs_fs('hdfs', 'nameservice1')
         mock_hadoop_fs.assert_called_once_with(host='default', port=0, user='hadoop')
 
-    @patch('pypaimon.filesystem.pyarrow_file_io.subprocess.run')
-    @patch('pypaimon.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.subprocess.run')
+    @patch('pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.HadoopFileSystem')
     def test_hdfs_without_netloc_uses_default_host(self, mock_hadoop_fs, mock_run):
         mock_run.return_value = MagicMock(stdout='/opt/hadoop/share/hadoop/common/*')
         mock_hadoop_fs.return_value = MagicMock()
