@@ -217,7 +217,7 @@ def validate_predicate_paths(predicate, projection):
 
 
 def predicate_for_physical_fields(predicate: Optional[Predicate], fields: List[DataField]) -> Optional[Predicate]:
-    """Bind projected top-level leaves; omit nested leaves from file pruning.
+    """Bind top-level leaves to the scan schema; omit nested leaves from file pruning.
 
     Like Java's NestedFieldTransform, a nested ROW leaf cannot use the parent
     column's stats, bucket key or scalar index. Its flat output name can also
@@ -235,10 +235,15 @@ def predicate_for_physical_fields(predicate: Optional[Predicate], fields: List[D
                    else PredicateBuilder.or_predicates)
         return combine(kept)
     if not predicate.field_path:
-        return predicate
-    if len(predicate.field_path) != 1:
+        # The scan schema may order columns differently from the predicate's source schema.
+        index = predicate.index
+        if index is None or (0 <= index < len(fields) and fields[index].name == predicate.field):
+            return predicate
+        name = predicate.field
+    elif len(predicate.field_path) == 1:
+        name = predicate.field_path[0]
+    else:
         return None
-    name = predicate.field_path[0]
     index = next((index for index, field in enumerate(fields) if field.name == name), None)
     if index is None:
         # Synthesized row-tracking columns are absent from table.fields but

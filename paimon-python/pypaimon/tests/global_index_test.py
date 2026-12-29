@@ -458,6 +458,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
             method="equal", index=0, field="id", literals=[1])
         scanner.read_manifest_entries = unittest.mock.MagicMock(return_value=[])
         scanner.table = unittest.mock.Mock()
+        scanner.table.fields = [DataField(0, 'id', AtomicType('INT'))]
         scanner.target_split_size = 1
         scanner.open_file_cost = 1
         scanner._deletion_files_map = unittest.mock.MagicMock(return_value={})
