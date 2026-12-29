@@ -21,7 +21,7 @@ import shutil
 import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 import pyarrow
 import pyarrow.fs as pafs
@@ -30,25 +30,8 @@ from pypaimon.common.file_io import FileIO, create_temp_path, normalize_naive_da
 from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import UriReaderFactory
 from pypaimon.filesystem.local import PaimonLocalFileSystem
+from pypaimon.filesystem.uri_utils import _file_uri_path, local_path  # noqa: F401 (legacy import)
 from pypaimon.schema.data_types import PyarrowFieldParser
-
-
-def _file_uri_path(parsed, windows=None) -> str:
-    """Decode a file URI path, preserving Windows drives and UNC hosts."""
-    if windows is None:
-        windows = os.name == "nt"
-    if windows:
-        from nturl2path import url2pathname as windows_url2pathname
-        if parsed.netloc and not parsed.netloc.endswith(":"):
-            value = "//%s%s" % (parsed.netloc, parsed.path)
-        elif parsed.netloc:
-            value = "/%s%s" % (parsed.netloc, parsed.path)
-        else:
-            value = parsed.path
-        return windows_url2pathname(value)
-    if parsed.netloc and parsed.netloc != "localhost":
-        return "//%s%s" % (parsed.netloc, unquote(parsed.path))
-    return unquote(parsed.path)
 
 
 class LocalFileIO(FileIO):
@@ -74,29 +57,8 @@ class LocalFileIO(FileIO):
     def create():
         return LocalFileIO()
     
-    @staticmethod
-    def _to_file(path: str) -> Path:
-        parsed = urlparse(path)
-        
-        if parsed.scheme and len(parsed.scheme) == 1 and not parsed.netloc:
-            return Path(path)
-        
-        if parsed.scheme == 'file' and parsed.netloc and parsed.netloc.endswith(':'):
-            drive_letter = parsed.netloc.rstrip(':')
-            path_part = unquote(parsed.path).lstrip('/') if parsed.path else ''
-            if path_part:
-                return Path(f"{drive_letter}:/{path_part}")
-            else:
-                return Path(f"{drive_letter}:")
-        
-        local_path = (
-            _file_uri_path(parsed) if parsed.scheme == 'file' else path)
-        
-        if not local_path:
-            return Path(".")
-        
-        return Path(local_path)
-    
+    _to_file = staticmethod(local_path)
+
     def new_input_stream(self, path: str):
         if self.logger.isEnabledFor(logging.DEBUG):
             self.logger.debug(f"Invoking new_input_stream for {path}")

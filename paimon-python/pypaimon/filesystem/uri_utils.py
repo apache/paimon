@@ -14,11 +14,43 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""URI path containment shared by managed BLOB readers and presigning."""
+"""URI conversion and path containment for filesystem and BLOB consumers."""
 
+import os
 import posixpath
 import re
-from urllib.parse import urlparse
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+
+def _file_uri_path(parsed, windows=None) -> str:
+    """Decode a file URI path, preserving Windows drives and UNC hosts."""
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        from nturl2path import url2pathname as windows_url2pathname
+        if parsed.netloc and not parsed.netloc.endswith(":"):
+            value = "//%s%s" % (parsed.netloc, parsed.path)
+        elif parsed.netloc:
+            value = "/%s%s" % (parsed.netloc, parsed.path)
+        else:
+            value = parsed.path
+        return windows_url2pathname(value)
+    if parsed.netloc and parsed.netloc != "localhost":
+        return "//%s%s" % (parsed.netloc, unquote(parsed.path))
+    return unquote(parsed.path)
+
+
+def local_path(path: str) -> Path:
+    """Keep plain filesystem paths literal and decode file URI escapes once."""
+    parsed = urlparse(path)
+    if parsed.scheme != "file":
+        return Path(path)
+    if parsed.netloc.endswith(":"):
+        drive = parsed.netloc.rstrip(":")
+        rest = unquote(parsed.path).lstrip("/")
+        return Path(f"{drive}:/{rest}" if rest else f"{drive}:")
+    return Path(_file_uri_path(parsed))
 
 
 def normalize_uri_path(path):

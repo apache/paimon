@@ -29,7 +29,7 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import UriReaderFactory
-from pypaimon.filesystem.local_file_io import _file_uri_path
+from pypaimon.filesystem.uri_utils import _file_uri_path
 from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.source_utils import (

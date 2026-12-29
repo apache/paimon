@@ -96,7 +96,10 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
 
         class RejectPythonRead(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname.startswith('pypaimon.execution.python'):
+                if fullname.startswith('pypaimon.execution.python') or fullname in {
+                    'pypaimon.filesystem.local_file_io', 'pypaimon.filesystem.pyarrow_file_io',
+                    'pypaimon.filesystem.resolving_file_io', 'pypaimon.filesystem.caching_file_io',
+                }:
                     raise AssertionError('Python execution imported: ' + fullname)
 
         sys.meta_path.insert(0, RejectPythonRead())
@@ -119,6 +122,8 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             table = catalog.get_table('default.lazy')
             assert isinstance(table, RustTable)
             builder = table.new_read_builder()
+            assert table.file_io.to_filesystem_path('file:///tmp/a%20b').endswith('a b')
+            assert builder.new_scan().plan().splits() == []
             with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)):
                 assert builder.new_scan().plan().snapshot_id == 7
                 assert builder.new_scan().plan_all().snapshot_id == 7

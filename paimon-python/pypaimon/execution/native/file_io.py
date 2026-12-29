@@ -43,8 +43,8 @@ class RustFileIO(FileIO):
     def to_filesystem_path(self, path):
         path = str(path)
         if path.startswith('file:'):
-            from pypaimon.filesystem.local_file_io import LocalFileIO
-            return str(LocalFileIO._to_file(path))
+            from pypaimon.filesystem.uri_utils import local_path
+            return str(local_path(path))
         return path
 
     def _open_blob(self, descriptor, table_root=None):
