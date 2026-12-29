@@ -31,7 +31,11 @@ import pytest
 pytest.importorskip("torch")
 
 from pypaimon.read.datasource.torch_dataset import (  # noqa: E402
-    TorchBatchIterDataset, TorchIterDataset, TorchShuffledIterDataset)
+    TorchBatchIterDataset,
+    TorchIterDataset,
+    TorchShuffledBatchIterDataset,
+    TorchShuffledIterDataset,
+)
 
 
 class _Row:
@@ -212,6 +216,32 @@ def test_torch_batch_cancellation_closes_retained_reader():
     batches.close()
 
     assert reader.closed
+
+
+def test_torch_batch_adapter_fallback_respects_arrow_offset_limit():
+    schema = pa.schema([pa.field('payload', pa.binary())])
+
+    class BinaryReader(_Reader):
+        def _output_arrow_schema(self):
+            return schema
+
+        def to_arrow_batch_reader(self, splits):
+            return pa.RecordBatchReader.from_batches(schema, [
+                pa.record_batch([pa.array([b'aaa'], type=pa.binary())], schema=schema),
+                pa.record_batch([pa.array([b'bbb'], type=pa.binary())], schema=schema),
+            ])
+
+    with patch('pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET', 4), \
+            patch('pypaimon.read.datasource.torch_dataset.pa.concat_arrays',
+                  side_effect=AssertionError('unexpected concat across offset limit')):
+        batches = list(TorchBatchIterDataset(
+            BinaryReader(), [object()], 'pyarrow', batch_size=2))
+        assert [batch.column(0).to_pylist() for batch in batches] == [[b'aaa'], [b'bbb']]
+
+        shuffled = list(TorchShuffledBatchIterDataset(
+            BinaryReader(), [object()], seed=0, buffer_size=1,
+            max_buffer_input_splits=1, batch_format='pyarrow', batch_size=2))
+        assert [batch.column(0).to_pylist() for batch in shuffled] == [[b'aaa'], [b'bbb']]
 
 
 def test_torch_dataset_adapters_do_not_import_either_execution_backend():

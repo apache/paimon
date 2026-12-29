@@ -17,12 +17,12 @@
 
 """Python reader schema adaptation and Arrow batch sizing."""
 
-import struct
 from typing import Iterator, List, Optional
 
 import pyarrow
 
-from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
+from pypaimon.utils.arrow_utils import (
+    _MAX_ARROW_OFFSET, _batch_offset_usage, cast_arrow, zero_column_batch)
 
 
 def _try_to_pad_batch_by_schema(
@@ -61,67 +61,6 @@ def _try_to_pad_batch_by_schema(
         columns.append(col)
 
     return pyarrow.RecordBatch.from_arrays(columns, schema=target_schema)
-
-
-_MAX_ARROW_OFFSET = (1 << 31) - 1
-
-
-def _offset_bounds(array, width=4):
-    offsets = array.buffers()[1]
-    if offsets is None:
-        return 0, 0
-    value_format = "=i" if width == 4 else "=q"
-    start = struct.unpack_from(
-        value_format, offsets, array.offset * width)[0]
-    end = struct.unpack_from(
-        value_format, offsets, (array.offset + len(array)) * width)[0]
-    return start, end
-
-
-def _collect_offset_usage(array, path, usage):
-    data_type = array.type
-    if pyarrow.types.is_string(data_type) or pyarrow.types.is_binary(data_type):
-        start, end = _offset_bounds(array)
-        usage[path] = end - start
-        return
-
-    if pyarrow.types.is_list(data_type) or pyarrow.types.is_map(data_type):
-        start, end = _offset_bounds(array)
-        usage[path] = end - start
-        if pyarrow.types.is_map(data_type):
-            _collect_offset_usage(
-                array.keys.slice(start, end - start), path + ("key",), usage)
-            _collect_offset_usage(
-                array.items.slice(start, end - start), path + ("item",), usage)
-        else:
-            _collect_offset_usage(
-                array.values.slice(start, end - start), path + ("item",), usage)
-        return
-
-    if pyarrow.types.is_large_list(data_type):
-        start, end = _offset_bounds(array, 8)
-        _collect_offset_usage(
-            array.values.slice(start, end - start), path + ("item",), usage)
-        return
-
-    if pyarrow.types.is_fixed_size_list(data_type):
-        size = data_type.list_size
-        start = array.offset * size
-        _collect_offset_usage(
-            array.values.slice(start, len(array) * size), path + ("item",), usage)
-        return
-
-    if pyarrow.types.is_struct(data_type):
-        for index in range(data_type.num_fields):
-            _collect_offset_usage(
-                array.field(index), path + ("field", index), usage)
-
-
-def _batch_offset_usage(batch):
-    usage = {}
-    for index in range(batch.num_columns):
-        _collect_offset_usage(batch.column(index), (index,), usage)
-    return usage
 
 
 def _concat_record_batches(batches: List[pyarrow.RecordBatch]) -> pyarrow.RecordBatch:

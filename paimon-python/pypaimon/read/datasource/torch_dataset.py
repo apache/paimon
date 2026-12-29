@@ -41,7 +41,8 @@ from pypaimon.read.read_support import close_read_source
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.arrow_utils import as_array, zero_column_batch
+from pypaimon.utils.arrow_utils import (
+    _MAX_ARROW_OFFSET, _batch_offset_usage, as_array, zero_column_batch)
 
 
 def _row_id(value):
@@ -873,17 +874,35 @@ def _sized_record_batches(
 
     pending: List[pa.RecordBatch] = []
     pending_rows = 0
+    offset_usage = {}
     for batch in batches:
         offset = 0
         while offset < batch.num_rows:
             take = min(batch_size - pending_rows, batch.num_rows - offset)
-            pending.append(batch.slice(offset, take))
-            pending_rows += take
-            offset += take
-            if pending_rows == batch_size:
+            piece = batch.slice(offset, take)
+            piece_usage = _batch_offset_usage(piece)
+            if pending and any(
+                offset_usage.get(path, 0) + value > _MAX_ARROW_OFFSET
+                for path, value in piece_usage.items()
+            ):
                 yield _concat_record_batches(pending)
                 pending = []
                 pending_rows = 0
+                offset_usage = {}
+                continue
+
+            pending.append(piece)
+            pending_rows += take
+            offset += take
+            for path, value in piece_usage.items():
+                offset_usage[path] = offset_usage.get(path, 0) + value
+            if pending_rows == batch_size or any(
+                value >= _MAX_ARROW_OFFSET for value in offset_usage.values()
+            ):
+                yield _concat_record_batches(pending)
+                pending = []
+                pending_rows = 0
+                offset_usage = {}
 
     if pending:
         yield _concat_record_batches(pending)
@@ -893,6 +912,12 @@ def _shuffle_record_batches(batches, buffer_size, rng):
     buffer = None
     for batch in _sized_record_batches(batches, buffer_size):
         if buffer is None:
+            buffer = batch
+            continue
+        usage = _batch_offset_usage(buffer)
+        if any(usage.get(path, 0) + value > _MAX_ARROW_OFFSET
+               for path, value in _batch_offset_usage(batch).items()):
+            yield _shuffled_record_batch(buffer, rng)
             buffer = batch
             continue
         combined = _concat_record_batches([buffer, batch])
