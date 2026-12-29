@@ -1111,6 +1111,95 @@ class TorchReadTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             partial.get_by_row_ids([1, 3])
 
+    def test_torch_reuses_aligned_files_after_enabling_an_index(self):
+        from pypaimon.schema.schema_change import SchemaChange
+
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        original, rows = self._create_blob_table('option_change')
+        name = 'default.test_torch_blob_budget_option_change'
+        self.catalog.alter_table(name, [SchemaChange.set_option('global-index.enabled', 'true')])
+        self.catalog.get_table(name).create_global_index('id', index_type='btree')
+        table = self.catalog.get_table(name)
+        self.assertNotEqual(original.table_schema.id, table.table_schema.id)
+        fixed = table.copy({'scan.snapshot-id': str(table.latest_snapshot().id)})
+        builder = fixed.new_read_builder().with_projection(['id', 'image'])
+        dataset = builder.new_read().to_torch(builder.new_scan().plan().splits(), blob_parallelism=4)
+        try:
+            self.assertEqual([rows[2], rows[0], rows[2]], dataset.get_by_row_ids([2, 0, 2]))
+            self.assertIsNotNone(dataset._io_session)
+            cache = dataset._scalar_cache
+            self.assertIsNotNone(cache)
+            self.assertEqual([rows[1]], dataset.__getitems__([1]))
+            self.assertIs(cache, dataset._scalar_cache)
+        finally:
+            dataset.close()
+
+    def test_torch_reads_mixed_schema_ids_after_option_change(self):
+        from pypaimon.schema.data_types import PyarrowFieldParser
+        from pypaimon.schema.schema_change import SchemaChange
+
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        _, rows = self._create_blob_table('mixed_schemas')
+        name = 'default.test_torch_blob_budget_mixed_schemas'
+        self.catalog.alter_table(name, [SchemaChange.set_option('global-index.enabled', 'true')])
+        table = self.catalog.get_table(name).copy({'source.split.target-size': '1 b'})
+        tail = [{'id': 3, 'image': None}, {'id': 4, 'image': b''}]
+        write = table.new_batch_write_builder()
+        writer, commit = write.new_write(), write.new_commit()
+        try:
+            writer.write_arrow(pa.Table.from_pylist(tail, schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+        builder = table.new_read_builder().with_projection(['id', 'image'])
+        splits = builder.new_scan().plan().splits()
+        self.assertEqual(2, len({f.schema_id for s in splits for f in s.files}))
+        dataset = builder.new_read().to_torch(splits)
+        try:
+            self.assertEqual([tail[0], rows[1], tail[1], rows[1]], dataset.get_by_row_ids([3, 1, 4, 1]))
+            self.assertIsNotNone(dataset._io_session)
+        finally:
+            dataset.close()
+
+    def test_aligned_blob_batch_requires_unchanged_storage_fields(self):
+        from dataclasses import replace
+
+        from pypaimon.execution.python.read.torch_blob_batch import _same_storage_schema
+        from pypaimon.schema.schema_change import SchemaChange
+
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table, rows = self._create_blob_table('renamed_column')
+        name = 'default.test_torch_blob_budget_renamed_column'
+        old = table.table_schema
+        manager = table.schema_manager
+        with patch.object(manager, 'get_schema', return_value=old) as load:
+            self.assertFalse(_same_storage_schema(table, old.id + 1))
+            load.assert_not_called()
+        self.catalog.alter_table(name, [SchemaChange.rename_column('id', 'key')])
+        changed = self.catalog.get_table(name)
+        builder = changed.new_read_builder().with_projection(['key', 'image'])
+        dataset = builder.new_read().to_torch(builder.new_scan().plan().splits())
+        try:
+            self.assertEqual([{'key': 2, 'image': rows[2]['image']}], dataset.get_by_row_ids([2]))
+            self.assertIsNone(dataset._io_session)
+        finally:
+            dataset.close()
+        same = replace(old, fields=changed.table_schema.fields)
+        with patch.object(changed.schema_manager, 'get_schema', return_value=same):
+            self.assertTrue(_same_storage_schema(changed, old.id))
+        for option in ['blob-descriptor-field', 'blob-view-field', 'video-frame-field', 'query-auth.enabled']:
+            value = 'true' if option == 'query-auth.enabled' else 'image'
+            previous = replace(same, options={**old.options, option: value})
+            with patch.object(changed.schema_manager, 'get_schema', return_value=previous):
+                self.assertFalse(_same_storage_schema(changed, old.id), option)
+        with patch.object(changed.schema_manager, 'get_schema', return_value=None):
+            self.assertFalse(_same_storage_schema(changed, old.id))
+        with patch.object(changed.catalog_environment, 'rest_table_response', '{}'), \
+                patch.object(changed.schema_manager, 'get_schema') as load:
+            self.assertFalse(_same_storage_schema(changed, old.id))
+            load.assert_not_called()
+
     def _create_blob_table(self, name):
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 
