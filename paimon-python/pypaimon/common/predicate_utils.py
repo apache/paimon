@@ -23,8 +23,9 @@ import pyarrow
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimeLiterals, TimestampLiterals
 from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.common.projection_parser import _field_at_path
 from pypaimon.common.where_parser import parse_where_clause
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import AtomicType, DataField
 
 
 _ENCODED_SCALAR_TYPES = (pyarrow.DictionaryScalar, pyarrow.UnionScalar, pyarrow.ExtensionScalar)
@@ -41,24 +42,29 @@ def unwrap_encoded_scalar(value):
 
 
 def normalize_filter(predicate: Union[str, Predicate], fields: List[DataField]) -> Optional[Predicate]:
-    """Parse a SQL-like WHERE string or normalize Arrow literals in a Predicate."""
+    """Normalize literals in a SQL-like WHERE string or a Predicate."""
     if isinstance(predicate, str):
-        return parse_where_clause(predicate, fields)
-    return normalize_scalar_literals(predicate)
+        predicate = parse_where_clause(predicate, fields)
+    return normalize_scalar_literals(predicate, fields)
 
 
-def normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predicate]:
-    """Prepare Arrow literals once for both scan planning and row filtering."""
+def normalize_scalar_literals(predicate: Optional[Predicate],
+                              fields: Optional[List[DataField]] = None) -> Optional[Predicate]:
+    """Prepare literals once for both scan planning and row filtering."""
     if predicate is None or not predicate.literals or isinstance(predicate.literals, (TimeLiterals, TimestampLiterals)):
         return predicate
     literals = predicate.literals
     if predicate.method in ('and', 'or'):
-        values = [normalize_scalar_literals(child) for child in literals]
+        values = [normalize_scalar_literals(child, fields) for child in literals]
     else:
+        float_membership = False
+        if predicate.method in ('in', 'notIn') and fields:
+            field = _field_at_path(fields, predicate.field_path or [predicate.field])
+            float_membership = field is not None and isinstance(field.type, AtomicType) and field.type.type == 'FLOAT'
+        if not float_membership and not any(isinstance(value, pyarrow.Scalar) for value in literals):
+            return predicate
         # Keep valid timestamps in Arrow units; as_py() can lose precision
         # or turn the earliest valid nanosecond timestamp into pandas.NaT.
-        if not any(isinstance(value, pyarrow.Scalar) for value in literals):
-            return predicate
         values = []
         has_submicro_time = False
         for value in literals:
@@ -69,6 +75,11 @@ def normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predic
             elif isinstance(value, pyarrow.Scalar) and (not value.is_valid or not isinstance(
                     value, pyarrow.TimestampScalar)):
                 value = value.as_py()
+            if float_membership and isinstance(value, float):
+                # Match Arrow's FLOAT membership comparison in file stats and row filters.
+                rounded = pyarrow.scalar(value, type=pyarrow.float32()).as_py()
+                if rounded != value:
+                    value = rounded
             values.append(value)
         if has_submicro_time:
             return predicate.new_literals(TimeLiterals(values))

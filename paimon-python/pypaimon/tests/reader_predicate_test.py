@@ -258,6 +258,8 @@ def scalar_predicate_table(tmp_path, monkeypatch, request):
 
     data = pa.table({
         'id': pa.array([1, 2, 3], type=pa.int32()), 'name': ['hit'] * 3,
+        'v': pa.array([0.1, 0.1, 0.2], type=pa.float32()),
+        'd': pa.array([0.1, 0.1, 0.2], type=pa.float64()),
         'amount': [Decimal('1.10'), Decimal('2.20'), Decimal('3.30')],
         'ts': pa.array([1000, 1001, 1002], type=pa.timestamp('ns')),
         'ts_s': pa.array([1, 2, 3], type=pa.timestamp('s')),
@@ -314,6 +316,40 @@ def test_read_arrow_scalar_literals(scalar_predicate_table, row_filter):
         assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
         assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
     assert equal.literals[0] is scalar
+
+
+@pytest.mark.python_only
+def test_read_float_in_and_not_in(scalar_predicate_table):
+    table, data, stats = scalar_predicate_table
+    pb = table.new_read_builder().new_predicate_builder()
+    projected = table.new_read_builder().with_projection(['v', 'id']).new_predicate_builder()
+    in_predicate = pb.is_in('v', [0.1])
+    not_in_predicate = pb.is_not_in('v', [0.1])
+    for condition, files, expected in [
+        ('v IN (0.1)', 1, [1, 2]),
+        ('v NOT IN (0.1)', 1, [3]),
+        ('v IN (0.12)', 0, []),
+        ('v NOT IN (0.12)', 2, [1, 2, 3]),
+        ("v IN (0.1) AND name LIKE '%it%'", 1, [1, 2]),
+        ("v NOT IN (0.1) AND name LIKE '%it%'", 1, [3]),
+        (in_predicate, 1, [1, 2]),
+        (not_in_predicate, 1, [3]),
+        (pb.and_predicates([in_predicate, not_in_predicate]), 0, []),
+        (pb.or_predicates([in_predicate, not_in_predicate]), 2, [1, 2, 3]),
+        (projected.is_in('v', [None, 0.3, 0.1]), 1, [1, 2]),
+        (projected.is_not_in('v', [None, 0.3, 0.1]), 0, []),
+        (pb.is_in('v', [data.column('v')[0]]), 1, [1, 2]),
+        (pb.and_predicates([in_predicate, pb.equal('id', 1)]), 1, [1]),
+        (pb.or_predicates([in_predicate, pb.equal('id', 3)]), 2, [1, 2, 3]),
+        (pb.is_in('d', [0.1]), 1, [1, 2]),
+        (pb.is_not_in('d', [0.1]), 1, [3]),
+    ]:
+        read = table.new_read_builder().with_filter(condition).with_projection(['id'])
+        splits = read.new_scan().plan().splits()
+        assert sum(len(split.files) for split in splits) == (files if stats == 'full' else 2)
+        assert read.new_read().to_arrow(splits).column('id').to_pylist() == expected
+        assert [row.get_field(0) for row in read.new_read().to_iterator(splits)] == expected
+    assert in_predicate.literals == not_in_predicate.literals == [0.1]
 
 
 @pytest.mark.parametrize('row_filter', [False, True])
