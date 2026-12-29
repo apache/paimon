@@ -229,6 +229,7 @@ class NativeTableUpsert:
         self.data = data
 
     def upsert(self):
+        from pypaimon.execution.native.write.builder import prepare_native
         from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
         data = self.data
         blobs = None
@@ -240,7 +241,7 @@ class NativeTableUpsert:
                 blobs.encode_rows(self.table, data, fields)
                 self.writer.with_blob_uri_reader_factory(blobs)
         try:
-            messages = self.writer.upsert_by_key(data, self.keys)
+            messages = prepare_native(self.writer.upsert_by_key, data, self.keys)
         finally:
             if blobs:
                 blobs.clear()

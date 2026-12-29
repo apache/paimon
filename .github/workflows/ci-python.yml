@@ -63,6 +63,7 @@ jobs:
             20680bdb9215020dcd471ab4ce3236c2f9f67c16  # paimon-rust #1995
             6b33bc8d2fc4a963b6d934bb3b5535b0f6592605  # paimon-rust #1996
             d1c6b0dbd0528bd61b4b6fb3756f048057b89007  # paimon-rust #1998
+            dc13e1e71a5eaa61ea211573bb821938c1c436d2  # paimon-rust #1995
           )
           git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
           git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"
