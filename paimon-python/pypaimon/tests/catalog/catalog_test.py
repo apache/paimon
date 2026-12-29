@@ -164,7 +164,7 @@ def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     assert loader.load().catalog_loader() is loader
     with ThreadPoolExecutor(max_workers=4) as pool:
         handles = list(pool.map(lambda _: _native_table(table), range(8)))
-    assert all(t is handles[0] for t in handles)
+    assert all(t is table._native for t in handles)
     with patch('pypaimon_rust.datafusion.PaimonCatalog', side_effect=AssertionError('rebuilt catalog')) as create:
         _write(table, [{'id': 1}])
         assert _read(table) == [1]
@@ -216,12 +216,14 @@ def test_copy_keeps_resolved_table_across_serialization(catalog):
     _write(table, [{'id': 1}])
     _write(table, [{'id': 2}])
     view = table.copy({'scan.snapshot-id': '1'})
-    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')):
+    with patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt schema')):
         assert view._native is _native_table(view)
         assert _read(view) == [1]
         assert _native_table(view.copy({})) is _native_table(view)
-        worker = pickle.loads(pickle.dumps(view))
-        assert _native_table(worker) is worker._native
+        with patch.object(RustCatalogLoader, 'native_catalog', side_effect=AssertionError('rebound catalog')):
+            worker = pickle.loads(pickle.dumps(view))
+            assert _native_table(worker) is worker._native
+            assert _native_table(worker.copy({})) is worker._native
         assert _read(worker) == [1]
     assert _read(table) == [1, 2]
 
@@ -241,8 +243,7 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
     current = catalog.get_table('default.t')
     _write(current, [{'id': 2, 'extra': 'new'}])
     _native_table(current)
-    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
-            patch.object(native, '_resolved_schema', side_effect=AssertionError('rebuilt from Python schema')):
+    with patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt from Python schema')):
         _, previous = current.metadata_reader().snapshot_view(1)
         selected = current.copy({'scan.snapshot-id': '1'})
         for historical in (previous, selected):
@@ -305,7 +306,8 @@ def test_writer_and_reader_share_filesystem_table(tmp_path):
         copied = table.copy({})
         copied.table_schema.options.clear()
         copied.table_schema.options.update(reversed(list(table.table_schema.options.items())))
-        with patch('pypaimon.execution.native.table.json.dumps', side_effect=AssertionError('re-encoded schema')):
+        with patch('pypaimon.execution.native.table._resolved_schema_json',
+                   side_effect=AssertionError('re-encoded schema')):
             assert create_native_write_table(copied) is handle
             assert _native_table(copied) is handle
         copied.table_schema.options['read.batch-size'] = '23'
@@ -487,7 +489,8 @@ def test_rest_table_uses_one_metadata_response(rest_catalog, by_id):  # noqa: F8
         assert table.options()['owner'] == 'owner'
         assert table.options()['updatedAt'] == '1'
         assert table.options()['path'] == table.table_path
-        with patch('pypaimon.execution.native.table._resolved_schema', side_effect=AssertionError('rebuilt schema')):
+        with patch('pypaimon.execution.native.table._resolved_schema_json',
+                   side_effect=AssertionError('rebuilt schema')):
             handle = _native_table(table)
             assert handle.uuid() == table.catalog_environment.uuid
             assert create_native_write_table(table) is handle

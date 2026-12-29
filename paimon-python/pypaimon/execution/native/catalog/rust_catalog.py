@@ -19,8 +19,6 @@
 
 import json
 import os
-from threading import Lock
-from types import SimpleNamespace
 from typing import Dict, List, Optional, Union
 from urllib.parse import urlsplit
 
@@ -57,69 +55,25 @@ def _identifier(value):
     return value if isinstance(value, Identifier) else Identifier.from_string(value)
 
 
-class _ProcessLocalHandles:
-    """Keep clients for one binding and its storage variants within a process."""
-
-    def __init__(self):
-        self._states = {}
-
-    def __getstate__(self):
-        return {}
-
-    def __setstate__(self, state):
-        self.__init__()
-
-    def get_or_create(self, key, create, *, variant=None, options=()):
-        # Do not acquire an inherited lock or serialize native clients to workers.
-        pid = os.getpid()
-        states = self._states
-        state = states.get(pid)
-        if state is None:
-            state = states.setdefault(pid, SimpleNamespace(lock=Lock(), key=None, options=(), handles={}))
-            self._states = {pid: state}
-        with state.lock:
-            if state.key != key or state.options != options:
-                state.handles.clear()
-                state.key = key
-                # Capture mutable maps only when the binding changes.
-                state.options = tuple(values.copy() for values in options)
-            if variant not in state.handles:
-                state.handles[variant] = create()
-            return state.handles[variant]
-
-
 class RustCatalogLoader(CatalogLoader):
-    """Carry resolved catalog options to workers without serializing clients or locks."""
+    """The Rust catalog restores its own clients when unpickled on a worker."""
 
     def __init__(self, context, config_required):
         self.metastore = context.options.get(CatalogOptions.METASTORE)
         self._context = context
-        self._handles = _ProcessLocalHandles()
+        self._catalog = None
         if self.metastore == 'rest' and config_required:
             from pypaimon_rust.datafusion import PaimonCatalog
-            catalog = PaimonCatalog(self.native_options(), config_required=True)
+            catalog = PaimonCatalog(self._translate_options(), config_required=True)
             self._context = context.with_options(Options(catalog.rest_options()))
             self._bind(catalog)
 
     def _bind(self, catalog):
-        self._handles.get_or_create(None, lambda: catalog, options=(self._context.options.to_map(),))
-
-    def __getstate__(self):
-        # Pickle shares the catalog with its tables, including across copies.
-        return self._context, self.native_catalog()
-
-    def __setstate__(self, state):
-        context, catalog = state
-        self.__init__(context, config_required=False)
-        self._bind(catalog)
+        self._properties = self._context.options.to_map().copy()
+        self._catalog = catalog
 
     def context(self):
         return self._context
-
-    def native_options(self):
-        # Table-specific storage overrides must never mutate the shared catalog options.
-        return self._handles.get_or_create(
-            None, self._translate_options, variant='options', options=(self._context.options.to_map(),)).copy()
 
     def _translate_options(self):
         properties = self._context.options
@@ -130,21 +84,14 @@ class RustCatalogLoader(CatalogLoader):
         options['metastore'] = self.metastore
         return options
 
-    def native_catalog(self, options=None):
-        properties = self._context.options.to_map()
-        # Different OSS clients are needed only for explicit table overrides.
-        variant = None
-        if options is not None and options != self.native_options():
-            variant = tuple(sorted(options.items()))
-
-        def create():
+    def native_catalog(self):
+        if self._catalog is None or self._properties != self._context.options.to_map():
             from pypaimon_rust.datafusion import PaimonCatalog
-            effective = self._translate_options() if options is None else dict(options, metastore=self.metastore)
+            effective = self._translate_options()
             if self.metastore == 'filesystem':
                 effective['warehouse'] = native_filesystem_path(effective['warehouse'])
-            return PaimonCatalog(effective, config_required=False)
-
-        return self._handles.get_or_create(None, create, variant=variant, options=(properties,))
+            self._bind(PaimonCatalog(effective, config_required=False))
+        return self._catalog
 
     def load(self):
         return RustCatalog(self)
@@ -557,10 +504,14 @@ def _option_value_to_string(value, key='') -> str:
     return OptionsUtils.convert_to_string(value)
 
 
-def _options_to_native(options) -> dict:
-    """Encode all effective options for Rust; None represents an unset option."""
-    return {str(key): _option_value_to_string(value, str(key))
-            for key, value in options.items() if value is not None}
+def _options_to_native(options, *, overrides=False) -> dict:
+    """Preserve explicit removals only when applying dynamic options."""
+    result = {str(key): None if value is None else _option_value_to_string(value, str(key))
+              for key, value in options.items() if overrides or value is not None}
+    if overrides and result.get('query-auth.enabled') is not None:
+        from pypaimon.schema.schema_manager import _option_bool
+        result['query-auth.enabled'] = _option_value_to_string(_option_bool(options['query-auth.enabled']))
+    return result
 
 
 def native_filesystem_supported(path):
@@ -587,9 +538,10 @@ def native_file_io_supported(file_io, *, rest=False):
     hooks = ('exists', 'list_status', 'rename', 'delete', 'delete_quietly', 'read_file_utf8',
              'overwrite_file_utf8', 'new_input_stream', 'new_output_stream', 'try_to_write_atomic', 'mkdirs')
     if type(file_io) is not RustFileIO:
-        from pypaimon.common.native_support import supports_catalog_file_io, uncached_file_io
-        delegate = uncached_file_io(file_io)
-        if type(delegate) is not RustFileIO and not supports_catalog_file_io(delegate, rest=rest):
+        from pypaimon.common.native_support import python_file_io
+        binding = python_file_io(file_io)
+        delegate = binding.delegate
+        if type(delegate) is not RustFileIO and not binding.supports_catalog(rest=rest):
             return False
         if delegate is not file_io and any(name in vars(file_io) for name in hooks):
             return False
@@ -598,9 +550,13 @@ def native_file_io_supported(file_io, *, rest=False):
 
 
 def schema_json(schema):
-    data = json.loads(JSON.to_json(schema))
-    data['options'] = _options_to_native(schema.options)
-    return json.dumps(data)
+    data = JSON.to_dict(schema)
+    options = _options_to_native(schema.options)
+    if isinstance(schema, TableSchema) and 'query-auth.enabled' in options:
+        options['query-auth.enabled'] = _option_value_to_string(
+            OptionsUtils.convert_to_boolean(schema.options['query-auth.enabled']))
+    data['options'] = options
+    return json.dumps(data, ensure_ascii=False)
 
 
 def json_array(records):
