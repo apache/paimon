@@ -236,29 +236,41 @@ public class FilesTable implements ReadonlyTable {
                     if (streamScan) {
                         partitions = snapshotReader.partitions();
                     } else if (usesHistoricalSnapshot(options)) {
-                        AbstractBatchTableScan batchScan =
-                                DataEvolutionBatchScan.unwrapBatchScan(fileStoreTable.newScan());
-                        if (batchScan != null) {
-                            resolvedSnapshot = batchScan.prepareSnapshot();
+                        InnerTableScan scan = fileStoreTable.newScan();
+                        scan.withLevelFilter(level -> true);
+                        PartitionPredicate filter =
+                                snapshotReader.manifestsReader().partitionFilter();
+                        if (filter != null) {
+                            scan.withPartitionFilter(filter);
                         }
-                        partitions =
-                                resolvedSnapshot != null
-                                        ? snapshotReader.withSnapshot(resolvedSnapshot).partitions()
-                                        : snapshotReader.partitions();
+                        partitions = scan.listPartitions();
+                        InnerTableScan snapshotScan = fileStoreTable.newScan();
+                        if (snapshotScan instanceof AbstractBatchTableScan) {
+                            resolvedSnapshot =
+                                    ((AbstractBatchTableScan) snapshotScan).prepareSnapshot();
+                        }
+                    } else if (options.startupMode()
+                                    == CoreOptions.StartupMode.FROM_FILE_CREATION_TIME
+                            && options.scanFileCreationTimeMills() != null) {
+                        resolvedSnapshot = fileStoreTable.snapshotManager().latestSnapshot();
+                        if (resolvedSnapshot == null) {
+                            partitions = snapshotReader.partitions();
+                        } else {
+                            partitions = snapshotReader.withSnapshot(resolvedSnapshot).partitions();
+                        }
+                    } else if (options.startupMode() == CoreOptions.StartupMode.DEFAULT
+                            || options.startupMode() == CoreOptions.StartupMode.LATEST
+                            || options.startupMode() == CoreOptions.StartupMode.LATEST_FULL) {
+                        // Validate scan.file-creation-time-millis even in default startup mode.
+                        options.scanFileCreationTimeMills();
+                        resolvedSnapshot = fileStoreTable.snapshotManager().latestSnapshot();
+                        if (resolvedSnapshot == null) {
+                            partitions = snapshotReader.partitions();
+                        } else {
+                            partitions = snapshotReader.withSnapshot(resolvedSnapshot).partitions();
+                        }
                     } else {
-                        List<BinaryRow> latestPartitions = snapshotReader.partitions();
-                        if (latestPartitions.isEmpty()) {
-                            return Collections::emptyList;
-                        }
-                        AbstractBatchTableScan batchScan =
-                                DataEvolutionBatchScan.unwrapBatchScan(fileStoreTable.newScan());
-                        if (batchScan != null) {
-                            resolvedSnapshot = batchScan.prepareSnapshot();
-                        }
-                        partitions =
-                                resolvedSnapshot != null
-                                        ? snapshotReader.withSnapshot(resolvedSnapshot).partitions()
-                                        : latestPartitions;
+                        partitions = snapshotReader.partitions();
                     }
                 } catch (RuntimeException e) {
                     boolean invalidScan =
@@ -356,6 +368,38 @@ public class FilesTable implements ReadonlyTable {
         }
 
         private TableScan.Plan tablePlan(FileStoreTable storeTable) {
+            CoreOptions options = storeTable.coreOptions();
+            if (snapshot != null
+                    && options.startupMode() == CoreOptions.StartupMode.FROM_FILE_CREATION_TIME
+                    && options.scanFileCreationTimeMills() != null) {
+                SnapshotReader reader = storeTable.newSnapshotReader().withSnapshot(snapshot);
+                if (partition != null) {
+                    reader.withPartitionFilter(Collections.singletonList(partition));
+                }
+                if (bucketPredicate != null) {
+                    reader.withBucketFilter(
+                            bucket -> {
+                                // bucket index: 1
+                                return bucketPredicate.test(GenericRow.of(null, bucket));
+                            });
+                }
+                if (levelPredicate != null) {
+                    reader.withLevelFilter(
+                            level -> {
+                                // level index: 5
+                                return levelPredicate.test(
+                                        GenericRow.of(null, null, null, null, null, level));
+                            });
+                } else {
+                    // avoid that batchScanSkipLevel0 is true
+                    reader.withLevelFilter(level -> true);
+                }
+                long startupMillis = options.scanFileCreationTimeMills();
+                reader.withManifestEntryFilter(
+                        entry -> entry.file().creationTimeEpochMillis() >= startupMillis);
+                return reader.read();
+            }
+
             InnerTableScan scan = storeTable.newScan();
             DataEvolutionBatchScan.pinStartingSnapshot(scan, snapshot);
             if (partition != null) {
