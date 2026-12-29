@@ -298,7 +298,9 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
      * <p>If Deletion-Vector is enabled, we always keep the oldest normal file for each group as the
      * anchor file to lookup corresponding Deletion Files. Without deletion vectors, the anchor is
      * still kept when the kept files are all blob/vector-store files, which may cover only part of
-     * the group's row-id range.
+     * the group's row-id range. A group without a normal file is kept whole unless the files
+     * holding read or filter columns cover all of its row ids. When reading sequence numbers, all
+     * dedicated files contribute version information regardless of column coverage.
      */
     private List<ManifestEntry> pruneByReadType(
             List<ManifestEntry> group, Set<Integer> comparison) {
@@ -332,8 +334,7 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             Set<Integer> filterFieldIds,
             boolean deletionVectorsEnabled,
             Function<ManifestEntry, Set<Integer>> fileFieldIds) {
-        ManifestEntry anchor =
-                deletionVectorsEnabled ? retrieveAnchorFile(group, ManifestEntry::file) : null;
+        boolean hasNormalFile = !group.stream().allMatch(e -> isDedicatedFile(e.file()));
         Set<Integer> readFieldIds = new HashSet<>();
         for (DataField f : readType.getFields()) {
             readFieldIds.add(f.id());
@@ -352,17 +353,26 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
                 }
             }
         }
+        // Without a normal file no file spans the group's rows, and the reader derives the
+        // group's range from the files it gets, so prune only while the kept files still cover
+        // every row id of the group.
+        if (!hasNormalFile) {
+            return !readFieldIds.contains(SpecialFields.SEQUENCE_NUMBER.id())
+                            && rowIdCoverage(kept).equals(rowIdCoverage(group))
+                    ? kept
+                    : group;
+        }
+        ManifestEntry anchor =
+                deletionVectorsEnabled ? retrieveAnchorFile(group, ManifestEntry::file) : null;
         if (anchor != null && !kept.contains(anchor)) {
             kept.add(anchor);
         }
         // Blob and vector-store files may each cover only a sub-range of their group, and the
         // reader would derive the group's range from them and drop the other rows, so keep the
-        // anchor. An incremental scan can see a group with no normal file at all, which has no
-        // anchor to keep.
+        // anchor.
         if (anchor == null
                 && !kept.isEmpty()
-                && kept.stream().allMatch(e -> isDedicatedFile(e.file()))
-                && !group.stream().allMatch(e -> isDedicatedFile(e.file()))) {
+                && kept.stream().allMatch(e -> isDedicatedFile(e.file()))) {
             kept.add(retrieveAnchorFile(group, ManifestEntry::file));
         }
         // Group must contribute at least one file so the reader sees rowCount and can NULL-fill
@@ -372,6 +382,17 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         return kept.isEmpty()
                 ? Collections.singletonList(retrieveAnchorFile(group, ManifestEntry::file))
                 : kept;
+    }
+
+    private static List<Range> rowIdCoverage(List<ManifestEntry> entries) {
+        List<Range> ranges = new ArrayList<>(entries.size());
+        for (ManifestEntry entry : entries) {
+            if (entry.file().rowCount() <= 0) {
+                continue;
+            }
+            ranges.add(entry.file().nonNullRowIdRange());
+        }
+        return Range.sortAndMergeOverlap(ranges, true);
     }
 
     private static boolean isDedicatedFile(DataFileMeta file) {
