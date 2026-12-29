@@ -18,12 +18,14 @@
 
 package org.apache.paimon.operation;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.CoreOptions.ChangelogProducer;
 import org.apache.paimon.CoreOptions.MergeEngine;
 import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.annotation.VisibleForTesting;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fileindex.FileIndexPredicate;
+import org.apache.paimon.format.FileFormatDiscover;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FilteredManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -248,6 +250,10 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
         if (limit == null || limit <= 0) {
             return false;
         }
+        CoreOptions options = new CoreOptions(schema.options());
+        if (options.scanIgnoreLostFile() || options.scanIgnoreCorruptFile()) {
+            return false;
+        }
 
         return mergeEngine != PARTIAL_UPDATE
                 && mergeEngine != SPARSE_UPDATE
@@ -262,6 +268,9 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
         Map<Pair<BinaryRow, Integer>, List<ManifestEntry>> buckets = groupByBucket(files);
         List<ManifestEntry> result = new ArrayList<>();
         AtomicLong currentRowCount = new AtomicLong(0);
+        boolean applyLimit = limitPushdownEnabled();
+        FileFormatDiscover formatDiscover =
+                applyLimit ? FileFormatDiscover.of(new CoreOptions(schema.options())) : null;
         for (List<ManifestEntry> entries : buckets.values()) {
             boolean noOverlapping = noOverlapping(entries);
             if (wholeBucketFilterEnabled()) {
@@ -271,11 +280,11 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
                                 : filterWholeBucketAllFiles(entries);
             }
 
-            if (limitPushdownEnabled() && noOverlapping) {
+            if (applyLimit && noOverlapping) {
                 if (currentRowCount.get() >= limit) {
                     break;
                 }
-                entries = applyLimitWhenNoOverlapping(entries, currentRowCount);
+                entries = applyLimitWhenNoOverlapping(entries, currentRowCount, formatDiscover);
             }
             result.addAll(entries);
         }
@@ -283,7 +292,9 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
     }
 
     private List<ManifestEntry> applyLimitWhenNoOverlapping(
-            List<ManifestEntry> entries, AtomicLong currentRowCount) {
+            List<ManifestEntry> entries,
+            AtomicLong currentRowCount,
+            FileFormatDiscover formatDiscover) {
         List<ManifestEntry> result = new ArrayList<>();
         for (ManifestEntry entry : entries) {
             boolean hasDeleteRows =
@@ -292,6 +303,9 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
                 return entries;
             }
             result.add(entry);
+            if (FileFormatDiscover.canSkipRecords(formatDiscover, entry.file().fileName())) {
+                continue;
+            }
             long fileRowCount = entry.file().rowCount();
             currentRowCount.addAndGet(fileRowCount);
             if (currentRowCount.get() >= limit) {

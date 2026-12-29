@@ -19,6 +19,8 @@
 package org.apache.paimon.format;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.factories.FactoryException;
+import org.apache.paimon.io.DataFilePathFactory;
 
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -42,6 +44,21 @@ public interface FileFormatDiscover {
                 return FileFormat.fromIdentifier(identifier, options.toConfiguration());
             }
         };
+    }
+
+    /**
+     * Returns whether the format of {@code fileName} can skip individual malformed or empty
+     * records. Returns {@code false} if the format plugin is unavailable or the file name has no
+     * format suffix.
+     */
+    static boolean canSkipRecords(FileFormatDiscover formatDiscover, String fileName) {
+        try {
+            return formatDiscover
+                    .discover(DataFilePathFactory.formatIdentifier(fileName))
+                    .canSkipRecords();
+        } catch (FactoryException | IllegalArgumentException e) {
+            return false;
+        }
     }
 
     FileFormat discover(String identifier);
