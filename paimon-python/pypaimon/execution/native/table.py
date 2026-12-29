@@ -198,7 +198,7 @@ def _native_table(table, *, for_write=False):
         binding = _resolved_table_cache_binding(table.table_path, options)
         storage = None if binding is None else (options, binding)
     else:
-        if _catalog_metastore(loader) not in ('filesystem', 'rest'):
+        if _catalog_metastore(loader) is None:
             unsupported_native('this catalog or FileIO')
         # Catalog normalization and client lookup belong on the cache miss path.
         storage = (loader, loader.metastore)
@@ -221,7 +221,7 @@ def _native_table(table, *, for_write=False):
             base = table._native
         if base is not None and catalog is not None:
             base = base._with_catalog(catalog)
-        if base is None and _catalog_metastore(loader) == 'rest':
+        if base is None and _catalog_metastore(loader) in ('rest', 'hive'):
             # A manually constructed table can lack a native handle.
             base = catalog.get_table((identifier.get_database_name(), identifier.get_object_name()))
             if base.location() != table.table_path:
