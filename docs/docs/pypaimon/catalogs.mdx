@@ -346,3 +346,7 @@ catalog.alter_table(
 ```
 
 Other supported changes: `SchemaChange.rename_column`, `update_column_type`, `update_column_comment`, `set_option`, `remove_option`, `update_comment`.
+
+For a map column `m`, use `["m", "value"]` to change the value type. The filesystem catalog
+with `native.enabled=false` rejects changes to `["m", "key"]` without committing a new schema.
+If the value is a row with a field named `key`, use `["m", "value", "key"]` to change that field.
