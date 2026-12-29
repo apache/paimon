@@ -43,14 +43,16 @@ class Plan:
 
     def stats(self) -> Optional[ScanStats]:
         """Planning counters, converted from Native only when requested."""
-        native_stats = self._native_stats
-        if native_stats is not None:
-            self._scan_stats = ScanStats.from_native(native_stats)
-            self._native_stats = None
+        self._materialize_scan_stats()
         if self._splits_replaced:
             self._update_split_counters()
             self._splits_replaced = False
         return self._scan_stats
+
+    def _materialize_scan_stats(self):
+        if self._native_stats is not None:
+            self._scan_stats = ScanStats.from_native(self._native_stats)
+            self._native_stats = None
 
     def _update_split_counters(self):
         # Keep the actual planning work while describing the returned splits.
@@ -75,6 +77,7 @@ class Plan:
                        _scan_stats=stats, _splits_replaced=True)
 
     def __getstate__(self):
-        # Native handles are process-local. Serialize counters as Python scalars.
-        self.stats()
+        # Serialize process-local counters. Counting the selected files can wait
+        # until stats() is called, including when a worker restores the splits.
+        self._materialize_scan_stats()
         return dict(self.__dict__, _splits=self.splits())

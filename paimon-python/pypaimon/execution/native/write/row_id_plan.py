@@ -19,6 +19,7 @@
 """Typed split transport for Core's captured row-ID plans."""
 
 
+from dataclasses import replace
 from functools import cached_property
 
 
@@ -74,7 +75,9 @@ class NativeRowIdPlan:
     def __init__(self, table, plan, groups=None):
         self.table = table
         self._native = create_native_row_id_plan(table, plan)
-        self._stats = plan.stats()
+        # Keep only the planning counters. Asking a selected plan for stats here
+        # would materialize its Python splits just to count the output files.
+        self._template = replace(plan, _splits=[])
         if groups is not None:
             self.groups = groups
 
@@ -97,11 +100,10 @@ class NativeRowIdPlan:
     def plan(self):
         # A worker doing routing alone never needs Python split wrappers.
         from pypaimon.execution.native.read.plan import _NativeSplits
-        from pypaimon.read.plan import Plan
-        return Plan(_NativeSplits(self.table, self._native.plan()), self.snapshot_id, self._stats)
+        return replace(self._template, _splits=_NativeSplits(self.table, self._native.plan()))
 
     def __getstate__(self):
-        return dict(table=self.table, _native=self._native, _stats=self._stats)
+        return dict(table=self.table, _native=self._native, _template=self._template)
 
     def route(self, row_ids):
         return self._native.route(row_ids)
@@ -111,10 +113,8 @@ class NativeRowIdPlan:
 
     def select(self, row_ids):
         from pypaimon.execution.native.read.plan import _NativeSplits
-        from pypaimon.read.plan import Plan
         # Workers can select groups without restoring the driver's full scan.
-        original = Plan([], self.snapshot_id, self._stats)
-        return original._with_splits(_NativeSplits(self.table, self._native.select(row_ids)))
+        return self._template._with_splits(_NativeSplits(self.table, self._native.select(row_ids)))
 
     def for_plan(self, plan, groups):
         return NativeRowIdPlan(self.table, plan, groups=groups)

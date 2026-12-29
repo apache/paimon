@@ -65,6 +65,9 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         restored = pickle.loads(pickle.dumps(routing))
         assert len(restored) == len(routing)
         selected = restored.select(pa.array([0]))
+        recaptured = pickle.loads(pickle.dumps(capture_row_id_plan(table, selected)))
+        assert recaptured.route(pa.array([0])).to_pylist() == [0]
+    assert recaptured.plan.stats().planning_counters == selected.stats().planning_counters
     assert selected.snapshot_id == plan.snapshot_id
     assert selected.stats().planning_counters['final_splits'] == len(selected.splits())
     assert plan.splits() is plan.splits()
