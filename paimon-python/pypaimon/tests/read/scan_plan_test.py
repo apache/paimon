@@ -436,7 +436,7 @@ class PlanTest(unittest.TestCase):
     def test_plan_rejects_unknown_index_result_at_conversion(self):
         from pypaimon.execution.native.read.native_search_plan import to_native_index_result
         with self.assertRaisesRegex(TypeError, "global-index result"):
-            to_native_index_result(object())
+            to_native_index_result(Mock(), object())
 
     def test_unrelated_io_context_does_not_affect_scan_selection(self):
         # These context markers are not consumed by Python FileIO either.

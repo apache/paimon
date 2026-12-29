@@ -440,10 +440,17 @@ class _BaseTorchIterDataset(IterableDataset):
             return True
         if hasattr(self.splits, "merged_row_count"):
             rows = self.splits.merged_row_count()
-            return rows is not None and rows <= limit
+            if rows is not None:
+                return rows <= limit
+            # PK merging can only reduce the known number of physical rows.
+            # Other plans (e.g. format tables) may lack physical counts entirely.
+            if not self.table_read.table.is_primary_key_table:
+                return False
         total_rows = 0
         for split in self.splits:
             physical_row_count = getattr(split, "row_count", None)
+            if callable(physical_row_count):
+                physical_row_count = physical_row_count()
             if (
                 isinstance(physical_row_count, bool)
                 or not isinstance(physical_row_count, int)

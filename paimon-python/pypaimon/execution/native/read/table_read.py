@@ -119,7 +119,7 @@ class NativeTableRead:
     @staticmethod
     def read_torch_rows(dataset, row_ids):
         batch = dataset._row_id_index.read(
-            dataset._row_id_read, row_ids, -1, blob_parallelism=dataset._blob_parallelism, exact=True)
+            dataset._row_id_read, row_ids, blob_parallelism=dataset._blob_parallelism)
         return batch.remove_column(batch.num_columns - 1).to_pylist()
 
     def __init__(self, read):

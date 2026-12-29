@@ -1115,6 +1115,8 @@ def test_update_columns_by_row_id_preserves_deletions_and_crosses_partitions(tmp
     (pa.nulls(1), TypeError, "integer Arrow"),
     (pa.array([None], type=pa.int64()), ValueError, "must not be null"),
     (pa.chunked_array([[1], [1]], type=pa.int64()), ValueError, "duplicate _ROW_ID"),
+    (pa.array([99, 99]), ValueError, "duplicate _ROW_ID"),
+    (pa.array([99, -1]), ValueError, "non-negative"),
     (pa.array([-1]), ValueError, "non-negative"),
     (pa.array([2 ** 63], type=pa.uint64()), ValueError, "range"),
 ])
@@ -1225,6 +1227,28 @@ def test_update_columns_by_row_id_rejects_all_targets_before_writing(frames, inv
     assert _snapshot(frames) == snapshot
     assert set(_files(frames)) == files
     assert _rows(frames, ["id", "label"]) == before
+
+
+def test_update_columns_reports_missing_and_deleted_in_request_order(frames):
+    frames.delete("id = 1")
+    snapshot, files = _snapshot(frames), set(_files(frames))
+    with pytest.raises(pmm.ColumnUpdateError) as failure:
+        frames.update_columns_by_row_id(
+            pa.table({"_ROW_ID": [9, 0, 1, 7], "label": ["new"] * 4}), columns=["label"])
+    assert failure.value.phase == "validate"
+    assert "not found or deleted: [9, 1, 7]" in str(failure.value.__cause__)
+    assert _snapshot(frames) == snapshot
+    assert set(_files(frames)) == files
+
+
+@pytest.mark.parametrize("ids, message", [([-1], "non-negative"), ([0, 0], "duplicate _ROW_ID")])
+def test_update_columns_rejects_invalid_ids_on_empty_table(tmp_path, ids, message):
+    table = pmm.connect(options={"warehouse": str(tmp_path)}).create_table(
+        "empty", schema=pa.schema([("label", pa.string())]))
+    with pytest.raises(ValueError, match=message):
+        table.update_columns_by_row_id(
+            pa.table({"_ROW_ID": ids, "label": ["new"] * len(ids)}), columns=["label"])
+    assert table.raw_table.latest_snapshot() is None
 
 
 @pytest.mark.parametrize("empty_table", [False, True])

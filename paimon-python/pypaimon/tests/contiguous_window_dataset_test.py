@@ -740,6 +740,17 @@ class ContiguousWindowDatasetTest(unittest.TestCase):
         self.assertEqual(expected["payload"], actual["payload"])
         self.assertTrue(torch.equal(expected["is_pad"], actual["is_pad"]))
 
+    def test_restore_window_saved_before_reader_cache(self):
+        dataset = self._dataset(self._table(), anchor_columns=["payload"])
+        state = dataset.__getstate__()
+        state.pop("_reads", None)
+        state.pop("_row_id_index", None)
+        state["_plans"] = {}
+        restored = type(dataset).__new__(type(dataset))
+        restored.__setstate__(state)
+        self.assertEqual(restored[-1]["payload"], dataset[-1]["payload"])
+        self.assertEqual(restored[-1]["value"], dataset[-1]["value"])
+
     def test_projection_filter_transform_and_dataloader_workers(self):
         table = self._table()
         dataset = (

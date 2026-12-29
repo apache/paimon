@@ -237,12 +237,12 @@ class NativeRowIdReadIndex:
     def preload_blob_descriptors(self, read, max_bytes):
         return read.preload_blob_descriptors(self._index, max_bytes)
 
-    def read(self, read, row_ids, id_column, *, blob_parallelism=None, exact=False):
+    def read(self, read, row_ids, *, blob_parallelism=None):
         import pyarrow as pa
         from pypaimon.execution.native.read.table_read import _table_reader, arrow_reader, project_reader
 
         reader = _table_reader(read, blob_parallelism).read_row_ids(
-            self._index, pa.array(row_ids, type=pa.int64()), exact=exact,
+            self._index, pa.array(row_ids, type=pa.int64()),
             parallelism=read._resolve_parallelism(None))
         with arrow_reader(project_reader(reader, read), read) as batches:
             return batches.read_all()

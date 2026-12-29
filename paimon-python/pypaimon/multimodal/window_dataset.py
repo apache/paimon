@@ -183,13 +183,13 @@ class ContiguousWindowDataset(Dataset):
             query, self.group_key, self.order_key, self.columns)
         self.snapshot_id = plan.snapshot_id
         self._table = _pin_table(query._table, self.snapshot_id)
-        if self._table.options.blob_as_descriptor():
-            self._table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
         self._splits = plan._row_id_input(self._table)
         self._build_index(index, anchor_row_ids)
         self._reset_read_state()
 
     def _reset_read_state(self):
+        if self._table.options.blob_as_descriptor():
+            self._table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
         self._reads = {}
         self._row_id_index = None
         self._video_collators = {
@@ -238,8 +238,6 @@ class ContiguousWindowDataset(Dataset):
             for name in ("frame_offsets", "column_transforms", "pad_values"):
                 setattr(dataset, name, dict(getattr(context, name)))
             dataset._read_groups = {key: list(columns) for key, columns in context._read_groups.items()}
-            # Readers, decoders and checkpoint identity belong to each view.
-            dataset._reset_read_state()
             datasets.append(dataset)
         return datasets
 
@@ -284,10 +282,12 @@ class ContiguousWindowDataset(Dataset):
 
     def __getstate__(self):
         # Reuse split metadata in workers, but rebuild process-local readers.
-        state = self.__dict__.copy()
-        state["_reads"] = {}
-        state["_row_id_index"] = None
-        return state
+        return {name: value for name, value in self.__dict__.items()
+                if name not in ("_reads", "_row_id_index", "_video_collators", "_checkpoint_identity")}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._reset_read_state()
 
     def state_dict(self):
         """Return data identity and process state for StatefulDataLoader.
@@ -596,7 +596,7 @@ class ContiguousWindowDataset(Dataset):
             self._reads[key] = self._table.new_read_builder().with_projection(projection).new_read()
 
         # __getitems__ already coalesced IDs across overlapping windows.
-        arrow = self._row_id_index.read(self._reads[key], row_ids, SpecialFields.ROW_ID.name,
+        arrow = self._row_id_index.read(self._reads[key], row_ids,
                                         blob_parallelism=self.blob_parallelism)
         rows = arrow.drop([SpecialFields.ROW_ID.name]).to_pylist()
         for name in columns:

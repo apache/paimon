@@ -28,6 +28,12 @@ _LOG = logging.getLogger(__name__)
 _RANGE_REQUEST_WEIGHT = 1 << 20
 
 
+def _read_arrow_ranges(file_io, ranges, parallelism):
+    items = [None if row is None else (row["file"], row["offset"], row["length"])
+             for row in ranges.to_pylist()]
+    return pyarrow.array(file_io.read_ranges_coalesced_views(items, parallelism), type=pyarrow.binary())
+
+
 def _read_ranges_coalesced(self, ranges, parallelism, max_gap, max_span, lane_limit,
                            max_retained_amplification, return_views, session=None):
     from concurrent.futures import ThreadPoolExecutor

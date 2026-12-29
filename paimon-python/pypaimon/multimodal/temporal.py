@@ -802,7 +802,7 @@ class _RowIdFetcher:
         if query._predicate is not None:
             plan_builder = plan_builder.with_filter(query._predicate)
         projection = visible_projection or [field.name for field in table.fields]
-        self._read, splits, self._schema, self._row_id_name = table._temporal.payload_read(
+        self._read, splits, self._schema = table._temporal.payload_read(
             query, plan_builder, projection, new_read, self._schema, visible_paths)
         self._row_id_index = table._read_builder_type.row_id_index(splits)
 
@@ -817,7 +817,7 @@ class _RowIdFetcher:
                 schema=self._schema,
             )
 
-        arrow = self._row_id_index.read(self._read, row_ids, self._row_id_name)
+        arrow = self._row_id_index.read(self._read, row_ids)
         return pa.Table.from_arrays(
             [arrow.column(index) for index in range(len(self._schema))],
             schema=self._schema,

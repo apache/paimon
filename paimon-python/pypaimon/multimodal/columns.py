@@ -93,6 +93,14 @@ class _InvalidRowId(ValueError):
     """Malformed input, before any column update is staged."""
 
 
+def _validate_row_ids(row_ids):
+    import pyarrow.compute as pc
+    if len(pc.unique(row_ids)) != len(row_ids):
+        raise _InvalidRowId("Input data contains duplicate _ROW_ID values.")
+    if pc.min(row_ids).as_py() < 0:
+        raise _InvalidRowId("_ROW_ID values must be non-negative.")
+
+
 class _ColumnUpdate:
     def __init__(self, owner, raw):
         self.owner = owner
@@ -287,6 +295,8 @@ def update_columns_by_row_id(owner, data, *, columns):
             return operation.finish(0)
         operation.phase = "validate"
         if operation.snapshot is None:
+            # An empty table has no snapshot on which to create an update writer.
+            _validate_row_ids(row_ids)
             raise ValueError("Row IDs not found or deleted: %s" % row_ids.to_pylist())
         table = raw.copy_with_snapshot(operation.snapshot)
         commit, messages = table._write.update_columns_by_row_id(operation, table, source, columns)

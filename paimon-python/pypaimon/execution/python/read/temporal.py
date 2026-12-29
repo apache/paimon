@@ -139,12 +139,6 @@ def payload_read(query, plan_builder, read_projection, new_read, schema, visible
     read_projection = list(dict.fromkeys(
         read_projection + dependencies + [_ROW_ID]))
     builder = table.new_read_builder().with_projection(read_projection)
-    row_id_name = _ROW_ID
-    paths = builder._output_name_paths()
-    if paths is not None:
-        row_id_name = next(
-            field.name for field, path in zip(builder._output_fields(), paths) if path == [_ROW_ID]
-        )
     if query._predicate is not None:
         builder = builder.with_filter(query._predicate)
     read = new_read(builder)
@@ -154,7 +148,7 @@ def payload_read(query, plan_builder, read_projection, new_read, schema, visible
         physical_schema, masking)
     schema = _project_effective_schema(
         schema, visible_paths, effective_schema, masking)
-    return read, splits, schema, row_id_name
+    return read, splits, schema
 
 
 def _plan_with_internal_row_id(

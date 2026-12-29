@@ -107,7 +107,6 @@ def update_columns_by_row_id(operation, table, source, columns):
             raise _InvalidRowId(str(error)) from error
         if code == 'PAIMON_ROW_ID_NOT_FOUND':
             operation.phase = "validate"
-            raise ValueError("Row IDs not found or deleted: [%s]" % error.row_id) from error
         raise
 
 

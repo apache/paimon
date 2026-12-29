@@ -31,7 +31,7 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
         if baseline is None:
             if all(file.first_row_id is None for file in message.new_files + message.deleted_files):
                 continue
-        elif type(baseline) is int and baseline == check_from_snapshot:
+        elif baseline == check_from_snapshot:
             found = True
             continue
         raise ValueError('Row-ID conflict check baseline must match the commit messages')

@@ -41,13 +41,7 @@ def metadata_read(query, plan_builder, key_columns, output_columns):
 def payload_read(query, plan_builder, read_projection, new_read, schema, visible_paths):
     plan = _plan(query, plan_builder)
     builder = plan_builder.with_projection(list(dict.fromkeys([*read_projection, _ROW_ID])))
-    read = new_read(builder)
-    if builder.table.options.query_auth_enabled:
-        # The authorized Arrow schema includes any type changes made by Rust.
-        with read.to_arrow_batch_reader(plan) as batches:
-            schema = pa.schema([field.with_type(batches.schema[i].type)
-                                for i, field in enumerate(schema)], metadata=schema.metadata)
-    return read, plan, schema, _ROW_ID
+    return new_read(builder), plan, schema
 
 
 def _groups(metadata, by):

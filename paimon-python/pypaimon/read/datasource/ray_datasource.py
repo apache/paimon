@@ -18,10 +18,8 @@
 """
 Module to read a Paimon table into a Ray Dataset, by using the Ray Datasource API.
 """
-import heapq
 import logging
 from functools import partial
-from operator import itemgetter
 from typing import Iterable, List, Optional
 
 import pyarrow
@@ -29,48 +27,20 @@ from packaging.version import parse
 import ray
 from ray.data.datasource import Datasource
 
-from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.read_support import close_read_source
-from pypaimon.read.datasource.split_provider import SplitProvider
-from pypaimon.read.split import DataSplit, Split
+from pypaimon.read.datasource.split_provider import (
+    SplitProvider, _chunk_metadata, _estimated_size, _split_by_size, estimate_split_size,
+)
+from pypaimon.read.split import Split
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
+
+__all__ = ["RayDatasource", "estimate_split_size"]
 
 logger = logging.getLogger(__name__)
 
 # Ray version constants for compatibility
 RAY_VERSION_SCHEMA_IN_READ_TASK = "2.48.0"  # Schema moved from BlockMetadata to ReadTask
 RAY_VERSION_PER_TASK_ROW_LIMIT = "2.52.0"  # per_task_row_limit parameter introduced
-
-
-def estimate_split_size(split: Split) -> int:
-    """Estimate selected bytes using the average on-disk row size."""
-    file_size = max(0, getattr(split, "file_size", 0))
-    if not isinstance(split, IndexedSplit) or not file_size:
-        return file_size
-    selected = split.row_count
-    if not selected:
-        return 0
-    total = DataSplit.row_count_before_deletions(split.files)
-    if selected >= total:
-        return file_size
-    return (file_size * selected + total - 1) // total
-
-
-def _chunk_metadata(splits):
-    if hasattr(splits, "estimated_size"):
-        return splits.merged_row_count(), splits.estimated_size(), splits.file_paths()
-
-    # Compatibility for callers supplying their own split list.
-    total_rows = 0
-    for split in splits:
-        count = getattr(split, "merged_row_count", None)
-        rows = count() if count is not None else None
-        if rows is None:
-            total_rows = None
-            break
-        total_rows += rows
-    return (total_rows, sum(estimate_split_size(split) for split in splits),
-            [path for split in splits for path in (getattr(split, "file_paths", None) or [])])
 
 
 class RayDatasource(Datasource):
@@ -111,36 +81,10 @@ class RayDatasource(Datasource):
         splits = self._split_provider.read_input()
         if not splits:
             return 0
+        return _estimated_size(splits) or None
 
-        total_size = (splits.estimated_size() if hasattr(splits, "estimated_size")
-                      else sum(estimate_split_size(split) for split in splits))
-        return total_size if total_size > 0 else None
-
-    @staticmethod
-    def _distribute_splits_into_equal_chunks(
-            splits: Iterable[Split], n_chunks: int
-    ) -> List[List[Split]]:
-        """
-        Implement a greedy knapsack algorithm to distribute the splits across tasks,
-        based on their file size, as evenly as possible.
-        """
-        if hasattr(splits, "split_by_size"):
-            return splits.split_by_size(n_chunks)
-        chunks = [list() for _ in range(n_chunks)]
-        chunk_sizes = [(0, chunk_id) for chunk_id in range(n_chunks)]
-        heapq.heapify(chunk_sizes)
-
-        # From largest to smallest, add the splits to the smallest chunk one at a time
-        sized_splits = ((estimate_split_size(split), split) for split in splits)
-        for split_size, split in sorted(sized_splits, key=itemgetter(0), reverse=True):
-            smallest_chunk = heapq.heappop(chunk_sizes)
-            chunks[smallest_chunk[1]].append(split)
-            heapq.heappush(
-                chunk_sizes,
-                (smallest_chunk[0] + split_size, smallest_chunk[1]),
-            )
-
-        return chunks
+    # Existing datasources can override grouping without changing the provider.
+    _distribute_splits_into_equal_chunks = staticmethod(_split_by_size)
 
     def get_read_tasks(self, parallelism: int, **kwargs) -> List:
         """Return a list of read tasks that can be executed in parallel."""

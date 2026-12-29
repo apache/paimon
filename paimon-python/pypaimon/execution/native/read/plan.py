@@ -47,7 +47,7 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
     global_index_result = request.global_index_result
     if global_index_result is not None:
         from pypaimon.execution.native.read.native_search_plan import to_native_index_result
-        scan = scan.with_global_index_result(to_native_index_result(global_index_result))
+        scan = scan.with_global_index_result(to_native_index_result(table, global_index_result))
     if request.chunk_shuffle is not None:
         seed, chunk_size = request.chunk_shuffle
         try:

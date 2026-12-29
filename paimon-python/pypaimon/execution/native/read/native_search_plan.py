@@ -265,24 +265,30 @@ def to_native_scored_result(result, *, default_score=None):
     return GlobalIndexResult.from_scored_row_ids(scores)
 
 
-def to_native_index_result(result):
+def to_native_index_result(table, result):
     """Adapt the public scan selection once, retaining physical PK splits."""
     from pypaimon_rust import GlobalIndexResult
 
     if isinstance(result, GlobalIndexResult):
         return result
+    # With query authorization Core validates the result kind but ignores the
+    # raw selection. Do not evaluate lazy splits or scores just to discard them.
     if isinstance(result, GlobalIndexSplitResult):
+        if table.options.query_auth_enabled:
+            return GlobalIndexResult.from_splits(None, [])
         if isinstance(result, _NativePrimaryKeyScoredResult) and result._native_result is not None:
             # An uncommitted table uses snapshot 0 in Java and None in Rust.
             if result._native_result.snapshot_id() is not None:
                 return result._native_result
         splits = [plan_split(split) for split in result.splits]
         return GlobalIndexResult.from_splits(result.snapshot_id, splits)
-    if isinstance(result, ScoredGlobalIndexResult):
-        return to_native_scored_result(result)
     from pypaimon.globalindex.global_index_result import GlobalIndexResult as RowRangeResult
     if not isinstance(result, RowRangeResult):
         raise TypeError("Expected a global-index result")
+    if table.options.query_auth_enabled:
+        return GlobalIndexResult.from_row_ranges([])
+    if isinstance(result, ScoredGlobalIndexResult):
+        return to_native_scored_result(result)
     return GlobalIndexResult.from_row_ranges([
         (item.from_, item.to) for item in result.results().to_range_list()])
 

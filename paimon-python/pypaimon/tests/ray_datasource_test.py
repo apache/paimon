@@ -87,6 +87,7 @@ def test_task_preserves_captured_plan_until_public_split_access(catalog_options)
         assert [x for block in restored.read_fn() for x in block["id"].to_pylist()] == list(range(5))
 
     provider.splits().clear()
+    assert source.estimate_inmemory_data_size() == 0
     assert source.get_read_tasks(1) == []
 
 

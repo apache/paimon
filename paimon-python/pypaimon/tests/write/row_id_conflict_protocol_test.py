@@ -165,11 +165,29 @@ def test_check_rejects_invalid_baseline_before_authorization_or_io(latest, basel
     table.snapshot_manager.assert_not_called()
 
 
-@pytest.mark.parametrize('baseline', [None, True, 1.0, '1', -1, 2, 1 << 63])
-def test_check_rejects_invalid_message_baseline_before_io(baseline):
+@pytest.mark.parametrize('baseline', [True, 1.0, '1', -1, 1 << 63])
+@pytest.mark.parametrize('backend', ['python', 'native'])
+def test_check_rejects_invalid_message_transport_before_io(baseline, backend):
+    from importlib import import_module
+    table = Mock(_write=import_module(f'pypaimon.execution.{backend}.write.builder'))
+    message = CommitMessage((), 0, [], check_from_snapshot=baseline)
+    with patch.object(table._write, 'check_row_id_conflicts') as check, pytest.raises(ValueError):
+        check_row_id_conflicts(table, [message], 1, 1)
+    check.assert_not_called()
+    table.snapshot_manager.assert_not_called()
+
+
+def test_check_preserves_message_iterator_after_transport_validation():
     table = Mock()
+    message = CommitMessage((), 0, [], check_from_snapshot=1)
+    check_row_id_conflicts(table, iter([message]), 2, 1)
+    table._write.check_row_id_conflicts.assert_called_once_with(table, [message], 2, 1)
+
+
+@pytest.mark.parametrize('baseline', [None, 2])
+def test_check_rejects_inconsistent_message_baseline_before_io(baseline):
     from pypaimon.execution.python.write.commit import row_id_conflict
-    table._write = row_id_conflict
+    table = Mock(_write=row_id_conflict)
     message = CommitMessage((), 0, [], check_from_snapshot=baseline)
     with pytest.raises(ValueError):
         check_row_id_conflicts(table, [message], 2, 1)
