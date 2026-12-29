@@ -20,9 +20,12 @@ package org.apache.paimon.spark.sql
 
 import org.apache.paimon.CoreOptions.BucketFunctionType
 import org.apache.paimon.spark.{PaimonSparkTestBase, SparkTable}
+import org.apache.paimon.spark.catalog.functions.PaimonFunctions
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.connector.catalog.TableCapability
+import org.apache.spark.sql.catalyst.analysis.NoSuchFunctionException
+import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier, TableCapability}
+import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.CommandResultExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -141,6 +144,30 @@ class CustomBucketFunctionTest extends PaimonSparkTestBase with AdaptiveSparkPla
     val plan = df.queryExecution.executedPlan
     assert(collect(plan) { case join: ShuffledHashJoinExec => join }.size == 1, plan)
     assert(collect(plan) { case e: ShuffleExchangeLike => e }.size == exchanges, plan)
+  }
+
+  test("load custom bucket transforms only in Spark's empty namespace") {
+    withGroupedScans {
+      withTable("lhs") {
+        createJoinTable("lhs")
+        val scan = getPaimonScan("SELECT id FROM lhs")
+        val partitioning = scan.outputPartitioning.asInstanceOf[KeyGroupedPartitioning]
+        val name = partitioning.keys().head.asInstanceOf[Transform].name()
+        val catalog = spark.sessionState.catalogManager.currentCatalog.asInstanceOf[FunctionCatalog]
+        val ident = Identifier.of(Array.empty, name)
+
+        assert(PaimonFunctions.load(ident, catalog.name()).name() == name)
+        assert(catalog.loadFunction(ident).name() == name)
+        assert(!catalog.listFunctions(Array.empty).exists(_.name() == name))
+        assertThrows[NoSuchFunctionException] {
+          catalog.loadFunction(Identifier.of(Array("sys"), name))
+        }
+        assertThrows[NoSuchFunctionException] {
+          catalog.loadFunction(Identifier.of(Array.empty, name + "_invalid"))
+        }
+        assert(catalog.loadFunction(Identifier.of(Array("sys"), "bucket")).name() == "bucket")
+      }
+    }
   }
 
   test("hash joins use only compatible custom bucket layouts") {

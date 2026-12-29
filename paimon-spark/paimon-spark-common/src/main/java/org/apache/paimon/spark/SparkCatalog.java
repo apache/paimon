@@ -34,7 +34,6 @@ import org.apache.paimon.spark.catalog.FormatTableCatalog;
 import org.apache.paimon.spark.catalog.SparkBaseCatalog;
 import org.apache.paimon.spark.catalog.SupportV1Function;
 import org.apache.paimon.spark.catalog.SupportView;
-import org.apache.paimon.spark.catalog.functions.CustomBucketTransform;
 import org.apache.paimon.spark.catalog.functions.FunctionIdentifierConverter;
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions;
 import org.apache.paimon.spark.catalyst.analysis.PaimonGeneratedColumn;
@@ -965,14 +964,8 @@ public class SparkCatalog extends SparkBaseCatalog
     @Override
     public UnboundFunction loadFunction(Identifier ident) throws NoSuchFunctionException {
         String[] namespace = ident.namespace();
-        if (namespace.length == 0) {
-            UnboundFunction transform = CustomBucketTransform.load(ident.name());
-            if (transform != null) {
-                return transform;
-            }
-        }
         if (isSystemFunctionNamespace(namespace)) {
-            UnboundFunction func = PaimonFunctions.load(ident.name(), catalogName);
+            UnboundFunction func = PaimonFunctions.load(ident, catalogName);
             if (func != null) {
                 return func;
             }
