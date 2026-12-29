@@ -227,12 +227,12 @@ class ParquetFiltersTest {
         test(
                 schema,
                 builder.in(0, Arrays.asList("1", "2", "3")),
-                "or(eq(string1, Binary{\"1\"}), or(eq(string1, Binary{\"2\"}), eq(string1, Binary{\"3\"})))",
+                "or(eq(string1, Binary{1 constant bytes, [49]}), or(eq(string1, Binary{1 constant bytes, [50]}), eq(string1, Binary{1 constant bytes, [51]})))",
                 true);
         test(
                 schema,
                 builder.notIn(0, Arrays.asList("1", "2", "3")),
-                "and(and(noteq(string1, Binary{\"1\"}), noteq(string1, Binary{\"2\"})), noteq(string1, Binary{\"3\"}))",
+                "and(and(noteq(string1, Binary{1 constant bytes, [49]}), noteq(string1, Binary{1 constant bytes, [50]})), noteq(string1, Binary{1 constant bytes, [51]}))",
                 true);
     }
 
@@ -300,6 +300,42 @@ class ParquetFiltersTest {
         // U+FFFD may stand for malformed bytes an engine decoded through a String
         test(schema, builder.endsWith(1, BinaryString.fromString("\uFFFD")), "", false);
         test(schema, builder.contains(1, "a\uFFFDb"), "", false);
+    }
+
+    @Test
+    public void testStringLiteralKeepsBytesAndReplacementCharacterIsNotPushed() {
+        RowType rowType =
+                new RowType(
+                        Collections.singletonList(new DataField(0, "string1", new VarCharType())));
+        MessageType schema = ParquetSchemaConverter.convertToParquetMessageType(rowType);
+        PredicateBuilder builder = new PredicateBuilder(rowType);
+
+        // malformed UTF-8 reaches parquet byte for byte
+        test(
+                schema,
+                builder.equal(0, BinaryString.fromBytes(new byte[] {'a', (byte) 0xFE})),
+                "eq(string1, Binary{2 constant bytes, [97, -2]})",
+                true);
+
+        // U+FFFD may stand for malformed bytes an engine decoded through a String
+        BinaryString lossy = BinaryString.fromString("a\uFFFD");
+        test(schema, builder.equal(0, lossy), "", false);
+        test(schema, builder.notEqual(0, lossy), "", false);
+        test(schema, builder.lessThan(0, lossy), "", false);
+        test(schema, builder.greaterOrEqual(0, lossy), "", false);
+        test(schema, builder.startsWith(0, lossy), "", false);
+        test(schema, builder.in(0, Arrays.asList("a\uFFFD", "b")), "", false);
+        // and gives up the whole OR, not only its own branch
+        test(
+                schema,
+                PredicateBuilder.or(builder.contains(0, "xyz"), builder.equal(0, lossy)),
+                "",
+                false);
+        test(
+                schema,
+                PredicateBuilder.or(builder.endsWith(0, "xyz"), builder.startsWith(0, lossy)),
+                "",
+                false);
     }
 
     @Test
@@ -1415,7 +1451,7 @@ class ParquetFiltersTest {
         test(
                 schema,
                 nestedPredicate(rowType, "user", "addr", "city"),
-                "eq(user.addr.city, Binary{\"Beijing\"})",
+                "eq(user.addr.city, Binary{7 constant bytes, [66, 101, 105, 106, 105, 110, 103]})",
                 true);
     }
 
@@ -1498,7 +1534,7 @@ class ParquetFiltersTest {
         test(
                 schema,
                 nestedPredicate(rowType, "user", "addr", "city"),
-                "eq(user.addr.city, Binary{\"Beijing\"})",
+                "eq(user.addr.city, Binary{7 constant bytes, [66, 101, 105, 106, 105, 110, 103]})",
                 true);
     }
 

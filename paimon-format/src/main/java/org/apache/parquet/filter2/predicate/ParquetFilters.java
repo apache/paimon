@@ -304,16 +304,7 @@ public class ParquetFilters {
             if (!(column instanceof Operators.BinaryColumn)) {
                 throw new UnsupportedOperationException();
             }
-            // keep the literal's bytes: a String round trip replaces malformed UTF-8
-            BinaryString pattern =
-                    literal instanceof BinaryString
-                            ? ((BinaryString) literal).copy()
-                            : BinaryString.fromString((String) literal);
-            if (pattern.contains(REPLACEMENT_CHARACTER)) {
-                // U+FFFD is what a String round trip leaves of malformed UTF-8, so the literal may
-                // no longer hold the bytes the engine compares with
-                throw new UnsupportedOperationException();
-            }
+            BinaryString pattern = exactString(literal).copy();
             StringMatchPredicate predicate =
                     new StringMatchPredicate(function, fieldRef.type(), pattern);
             try {
@@ -565,14 +556,29 @@ public class ParquetFilters {
         }
 
         private Comparable<?> toBinary(Object value) {
-            if (value instanceof String) {
-                return Binary.fromString((String) value);
-            } else if (value instanceof BinaryString) {
-                return Binary.fromString(value.toString());
+            if (value instanceof String || value instanceof BinaryString) {
+                return Binary.fromConstantByteArray(exactString(value).toBytes());
             } else if (value instanceof byte[]) {
                 return Binary.fromReusedByteArray((byte[]) value);
             }
             throw new UnsupportedOperationException();
+        }
+
+        /**
+         * The string literal with its bytes kept: a String round trip replaces malformed UTF-8.
+         * U+FFFD is what such a round trip leaves behind, so a literal holding it may no longer
+         * hold the bytes the engine compares with, and no filter is built on it. That gives up the
+         * whole predicate it belongs to, the other branch of an OR included.
+         */
+        private BinaryString exactString(Object literal) {
+            BinaryString string =
+                    literal instanceof BinaryString
+                            ? (BinaryString) literal
+                            : BinaryString.fromString((String) literal);
+            if (string.contains(REPLACEMENT_CHARACTER)) {
+                throw new UnsupportedOperationException();
+            }
+            return string;
         }
 
         /** Returns the smallest binary value strictly greater than all values with this prefix. */
@@ -786,7 +792,8 @@ public class ParquetFilters {
         Type matched = findChild(fileSchema, fieldRef.name(), caseSensitive);
         if (matched != null) {
             // a dotted top-level name is one component, never split into a nested path
-            return toFileColumn(ColumnPath.get(matched.getName()), matched);
+            return unambiguous(
+                    toFileColumn(ColumnPath.get(matched.getName()), matched), fileSchema);
         }
 
         String[] parts = fieldRef.name().split("\\.");
@@ -796,12 +803,30 @@ public class ParquetFilters {
 
         FileColumn walked = walkGroups(fileSchema, parts, caseSensitive);
         if (fieldRef.index() == UNUSED_INDEX) {
-            return walked;
+            return walked == null ? null : unambiguous(walked, fileSchema);
         }
         if (walked != null) {
             throw new UnsupportedOperationException();
         }
         return null;
+    }
+
+    /**
+     * parquet-mr looks a dictionary up by dot-joined path, so of two columns joining to the same
+     * string - a top-level {@code a.b} beside a nested {@code a -> b} - it reads the dictionary of
+     * whichever comes last. Neither can be filtered.
+     */
+    private static FileColumn unambiguous(FileColumn column, MessageType fileSchema) {
+        String joined = column.path.toDotString();
+        if (joined.indexOf('.') >= 0) {
+            int sharing = 0;
+            for (String[] path : fileSchema.getPaths()) {
+                if (String.join(".", path).equals(joined) && ++sharing > 1) {
+                    throw new UnsupportedOperationException();
+                }
+            }
+        }
+        return column;
     }
 
     /** Descends {@code fileSchema} through {@code parts}, or null if any segment is missing. */
