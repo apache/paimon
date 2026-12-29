@@ -308,4 +308,20 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Whether to adjust the target split size based on pruned (projected) columns. "
                                     + "If enabled, split size estimation uses only the columns actually being read.");
+
+    public static final ConfigOption<Boolean> MERGE_RANGE_AGGREGATES_ENABLED =
+            key("aggregate.merge-ranges.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Merge repeated scalar aggregates on different ranges of the same append table into "
+                                    + "one filtered aggregate. Requires subquery reuse and non-ANSI mode.");
+
+    public static final ConfigOption<Boolean> MERGE_FILTERED_AGGREGATES_ENABLED =
+            key("aggregate.merge-filtered.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Combine cross joins of compatible single-row aggregates over the same append "
+                                    + "table. Requires subquery reuse and non-ANSI mode.");
 }
