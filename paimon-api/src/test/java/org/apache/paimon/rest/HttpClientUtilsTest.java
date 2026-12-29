@@ -26,6 +26,11 @@ import org.apache.paimon.utils.SensitiveConfigUtils;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.core5.http.io.entity.EntityUtils;
+import org.apache.hc.core5.util.Timeout;
 import org.apache.hc.core5.util.VersionInfo;
 import org.assertj.core.api.ThrowableAssert;
 import org.junit.jupiter.api.AfterEach;
@@ -293,6 +298,48 @@ public class HttpClientUtilsTest {
 
         try (InputStream in = HttpClientUtils.getAsInputStream(url("/ok"))) {
             assertThat(in.read()).isEqualTo('x');
+        }
+    }
+
+    @Test
+    public void testClientDoesNotLeakConnectionsOnUnsupportedContentEncoding() throws Exception {
+        registerHandler(
+                "/bad-encoding",
+                exchange -> {
+                    exchange.getResponseHeaders()
+                            .add("Content-Encoding", "unsupported-test-encoding");
+                    respond(exchange, 200, "body".getBytes());
+                });
+        registerHandler(
+                "/after-bad-encoding",
+                exchange -> {
+                    respond(exchange, 200, "ok".getBytes());
+                });
+
+        RequestConfig requestConfig =
+                RequestConfig.custom()
+                        .setConnectionRequestTimeout(Timeout.ofSeconds(2))
+                        .setResponseTimeout(Timeout.ofSeconds(5))
+                        .build();
+        try (CloseableHttpClient client =
+                HttpClientUtils.createBuilder().setDefaultRequestConfig(requestConfig).build()) {
+            for (int i = 0; i < 120; i++) {
+                HttpGet request = new HttpGet(url("/bad-encoding"));
+                assertThatThrownBy(
+                                () ->
+                                        client.execute(
+                                                request,
+                                                response ->
+                                                        EntityUtils.toString(response.getEntity())))
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("Unsupported Content-Encoding");
+            }
+
+            String body =
+                    client.execute(
+                            new HttpGet(url("/after-bad-encoding")),
+                            response -> EntityUtils.toString(response.getEntity()));
+            assertThat(body).isEqualTo("ok");
         }
     }
 
