@@ -197,7 +197,7 @@ def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, b
 @pytest.mark.parametrize('directory', ['relative', 'absolute', 'uri'])
 def test_data_directory_blob_native_read(tmp_path, directory):
     table = _table(tmp_path, 'evolution', directory)
-    catalog = table.catalog_environment.catalog_loader.load()
+    catalog = table.catalog_loader.load()
     catalog.drop_table('db.t')
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))]
     catalog.create_table('db.t', Schema(fields=fields, options=table.table_schema.options), False)

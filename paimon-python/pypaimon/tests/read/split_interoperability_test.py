@@ -315,10 +315,7 @@ class PlanIntegrationTest(unittest.TestCase):
         })
         auth = TableQueryAuthResult(
             [auth_filter], {'k': json.dumps({'name': 'NULL'})})
-        table.catalog_environment.table_query_auth = (
-            lambda options, identifier: lambda select: auth)
-        with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
-            table.new_read_builder().with_projection(['k']).with_limit(1).new_scan().plan()
+        self.assertFalse(hasattr(table, 'catalog_environment'))
         table = Table.from_path(table.location(), {'native.enabled': False})
         table.catalog_environment.table_query_auth = (
             lambda options, identifier: lambda select: auth)

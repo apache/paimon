@@ -120,14 +120,14 @@ class NativeReadBuilder(ReadBuilder):
 class RustTable(Table):
     """Keep PyPaimon's builders and return types over the catalog's native table."""
 
-    def __init__(self, file_io, identifier, table_path, table_schema, catalog_environment=None, *,
-                 table_type=None, native=None):
+    def __init__(self, file_io, identifier, table_path, table_schema, *,
+                 catalog_loader=None, table_type=None, native=None):
         from pypaimon_rust import TableType
 
-        loader = getattr(catalog_environment, 'catalog_loader', None)
-        if getattr(loader, 'metastore', None) == 'hive':
+        self.catalog_loader = catalog_loader
+        if catalog_loader is not None and catalog_loader.metastore == 'hive':
             for key in ('scan.primary-branch', 'scan.fallback-branch'):
-                if table_schema.options.get(key) or loader.context().options.to_map().get(key):
+                if table_schema.options.get(key) or catalog_loader.context().options.to_map().get(key):
                     raise ValueError(f"Unsupported Hive scan option: {key}")
 
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
@@ -136,9 +136,8 @@ class RustTable(Table):
             native = native._with_catalog(None)
         self._native = native
         self._native_schema = (table_schema, table_schema.options.copy()) if native is not None else None
-        self._file_io_identifier = identifier
         self._applied_dynamic_options = {}
-        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment)
+        self._init_from_schema(file_io, identifier, table_path, table_schema)
         if self.table_type is TableType.OBJECT_TABLE and not self.fields:
             # REST can omit the object columns. Rust supplies the fixed metadata schema.
             self._set_schema(TableSchema.from_json(self._native_table().schema_json()))
@@ -213,20 +212,15 @@ class RustTable(Table):
             base = self._native_table()
             native = base.copy(changes) if resolve else base.copy_without_time_travel(changes)
             schema = TableSchema.from_json(native.schema_json())
-        identifier, env = self.identifier, self.catalog_environment
+        identifier = self.identifier
         if 'branch' in options:
             identifier = Identifier.create(identifier.get_database_name(), identifier.get_table_name(),
                                            branch=options['branch'] or DEFAULT_MAIN_BRANCH)
-            if env.identifier is not None:
-                env = env.copy(identifier)
-        view = RustTable(self.file_io, identifier, self.table_path, schema, env,
-                         table_type=self.table_type, native=native)
+        view = RustTable(self.file_io, identifier, self.table_path, schema,
+                         catalog_loader=self.catalog_loader, table_type=self.table_type, native=native)
         if native is None:
             view._native = self._native
             view._native_schema = self._native_schema
-        if hasattr(self, '_standalone_binding'):
-            view._standalone_binding = self._standalone_binding
-        view._file_io_identifier = self._file_io_identifier
         view._applied_dynamic_options = applied
         if self.table_type not in (TableType.TABLE, TableType.MATERIALIZED_TABLE):
             validate_simple_table_read(view)
@@ -301,8 +295,11 @@ class RustTable(Table):
         from pypaimon.execution.native.read.row_iterator import native_blob_ref
         return native_blob_ref(self, descriptor, ref)
 
+    def catalog_context(self):
+        return self.catalog_loader.context() if self.catalog_loader else None
+
     def uuid(self):
-        return self.catalog_environment.uuid or self._native_table().uuid()
+        return self._native_table().uuid()
 
     def manifest_list_reader(self):
         from pypaimon.execution.native.manifest import ManifestLists
@@ -405,9 +402,10 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        if self.catalog_environment.supports_version_management and self.catalog_environment.catalog_loader:
+        if (self.catalog_loader is not None and self.catalog_loader.metastore == 'rest'
+                and not self._native_table().is_external()):
             from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
-            return CatalogBranchManager(self.catalog_environment.catalog_loader, self.identifier)
+            return CatalogBranchManager(self.catalog_loader, self.identifier)
         return _RustFileSystemBranchManager(self)
 
     def rollback_to(self, target):

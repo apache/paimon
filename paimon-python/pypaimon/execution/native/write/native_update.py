@@ -25,9 +25,8 @@ from pypaimon.execution.native.read.builder import _with_snapshot
 from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import MapType, PyarrowFieldParser, RowType, is_blob_file_field
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.execution.native.write.native_commit import (
-    create_native_write_table, from_native_commit_messages,
-)
+from pypaimon.execution.native.table import _native_table
+from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.row_input import normalize_row_ids
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.row_utils import row_to_named_values
@@ -35,7 +34,7 @@ from pypaimon.write.row_utils import row_to_named_values
 
 def create_native_update(table, commit_user, columns):
     """Use the public core updater for direct and grouped row-ID updates."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user)
               .new_update())
@@ -57,7 +56,7 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
     """Create a core updater sharing one snapshot across incremental calls."""
     # Columns are selected per call; one core updater pins the snapshot and
     # tracks overlaps across Parquet and dedicated Blob updates.
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     if commit_identifier == BATCH_COMMIT_IDENTIFIER:
         update = native_table.new_batch_write_builder().with_commit_user(commit_user).new_update()
     else:
@@ -72,7 +71,7 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
 def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count,
                                 stream=False, plan=None):
     """Core owns whole-file sharding, the captured reader and positional updates."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     builder = (native_table.new_stream_write_builder().with_commit_user(commit_user) if stream else
                native_table.new_batch_write_builder().with_commit_user(commit_user))
     update = builder.new_update()
@@ -117,7 +116,7 @@ class NativeShardTableUpdator:
 
 
 def create_native_upsert(table, commit_user, data, keys, columns):
-    writer = (create_native_write_table(table).new_batch_write_builder()
+    writer = (_native_table(table).new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
     if columns is not None:
         writer.with_update_type(columns)
@@ -127,14 +126,14 @@ def create_native_upsert(table, commit_user, data, keys, columns):
 def create_native_predicate_update(table, commit_user, predicate):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
-    writer = (create_native_write_table(table).new_batch_write_builder()
+    writer = (_native_table(table).new_batch_write_builder()
               .with_commit_user(commit_user).new_update())
     return NativePredicateTableUpdate(table, _with_snapshot(table, writer), native_predicate)
 
 
 def create_native_delete(table, commit_user, plan=None):
     """Select Rust's deletion-vector writer for supported batch deletes."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     writer = (native_table.new_batch_write_builder()
               .with_commit_user(commit_user)
               .new_update())

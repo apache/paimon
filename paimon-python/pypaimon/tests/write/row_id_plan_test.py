@@ -216,7 +216,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
     core = Mock()
     update = core.new_batch_write_builder.return_value.with_commit_user.return_value.new_update.return_value
     wire = object()
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=core), \
+    with patch('pypaimon.execution.native.write.native_update._native_table', return_value=core), \
             patch('pypaimon.execution.native.write.row_id_plan.native_plan', return_value=wire):
         operation = create_native_update_by_row_id(table, 'user', (1 << 63) - 1, captured)
     update.with_plan.assert_called_once_with(wire)

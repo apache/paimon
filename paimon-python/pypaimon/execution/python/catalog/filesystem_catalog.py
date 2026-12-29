@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Union
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 BranchNotExistException,
                                                 DatabaseAlreadyExistException,

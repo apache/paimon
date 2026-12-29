@@ -268,7 +268,7 @@ class TestRESTCommit(RESTBaseTest):
             id=latest.id + 1,
             uuid=str(uuid.uuid4()),
         )
-        table_uuid = self.table.catalog_environment.uuid
+        table_uuid = self.table.uuid()
 
         self.assertFalse(
             self.rest_catalog.commit_snapshot(

@@ -107,7 +107,10 @@ def test_registers_latest_schema_without_changing_files(catalog, existing_table,
     assert _schema_files(path) == before
     loaded = rest.get_table('default.registered')
     assert loaded.schema().id == latest.id
-    assert loaded.catalog_environment.catalog_loader is None
+    if isinstance(loaded, FileStoreTable):
+        assert loaded.catalog_loader is None
+    else:
+        assert loaded._native_table().is_external()
     assert loaded.table_path == path.as_uri()
 
 

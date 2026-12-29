@@ -17,7 +17,7 @@
 
 from typing import List, Optional, Set
 
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
@@ -129,7 +129,8 @@ class FileStoreTable(Table):
 
     def __init__(self, file_io: FileIO, identifier: Identifier, table_path: str,
                  table_schema: TableSchema, catalog_environment: Optional[CatalogEnvironment] = None):
-        self._init_from_schema(file_io, identifier, table_path, table_schema, catalog_environment)
+        self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
+        self._init_from_schema(file_io, identifier, table_path, table_schema)
         self.schema_manager = SchemaManager(file_io, table_path, branch=self.current_branch())
 
     @classmethod
@@ -151,6 +152,13 @@ class FileStoreTable(Table):
 
     def location(self) -> str:
         return self.table_path
+
+    @property
+    def catalog_loader(self):
+        return self.catalog_environment.catalog_loader
+
+    def catalog_context(self):
+        return self.catalog_environment.catalog_context()
 
     def uuid(self) -> str:
         if self.catalog_environment.uuid:

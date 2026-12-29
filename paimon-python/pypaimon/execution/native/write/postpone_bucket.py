@@ -21,7 +21,7 @@ from functools import cached_property
 
 import pyarrow as pa
 
-from pypaimon.execution.native.write.native_commit import create_native_write_table
+from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
@@ -64,7 +64,7 @@ class NativePostponeBucketPlanner:
             self.target_row_num_per_bucket = options.postpone_target_row_num_per_bucket()
             if self.target_row_num_per_bucket is None:
                 self.target_size_per_bucket = options.postpone_target_size_per_bucket()
-        native_table = create_native_write_table(table)
+        native_table = _native_table(table)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table, native_table)
         self._plan = (known_num_buckets if isinstance(known_num_buckets, PostponeBucketPlan)
@@ -74,7 +74,7 @@ class NativePostponeBucketPlanner:
     def _prepare(self, native_table=None):
         from pypaimon_rust.datafusion import PostponeBucketPlanner
         if native_table is None:
-            native_table = create_native_write_table(self.table)
+            native_table = _native_table(self.table)
         self._planner = PostponeBucketPlanner(
             native_table.schema(), self._plan.to_arrow(self.table))
 
@@ -140,7 +140,7 @@ class NativePostponeBucketPlanner:
         # Writer restoration uses the catalog's write identity. Query plans
         # would add SELECT rules and can combine different physical layouts.
         if native_table is None:
-            native_table = create_native_write_table(table)
+            native_table = _native_table(table)
         plan = native_table.new_postpone_fixed_bucket_write_builder().resolve_bucket_plan()
         # A partition key may itself be called total_buckets. Keep the
         # positional schema used by the Core plan and with_bucket_plan input.

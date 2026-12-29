@@ -20,7 +20,7 @@
 
 from pypaimon.common.json_util import JSON
 from pypaimon.common.native_support import unsupported_native
-from pypaimon.execution.native.table import _catalog_metastore
+from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_message_serializer import serialize_commit_message
@@ -44,42 +44,13 @@ def validate_file_store_messages(table, messages):
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
     """Use the same table and snapshot publisher as the native writer."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     if batch or overwrite_partition is not None:
         builder = native_table.new_batch_write_builder().with_commit_user(commit_user)
         if overwrite_partition is not None:
             builder = builder.with_overwrite(overwrite_partition)
         return builder.new_commit()
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
-
-
-def create_native_write_table(table):
-    """Bind the writer and publisher to the same resolved table."""
-    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
-    from pypaimon.execution.native.table import _native_table
-    from pypaimon_rust import TableType
-
-    environment = table.catalog_environment
-    loader = environment.catalog_loader
-    if not (loader and environment.supports_version_management
-            and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)):
-        return _native_table(table)
-
-    # A REST commit must publish with the UUID captured when the table was loaded.
-    if _catalog_metastore(loader) != 'rest' or not native_file_io_supported(table.file_io, rest=True):
-        unsupported_native("this REST catalog or FileIO")
-    from pypaimon.execution.native.file_io import RustFileIO
-    source_uuid = environment.uuid
-    if source_uuid is None and type(table.file_io) is not RustFileIO:
-        from pypaimon.common.native_support import python_file_io
-        source_uuid = python_file_io(table.file_io).copied_fuse_uuid(table)
-    if source_uuid is None:
-        unsupported_native("the current REST table identity")
-    native = _native_table(table)
-    if (native.location() != table.table_path or native.uuid() != source_uuid
-            or native.branch() != table.current_branch()):
-        unsupported_native("the current REST table identity")
-    return native
 
 
 def to_native_commit_messages(table, messages):

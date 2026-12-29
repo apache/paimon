@@ -387,29 +387,6 @@ class FuseLocalFileIO(LocalFileIO):
     def _to_file(self, path: str) -> Path:
         return super()._to_file(self._translate(path))
 
-    def _catalog_identifier(self, table, options):
-        """Return the catalog identifier that reproduces this local mount."""
-        from pypaimon.common.identifier import Identifier
-        from pypaimon.common.options.config import FuseOptions
-        from pypaimon.execution.python.filesystem.fuse_support import FusePathResolver
-
-        if not options.get(FuseOptions.FUSE_ENABLED):
-            raise RuntimeError('Native catalog would disable the bound FUSE mount')
-        if self.path.rstrip('/') != table.table_path.rstrip('/'):
-            raise RuntimeError('The bound FUSE FileIO belongs to a different table path')
-        candidates = [table.identifier, table._file_io_identifier]
-        # A manually resolved view can omit the original registration. Its usual
-        # main-table binding can still be reconstructed by the same catalog.
-        candidates.append(Identifier.create(table.identifier.get_database_name(), table.identifier.get_table_name()))
-        resolver = FusePathResolver(options, None)
-        local = LocalFileIO()
-        mounted = local._to_file(self.fuse_path).absolute()
-        for identifier in candidates:
-            expected = resolver.resolve_local_path(table.table_path, identifier)
-            if mounted == local._to_file(expected).absolute():
-                return identifier
-        raise RuntimeError('Native catalog cannot reconstruct the bound FUSE FileIO')
-
     def _translate(self, path: str) -> str:
         if path == self.path or path.startswith(self.path + "/"):
             return self.fuse_path + path[len(self.path):]
