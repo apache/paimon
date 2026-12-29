@@ -17,7 +17,6 @@
 """Lossless metadata adaptation for Core file scans."""
 
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.utils.path import to_file_io_path
 from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 
@@ -28,11 +27,9 @@ def manifest_entries(table, entries, *, native=None, drop_stats=False):
     keys = table.trimmed_primary_keys_fields
     fields = table.partition_keys_fields
     result = []
-    for entry in entries:
+    for entry, path in zip(entries, native.data_file_paths(entries)):
         partition = GenericRowDeserializer.from_bytes(entry.partition, fields)
-        file = data_file(entry.file, keys, drop_stats=drop_stats)
-        if not file.external_path:
-            file.file_path = to_file_io_path(native.data_file_path(entry))
+        file = data_file(entry.file, keys, file_path=path, drop_stats=drop_stats)
         result.append(ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file))
     return result
 

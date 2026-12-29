@@ -16,7 +16,7 @@
 # under the License.
 
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -65,6 +65,20 @@ def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
             assert stats.min_values.get_field(0) == 10
             assert stats.max_values.get_field(0) == 20
             assert stats.null_counts == [0]
+
+
+def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
+    data = pa.table({"pt": ["a/b", "plain"], "id": [1, 2]})
+    table = _write_table(tmp_path, data, partition_keys=["pt"], options={"bucket": "-1"})
+    snapshot = table.latest_snapshot()
+    native = Mock(wraps=table._native_table())
+    with patch.object(table, "_native_table", return_value=native):
+        entries = table.manifest_file_reader().read_snapshot(snapshot)
+    native.data_file_paths.assert_called_once()
+    assert len(native.data_file_paths.call_args.args[0]) == len(entries) == 2
+    for entry in entries:
+        partition = entry.partition.values[0].replace("/", "%2F")
+        assert entry.file.file_path.endswith(f"/pt={partition}/bucket-0/{entry.file.file_name}")
 
 
 def test_manifest_stats_are_optional_on_both_entry_paths(table):
