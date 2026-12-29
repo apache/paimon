@@ -250,7 +250,7 @@ task-local file context, which is not carried through a shuffle.
 
 ### Reducing join and rank inputs
 
-The standard `PaimonSparkSessionExtensions` registers four independent optimizations
+The standard `PaimonSparkSessionExtensions` registers five independent optimizations
 in Spark 3 and Spark 4. All are disabled by default. Enable only the ones that help
 your workload. For example, to filter rank candidates for subsequent queries, run
 
@@ -258,7 +258,7 @@ your workload. For example, to filter rank candidates for subsequent queries, ru
 SET `spark.paimon.rank.filter-candidates.enabled`=true;
 ```
 
-The three join optimizations preserve join order. They skip hinted joins and
+The four join optimizations preserve join order. They skip hinted joins and
 respect CBO join reordering.
 
 * `spark.paimon.join.in-subquery.enabled` can use a semi join inside a positive
@@ -274,6 +274,14 @@ respect CBO join reordering.
   when a filtered, unpartitioned input has an empty split plan. This requires
   full scans to be allowed. A row count estimate of zero is insufficient. Planning
   the filtered input can require additional metadata reads.
+* `spark.paimon.aggregate.before-lookup.enabled` groups fact rows by key before
+  an inner equality join. It supports a single `COUNT(*)` in a three-table join
+  or a compact decimal `SUM` grouped by the lookup key. When a second, filtered
+  lookup joins on a fact partition key, the rule can group by both fact keys
+  before either join. This also supports sums grouped by multiple labels from
+  the first lookup and a column from the second. The final aggregation accounts
+  for duplicate matches, missing keys and labels shared by multiple keys.
+  Nearly unique fact keys can make the extra aggregation more expensive.
 
 `spark.paimon.rank.filter-candidates.enabled` handles `RANK() <= K` with
 one string, integer, long or date partition column, one numeric sort column and K
