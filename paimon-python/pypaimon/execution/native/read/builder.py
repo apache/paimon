@@ -20,7 +20,7 @@
 import json
 from typing import List, Optional
 
-from pypaimon.common.predicate import Predicate
+from pypaimon.common.predicate import Predicate, _unwrap_encoded_scalar
 from pypaimon.execution.native import table as native_table
 from pypaimon.schema.arrow_schema import runtime_read_type
 from pypaimon.schema.data_types import DataField, RowType
@@ -29,21 +29,23 @@ from pypaimon.schema.data_types import DataField, RowType
 def _predicate_to_native(predicate: Predicate) -> dict:
     """Convert PyPaimon's predicate tree to pypaimon-rust's dict API."""
     if predicate.method in ('and', 'or'):
-        children = predicate.literals
-        if not children:
-            # Keep malformed subtrees out of native updates and deletes.
-            raise ValueError("Native compound predicate requires children")
-        return {
-            'method': predicate.method,
-            'children': [_predicate_to_native(child) for child in children],
-        }
+        children, pending = [], [predicate]
+        while pending:
+            child = pending.pop()
+            if child.method == predicate.method:
+                if not child.literals:
+                    raise ValueError("Native compound predicate requires children")
+                pending.extend(reversed(child.literals))
+            else:
+                children.append(_predicate_to_native(child))
+        return {'method': predicate.method, 'children': children}
     if predicate.has_null_literal():
         # Java binary and ternary comparisons with NULL never match, even under negation.
         return {'method': 'alwaysFalse'}
     result = {
         'method': predicate.method,
         'field': predicate.field,
-        'literals': list(predicate.literals or []),
+        'literals': [_unwrap_encoded_scalar(value) for value in predicate.literals or []],
     }
     if predicate.field_path:
         result['field'] = predicate.field_path[0]

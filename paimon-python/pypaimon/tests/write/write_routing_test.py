@@ -69,7 +69,7 @@ def _writer(table, native_writer, partition=None):
 @pytest.mark.parametrize('impl', [None, 'jindo', 'cpp', 'legacy'])
 @pytest.mark.parametrize('catalogless', [False, True])
 def test_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl, catalogless):
-    from pypaimon.execution.native.table import _resolved_schema_file_io_options
+    from pypaimon.execution.native.table import _catalog_options, _resolved_schema_file_io_options
     from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
     from pypaimon.table.rust_table import RustTable
     from pypaimon.catalog.rust_catalog import RustCatalogLoader
@@ -88,13 +88,14 @@ def test_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl,
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
-            patch('pypaimon.execution.native.table._table_catalog', return_value=None), \
+            patch.object(RustCatalogLoader, 'native_catalog', return_value=None), \
             patch('pypaimon.common.jindo.JINDO_AVAILABLE', True):
         assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
         write_options = module.Table.from_resolved_schema.call_args[1]['options']
         assert write_options['fs.oss.impl'] == 'legacy'
         assert write_options['fs.oss.securityToken'] == 'test-token'
-        assert _resolved_schema_file_io_options(table).get('fs.oss.impl') == (
+        properties = _resolved_schema_file_io_options(table) if catalogless else _catalog_options(table)
+        assert properties.get('fs.oss.impl') == (
             impl if catalogless else impl or 'jindo')
         assert options.to_map().get('fs.oss.impl') == impl
 
@@ -338,7 +339,8 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
         'replacement-uuid' if invalid == 'captured-uuid' else table.catalog_environment.uuid)
     captured.branch.return_value = 'dev' if invalid == 'captured-branch' else 'main'
     captured.copy_with_resolved_schema.return_value = captured
-    with patch('pypaimon.execution.native.table._table_catalog', side_effect=AssertionError('reopen')), \
+    loader = table.catalog_environment.catalog_loader
+    with patch.object(loader, 'native_catalog', side_effect=AssertionError('reopen')), \
             patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
         if invalid is not None:
             with pytest.raises(NotImplementedError, match='native.enabled=false'):

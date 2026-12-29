@@ -19,7 +19,6 @@
 
 from pypaimon.common.like_optimization import string_match_fields
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.read.read_support import _ClosableArrowBatchReader
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.read.search.global_index_live_row_filter import live_rows, table_at_snapshot
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
@@ -73,8 +72,7 @@ def matching_rows(table, predicate, candidates, partition_filter=None, snapshot=
     if partition_filter is not None:
         builder = builder.with_partition_filter(partition_filter)
     splits = builder.new_scan().with_row_ranges(candidates.to_range_list()).plan().splits()
-    reader, batches = builder.new_read()._new_arrow_batch_reader(splits)
-    with _ClosableArrowBatchReader(reader, batches) as batch_reader:
+    with builder.new_read()._to_managed_arrow_batch_reader(splits) as batch_reader:
         for batch in batch_reader:
             for row_id in batch.column(SpecialFields.ROW_ID.name).to_pylist():
                 matched.add(row_id)

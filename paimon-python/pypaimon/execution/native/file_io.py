@@ -64,17 +64,18 @@ class RustFileIO(FileIO):
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
         from pypaimon.table.row.blob import BlobRef
+        from pypaimon.execution.native.read.row_iterator import NativeUriReader, _NativeBlobRef
 
         results = [None] * len(blobs)
         groups = {}
         for index, blob in enumerate(blobs):
             if blob is None:
                 continue
-            if type(blob) is BlobRef:
+            if type(blob) in (BlobRef, _NativeBlobRef):
                 reader = blob.uri_reader
                 if type(reader) is HttpUriReader:
                     source = self
-                elif type(reader) is FileUriReader and isinstance(reader.file_io, RustFileIO):
+                elif type(reader) in (FileUriReader, NativeUriReader) and isinstance(reader.file_io, RustFileIO):
                     source = reader.file_io
                 else:
                     results[index] = blob.to_data()

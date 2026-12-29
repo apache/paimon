@@ -2003,6 +2003,7 @@ class LeRobotValidationTest(unittest.TestCase):
             }
         dataset._read_rows = read_rows
         dataset._file_io = Mock()
+        dataset._descriptor_fields = ()
         dataset._image_keys = [
             "observation.left", "observation.wrist"]
         dataset.blob_parallelism = 1
@@ -2063,6 +2064,7 @@ class LeRobotValidationTest(unittest.TestCase):
             }
         dataset._read_rows = read_rows
         dataset._file_io = Mock()
+        dataset._descriptor_fields = ()
         dataset._image_keys = ["observation.image"]
         dataset.blob_parallelism = 1
         dataset._task_names = {0: "task"}
@@ -2079,7 +2081,7 @@ class LeRobotValidationTest(unittest.TestCase):
         dataset.image_transforms = None
         sources = []
 
-        def resolve(_file_io, row_groups, image_keys, _parallelism):
+        def resolve(_file_io, row_groups, image_keys, _parallelism, descriptor_cols):
             sources.append(row_groups[0][0][image_keys[0]])
             row_groups[0][0][image_keys[0]] = \
                 b"not a JPEG" if len(sources) == 1 else output.getvalue()

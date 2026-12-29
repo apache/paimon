@@ -24,17 +24,12 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.common.file_io import FileIO
+from pypaimon.utils.arrow_utils import as_array
 
 
 def blob_codec(source):
     """Use the table's codec. Standalone Python readers can also supply just read_ranges_coalesced."""
     return source._blob_codec() if isinstance(source, FileIO) else FileIO._blob_codec()
-
-
-def as_array(column):
-    if isinstance(column, pa.ChunkedArray):
-        return column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
-    return column
 
 
 def map_entries(column):

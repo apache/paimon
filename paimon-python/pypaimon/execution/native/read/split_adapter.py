@@ -23,6 +23,7 @@ from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
+from pypaimon.utils.arrow_utils import as_array
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -213,8 +214,16 @@ class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
     def __init__(self, splits):
+        from pypaimon.read.plan import Plan
+        from pypaimon.execution.native.read.plan import captured_plan
         from pypaimon_rust import RowIdReadIndex
-        self._index = RowIdReadIndex([read_split(split, True) for split in splits])
+
+        plan = captured_plan(splits)
+        if plan is None:
+            if isinstance(splits, Plan):
+                splits = splits.splits()
+            plan = [read_split(split, True) for split in splits]
+        self._index = RowIdReadIndex(plan)
         self._count = self._index.position_count()
 
     def __contains__(self, row_id):
@@ -233,8 +242,7 @@ class NativeRowIdReadIndex:
         return read.preload_blob_descriptors(self._index, max_bytes)
 
     def take_indices(self, found, requested):
-        ids = found.chunk(0) if found.num_chunks == 1 else found.combine_chunks()
-        return self._index.take_indices(ids, requested)
+        return self._index.take_indices(as_array(found), requested)
 
-    def select(self, row_ids):
-        return self._index.select(row_ids)
+    def select(self, row_ids, *, exact=False):
+        return self._index.select(row_ids, exact=exact)

@@ -32,6 +32,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.globalindex.build_plan import (
     filter_non_indexable_splits as _filter_non_indexable_splits,
@@ -1839,8 +1840,8 @@ class GenericIndexStreamingTest(unittest.TestCase):
 
         # Retain the generator: cleanup must be explicit, not depend on GC.
         self.generator = generate()
-        reader = pa.RecordBatchReader.from_batches(self.schema, self.generator)
-        self.read._new_arrow_batch_reader.return_value = reader, self.generator
+        self.read._to_managed_arrow_batch_reader.return_value = _ClosableArrowBatchReader.from_batches(
+            self.schema, self.generator)
         module = 'pypaimon.execution.python.globalindex.create_global_index'
         with patch(module + '._split_by_global_index_shard', return_value=[
             (_FakeSplit([]), Range(10, 19)),

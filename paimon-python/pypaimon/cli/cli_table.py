@@ -342,9 +342,7 @@ def cmd_table_full_text_search(args):
 
     scan = read_builder.new_scan().with_global_index_result(result)
     plan = scan.plan()
-    splits = plan.splits()
-    read = read_builder.new_read()
-    df = read.to_pandas(splits)
+    df = read_builder.new_read().to_pandas(plan)
 
     output_format = getattr(args, 'format', 'table')
     if output_format == 'json':

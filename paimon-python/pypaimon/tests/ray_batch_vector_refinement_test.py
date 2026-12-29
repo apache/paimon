@@ -23,6 +23,7 @@ import pytest
 
 pytest.importorskip("ray")
 
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.ray.search_execution import RaySearchTaskExecutor
 from pypaimon.tests.search_execution_test_helpers import task_parts
 
@@ -46,7 +47,7 @@ def test_batch_refinement_reads_vectors_only_on_workers(table, ray_cluster, metr
     build_index(table, metric)
     query = table.search_vectors(QUERIES, options={"refine_factor": "2"}).select(["id"]).limit(3)
     expected = query.to_list()
-    original_read = TableRead._new_arrow_batch_reader
+    original_read = TableRead._to_managed_arrow_batch_reader
     original_map = RaySearchTaskExecutor.map
     dispatched = []
 
@@ -60,7 +61,7 @@ def test_batch_refinement_reads_vectors_only_on_workers(table, ray_cluster, metr
             dispatched.append(len(items))
         return original_map(executor, tasks, ordered=ordered)
 
-    with patch.object(TableRead, "_new_arrow_batch_reader", no_driver_vectors), \
+    with patch.object(TableRead, "_to_managed_arrow_batch_reader", no_driver_vectors), \
             patch.object(RaySearchTaskExecutor, "map", record):
         actual = query.to_arrow(execution="ray", concurrency=concurrency)
     assert [result.to_pylist() for result in actual] == expected
@@ -85,8 +86,8 @@ def test_worker_shares_stream_and_keeps_per_query_membership(table, fail_read):
             closed.append(True)
 
     source = batches()
-    arrow = pa.RecordBatchReader.from_batches(schema, source)
-    read = SimpleNamespace(table=reader._table, _new_arrow_batch_reader=Mock(return_value=(arrow, source)))
+    arrow = _ClosableArrowBatchReader.from_batches(schema, source)
+    read = SimpleNamespace(table=reader._table, _to_managed_arrow_batch_reader=Mock(return_value=arrow))
     # The closest row for query 1 belongs only to queries 0/2, and vice versa.
     context = (read, reader._vector_column, queries, 1, "l2", {0: [1], 1: [0, 2], 2: [0, 1, 2]})
     if fail_read:
@@ -95,7 +96,7 @@ def test_worker_shares_stream_and_keeps_per_query_membership(table, fail_read):
     else:
         results = search_module._search_batch_refine_split(context, "split")
         assert [list(result) for result in results] == [[1], [0], [1]]
-    read._new_arrow_batch_reader.assert_called_once_with(["split"])
+    read._to_managed_arrow_batch_reader.assert_called_once_with(["split"])
     assert closed == [True]
     assert source.gi_frame is None
 
