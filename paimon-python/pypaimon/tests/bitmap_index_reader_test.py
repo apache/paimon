@@ -30,6 +30,55 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.schema.data_types import AtomicType
 
 
+# Java BitmapGlobalIndexWriter, uncompressed INT keys, 32-byte dictionary blocks.
+# The first block contains [-2, -1, 0, 1] and the second [2, 255, 256, 257].
+_KEYS = [-2, -1, 0, 1, 1, 2, 255, 256, 257, None]
+_JAVA_BITMAP = bytes.fromhex(
+    '0100000000000000000000003a30000001000000000000001000000000000100000000000000000000003a3000000100'
+    '0000000000001000000001000100000000000000000000003a3000000100000000000000100000000200010000000000'
+    '0000000000003a300000010000000000010010000000030004000100000000000000000000003a300000010000000000'
+    '00001000000005000404feffffff001e04ffffffff1e1e04000000003c1e04010000005a200049067b0c010000000000'
+    '0000000000003a30000001000000000000001000000006000100000000000000000000003a3000000100000000000000'
+    '1000000007000100000000000000000000003a30000001000000000000001000000008000404020000007a1e04ff0000'
+    '00ba011e0400010000d8011e0401010000f6011e001a2225af0100000000000000000000003a30000001000000000000'
+    '001000000009000100000000000000000000003b30000001000008000100000008000204feffffff98011d0402000000'
+    '940220000e570d6e00000000000001390000001e00000000000001570000001b00000000000001720000001100000008'
+    '0000000142474958')
+
+
+class BitmapPointLookupTest(unittest.TestCase):
+
+    def test_java_value_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, 'java.index'), 'wb') as stream:
+                stream.write(_JAVA_BITMAP)
+            self._check_lookups(directory, 'java.index', create_serializer(AtomicType('INT')))
+
+    def test_python_byte_order(self):
+        for kind in ('INT', 'BIGINT'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                serializer = create_serializer(AtomicType(kind))
+                writer = BitmapIndexWriter(LocalFileIO(), directory, serializer, dictionary_block_size=32)
+                for row, key in enumerate(_KEYS):
+                    writer.write(key, row)
+                self._check_lookups(directory, writer.finish()[0].file_name, serializer)
+
+    def _check_lookups(self, directory, name, serializer):
+        size = os.path.getsize(os.path.join(directory, name))
+        reader = BitmapIndexReader(serializer, LocalFileIO(), directory, GlobalIndexIOMeta(name, size, b''))
+        try:
+            self.assertGreater(len(reader._get_dictionary_blocks()), 1)
+            for key in _KEYS + [3, -3, 258]:
+                expected = [i for i, k in enumerate(_KEYS) if k is not None and k == key]
+                self.assertEqual(expected, reader.visit_equal(key).results().to_list(), key)
+            self.assertEqual([3, 4, 7], reader.visit_in([256, 1, None, 1, 3]).results().to_list())
+            self.assertEqual([0, 1, 2, 5, 6, 8], reader.visit_not_in([256, 1]).results().to_list())
+            self.assertEqual([0, 1, 2, 5, 6, 7, 8], reader.visit_not_equal(1).results().to_list())
+            self.assertEqual([3, 4], reader.visit_between(1, 1).results().to_list())
+        finally:
+            reader.close()
+
+
 class BitmapIndexReaderTest(unittest.TestCase):
 
     def setUp(self):

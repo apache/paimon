@@ -142,7 +142,8 @@ class BitmapIndexReader:
             offset = data_input.read_var_len_long()
             length = data_input.read_var_len_int()
             blocks.append(_DictionaryBlockMeta(offset, length, first_key))
-        return sorted(blocks, key=lambda block: block.first_key)
+        # Sorting block heads by bytes would destroy the Java writer's value order.
+        return blocks
 
     def _read_dictionary_block(self, block: _DictionaryBlockMeta) -> List[_DictionaryEntry]:
         data_input = MemorySliceInput(self._read_compressible_block(block))
@@ -192,13 +193,19 @@ class BitmapIndexReader:
                     self._dictionary_block_cache[meta] = block
         return block
 
-    def _find_dictionary_block_index(self, key: bytes) -> int:
+    def _find_dictionary_block_index(self, key: bytes, by_value: bool) -> int:
         blocks = self._get_dictionary_blocks()
+        value = self._key_serializer.deserialize(key) if by_value else None
         low = 0
         high = len(blocks) - 1
         while low <= high:
             mid = (low + high) >> 1
-            if blocks[mid].first_key <= key:
+            first = blocks[mid].first_key
+            if by_value:
+                before = self._comparator(self._key_serializer.deserialize(first), value) <= 0
+            else:
+                before = first <= key
+            if before:
                 low = mid + 1
             else:
                 high = mid - 1
@@ -209,15 +216,17 @@ class BitmapIndexReader:
         if not blocks:
             return None
 
-        index = self._find_dictionary_block_index(key)
-        if index < 0:
-            return None
-
-        for entry in self._get_dictionary_block(blocks[index]):
-            if entry.key == key:
-                return entry.bitmap_block
-            if entry.key > key:
-                return None
+        # Version 1 has no ordering flag. Python writes keys in byte order and
+        # Java in value order. Only an exact key match can confirm a candidate.
+        previous = -1
+        for by_value in (False, True):
+            index = 0 if len(blocks) == 1 else self._find_dictionary_block_index(key, by_value)
+            if index < 0 or index == previous:
+                continue
+            previous = index
+            for entry in self._get_dictionary_block(blocks[index]):
+                if entry.key == key:
+                    return entry.bitmap_block
         return None
 
     def _union_bitmap_run(self, blocks: List[_BlockInfo], result: RoaringBitmap64) -> None:
