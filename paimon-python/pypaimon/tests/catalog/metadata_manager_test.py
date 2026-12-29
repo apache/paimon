@@ -239,12 +239,21 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
 
 
 def test_loader_keeps_the_original_catalog_when_options_change(tmp_path):
+    from pypaimon.catalog.rust_catalog import RustCatalogLoader
+
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
-    loader = catalog.catalog_loader()
+    context = catalog.catalog_loader().context()
+    loader = RustCatalogLoader(context, catalog._native)
     other = tmp_path / "other"
+    context.options.to_map()["warehouse"] = str(other)
+    assert loader.context().options.to_map() == catalog._native.options()
     loader.context().options.to_map()["warehouse"] = str(other)
     loaded = loader.load()
     assert loaded._native is catalog._native is catalog.file_io._owner
+    assert loaded.warehouse == catalog.warehouse == str(tmp_path)
+    assert loaded.file_io.properties.to_map()['warehouse'] == str(tmp_path)
+    assert loader.context().options.to_map() == catalog._native.options()
+    assert loaded.context.blob_index_cache is catalog.context.blob_index_cache
     loaded.create_database("db", False)
     assert "db" in catalog.list_databases()
     assert not other.exists()

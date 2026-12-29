@@ -57,9 +57,14 @@ def _variant_read_type_json(read_type, options):
         read_type, options)).to_dict())
 
 
+def _rust_loader(context=None):
+    context = context or CatalogContext.create_from_options({})
+    return RustCatalogLoader(context, Mock(options=context.options.to_map))
+
+
 def _rust_plan_table():
     from pypaimon.table.rust_table import RustTable
-    loader = RustCatalogLoader(CatalogContext.create_from_options({}), Mock())
+    loader = _rust_loader()
     table = RustTable(Mock(), Mock(), '/native/table', TableSchema(0, []), catalog_loader=loader)
     table.current_branch = Mock(return_value='main')
     return table
@@ -84,8 +89,7 @@ def _scan(planner, file_scanner):
     scan.table.table_schema.id = 1
     scan.table.schema_manager.latest.return_value.id = 1   # loaded schema is latest
     scan.table.identifier.get_database_name.return_value = 'default'
-    scan.table.catalog_loader = RustCatalogLoader(
-        CatalogContext.create_from_options({}), Mock())           # filesystem catalog
+    scan.table.catalog_loader = _rust_loader()
     file_scanner.idx_of_this_subtask = None       # no shard
     file_scanner.start_pos_of_this_subtask = None  # no slice
     file_scanner.chunk_shuffle = None              # no chunk-shuffle
@@ -439,7 +443,9 @@ class PlanTest(unittest.TestCase):
         for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
             fs = Mock(partition_key_predicate=None)
             scan = _scan(NativeTableScan, fs)
-            setattr(scan.table.catalog_loader.context(), attr, object())
+            context = CatalogContext.create_from_options({})
+            setattr(context, attr, object())
+            scan.table.catalog_loader = _rust_loader(context)
             self.assertIsInstance(NativeTableScan(scan), NativeTableScan)
 
     def test_planning_supports_creation_time_scans(self):
@@ -721,10 +727,10 @@ class PlanTest(unittest.TestCase):
         from pypaimon.common.identifier import Identifier
         from pypaimon.execution.native.read.builder import _native_read_builder
 
-        loader = RustCatalogLoader(CatalogContext.create_from_options(Options({
+        loader = _rust_loader(CatalogContext.create_from_options({
             'metastore': 'rest', 'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
             'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
-            'fs.oss.cpp.library.path': '/test/libbridge.so'})), Mock())
+            'fs.oss.cpp.library.path': '/test/libbridge.so'}))
         from pypaimon.table.rust_table import RustTable
 
         identifier = Identifier('db', 't', branch='dev')
@@ -818,9 +824,9 @@ class PlanTest(unittest.TestCase):
                 table.options = CoreOptions(Options(table.table_schema.options))
                 incomplete_table = SimpleNamespace(
                     location=lambda: table.table_path, new_read_builder=Mock())
-                catalog = SimpleNamespace(get_table=lambda _: incomplete_table)
-                table.catalog_loader = RustCatalogLoader(
-                    CatalogContext.create_from_options({'metastore': metastore}), catalog)
+                context = CatalogContext.create_from_options({'metastore': metastore})
+                catalog = SimpleNamespace(options=context.options.to_map, get_table=lambda _: incomplete_table)
+                table.catalog_loader = RustCatalogLoader(context, catalog)
                 with self.assertRaises(AttributeError):
                     _native_read_builder(table)
                 incomplete_table.new_read_builder.assert_not_called()
