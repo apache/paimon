@@ -175,33 +175,27 @@ CALL sys.create_tag(table => 'test.t', tag => 'test_tag');
 
 ## Repack Tags
 
-On Data Evolution tables, Spark's `repack_tags` previews obsolete column file references
-across all eligible tags by default.
+Spark's `repack_tags` removes obsolete column file references from Data Evolution tags
+without deleting files. It returns the reference count in `obsolete_file_references`.
 
 ```sql
--- Preview all eligible tags
+-- Preview all eligible tags (default)
 CALL sys.repack_tags(table => 'db.events');
 
--- Apply changes to one tag
+-- Repack one tag
 CALL sys.repack_tags(table => 'db.events', tag => 'release', dry_run => false);
 ```
 
-Only expired snapshots older than the earliest retained snapshot qualify, with one tag per snapshot.
-A newer Parquet partial write must cover the same rows and columns under the same schema.
-The procedure checks all branches and skips files referenced by another tag, a retained snapshot
-or a retained changelog.
+An expired snapshot must have exactly one tag and predate the earliest retained snapshot.
+A newer Parquet write must cover the same rows and columns under the same schema.
+Repack skips files shared across tags, snapshots or changelogs on any branch.
+Rewriting a tag without a TTL can delay expiration by `older_than`.
 
-`obsolete_file_references` counts references removed or proposed for removal. The procedure
-preserves tagged data and does not delete files. Rewriting a tag refreshes its modification
-time, which can delay expiration by `older_than` for tags without a TTL.
-
-Use `dry_run => false` only for file-based tags on storage that supports atomic overwrites.
-The procedure updates tag files directly and does not notify a REST catalog that manages tags.
-
-Pause tag reads and changes, branch changes, snapshot expiration and orphan cleanup.
-Apply requires consistent directory listings. File-system clients coordinate branch creation
-from tags through `branch/.tag-operations`. After a crash, remove a stale marker only after
-confirming its operation has stopped. Verify tagged reads before resuming cleanup.
+**Before applying changes**, use only filesystem-managed tags on storage with atomic
+overwrites and consistent listings. Pause tag reads and changes, branch changes,
+snapshot expiration and orphan cleanup. Verify tagged reads before resuming cleanup.
+After a crash, confirm the operation has stopped before removing its marker from
+`branch/.tag-operations`.
 
 ## Delete Tags
 
