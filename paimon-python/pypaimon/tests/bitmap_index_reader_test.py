@@ -22,6 +22,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from pypaimon.execution.python.globalindex.bitmap import bitmap_index_reader
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_reader import BitmapIndexReader
 from pypaimon.execution.python.globalindex.bitmap.bitmap_index_writer import BitmapIndexWriter
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
@@ -48,6 +49,46 @@ class BitmapIndexReaderTest(unittest.TestCase):
         self.addCleanup(self.reader.close)
         # Populate only dictionary metadata before counting bitmap reads.
         self.reader.visit_less_than(0)
+
+    def test_stop_decoding_after_matching_all_integer_keys(self):
+        self.reader._dictionary_block_cache.clear()
+        serializer = self.reader._key_serializer
+        with patch.object(bitmap_index_reader, '_DictionaryEntry',
+                          wraps=bitmap_index_reader._DictionaryEntry) as entries, patch.object(
+                serializer, 'deserialize', wraps=serializer.deserialize) as decode:
+            rows = self.reader.visit_between(0, 4).results()
+            self.assertEqual([i for i in range(5000) if i % 80 <= 4], rows.to_list())
+            self.assertEqual(5, decode.call_count)
+            self.assertEqual(5, entries.call_count)
+
+        # A partial traversal must not make subsequent lookups miss other keys.
+        with patch.object(self.reader, '_read_compressible_block', side_effect=AssertionError('reread')):
+            self.assertEqual(list(range(79, 5000, 80)), self.reader.visit_equal(79).results().to_list())
+            self.assertEqual(list(range(5000)), self.reader.visit_between(-1, 80).results().to_list())
+
+    def test_integer_keys_across_blocks_and_byte_order_boundaries(self):
+        with tempfile.TemporaryDirectory() as root:
+            serializer = create_serializer(AtomicType('BIGINT'))
+            file_io = LocalFileIO()
+            writer = BitmapIndexWriter(file_io, root, serializer, dictionary_block_size=1)
+            keys = [None, 256, -1, 1, 255, -2, 0, 256, 258]
+            for row_id, key in enumerate(keys):
+                writer.write(key, row_id)
+            entry = writer.finish()[0]
+            size = os.path.getsize(os.path.join(root, entry.file_name))
+            reader = BitmapIndexReader(
+                serializer, file_io, root, GlobalIndexIOMeta(entry.file_name, size, entry.meta))
+            try:
+                self.assertGreater(len(reader._get_dictionary_blocks()), 1)
+                with patch.object(reader, '_read_compressible_block',
+                                  wraps=reader._read_compressible_block) as read:
+                    self.assertEqual([6], reader.visit_between(0, 0).results().to_list())
+                    self.assertEqual(1, read.call_count)
+                for low, high in [(-1, 1), (255, 256), (256, 258), (257, 257), (-2**63, 2**63 - 1)]:
+                    expected = [i for i, key in enumerate(keys) if key is not None and low <= key <= high]
+                    self.assertEqual(expected, reader.visit_between(low, high).results().to_list())
+            finally:
+                reader.close()
 
     def test_equal_reads_only_the_selected_bitmap(self):
         with patch.object(self.reader, '_read_from', wraps=self.reader._read_from) as read:
