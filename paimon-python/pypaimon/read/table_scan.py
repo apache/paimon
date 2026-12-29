@@ -89,6 +89,10 @@ class TableScan(source.TableScan):
     def list_partition_entries(self):
         return self._planner().list_partition_entries()
 
+    def file_group_ranges(self):
+        """List inclusive bounds of overlapping row-tracked files in row-ID order."""
+        return self._planner().file_group_ranges()
+
     def plan_all(self) -> Plan:
         """Plan splits including L0 and all matching data-evolution column files.
 

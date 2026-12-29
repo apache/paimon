@@ -228,7 +228,6 @@ def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
     """Read, transform, and stage one complete first-row-id file group."""
     from pypaimon.read.table_read import TableRead
 
-    file_group = group_plan.plan.splits()[0]
     table_read = TableRead(
         context.scan_table,
         context.predicate,
@@ -244,16 +243,16 @@ def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
         callable_input_columns=context.callable_input_columns,
     )
     update_parts = []
-    batch_reader = table_read.to_arrow_batch_reader([file_group])
-    for batch in iter(batch_reader.read_next_batch, None):
-        if batch.num_rows == 0:
-            continue
-        matched = pa.Table.from_batches([batch])
-        updates = transform(_self_merge_aliases(
-            matched, context.row_id_name,
-        ))
-        if updates.num_rows > 0:
-            update_parts.append(updates)
+    with table_read._to_managed_arrow_batch_reader(group_plan.plan) as batch_reader:
+        for batch in batch_reader:
+            if batch.num_rows == 0:
+                continue
+            matched = pa.Table.from_batches([batch])
+            updates = transform(_self_merge_aliases(
+                matched, context.row_id_name,
+            ))
+            if updates.num_rows > 0:
+                update_parts.append(updates)
 
     if not update_parts:
         return [], 0, []
@@ -306,7 +305,7 @@ def distributed_self_merge_update_apply(
         snapshot_id=plan.snapshot_id,
         callable_input_columns=plan.callable_input_columns,
     ))
-    group_iter = iter(captured.groups)
+    group_iter = captured.iter_groups()
     max_in_flight = max(1, min(num_partitions, len(captured)))
     pending = set()
     messages = []
@@ -316,12 +315,11 @@ def distributed_self_merge_update_apply(
 
     def submit_next():
         try:
-            group = next(group_iter)
+            group_plan = next(group_iter)
         except StopIteration:
             return False
         # Transport only this canonical group. Ray deserializes shared Python
         # objects per task, so broadcasting the full plan repeats all metadata.
-        group_plan = captured.for_group(group)
         pending.add(apply_remote.remote(
             context, group_plan, collect_row_ids
         ))

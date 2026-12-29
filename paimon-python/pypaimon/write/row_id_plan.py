@@ -68,6 +68,11 @@ class CapturedRowIdPlan:
         """Select absolute row IDs while retaining complete captured groups."""
         return self._execution.select(_row_id_array(row_ids))
 
+    def iter_groups(self):
+        """Yield self-contained worker plans without exposing the driver's mutable splits."""
+        for index in range(len(self)):
+            yield CapturedRowIdPlan(self.table, self._execution.for_group(index))
+
     def for_group(self, group):
         plan = self.plan._with_splits([group[2]])
         return CapturedRowIdPlan(self.table, self._execution.for_plan(plan, [group]))

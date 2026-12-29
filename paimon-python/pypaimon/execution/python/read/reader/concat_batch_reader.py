@@ -30,7 +30,7 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
-from pypaimon.read.read_support import _MAX_ARROW_OFFSET, _batch_offset_usage
+from pypaimon.execution.python.read.batches import _MAX_ARROW_OFFSET, _batch_offset_usage
 
 
 class _BlobFileState:

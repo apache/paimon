@@ -157,16 +157,6 @@ class NativeTableDeleteByRowId:
         return self._operation.delete_by_row_id(row_ids)
 
 
-def _raise_native_row_id_error(error):
-    detail = str(error)
-    if 'duplicate UPDATE operations' in detail:
-        raise ValueError('duplicate _ROW_ID: ' + detail) from error
-    if 'No file found for _ROW_ID' in detail:
-        raise ValueError(
-            detail + ' does not belong to any valid range') from error
-    raise error
-
-
 class NativeBatchTableUpdate:
     """Wrap public core operations and decode their commit messages."""
 
@@ -175,25 +165,16 @@ class NativeBatchTableUpdate:
         self.writer = writer
 
     def update_by_arrow_with_row_id(self, data: pa.Table):
-        try:
-            messages = self.writer.update_by_arrow_with_row_id(data)
-        except ValueError as error:
-            _raise_native_row_id_error(error)
+        messages = self.writer.update_by_arrow_with_row_id(data)
         return from_native_commit_messages(self.table, messages)
 
     def update_by_arrow_batches_with_row_id(self, tables):
-        try:
-            messages = self.writer.update_by_arrow_batches_with_row_id(tables)
-        except ValueError as error:
-            _raise_native_row_id_error(error)
+        messages = self.writer.update_by_arrow_batches_with_row_id(tables)
         return from_native_commit_messages(self.table, messages)
 
     def delete_by_row_id(self, row_ids):
         ids = normalize_row_ids(row_ids)
-        try:
-            messages = self.writer.delete_by_row_id(ids)
-        except ValueError as error:
-            _raise_native_row_id_error(error)
+        messages = self.writer.delete_by_row_id(ids)
         return from_native_commit_messages(self.table, messages)
 
 
@@ -211,10 +192,7 @@ class NativeTableUpdateByRowId(TableUpdateByRowId):
         return from_native_commit_messages(self.table, self.writer.commit_messages)
 
     def update_columns(self, data, column_names):
-        try:
-            messages = self.writer.update_columns(data, column_names)
-        except ValueError as error:
-            _raise_native_row_id_error(error)
+        messages = self.writer.update_columns(data, column_names)
         return from_native_commit_messages(self.table, messages)
 
     def _write_row_columns(self, data, column_names, blob_object_columns):

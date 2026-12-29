@@ -52,6 +52,9 @@ class TableRead(ABC):
     def to_arrow_batch_reader(self, splits) -> "pyarrow.RecordBatchReader":
         """Return a batch reader. Implementations can override this to stream the splits."""
         import pyarrow
+        from pypaimon.read.plan import Plan
+        if isinstance(splits, Plan):
+            splits = splits.splits()
         table = self.to_arrow(splits)
         return pyarrow.ipc.RecordBatchReader.from_batches(table.schema, table.to_batches())
 

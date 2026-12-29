@@ -37,8 +37,7 @@ from torch.utils.data import Dataset, IterableDataset
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
-from pypaimon.read.read_support import (
-    _MAX_ARROW_OFFSET, _batch_offset_usage, close_read_source)
+from pypaimon.read.read_support import close_read_source
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
@@ -620,62 +619,6 @@ class TorchIterDataset(_BaseTorchIterDataset):
                 t.join(timeout=self._PREFETCH_JOIN_TIMEOUT_SEC)
 
 
-def _concat_record_batches(batches: List[pa.RecordBatch]) -> pa.RecordBatch:
-    if len(batches) == 1:
-        return batches[0]
-    return pa.RecordBatch.from_arrays(
-        [
-            pa.concat_arrays([batch.column(i) for batch in batches])
-            for i in range(batches[0].num_columns)
-        ],
-        schema=batches[0].schema,
-    )
-
-
-def _sized_record_batches(
-    batches: Iterator[pa.RecordBatch],
-    batch_size: Optional[int],
-) -> Iterator[pa.RecordBatch]:
-    if batch_size is None:
-        yield from batches
-        return
-
-    pending: List[pa.RecordBatch] = []
-    pending_rows = 0
-    offset_usage = {}
-    for batch in batches:
-        offset = 0
-        while offset < batch.num_rows:
-            take = min(batch_size - pending_rows, batch.num_rows - offset)
-            piece = batch.slice(offset, take)
-            piece_usage = _batch_offset_usage(piece)
-            if pending and any(
-                offset_usage.get(path, 0) + value > _MAX_ARROW_OFFSET
-                for path, value in piece_usage.items()
-            ):
-                yield _concat_record_batches(pending)
-                pending = []
-                pending_rows = 0
-                offset_usage = {}
-                continue
-
-            pending.append(piece)
-            pending_rows += take
-            offset += take
-            for path, value in piece_usage.items():
-                offset_usage[path] = offset_usage.get(path, 0) + value
-            if pending_rows == batch_size or any(
-                value >= _MAX_ARROW_OFFSET for value in offset_usage.values()
-            ):
-                yield _concat_record_batches(pending)
-                pending = []
-                pending_rows = 0
-                offset_usage = {}
-
-    if pending:
-        yield _concat_record_batches(pending)
-
-
 def _default_to_tensor(batch: pa.RecordBatch) -> dict:
     tensors = {}
     for name, array in zip(batch.schema.names, batch.columns):
@@ -818,8 +761,10 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
             raw_batches.close()
 
     def _prepare_batches(self, raw_batches, worker_id):
-        return _sized_record_batches(
-            self._limit_batches(raw_batches), self.batch_size)
+        batches = self._limit_batches(raw_batches)
+        if self.batch_size is None:
+            return batches
+        return self.table_read._reader_type.rebatch(batches, self.batch_size)
 
     def _arrow_batches_for_splits(
         self, splits: List[Split]

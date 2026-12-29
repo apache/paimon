@@ -24,7 +24,6 @@ import operator
 import pickle
 import random
 from functools import partial
-from itertools import chain
 
 import numpy as np
 import pyarrow as pa
@@ -220,7 +219,9 @@ class ContiguousWindowDataset(Dataset):
         """Share one validated context and authorized plan across a search batch."""
         if not anchor_selections:
             return []
-        context = cls(query, anchor_row_ids=dict.fromkeys(chain.from_iterable(anchor_selections)), **kwargs)
+        union = pc.unique(pa.chunked_array(
+            [chunk for selection in anchor_selections for chunk in selection.chunks], type=pa.int64()))
+        context = cls(query, anchor_row_ids=union, **kwargs)
         for name in ("_row_ids", "_group_starts", "_group_lengths", "_group_first_orders"):
             getattr(context, name).flags.writeable = False
         # Schedule and check boundaries only once, over the union of selected
@@ -229,7 +230,7 @@ class ContiguousWindowDataset(Dataset):
             context._group_starts[context._anchor_groups] + context._anchor_starts])
         datasets = []
         for selected in anchor_selections:
-            mask = pc.is_in(anchor_ids, value_set=pa.array(selected, type=pa.int64())).to_numpy(
+            mask = pc.is_in(anchor_ids, value_set=selected).to_numpy(
                 zero_copy_only=False)
             dataset = copy.copy(context)
             dataset._anchor_groups = context._anchor_groups[mask]
@@ -760,9 +761,11 @@ def _group_starts(group_values):
     )).astype(np.int64, copy=False)
 
 
-def _anchor_mask(row_ids, selection):
-    if selection is None:
-        return None
+def _anchor_ids(selection):
+    if isinstance(selection, (pa.Array, pa.ChunkedArray)) and selection.type == pa.int64():
+        if selection.null_count or (len(selection) and pc.min(selection).as_py() < 0):
+            raise ValueError("anchor_row_ids must contain nonnegative int64 row IDs.")
+        return selection
     selected = []
     maximum = np.iinfo(np.int64).max
     for value in selection:
@@ -775,7 +778,13 @@ def _anchor_mask(row_ids, selection):
         if not 0 <= row_id <= maximum:
             raise ValueError("anchor_row_ids must contain nonnegative int64 row IDs.")
         selected.append(row_id)
-    selected = pa.array(selected, type=pa.int64())
+    return pa.array(selected, type=pa.int64())
+
+
+def _anchor_mask(row_ids, selection):
+    if selection is None:
+        return None
+    selected = _anchor_ids(selection)
     mask = pc.is_in(row_ids, value_set=selected)
     missing = selected.filter(pc.invert(pc.is_in(
         selected, value_set=row_ids.filter(mask))))

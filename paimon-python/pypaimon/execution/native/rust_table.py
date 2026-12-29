@@ -36,6 +36,25 @@ class NativeReadBuilder(ReadBuilder):
         from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
         return NativeRowIdReadIndex(splits)
 
+    @staticmethod
+    def prepare_blob_read(query, names, parallelism):
+        builder, scalar, blobs = query._blob_read_builder(names, as_descriptor=False)
+
+        videos = builder.table.options.video_frame_fields().intersection(blobs)
+
+        def materialize(batch):
+            # Video columns retain frame descriptors even on a payload scan.
+            bodies = {name: batch.column(index).to_pylist()
+                      for name, index in blobs.items() if name not in videos}
+            if videos:
+                from pypaimon.multimodal.blob_read import read_payloads
+                from pypaimon.utils.arrow_utils import as_array
+                frames = {name: as_array(batch.column(blobs[name])) for name in videos}
+                bodies.update(read_payloads(builder.table.file_io, frames, parallelism))
+            return batch.select(scalar), bodies
+
+        return builder, materialize, parallelism
+
     def plan_for_merge(self):
         from pypaimon.execution.native.read.plan import plan_for_merge
         return plan_for_merge(self)

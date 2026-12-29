@@ -45,9 +45,12 @@ def images(tmp_path):
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_scan_fetches_blobs_through_native_table(images, stream):
-    with patch.object(type(images.raw_table.file_io), "read_ranges_coalesced",
-                      side_effect=AssertionError("Python range read")), patch.object(
-            BlobDescriptorSerde, "deserialize", side_effect=AssertionError("Python descriptor decoding")):
+    with patch.object(type(images.raw_table.file_io), "_read_blob_batch",
+                      side_effect=AssertionError("Resolved the payload twice")), \
+            patch.object(type(images.raw_table.file_io), "read_ranges_coalesced",
+                         side_effect=AssertionError("Python range read")), \
+            patch.object(BlobDescriptorSerde, "deserialize",
+                         side_effect=AssertionError("Python descriptor decoding")):
         query = images.scan()
         batches = query.stream_blobs(parallelism=2) if stream else [query.read_blobs(parallelism=2)]
         rows = {key: body for data, bodies in batches

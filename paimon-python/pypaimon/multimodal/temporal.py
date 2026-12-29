@@ -209,7 +209,7 @@ class TemporalAlignment:
 
         def prepare_source(source):
             source.plan()
-            return _RowIdFetcher(source.query, new_read, source._fetch_names)
+            return _RowIdFetcher(source.query, new_read, source.payload_schema.names)
 
         tasks = [partial(_RowIdFetcher, self._anchor, new_read)]
         tasks.extend(partial(prepare_source, source) for source in self._sources)
@@ -412,7 +412,6 @@ class _AsOfJoinRight:
             field for field, path in zip(schema, paths)
             if tuple(path) not in excluded
         ])
-        self._fetch_names = None
         self._index = None
 
     def plan(self):
@@ -488,9 +487,6 @@ class _WindowJoinRight(_AsOfJoinRight):
         source_names = {
             specification[1] for specification in self.aggregations
         }
-        self._fetch_names = tuple(
-            field.name for field in self.payload_schema
-            if field.name in source_names)
         self.payload_schema = pa.schema([
             field for field in self.payload_schema
             if field.name in source_names

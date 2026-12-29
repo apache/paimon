@@ -69,6 +69,11 @@ class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
     @staticmethod
+    def rebatch(batches, batch_size):
+        from pypaimon_rust.data import rebatch
+        return rebatch(batches, batch_size)
+
+    @staticmethod
     def shuffle_batches(batches, buffer_size, seed, *, batch_size=None):
         from pypaimon_rust.data import shuffle_batches
         return shuffle_batches(batches, buffer_size, seed, batch_size=batch_size)
@@ -145,11 +150,8 @@ class NativeTableRead:
             ordered: bool = False):
         """Read batches using the selected Rust table."""
         read = self._read
-        import os
         read._resolve_blob_parallelism(blob_parallelism)
-        effective = read._resolve_parallelism(parallelism, len(splits))
-        # Core sizes its worker pool by independent file groups, not just split count.
-        parallelism = (os.cpu_count() or 1) if parallelism is None and read._read_parallelism is None else effective
+        parallelism = read._resolve_parallelism(parallelism)
         from pypaimon.read.push_down_utils import predicate_field_names
         names = {field.name for field in read.read_type}
         if read.predicate is not None:

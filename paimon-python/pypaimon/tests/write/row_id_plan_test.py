@@ -60,7 +60,12 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         plan = table.new_read_builder().new_scan().plan_all()
         assert plan.snapshot_id == 2
         assert plan.stats() is not None
+        ranges = table.new_read_builder().new_scan().file_group_ranges()
+        assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]
         routing = capture_row_id_plan(table, plan)
+        workers = pickle.loads(pickle.dumps(list(routing.iter_groups())))
+        assert [table.new_read_builder().new_read().to_arrow(worker.plan)['id'].to_pylist()
+                for worker in workers] == [[1, 2], [3]]
         assert routing.route(pa.array([0, 2])).to_pylist() == [0, 2]
         restored = pickle.loads(pickle.dumps(routing))
         assert len(restored) == len(routing)

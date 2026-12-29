@@ -93,12 +93,11 @@ class NativePostponeBucketPlanner:
         return stats.rename_columns([str(i) for i in range(stats.num_columns)])
 
     def combine_statistics(self, batches):
-        tables = list(batches)
-        if not tables:
-            return {}
-        stats = pa.concat_tables(tables)
         schema = self._statistics_schema()
-        return pa.RecordBatch.from_arrays([column.combine_chunks() for column in stats.columns], schema=schema)
+        # Ray uses positional names to allow partition keys named row_count or data_size.
+        partials = (pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+                    for table in batches for batch in table.to_batches())
+        return pa.RecordBatchReader.from_batches(schema, partials)
 
     def input_partition_stats(self, data):
         # Only the standalone mapping API needs Python keys. Ray passes the
@@ -114,7 +113,7 @@ class NativePostponeBucketPlanner:
         return schema
 
     def plan(self, partition_stats):
-        if not isinstance(partition_stats, pa.RecordBatch):
+        if not isinstance(partition_stats, (pa.RecordBatch, pa.RecordBatchReader, pa.Table)):
             partition_stats = self._statistics_batch(partition_stats)
         self._plan = _ArrowBucketPlan(self._ensure_planner().plan(partition_stats))
         return self._plan
