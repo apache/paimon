@@ -60,6 +60,15 @@ public class DateTimeUtilsTest {
     }
 
     @Test
+    public void testParseTimeFraction() {
+        assertThat(DateTimeUtils.parseTime("00:00:00.12x+01:00")).isNull();
+        assertThat(DateTimeUtils.parseTime("00:00:00.1")).isEqualTo(100);
+        assertThat(DateTimeUtils.parseTime("00:00:00.1234")).isEqualTo(123);
+        assertThat(DateTimeUtils.parseTime("00:00:00.12356789")).isEqualTo(124);
+        assertThat(DateTimeUtils.parseTime("00:00:00.9999999999")).isEqualTo(1000);
+    }
+
+    @Test
     public void testFormatLocalDateTime() {
         LocalDateTime time = LocalDateTime.of(2023, 8, 30, 12, 30, 59, 999_999_999);
         String[] expectations = new String[10];
