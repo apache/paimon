@@ -105,6 +105,32 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testTimeToTimestampPrecisionOnRead() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("t", DataTypes.TIME(3))
+                        .option("file.format", "parquet")
+                        .option("bucket", "-1")
+                        .build());
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(45_296_987));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+
+        schemaManager.commitChanges(SchemaChange.updateColumnType("t", DataTypes.TIMESTAMP(0)));
+        table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        assertThat(table.rowType().getTypeAt(0)).isEqualTo(DataTypes.TIMESTAMP(0));
+        ReadBuilder read = table.newReadBuilder();
+        List<Long> values = new ArrayList<>();
+        read.newRead()
+                .createReader(read.newScan().plan())
+                .forEachRemaining(row -> values.add(row.getTimestamp(0, 0).getMillisecond()));
+        assertThat(values).containsExactly(45_296_000L);
+    }
+
+    @Test
     public void testInWithNullAfterIntegerWidening() throws Exception {
         schemaManager.createTable(
                 new Schema(
