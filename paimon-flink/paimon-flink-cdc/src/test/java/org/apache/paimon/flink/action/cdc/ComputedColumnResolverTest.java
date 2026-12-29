@@ -252,6 +252,32 @@ class ComputedColumnResolverTest {
                 .hasMessageContaining("table 'shop_b.orders'");
     }
 
+    @Test
+    void testKnownFieldIsRetainedAfterRestore() {
+        ComputedColumnResolver resolver =
+                new ComputedColumnResolver(
+                        Collections.singletonList("dt=substring(a1,0,3)"),
+                        new CdcMetadataConverter[0],
+                        false);
+        resolver.resolve(
+                null,
+                "orders",
+                fields(
+                        new DataField(0, "a1", DataTypes.STRING()),
+                        new DataField(1, "dt", DataTypes.BIGINT())));
+
+        ComputedColumnResolver restored =
+                new ComputedColumnResolver(
+                        Collections.singletonList("dt=substring(a1,0,3)"),
+                        new CdcMetadataConverter[0],
+                        false);
+        restored.restore(resolver.snapshot());
+
+        // The type of a field which a sparse record omits is known, also after a restore.
+        assertThat(restored.knownField(null, "orders", "DT").type()).isEqualTo(DataTypes.BIGINT());
+        assertThat(restored.knownField(null, "customers", "dt")).isNull();
+    }
+
     private static List<DataField> fields(DataField... fields) {
         return Arrays.asList(fields);
     }

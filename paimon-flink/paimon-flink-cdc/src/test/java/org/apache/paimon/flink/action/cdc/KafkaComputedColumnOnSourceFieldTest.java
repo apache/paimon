@@ -315,6 +315,48 @@ class KafkaComputedColumnOnSourceFieldTest {
                 .containsEntry("prefix", "12");
     }
 
+    @Test
+    void testSparseRecordKeepsTypeOfRecomputedField() {
+        AbstractRecordParser parser =
+                createParser("canal-json", Collections.singletonList("dt=substring(a1,0,3)"));
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                                + "\"mysqlType\":{\"id\":\"int\",\"a1\":\"varchar(255)\","
+                                + "\"dt\":\"bigint\"},"
+                                + "\"data\":[{\"id\":1,\"a1\":\"123\",\"dt\":30}]}"),
+                new ListCollector<>(records));
+        assertThat(records.get(0).cdcSchema().fields().get(2).type()).isEqualTo(DataTypes.BIGINT());
+
+        // The record omits the recomputed field, the type resolved earlier still applies.
+        records.clear();
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                                + "\"data\":[{\"id\":2,\"a1\":\"456\"}]}"),
+                new ListCollector<>(records));
+        assertThat(records.get(0).cdcSchema().fields())
+                .extracting(DataField::name)
+                .containsExactly("id", "a1", "dt");
+        assertThat(records.get(0).cdcSchema().fields().get(2).type()).isEqualTo(DataTypes.BIGINT());
+        assertThat(records.get(0).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("dt", "456");
+
+        // A value which cannot be converted to the known type fails while parsing.
+        assertThatThrownBy(
+                        () ->
+                                parser.flatMap(
+                                        recordFromJson(
+                                                "{\"type\":\"INSERT\",\"database\":\"shop\","
+                                                        + "\"table\":\"orders\","
+                                                        + "\"data\":[{\"id\":3,\"a1\":\"abc\"}]}"),
+                                        new ListCollector<>(records)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Computed column 'dt'")
+                .hasMessageContaining("BIGINT");
+    }
+
     private static CdcSourceRecord recordFromJson(String value) {
         JsonNode json = JsonSerdeUtil.fromJson(value, JsonNode.class);
         return new CdcSourceRecord("test-topic", null, json);

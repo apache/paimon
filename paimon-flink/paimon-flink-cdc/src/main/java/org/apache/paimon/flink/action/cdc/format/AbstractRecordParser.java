@@ -176,6 +176,20 @@ public abstract class AbstractRecordParser
                                             schemaBuilder.dataFields(),
                                             computedColumn.columnName(),
                                             computedColumnResolver.isCaseSensitive());
+                    if (sourceField == null && computedColumnResolver != null) {
+                        // A sparse record may omit the field a computed column recomputes. The type
+                        // resolved from the record which provided it still applies, also after a
+                        // restore, so the value is converted and checked against it.
+                        DataField knownField =
+                                computedColumnResolver.knownField(
+                                        getDatabaseName(),
+                                        getTableName(),
+                                        computedColumn.columnName());
+                        if (knownField != null) {
+                            schemaBuilder.column(knownField.name(), knownField.type());
+                            sourceField = knownField;
+                        }
+                    }
                     if (sourceField != null) {
                         // A computed column may recompute a field of the synchronized table, for
                         // example deriving a BIGINT date from a STRING timestamp. The field keeps

@@ -123,6 +123,18 @@ public class ComputedColumnResolver implements Serializable {
         return columns;
     }
 
+    /**
+     * Returns the field known for a table, which may be a field the current record omits, or null
+     * when the table has never provided it. A computed column which recomputes such a field keeps
+     * its type, also for the records which don't carry it and after a restore.
+     */
+    @Nullable
+    public DataField knownField(
+            @Nullable String databaseName, @Nullable String tableName, String name) {
+        Map<String, DataField> known = inputFields().get(new TableKey(databaseName, tableName));
+        return known == null ? null : known.get(toLowerCaseIfNeed(name, caseSensitive));
+    }
+
     /** The fields known for every table, used to recover the resolution after a restart. */
     public List<TableFields> snapshot() {
         List<TableFields> tables = new ArrayList<>();
