@@ -77,7 +77,7 @@ def variant_table(tmp_path, request):
             writer.close()
             commit.close()
     with patch.object(PythonTableRead, 'read_rows', side_effect=AssertionError('Python fallback')), \
-            patch.object(PythonTableRead, 'read_batches', side_effect=AssertionError('Python fallback')):
+            patch.object(PythonTableRead, 'to_arrow_batch_reader', side_effect=AssertionError('Python fallback')):
         yield table
 
 

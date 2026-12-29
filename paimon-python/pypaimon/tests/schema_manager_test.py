@@ -37,9 +37,9 @@ from pypaimon.schema.default_value import convert_default_value, validate_defaul
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption,
                                            UpdateColumnDefaultValue)
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
 from pypaimon.tests.catalog_errors import raises_catalog_error
 
 
@@ -1590,7 +1590,7 @@ class TestOssSchemaLookup(unittest.TestCase):
         io = Mock(spec=FileIO)
         io.exists.return_value = False
         local = SchemaManager(io, "file:///tmp/table")
-        with patch.dict("sys.modules", {"pypaimon.filesystem.oss_file_io": None}):
+        with patch.dict("sys.modules", {"pypaimon.execution.python.filesystem.oss_file_io": None}):
             self.assertIsNone(local.latest())
         io.exists.assert_called_once_with('file:///tmp/table/schema')
         io.list_status.assert_not_called()

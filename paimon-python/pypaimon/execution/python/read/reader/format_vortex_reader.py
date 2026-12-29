@@ -48,7 +48,7 @@ class FormatVortexReader(RecordBatchReader):
                  row_indices: Optional[List[int]] = None,
                  shard_range: Optional[Tuple[int, int]] = None,
                  predicate_fields: Optional[Set[str]] = None):
-        from pypaimon.filesystem.vortex_utils import open_vortex_file
+        from pypaimon.execution.python.filesystem.vortex_utils import open_vortex_file
 
         self.read_fields = read_fields
         self._read_field_names = [f.name for f in read_fields]

@@ -111,11 +111,12 @@ SELECT a, numbers, scores[3] FROM my_table WHERE a = 4;
 
 ## Limitation
 
-- Complex default expressions currently have a string-quoting limitation: single quotes in
-  `ARRAY`, `MAP`, and `STRUCT` string elements can be retained in the stored values. For example,
-  `MAP('key1', 'value1')` stores a key containing the quote characters, so looking up `['key1']`
-  returns `NULL`. The examples above use numeric elements to avoid this limitation. Supply
-  complex values containing strings explicitly in the incoming query or DataFrame instead.
+- String elements of `ARRAY`, `MAP`, and `STRUCT` defaults are stored by value: `MAP('key1', 'value1')`
+  has the key `key1`. A default that was set by an earlier version keeps the quote characters in the
+  stored values until it is set again with `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT`.
+- Elements of a complex default must be string, numeric, boolean, or `NULL` literals, or nested
+  `ARRAY`, `MAP`, and `STRUCT` values of them. Binary, date, timestamp, and interval literals are
+  rejected. Other expressions are not evaluated.
 - `ALTER TABLE ADD COLUMN` cannot include a default. Add the column first, then set its default
   with a separate statement as shown below.
 - Dynamic default expressions such as `current_timestamp()` and `current_date()` are not supported.

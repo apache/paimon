@@ -840,6 +840,13 @@ class CoreOptions:
         )
     )
 
+    TAG_DEFAULT_TIME_RETAINED: ConfigOption[str] = (
+        ConfigOptions.key("tag.default-time-retained")
+        .string_type()
+        .no_default_value()
+        .with_description("The default maximum time retained for newly created tags.")
+    )
+
     REST_COMMIT_LOCK_ENABLED: ConfigOption[bool] = (
         ConfigOptions.key("rest.commit.lock-enabled")
         .boolean_type()
@@ -1846,6 +1853,9 @@ class CoreOptions:
 
     def snapshot_ignore_empty_commit(self) -> bool:
         return self.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
+
+    def tag_default_time_retained(self) -> Optional[str]:
+        return self.options.get(CoreOptions.TAG_DEFAULT_TIME_RETAINED)
 
     def rest_commit_retry_acquire_lock(self) -> bool:
         return self.options.get(CoreOptions.REST_COMMIT_RETRY_ACQUIRE_LOCK)

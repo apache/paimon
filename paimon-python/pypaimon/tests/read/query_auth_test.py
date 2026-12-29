@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
@@ -90,7 +90,13 @@ def _read(table, projection=None, predicate=None, limit=None):
                 side_effect=AssertionError('Native read fell back')
             ))
         plan = scan.plan()
-        return builder.new_read().to_arrow(plan.splits())
+        if isinstance(table, RustTable):
+            stack.enter_context(patch.object(
+                plan, 'splits', side_effect=AssertionError('Materialized authorized plan')))
+            stack.enter_context(patch(
+                'pypaimon.read.table_read.TableRead._output_arrow_schema',
+                side_effect=AssertionError('Python recomputed an authorized native schema')))
+        return builder.new_read().to_arrow(plan)
 
 
 @pytest.mark.parametrize('rule,expected', [

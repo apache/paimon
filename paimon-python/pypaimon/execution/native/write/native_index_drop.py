@@ -24,9 +24,6 @@ def build_native_global_index_drop(builder, partition_filter):
     from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
     table = builder._table
-    from pypaimon_rust.datafusion import GlobalIndexDropBuilder
-    if not GlobalIndexDropBuilder.supports_index_type(builder._index_type):
-        return None
     native = _native_table(table).new_global_index_drop_builder()
     native.with_index_columns(builder._index_columns).with_index_type(builder._index_type)
     if partition_filter is not None:

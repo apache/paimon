@@ -19,6 +19,24 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 
+def reader_from_generator(schema, batches):
+    """Own a Python generator so that closing a multimodal reader releases its input."""
+    if not hasattr(pa.RecordBatchReader, 'from_stream'):
+        # Older PyArrow releases on Python 3.6 and 3.7 cannot import C streams.
+        from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+        return _ClosableArrowBatchReader.from_batches(schema, batches)
+    # from_batches alone retains the generator after close(). Importing its
+    # C stream makes close() release the generator even if the reader is kept.
+    return pa.RecordBatchReader.from_stream(pa.RecordBatchReader.from_batches(schema, batches))
+
+
+def as_array(column):
+    """Return one Arrow array, reusing the buffer when the column is already contiguous."""
+    if isinstance(column, pa.ChunkedArray):
+        return column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()
+    return column
+
+
 def zero_column_batch(num_rows: int, metadata=None) -> pa.RecordBatch:
     """Build a zero-column batch without losing its logical row count."""
     empty_struct = pa.Array.from_buffers(
@@ -54,7 +72,7 @@ def clear_blob_data(batch):
         batch.columns, schema=pa.schema(fields, metadata=batch.schema.metadata))
 
 
-_FIX_MAP_CAST = int(pa.__version__.split('.')[0]) in (24, 25)
+_FIX_MAP_CAST = 20 <= int(pa.__version__.split('.')[0]) <= 25
 
 
 def _contains_map(dtype):
@@ -64,7 +82,7 @@ def _contains_map(dtype):
 
 def _prepare_map(array):
     dtype = array.type
-    # Arrow 24/25 can abort when a key cast produces an all-valid bitmap.
+    # A key cast can abort when the input carries an all-valid bitmap.
     original_keys, original_items = array.keys, array.items
     keys = original_keys.dictionary_decode() if pa.types.is_dictionary(original_keys.type) else original_keys
     if keys.null_count:

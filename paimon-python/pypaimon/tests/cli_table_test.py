@@ -41,10 +41,10 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import DataField
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
 from pypaimon.table.row.generic_row import GenericRow
 
 
@@ -208,7 +208,8 @@ class CliTableTest(unittest.TestCase):
                                         for meta in metas])
 
     def _use_python_metadata(self):
-        # Fault injection into Python storage managers needs a Python catalog.
+        # Use the same backend for fault injection and the CLI under test.
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         self.config_file = os.path.join(self.tempdir, 'python-metadata.yaml')
         with open(self.config_file, 'w') as f:
             f.write(f"warehouse: {self.warehouse}\nnative.enabled: false\n")
@@ -1312,6 +1313,7 @@ class CliTableTest(unittest.TestCase):
 
     def test_cli_table_list_indexes(self):
         from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
+        from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
         from pypaimon.index.index_file_meta import IndexFileMeta
         from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
@@ -1328,7 +1330,8 @@ class CliTableTest(unittest.TestCase):
         global_index = IndexManifestEntry(0, GenericRow([], []), 0, IndexFileMeta(
             'btree', 'btree-1', 25, 2, global_index_meta=GlobalIndexMeta(start, start + 1, 0)))
         multi_field_index = replace(global_index, index_file=IndexFileMeta(
-            'btree', 'btree-2', 25, 2, global_index_meta=GlobalIndexMeta(start, start + 1, 1, extra_field_ids=[0])))
+            'btree', 'btree-2', 25, 2, global_index_meta=GlobalIndexMeta(
+                start, start + 1, 1, extra_field_ids=[0], source_meta=DataEvolutionIndexSourceMeta(1).serialize())))
         hash_index = replace(global_index, index_file=IndexFileMeta('HASH', 'hash-1', 12, 3))
         dv_index = replace(global_index, index_file=IndexFileMeta(
             'DELETION_VECTORS', 'dv-1', 28, 2,
@@ -1348,7 +1351,8 @@ class CliTableTest(unittest.TestCase):
         self.assertEqual((1, 'region,id'), (global_row['index_field_id'], global_row['index_field_name']))
         self.assertEqual(dict(snapshot_id=2, partition='{}', bucket=0, index_type='HASH', file_name='hash-1',
                               file_size=12, row_count=3, dv_ranges=None, row_range_start=None, row_range_end=None,
-                              index_field_id=None, index_field_name=None), hash_row)
+                              index_field_id=None, index_field_name=None, scan_snapshot_id=None), hash_row)
+        self.assertEqual(1, global_row['scan_snapshot_id'])
         self.assertCountEqual([{'f0': 'data.parquet', 'f1': 4, 'f2': 12, '_CARDINALITY': None},
                                {'f0': 'other.parquet', 'f1': 16, 'f2': 12, '_CARDINALITY': 3}], dv_row['dv_ranges'])
         limited = json.loads(self._run_table_command_success('list-indexes', identifier, '-l', '1', '-f', 'json'))
@@ -1500,10 +1504,47 @@ class CliTableTest(unittest.TestCase):
                     row, = result['file_key_ranges']
                     self.assertEqual(expected, Path(row['file_path']))
 
+    def test_cli_table_list_row_ranges(self):
+        identifier, table, entry = self._create_manifest_table(
+            options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+        start = 9007199254740993
+        first = replace(entry, file=replace(entry.file, first_row_id=start))
+        second = replace(entry, file=replace(entry.file, file_name='data-next.parquet', first_row_id=start + 2))
+        update = replace(first, file=replace(first.file, file_name='data-update.parquet', file_size=512))
+        self._replace_manifest(table, 'manifest-base', [first, second])
+        self._replace_manifest(table, 'manifest-delta', [update])
+
+        latest = json.loads(self._run_table_command_success('list-row-ranges', identifier, '-f', 'json'))
+        self.assertEqual((identifier, 2), (latest['table'], latest['snapshot_id']))
+        self.assertEqual([
+            dict(snapshot_id=2, partition='{}', start_row_id=start, end_row_id=start + 1,
+                 file_count=2, file_size_in_bytes=1536),
+            dict(snapshot_id=2, partition='{}', start_row_id=start + 2, end_row_id=start + 3,
+                 file_count=1, file_size_in_bytes=1024),
+        ], latest['row_ranges'])
+        history = json.loads(self._run_table_command_success(
+            'list-row-ranges', identifier, '--snapshot-id', '1', '-l', '1', '--format', 'json'))
+        self.assertEqual(1, history['snapshot_id'])
+        self.assertEqual([dict(snapshot_id=1, partition='{}', start_row_id=start, end_row_id=start + 1,
+                               file_count=1, file_size_in_bytes=1024)], history['row_ranges'])
+        output = self._run_table_command_success('list-row-ranges', identifier, '--limit', '1')
+        header, line = output.splitlines()
+        self.assertEqual(['snapshot_id', 'partition', 'start_row_id', 'end_row_id', 'file_count', 'file_size_in_bytes'],
+                         header.split())
+        self.assertEqual(['2', '{}', str(start), str(start + 1), '2', '1536'], line.split())
+
+    def test_cli_table_list_row_ranges_requires_data_evolution(self):
+        out, err, code = self._run_table_command('list-row-ranges', 'test_db.users')
+        self.assertEqual(('', 1), (out, code))
+        self.assertIn('requires a Data Evolution table', err)
+
     def test_cli_table_index_inspection_empty_and_invalid_arguments(self):
-        identifier, _ = self._create_snapshot_table(snapshots=[])
-        for command, key in (('list-indexes', 'indexes'), ('list-file-indexes', 'indexes'),
-                             ('list-file-key-ranges', 'file_key_ranges')):
+        empty, _ = self._create_snapshot_table(snapshots=[])
+        evolution, _ = self._create_snapshot_table(
+            snapshots=[], options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, suffix='rows')
+        for command, key, identifier in (('list-indexes', 'indexes', empty), ('list-file-indexes', 'indexes', empty),
+                                         ('list-file-key-ranges', 'file_key_ranges', empty),
+                                         ('list-row-ranges', 'row_ranges', evolution)):
             with self.subTest(command=command):
                 with patch.object(SnapshotManager, 'get_latest_snapshot', side_effect=[None, AssertionError()]):
                     result = json.loads(self._run_table_command_success(command, identifier, '-f', 'json'))
@@ -1542,7 +1583,7 @@ class CliTableTest(unittest.TestCase):
         result = json.loads(self._run_table_command_success('list-indexes', identifier, '-f', 'json'))
         self.assertEqual([], result['indexes'])
         with patch.object(type(table), 'snapshot_manager', side_effect=AssertionError('snapshot accessed')) as manager:
-            for command in ('list-file-indexes', 'list-file-key-ranges'):
+            for command in ('list-file-indexes', 'list-file-key-ranges', 'list-row-ranges'):
                 for selector in ((), ('--snapshot-id', '1')):
                     with self.subTest(command=command, selector=selector):
                         out, err, code = self._run_table_command(command, identifier, *selector)

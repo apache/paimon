@@ -39,7 +39,7 @@ from pypaimon.multimodal.rosbag.staging import (
     _stage_remote_manifest,
     _verify_manifest_members,
 )
-from pypaimon.multimodal.source_utils import _SourceFileIO
+from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
 
 
 pytestmark = pytest.mark.skipif(
@@ -175,7 +175,7 @@ def test_rejects_invalid_staging_config(staging, match):
 def test_discovers_explicit_local_ros1_bag(tmp_path):
     bag = tmp_path / "recording.bag"
     bag.write_bytes(b"rosbag")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         manifests = _discover_rosbag_sources([bag], source_file_io)
@@ -193,7 +193,7 @@ def test_discovers_explicit_local_ros1_bag(tmp_path):
 def test_discovers_standalone_mcap_as_ros2(tmp_path):
     mcap = tmp_path / "recording.mcap"
     mcap.write_bytes(b"mcap")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         manifests = _discover_rosbag_sources([mcap], source_file_io)
@@ -208,7 +208,7 @@ def test_discovers_standalone_mcap_as_ros2(tmp_path):
 def test_standalone_db3_requires_explicit_fragment_mode(tmp_path):
     database = tmp_path / "recording.db3"
     database.write_bytes(b"sqlite")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         with pytest.raises(ValueError, match="allow_storage_fragment=True"):
@@ -220,7 +220,7 @@ def test_standalone_db3_requires_explicit_fragment_mode(tmp_path):
 def test_rejects_ros1_active_recording(tmp_path):
     active = tmp_path / "recording.bag.active"
     active.write_bytes(b"active")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         with pytest.raises(ValueError, match="still being written"):
@@ -232,7 +232,7 @@ def test_rejects_ros1_active_recording(tmp_path):
 def test_discovers_opted_in_standalone_db3_as_fragment(tmp_path):
     database = tmp_path / "recording.db3"
     database.write_bytes(b"sqlite")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         manifests = _discover_rosbag_sources(
@@ -274,7 +274,7 @@ def test_discovers_ros2_sqlite_directory_from_metadata(tmp_path):
 
     recording = _write_ros2(
         tmp_path / "recording", StoragePlugin.SQLITE3)
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         manifests = _discover_rosbag_sources([recording], source_file_io)
@@ -296,7 +296,7 @@ def test_rejects_ros2_sqlite_sidecar_as_not_finalized(tmp_path):
         tmp_path / "recording", StoragePlugin.SQLITE3)
     database = next(recording.glob("*.db3"))
     Path("%s-wal" % database).touch()
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         with pytest.raises(ValueError, match="not finalized"):
@@ -310,7 +310,7 @@ def test_detects_ros2_directory_member_added_after_discovery(tmp_path):
 
     recording = _write_ros2(
         tmp_path / "recording", StoragePlugin.SQLITE3)
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
     try:
         manifest = _discover_rosbag_sources(
             [recording], source_file_io)[0]
@@ -325,7 +325,7 @@ def test_detects_ros2_directory_member_added_after_discovery(tmp_path):
 def test_detects_same_size_local_source_replacement(tmp_path):
     bag = tmp_path / "recording.bag"
     bag.write_bytes(b"old")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
     try:
         manifest = _discover_rosbag_sources([bag], source_file_io)[0]
         original_mtime_ns = bag.stat().st_mtime_ns
@@ -346,7 +346,7 @@ def test_discovers_ros2_mcap_directory_from_metadata(tmp_path):
 
     recording = _write_ros2(
         tmp_path / "recording", StoragePlugin.MCAP)
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         manifests = _discover_rosbag_sources([recording], source_file_io)
@@ -365,7 +365,7 @@ def test_explicit_ros2_storage_directory_without_metadata_is_incomplete(tmp_path
     recording = _write_ros2(
         tmp_path / "recording", StoragePlugin.MCAP)
     (recording / "metadata.yaml").unlink()
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         with pytest.raises(ValueError, match="missing metadata.yaml"):
@@ -382,7 +382,7 @@ def test_recursively_discovers_sorts_and_deduplicates_mixed_sources(tmp_path):
     ros1 = _write_ros1(root / "b.bag")
     ros2 = _write_ros2(root / "nested" / "a", StoragePlugin.SQLITE3)
     (root / "README.txt").write_text("ignored", encoding="utf-8")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         manifests = _discover_rosbag_sources(
@@ -409,7 +409,7 @@ def test_rejects_encoded_ros2_member_path_traversal(tmp_path):
         "%252e%252e/escape.db3"]
     with metadata_path.open("w", encoding="utf-8") as stream:
         yaml.dump(metadata, stream)
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         with pytest.raises(ValueError, match="unsafe.*relative_file_paths"):
@@ -432,7 +432,7 @@ def test_rejects_duplicate_normalized_ros2_members(tmp_path):
     information["relative_file_paths"] = [member, member.upper()]
     with metadata_path.open("w", encoding="utf-8") as stream:
         yaml.dump(metadata, stream)
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         with pytest.raises(ValueError, match="duplicate.*relative_file_paths"):
@@ -455,7 +455,7 @@ def test_rejects_nested_ros2_member_paths_unsupported_by_rosbags(tmp_path):
         "nested/%s" % information["relative_file_paths"][0]]
     with metadata_path.open("w", encoding="utf-8") as stream:
         yaml.dump(metadata, stream)
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         with pytest.raises(ValueError, match="nested.*relative_file_paths"):
@@ -468,7 +468,7 @@ def test_rejects_malformed_ros2_metadata(tmp_path):
     recording = tmp_path / "recording"
     recording.mkdir()
     (recording / "metadata.yaml").write_text("[", encoding="utf-8")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
 
     try:
         with pytest.raises(ValueError, match="Cannot read ROS2 metadata"):
@@ -546,7 +546,7 @@ def test_loads_remote_ros1_through_fileio_staging(tmp_path):
         return pa.table({"value": values})
 
     with patch(
-            "pypaimon.multimodal.source_utils.ResolvingFileIO",
+            "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
             return_value=remote):
         result = connection.load_from_rosbag(
             table.identifier,
@@ -592,7 +592,7 @@ def test_loads_remote_ros2_directory_from_manifest_members(tmp_path):
         ]})
 
     with patch(
-            "pypaimon.multimodal.source_utils.ResolvingFileIO",
+            "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
             return_value=remote):
         result = connection.load_from_rosbag(
             table.identifier,
@@ -627,9 +627,9 @@ def test_discovers_remote_ros2_virtual_directory_prefix(tmp_path):
     )
 
     with patch(
-            "pypaimon.multimodal.source_utils.ResolvingFileIO",
+            "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
             return_value=remote):
-        source_file_io = _SourceFileIO(Options({}))
+        source_file_io = SourceFileIO(Options({}))
         try:
             manifests = _discover_rosbag_sources(
                 ["s3://bucket/recording"], source_file_io)
@@ -648,9 +648,9 @@ def test_remote_source_staging_is_removed_after_transform_scope(tmp_path):
     staging_root = tmp_path / "staging"
 
     with patch(
-            "pypaimon.multimodal.source_utils.ResolvingFileIO",
+            "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
             return_value=remote):
-        source_file_io = _SourceFileIO(Options({}))
+        source_file_io = SourceFileIO(Options({}))
         try:
             manifest = _discover_rosbag_sources(
                 ["s3://bucket/recording.bag"], source_file_io)[0]
@@ -681,9 +681,9 @@ def test_remote_staging_limit_stops_before_writing_excess_bytes(tmp_path):
         "bucket/recording.bag": b"x" * 1024,
     })
     with patch(
-            "pypaimon.multimodal.source_utils.ResolvingFileIO",
+            "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
             return_value=remote):
-        source_file_io = _SourceFileIO(Options({}))
+        source_file_io = SourceFileIO(Options({}))
         try:
             manifest = _discover_rosbag_sources([uri], source_file_io)[0]
             staging_root = tmp_path / "staging"

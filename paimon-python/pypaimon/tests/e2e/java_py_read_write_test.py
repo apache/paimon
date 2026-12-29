@@ -2133,6 +2133,25 @@ class JavaPyReadWriteTest(unittest.TestCase):
             result.column('f3').to_pylist(),
             [bytes([i]) for i in expected_ids])
 
+    def test_read_data_evolution_bitmap64_deletion_vector_table(self):
+        """Read a table with 32-bit and 64-bit deletion vectors written by Java."""
+        try:
+            from pyroaring import BitMap64  # noqa: F401
+        except ImportError:
+            self.skipTest('pyroaring>=1.0.0 is required for 64-bit bitmaps')
+        from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
+
+        # Use Python execution: Native execution already reads 64-bit deletion vectors.
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table = catalog.get_table('default.data_evolution_dv64_test')
+        read_builder = table.new_read_builder()
+        result = read_builder.new_read().to_arrow(read_builder.new_scan().plan().splits())
+        result = table_sort_by(result, 'f0')
+        self.assertEqual(result.column('f0').to_pylist(), [0, 2, 3, 11, 13, 14])
+
+        with self.assertRaisesRegex(NotImplementedError, '64-bit deletion vectors'):
+            PythonTableDeleteByRowId(table).delete([0])
+
     @parameterized.expand(get_file_format_params())
     def test_py_write_data_evolution_table(self, file_format):
         """Python writes data evolution tables for Java to read."""

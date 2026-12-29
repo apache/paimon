@@ -19,6 +19,7 @@
 package org.apache.paimon.spark;
 
 import org.apache.paimon.schema.ColumnDirectiveUtils;
+import org.apache.paimon.spark.util.DefaultValueConverter;
 import org.apache.paimon.spark.util.shim.TypeUtils;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.ArrayType;
@@ -338,10 +339,10 @@ public class SparkTypeUtils {
                             GENERATION_EXPRESSION_METADATA_KEY, field.generationExpression());
                 }
                 if (field.defaultValue() != null) {
-                    metadataBuilder.putString(
-                            CURRENT_DEFAULT_COLUMN_METADATA_KEY, field.defaultValue());
-                    metadataBuilder.putString(
-                            SQL_FUNCTION_DEFAULT_METADATA_KEY, field.defaultValue());
+                    String defaultValue =
+                            DefaultValueConverter.toSparkDefaultValue(field.defaultValue());
+                    metadataBuilder.putString(CURRENT_DEFAULT_COLUMN_METADATA_KEY, defaultValue);
+                    metadataBuilder.putString(SQL_FUNCTION_DEFAULT_METADATA_KEY, defaultValue);
                 }
                 StructField structField =
                         DataTypes.createStructField(

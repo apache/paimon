@@ -24,7 +24,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.api.api_response import GetTableSnapshotResponse
+from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
 from pypaimon.execution.native.table import (_native_table)
@@ -135,9 +135,8 @@ def test_typed_build_parallelism_uses_existing_option_conversion(rest_catalog, k
     # Observe the control passed over FFI while retaining the real Rust builder.
     captured = []
 
-    def native_table(source, *, for_write):
-        assert for_write
-        native = Mock(wraps=_native_table(source, for_write=for_write).new_global_index_build_builder())
+    def native_table(source):
+        native = Mock(wraps=_native_table(source).new_global_index_build_builder())
         captured.append(native)
         return SimpleNamespace(new_global_index_build_builder=lambda: native)
 

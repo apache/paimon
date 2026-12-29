@@ -39,7 +39,8 @@ from pypaimon.table.format import Format, FormatTable, FormatTableCommit, Format
 
 
 def _table(tmp_path, options=None, pa_schema=None, schema=None):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    # This fixture builds the Python FormatTable directly.
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': False})
     catalog.create_database('default', True)
     schema = schema or Schema.from_pyarrow_schema(
         pa_schema or pa.schema([('id', pa.int32()), ('pt', pa.string())]),

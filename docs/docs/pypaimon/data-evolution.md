@@ -424,9 +424,13 @@ The API mapping is:
 | `update.update_by_predicate(predicate, assignments, read_columns=...)` | `update.update_by_predicate(predicate, assignments, commit_identifier, read_columns=...)` |
 | `update.delete_by_predicate(predicate)` | `update.delete_by_predicate(predicate, commit_identifier)` |
 | `update.delete_by_row_id(row_ids)` | `update.delete_by_row_id(row_ids, commit_identifier)` |
-| `update.upsert_by_arrow_with_key(table, keys)` | `update.upsert_by_arrow_with_key(table, keys, commit_identifier)` |
+| `update.upsert_by_key(table, keys)` | `update.upsert_by_key(table, keys, commit_identifier)` |
 | `update.merge_into(source, on=..., when_matched=..., when_not_matched=...)` | `update.merge_into(source, on=..., when_matched=..., when_not_matched=..., commit_identifier=...)` |
 | `commit.commit(messages)` | `commit.commit(messages, commit_identifier)` |
+
+For backward compatibility, `upsert_by_arrow_with_key(table, keys)` remains
+available in batch mode and `upsert_by_arrow_with_key(table, keys, commit_identifier)`
+remains available in stream mode. Both delegate to [`upsert_by_key`](./merge-into#upsert-by-key).
 
 For shard updates, create the updater from `StreamTableUpdate` in the same way
 as batch mode. `new_shard_updator(...)`, `arrow_reader()`,

@@ -21,11 +21,11 @@ import unittest
 import uuid
 from unittest.mock import Mock
 
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.token_loader import DLFToken, DLFTokenLoaderFactory
-from pypaimon.catalog.rest.table_metadata import TableMetadata
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.token_loader import DLFToken, DLFTokenLoaderFactory
+from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.identifier import Identifier
@@ -42,8 +42,8 @@ from pypaimon.tests.rest.rest_server import RESTCatalogServer
 class ApiTest(unittest.TestCase):
 
     def test_resource_names_match_java_form_url_encoding(self):
-        from pypaimon.api.rest_util import RESTUtil
-        from pypaimon.api.resource_paths import ResourcePaths
+        from pypaimon.execution.python.rest.rest_util import RESTUtil
+        from pypaimon.execution.python.rest.resource_paths import ResourcePaths
 
         # Golden values from Java URLEncoder / URLDecoder, not from Python's
         # encoder. Spaces and literal '+' characters must remain distinct.
@@ -160,7 +160,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(vector_type.length, 7)
 
     def test_get_table_response_database(self):
-        from pypaimon.api.api_response import GetTableResponse
+        from pypaimon.execution.python.rest.api_response import GetTableResponse
         from pypaimon.schema.schema import Schema
 
         # JSON as the Java server sends it

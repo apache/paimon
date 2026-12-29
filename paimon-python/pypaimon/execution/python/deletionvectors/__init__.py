@@ -17,6 +17,7 @@
 
 from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+from pypaimon.execution.python.deletionvectors.bitmap64_deletion_vector import Bitmap64DeletionVector
 from pypaimon.execution.python.deletionvectors.apply_deletion_vector_reader import (
     ApplyDeletionVectorReader,
     ApplyDeletionRecordIterator,
@@ -26,6 +27,7 @@ from pypaimon.execution.python.deletionvectors.apply_deletion_vector_reader impo
 __all__ = [
     'DeletionVector',
     'BitmapDeletionVector',
+    'Bitmap64DeletionVector',
     'ApplyDeletionVectorReader',
     'ApplyDeletionRecordIterator',
     'PositionMappedDeletionVector',

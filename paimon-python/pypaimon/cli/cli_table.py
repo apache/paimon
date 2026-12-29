@@ -342,9 +342,7 @@ def cmd_table_full_text_search(args):
 
     scan = read_builder.new_scan().with_global_index_result(result)
     plan = scan.plan()
-    splits = plan.splits()
-    read = read_builder.new_read()
-    df = read.to_pandas(splits)
+    df = read_builder.new_read().to_pandas(plan)
 
     output_format = getattr(args, 'format', 'table')
     if output_format == 'json':
@@ -843,6 +841,38 @@ def cmd_table_list_file_key_ranges(args):
             print(pd.DataFrame(values, columns=['snapshot_id'] + ranges.column_names).to_string(index=False))
     except Exception as e:
         print(f"Error: Failed to list file key ranges for table '{args.table}': {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_table_list_row_ranges(args):
+    """
+    Execute the 'table list-row-ranges' command.
+
+    Lists independently rewritable row ID ranges in a Data Evolution snapshot.
+
+    Args:
+        args: Parsed command line arguments.
+    """
+    table = _open_schema_table(args)
+    try:
+        snapshot, view = _file_metadata_view(table, args.snapshot_id)
+        ranges = _read_system_table(view, 'row_ranges', args.limit)
+        snapshot_id = snapshot.id if snapshot is not None else None
+        # $row_ranges already includes snapshot_id. Display it first like the other metadata commands.
+        names = ['snapshot_id'] + [name for name in ranges.column_names if name != 'snapshot_id']
+        columns = ranges.select(names).to_pydict()
+        rows = [dict(zip(names, values)) for values in zip(*columns.values())]
+        if args.format == 'json':
+            print(json.dumps({'table': args.table, 'snapshot_id': snapshot_id, 'row_ranges': rows},
+                             ensure_ascii=False, indent=2, allow_nan=False))
+        elif not rows:
+            print(f"No row ranges found for table '{args.table}' (snapshot {_snapshot_display_value(snapshot_id)}).")
+        else:
+            import pandas as pd
+            values = [[_snapshot_display_value(value) for value in row.values()] for row in rows]
+            print(pd.DataFrame(values, columns=names).to_string(index=False))
+    except Exception as e:
+        print(f"Error: Failed to list row ranges for table '{args.table}': {e}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -1695,6 +1725,25 @@ def add_table_subcommands(table_parser):
         help='Output format: table (default) or json'
     )
     list_file_key_ranges_parser.set_defaults(func=cmd_table_list_file_key_ranges)
+
+    # table list-row-ranges command
+    list_row_ranges_parser = table_subparsers.add_parser(
+        'list-row-ranges', help='List independently rewritable row ID ranges in a Data Evolution table'
+    )
+    list_row_ranges_parser.add_argument('table', help='Table identifier in format: database.table')
+    list_row_ranges_parser.add_argument(
+        '--snapshot-id', type=_positive_int, default=None,
+        help='Snapshot ID to inspect (default: the latest snapshot)'
+    )
+    list_row_ranges_parser.add_argument(
+        '--limit', '-l', type=_positive_int, default=None,
+        help='Maximum number of row ID ranges to display (default: all)'
+    )
+    list_row_ranges_parser.add_argument(
+        '--format', '-f', choices=['table', 'json'], default='table',
+        help='Output format: table (default) or json'
+    )
+    list_row_ranges_parser.set_defaults(func=cmd_table_list_row_ranges)
 
     # table rollback command
     rollback_parser = table_subparsers.add_parser(

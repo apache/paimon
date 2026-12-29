@@ -21,6 +21,7 @@ package org.apache.paimon.table;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -56,6 +57,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -241,6 +243,179 @@ public class IncrementalTableTest extends TableTestBase {
                         GenericRow.of(fromString("+I"), 1, 1, 2),
                         GenericRow.of(fromString("+I"), 2, 1, 3),
                         GenericRow.of(fromString("+I"), 2, 2, 1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"lookup", "full-compaction"})
+    public void testRenameRowDeduplicateIgnoreField(String changelogProducer) throws Exception {
+        String ignoreFields = "changelog-producer.row-deduplicate-ignore-fields";
+        Identifier identifier = identifier("T");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .column("t1", DataTypes.INT())
+                        .column("t2", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("changelog-producer", changelogProducer)
+                        .option("changelog-producer.row-deduplicate", "true")
+                        .option(ignoreFields, "t1, t2")
+                        .build(),
+                false);
+        writeAndFullCompact(catalog.getTable(identifier), GenericRow.of(1, 10, 1, 1));
+
+        catalog.alterTable(identifier, SchemaChange.renameColumn("t2", "t3"), false);
+
+        // only ignored columns change
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        long renamed = table.latestSnapshot().get().id();
+        writeAndFullCompact(table, GenericRow.of(1, 10, 2, 2));
+        long ignored = table.latestSnapshot().get().id();
+        assertThat(
+                        read(
+                                table,
+                                Pair.of(INCREMENTAL_BETWEEN, renamed + "," + ignored),
+                                Pair.of(INCREMENTAL_BETWEEN_SCAN_MODE, "changelog")))
+                .isEmpty();
+
+        // a compared column changes
+        writeAndFullCompact(table, GenericRow.of(1, 11, 3, 3));
+        long changed = table.latestSnapshot().get().id();
+        assertThat(
+                        read(
+                                table,
+                                Pair.of(INCREMENTAL_BETWEEN, ignored + "," + changed),
+                                Pair.of(INCREMENTAL_BETWEEN_SCAN_MODE, "changelog")))
+                .containsExactly(
+                        GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 10, 2, 2),
+                        GenericRow.ofKind(RowKind.UPDATE_AFTER, 1, 11, 3, 3));
+
+        // snapshots written before the rename are still readable
+        assertThat(read(table, Pair.of(CoreOptions.SCAN_SNAPSHOT_ID, "1")))
+                .containsExactly(GenericRow.of(1, 10, 1, 1));
+
+        // renames in one alter are applied in order
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.renameColumn("t1", "tmp"),
+                        SchemaChange.renameColumn("t3", "t1"),
+                        SchemaChange.renameColumn("tmp", "t3")),
+                false);
+        assertThat(catalog.getTable(identifier).options()).containsEntry(ignoreFields, "t3,t1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "t"})
+    public void testRenameThenSetRowDeduplicateIgnoreField(String initialIgnoreFields)
+            throws Exception {
+        String ignoreFields = "changelog-producer.row-deduplicate-ignore-fields";
+        Identifier identifier = identifier("T");
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("t", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("changelog-producer", "lookup")
+                        .option("changelog-producer.row-deduplicate", "true");
+        if (!initialIgnoreFields.isEmpty()) {
+            schema.option(ignoreFields, initialIgnoreFields);
+        }
+        catalog.createTable(identifier, schema.build(), false);
+
+        // the option refers to the added column, not to the renamed one
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.renameColumn("t", "event_time"),
+                        SchemaChange.addColumn("t", DataTypes.INT()),
+                        SchemaChange.setOption(ignoreFields, "t")),
+                false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.options()).containsEntry(ignoreFields, "t");
+
+        writeAndFullCompact(table, GenericRow.of(1, 10, 1, 1));
+        long first = table.latestSnapshot().get().id();
+        writeAndFullCompact(table, GenericRow.of(1, 11, 1, 1));
+        long changed = table.latestSnapshot().get().id();
+        assertThat(
+                        read(
+                                table,
+                                Pair.of(INCREMENTAL_BETWEEN, first + "," + changed),
+                                Pair.of(INCREMENTAL_BETWEEN_SCAN_MODE, "changelog")))
+                .containsExactly(
+                        GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 10, 1, 1),
+                        GenericRow.ofKind(RowKind.UPDATE_AFTER, 1, 11, 1, 1));
+
+        // a rename after SET is applied, a RESET after a rename removes the option
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.setOption(ignoreFields, "v"),
+                        SchemaChange.renameColumn("v", "v2")),
+                false);
+        assertThat(catalog.getTable(identifier).options()).containsEntry(ignoreFields, "v2");
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.renameColumn("v2", "v3"),
+                        SchemaChange.removeOption(ignoreFields)),
+                false);
+        assertThat(catalog.getTable(identifier).options()).doesNotContainKey(ignoreFields);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"price,USD", " quote", "quote "})
+    public void testRenameRowDeduplicateIgnoreFieldToUnsupportedName(String newName)
+            throws Exception {
+        String ignoreFields = "changelog-producer.row-deduplicate-ignore-fields";
+        Identifier identifier = identifier("T");
+        catalog.createTable(
+                identifier,
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("quote", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .primaryKey("k")
+                        .option("bucket", "1")
+                        .option("changelog-producer", "lookup")
+                        .option("changelog-producer.row-deduplicate", "true")
+                        .option(ignoreFields, "quote")
+                        .build(),
+                false);
+
+        // the option would be read as other column names
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        identifier,
+                                        SchemaChange.renameColumn("quote", newName),
+                                        false))
+                .hasMessageContaining(ignoreFields);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.options()).containsEntry(ignoreFields, "quote");
+        assertThat(table.rowType().getFieldNames()).containsExactly("k", "quote", "price");
+
+        // the name is fine for a column that is not ignored
+        catalog.alterTable(
+                identifier,
+                Arrays.asList(
+                        SchemaChange.removeOption(ignoreFields),
+                        SchemaChange.renameColumn("quote", newName),
+                        SchemaChange.setOption(ignoreFields, "price")),
+                false);
+        table = (FileStoreTable) catalog.getTable(identifier);
+        assertThat(table.options()).containsEntry(ignoreFields, "price");
+        assertThat(table.rowType().getFieldNames()).containsExactly("k", newName, "price");
+    }
+
+    private void writeAndFullCompact(Table table, GenericRow row) throws Exception {
+        write(table, ioManager, row);
+        compact(table, BinaryRow.EMPTY_ROW, 0, ioManager, true);
     }
 
     @Test

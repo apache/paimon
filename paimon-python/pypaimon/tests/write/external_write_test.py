@@ -143,7 +143,7 @@ def test_external_updates_upserts_deletes_history_and_abort(tmp_path, strategy):
     _write(table, original)
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['value'])
-    messages = update.upsert_by_arrow_with_key(pa.table(
+    messages = update.upsert_by_key(pa.table(
         {'id': [1, 4], 'pt': ['a', 'b'], 'value': [11, 40]}, schema=_SCHEMA), ['id'])
     commit = builder.new_commit()
     try:

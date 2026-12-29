@@ -268,11 +268,11 @@ def test_fixed_snapshot_search_stops_at_expired_gap(tmp_path, missing, lookup):
         writer.prepare_commit(1)
         latest = SimpleNamespace(id=3, commit_user='other', commit_identifier=99)
         options = {'side_effect': missing} if isinstance(missing, Exception) else {'return_value': None}
-        with patch('pypaimon.snapshot.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
+        with patch('pypaimon.execution.python.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
                    **(options if lookup == 'latest' else {'return_value': latest})), patch(
-                'pypaimon.snapshot.snapshot_manager.SnapshotManager.get_snapshot_by_id',
+                'pypaimon.execution.python.snapshot_manager.SnapshotManager.get_snapshot_by_id',
                 **options) as get, patch(
-                'pypaimon.snapshot.snapshot_manager.SnapshotManager.get_latest_snapshot',
+                'pypaimon.execution.python.snapshot_manager.SnapshotManager.get_latest_snapshot',
                 side_effect=AssertionError('writer cleanup must not use the catalog snapshot loader')):
             assert writer.prepare_commit(2) == []
         assert get.call_args_list == ([] if lookup == 'latest' else [((2,), {})])
@@ -295,9 +295,9 @@ def test_snapshot_lookup_failure_preserves_all_pending_files_for_retry(tmp_path,
         failure = OSError('snapshot permission denied')
         latest = SimpleNamespace(id=3, commit_user='other', commit_identifier=99)
         before = set(tmp_path.rglob('*.parquet'))
-        with patch('pypaimon.snapshot.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
+        with patch('pypaimon.execution.python.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
                    **({'side_effect': failure} if lookup == 'latest' else {'return_value': latest})), patch(
-                'pypaimon.snapshot.snapshot_manager.SnapshotManager.get_snapshot_by_id', side_effect=failure):
+                'pypaimon.execution.python.snapshot_manager.SnapshotManager.get_snapshot_by_id', side_effect=failure):
             with pytest.raises(OSError) as caught:
                 writer.prepare_commit(2)
         assert caught.value is failure
@@ -317,7 +317,7 @@ def test_fixed_active_writers_do_not_lookup_retirement_snapshots(tmp_path, mode)
         _write(writer, table, [{'id': 1, 'value': 10, 'pt': 'old'}], mode)
         writer.prepare_commit(1)
         _write(writer, table, [{'id': 1, 'value': 20, 'pt': 'old'}], mode)
-        with patch('pypaimon.snapshot.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
+        with patch('pypaimon.execution.python.snapshot_manager.SnapshotManager._get_latest_snapshot_from_filesystem',
                    side_effect=AssertionError('active writers need no cleanup lookup')):
             messages = writer.prepare_commit(2)
         assert [file.row_count for message in messages for file in message.new_files] == [1]

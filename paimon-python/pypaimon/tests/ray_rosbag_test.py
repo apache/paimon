@@ -25,7 +25,7 @@ import pytest
 from pypaimon.common.options import Options
 from pypaimon.multimodal.rosbag.api import RosbagStagingConfig
 from pypaimon.multimodal.rosbag.source import _discover_rosbag_sources
-from pypaimon.multimodal.source_utils import _SourceFileIO
+from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
 from pypaimon.ray.rosbag import _TransformRosbagSource, load_from_rosbag
 
 
@@ -192,7 +192,7 @@ def test_ray_rosbag_rechecks_sources_after_materialize_before_write(tmp_path):
 
 def test_ray_rosbag_worker_validates_and_transforms_one_source(tmp_path):
     bag = _write_ros1(tmp_path / "recording.bag")
-    source_file_io = _SourceFileIO(Options({}))
+    source_file_io = SourceFileIO(Options({}))
     try:
         manifest = _discover_rosbag_sources([bag], source_file_io)[0]
     finally:

@@ -17,7 +17,8 @@
 
 from typing import Dict, List, Optional, Union
 
-from pypaimon.catalog.catalog import Catalog, _responses
+from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
@@ -39,10 +40,10 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.time_utils import (duration_to_iso8601,
                                         local_datetime_to_system_zone_millis)
-from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
@@ -138,22 +139,29 @@ class FileSystemCatalog(Catalog):
 
         self.file_io.delete(db_path, True)
 
-    def list_tables(self, database_name: str) -> List[str]:
-        try:
-            self.get_database(database_name)
-        except DatabaseNotExistException:
-            raise
+    def list_databases_paged(self, max_results=None, page_token=None, database_name_pattern=None):
+        if database_name_pattern is not None:
+            raise NotImplementedError("Filesystem catalogs do not support listing filters")
+        return PagedList(self.list_databases())
 
+    def list_tables(self, database_name: str) -> List[str]:
+        import pyarrow.fs as pafs
+
+        self.get_database(database_name)
         db_path = self.get_database_path(database_name)
-        statuses = self.file_io.list_status(db_path)
-        table_names = []
-        for status in statuses:
-            import pyarrow.fs as pafs
-            is_directory = hasattr(status, 'type') and status.type == pafs.FileType.Directory
-            name = status.base_name if hasattr(status, 'base_name') else ""
-            if is_directory and name and not name.startswith("."):
-                table_names.append(name)
-        return sorted(table_names)
+        tables = []
+        for status in self.file_io.list_status(db_path):
+            if status.type == pafs.FileType.Directory and status.base_name:
+                schemas = SchemaManager(self.file_io, f"{db_path}/{status.base_name}")
+                if self.file_io.exists(schemas._to_schema_path(0)) or schemas._list_versioned_files():
+                    tables.append(status.base_name)
+        return sorted(tables)
+
+    def list_tables_paged(self, database_name, max_results=None, page_token=None,
+                          table_name_pattern=None, table_type=None):
+        if table_name_pattern is not None or table_type is not None:
+            raise NotImplementedError("Filesystem catalogs do not support listing filters")
+        return PagedList(self.list_tables(database_name))
 
     def _load_data_table(self, identifier: Identifier) -> Table:
         if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
@@ -320,7 +328,7 @@ class FileSystemCatalog(Catalog):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             partition_name_pattern: Optional[str] = None,
-    ) -> '_responses.PagedList[_responses.Partition]':
+    ) -> 'PagedList[Partition]':
         """Return all filesystem partitions in one page, as in Java AbstractCatalog."""
         if partition_name_pattern is not None:
             raise NotImplementedError("Filesystem catalog does not support partition name patterns.")
@@ -328,7 +336,7 @@ class FileSystemCatalog(Catalog):
             identifier = Identifier.from_string(identifier)
         return self._list_partitions(identifier)
 
-    def _list_partitions(self, identifier: Identifier) -> '_responses.PagedList[_responses.Partition]':
+    def _list_partitions(self, identifier: Identifier) -> 'PagedList[Partition]':
         from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
 
         return list_partitions_from_file_system(self.get_table(identifier))
@@ -385,7 +393,7 @@ class FileSystemCatalog(Catalog):
             self,
             identifier: Union[str, Identifier],
             tag_name: str,
-    ) -> '_responses.GetTagResponse':
+    ) -> 'GetTagResponse':
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
@@ -402,7 +410,6 @@ class FileSystemCatalog(Catalog):
         # zone-less Timestamp; both follow their respective Java conversions.
         # Both fields are None for tags created without a retention
         # (plain-snapshot tag files).
-        from pypaimon.api.api_response import GetTagResponse
         return GetTagResponse(
             tag_name=tag_name,
             snapshot=tag.trim_to_snapshot(),
@@ -422,7 +429,7 @@ class FileSystemCatalog(Catalog):
             max_results: Optional[int] = None,
             page_token: Optional[str] = None,
             tag_name_prefix: Optional[str] = None,
-    ) -> '_responses.PagedList':
+    ) -> 'PagedList':
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
         table = self.get_table(identifier)
@@ -442,7 +449,6 @@ class FileSystemCatalog(Catalog):
         else:
             page = tags
             next_token = None
-        from pypaimon.api.api_response import PagedList
         return PagedList(elements=page, next_page_token=next_token)
 
     def rename_tag(
@@ -547,9 +553,9 @@ class FileSystemCatalog(Catalog):
             identifier: Union[str, Identifier],
             branch_name: str,
     ) -> None:
-        from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
-        from pypaimon.tag.tag_manager import TagManager
+        from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.tag_manager import PythonTagManager
 
         if not isinstance(identifier, Identifier):
             identifier = Identifier.from_string(identifier)
@@ -566,7 +572,7 @@ class FileSystemCatalog(Catalog):
             self.file_io,
             table_path,
             SnapshotManager(self.file_io, table_path, current_branch),
-            TagManager(self.file_io, table_path, current_branch),
+            PythonTagManager(self.file_io, table_path, current_branch),
             schema_manager,
             current_branch,
         )

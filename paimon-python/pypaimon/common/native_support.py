@@ -51,3 +51,11 @@ def propagate_fork_safety_error(error):
         if isinstance(current, error_type):
             raise current
         current = current.__cause__ or current.__context__
+
+
+# Older callers can pass an explicit Python FileIO to a native table. Inspect
+# these inputs only at that boundary. Custom subclasses cannot be reconstructed
+# from storage properties without losing their overrides.
+def python_file_io(file_io):
+    from pypaimon.execution.python.filesystem.binding import PythonFileIOBinding
+    return PythonFileIOBinding(file_io)

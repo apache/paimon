@@ -19,7 +19,7 @@
 
 import io
 import wave
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -55,6 +55,41 @@ def test_scan_fetches_blobs_through_native_table(images, stream):
     assert rows == {"one": b"first", "two": b"second"}
 
 
+def test_scans_preserve_captured_plan(images):
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        assert images.scan().to_arrow().num_rows == 2
+        assert images.scan().read_blobs()[1]["payload"] == [b"first", b"second"]
+
+
+def test_torch_index_uses_captured_plan(images):
+    pytest.importorskip("torch")
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        dataset = images.scan().to_torch(streaming=False)
+        assert len(dataset) == 2
+        assert dataset[1]["key"] == "two"
+
+
+def test_iterator_blob_refs_share_one_batch(images):
+    table = images.raw_table.copy({"blob-as-descriptor": "true"})
+    builder = table.new_read_builder().with_projection(["payload"])
+    rows = builder.new_read().to_iterator(builder.new_scan().plan().splits())
+    refs = [row.get_blob(0) for row in rows]
+    source = table.file_io
+    with patch.object(source, "_read_blob_batch", wraps=source._read_blob_batch) as batch, \
+            patch.object(source, "_open_blob", side_effect=AssertionError("single BLOB open")):
+        assert source.read_blobs_concurrent(refs, 2) == [b"first", b"second"]
+    batch.assert_called_once()
+
+
+def test_explicit_plan_changes_are_visible(images):
+    builder = images.raw_table.new_read_builder()
+    plan = builder.new_scan().plan()
+    plan.splits().clear()
+    assert builder.new_read().to_arrow(plan).num_rows == 0
+
+
 def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path):
     path = tmp_path / "data.bin"
     path.write_bytes(b"abcdef")
@@ -63,44 +98,108 @@ def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path):
     cells = {"a": [right, None, b""], "b": [None, [], [left, None, b"raw"]],
              "c": [[("k", left), ("k", right)], None, []]}
     with patch.object(BlobDescriptorSerde, "deserialize", side_effect=AssertionError("Python decoding")):
-        result = fetch_blob_bodies(images.raw_table, cells, ["a", "b", "c"], 2, ["c"], ["b"])
+        result = fetch_blob_bodies(images.raw_table.file_io, cells, ["a", "b", "c"], 2, ["c"], ["b"])
     assert result == {"a": [b"ef", None, b""], "b": [None, [], [b"bc", None, b"raw"]],
                       "c": [[("k", b"bc"), ("k", b"ef")], None, []]}
 
 
-def test_stream_completion_order_is_independent_of_column_order(images):
+def test_arrow_batch_reads_visible_leaves_once(images, tmp_path):
+    path = tmp_path / "payloads"
+    path.write_bytes(b"012345")
+    first = BlobDescriptor(path.as_uri(), 2, 2).serialize()
+    last = VideoFrameDescriptor(path.as_uri(), 4, 2, 0).serialize()
+    bad = first[:-1]
+    arrays = pa.LargeListArray.from_arrays(
+        [0, 1, 2, 5, 5], pa.array([bad, bad, first, None, b"inline"]), mask=pa.array([False, True, False, False]))
+    maps = pa.array([[("x", bad)], [], [("k", last), ("k", first)], None], type=pa.map_(pa.string(), pa.binary()))
+    batch = pa.table({"a": arrays, "b": maps, "c": [bad, None, b"", first]}).slice(1)
+    source = images.raw_table.file_io
+    with patch.object(source._blob_codec(), "blob_locations", side_effect=AssertionError("intermediate locations")), \
+            patch.object(BlobDescriptorSerde, "is_descriptor", side_effect=AssertionError("row check")), \
+            patch.object(BlobDescriptorSerde, "deserialize", side_effect=AssertionError("row decode")), \
+            patch.object(source, "_read_blob_batch", wraps=source._read_blob_batch) as read:
+        bodies = fetch_blob_bodies(source, batch, ["a", "b", "c"], 2, ["b"], ["a"])
+    read.assert_called_once()
+    assert bodies == {"a": [None, [b"23", None, b"inline"], []],
+                      "b": [[], [("k", b"45"), ("k", b"23")], None],
+                      "c": [None, b"", b"23"]}
+
+
+@pytest.mark.parametrize("prefetch_bytes", [2, 32])
+def test_affinity_reuses_locations_between_prefetch_and_reads(images, tmp_path, prefetch_bytes):
+    from pypaimon.ray.ray_paimon import _append_blob_affinity_keys, _map_blob_affinity_block
+
+    path = tmp_path / "frames"
+    path.write_bytes(b"abcd")
+    left = BlobDescriptor(path.as_uri(), 0, 2).serialize()
+    right = BlobDescriptor(path.as_uri(), 2, 2).serialize()
+    batch = pa.table({"a": pa.chunked_array([[left], [None, b""]]), "b": [right, left, b"raw"]})
+    source = images.raw_table.file_io
+    codec = source._blob_codec()
+    with patch.object(BlobDescriptorSerde, "deserialize", side_effect=AssertionError("row decode")):
+        keyed = _append_blob_affinity_keys(batch, ["a", "b"], "key", "offset", source._blob_codec)
+        assert keyed["offset"].to_pylist() == [0, 0, -1]
+        assert keyed["key"][0] == keyed["key"][1]
+        with patch.object(codec, "blob_locations", wraps=codec.blob_locations) as decode:
+            outputs = list(_map_blob_affinity_block(
+                keyed, source, ["a", "b"], ["a", "b"], 2, lambda scalar, values: values, {},
+                fn_batch_size=1, prefetch_bytes=prefetch_bytes, affinity_cols=["key", "offset"]))
+            assert decode.call_count == 2
+    assert outputs == [{"a": [b"ab"], "b": [b"cd"]}, {"a": [None], "b": [b"ab"]}, {"a": [b""], "b": [b"raw"]}]
+
+
+def test_blob_column_order_and_duplicates(images):
     first = BlobDescriptor("memory:/first", 0, 1).serialize()
     second = BlobDescriptor("memory:/second", 0, 1).serialize()
     cells = {"a": [first, None], "b": [[second, b"raw"], []], "c": [[("k", first), ("k", second)], None]}
-    reader = MagicMock()
-    reader.__iter__.return_value = iter([([3, 1], [b"B", b"B"]), ([2, 0], [b"A", b"A"])])
-    with patch.object(images.raw_table, "_native_table") as handle:
-        handle.return_value.stream_blobs.return_value = reader
-        values = fetch_blob_bodies(images.raw_table, cells, list(cells), 2, ["c"], ["b"])
-        handle.return_value.stream_blobs.assert_called_once_with([first, second, first, second], parallelism=2)
+    with patch.object(images.raw_table.file_io, "_io") as handle:
+        handle.read_blobs.return_value = [b"A", None, b"B", b"raw", b"A", b"B"]
+        values = fetch_blob_bodies(images.raw_table.file_io, cells, list(cells), 2, ["c"], ["b"])
+        handle.read_blobs.assert_called_once()
+        arrays = handle.read_blobs.call_args.args[0]
+        assert handle.read_blobs.call_args.kwargs == {"parallelism": 2}
+        assert [array.to_pylist() for array in arrays] == [[first, None], [second, b"raw"], [first, second]]
     assert values == {"a": [b"A", None], "b": [[b"B", b"raw"], []], "c": [[("k", b"A"), ("k", b"B")], None]}
-    reader.close.assert_called_once_with()
 
 
 def test_blob_column_failure_is_not_retried(images):
     descriptor = BlobDescriptor("memory:/file", 0, 1).serialize()
     source = images.raw_table
     native = Mock()
-
-    def fail_after_one_batch():
-        yield [1], [b"second"]
-        raise OSError("failed batch")
-
-    reader = MagicMock()
-    reader.__iter__.return_value = fail_after_one_batch()
-    native.stream_blobs.return_value = reader
+    native.read_blobs.side_effect = OSError("failed batch")
     cells = {"x": [descriptor, None, descriptor]}
-    with patch.object(source, "_native_table", return_value=native), patch.object(
+    with patch.object(source.file_io, "_io", native), patch.object(
             source.file_io, "read_ranges_coalesced", side_effect=AssertionError("Python retry")):
         with pytest.raises(OSError, match="failed batch"):
-            fetch_blob_bodies(source, cells, ["x"], 3)
-    native.stream_blobs.assert_called_once_with([descriptor, descriptor], parallelism=3)
-    reader.close.assert_called_once_with()
+            fetch_blob_bodies(source.file_io, cells, ["x"], 3)
+    native.read_blobs.assert_called_once()
+    assert native.read_blobs.call_args.kwargs == {"parallelism": 3}
+    column, = native.read_blobs.call_args.args[0]
+    assert column.to_pylist() == cells["x"]
+
+
+def test_standalone_file_io_reads_blobs_in_order(images, tmp_path):
+    path = tmp_path / "ranges.bin"
+    path.write_bytes(b"abcdef")
+    descriptor = BlobDescriptor(path.as_uri(), 1, 3).serialize()
+    file_io = images.raw_table.file_io
+    with patch.object(file_io, "new_input_stream", side_effect=AssertionError("Python scheduling")):
+        assert fetch_blob_bodies(file_io, {"a": [descriptor, None, descriptor]}, ["a"], 2) == {
+            "a": [b"bcd", None, b"bcd"]}
+
+
+def test_range_views_share_only_dense_spans(images, tmp_path):
+    path = tmp_path / "ranges.bin"
+    path.write_bytes(b"abcdef")
+    io = images.raw_table.file_io
+    ranges = [(path, 0, 2), None, (path, 2, 1), (path, 0, 2), (path, 4, -1), (path, 0, 0)]
+    views = io.read_ranges_coalesced_views(iter(ranges), 2)
+    assert views == [b"ab", None, b"c", b"ab", b"ef", b""]
+    assert views[0].obj is views[2].obj is views[3].obj
+    assert all(isinstance(v, memoryview) for v in views if v is not None)
+    bodies = io.read_ranges_coalesced(ranges, 2)
+    assert bodies == views
+    assert all(isinstance(v, bytes) for v in bodies if v is not None)
 
 
 def test_blob_object_range_uses_table_stream(images):
@@ -129,8 +228,10 @@ def test_video_stream_and_indexed_ranges(images, tmp_path):
     collator = VideoFrameCollator(images, video_column="video", decoder_factory=lambda s: s, decode_fn=decode)
     try:
         with patch.object(images.raw_table.file_io, "new_input_stream", side_effect=AssertionError), \
-                patch.object(images.raw_table.file_io, "read_ranges_coalesced", side_effect=AssertionError):
+                patch.object(images.raw_table.file_io, "read_ranges_coalesced_views",
+                             wraps=images.raw_table.file_io.read_ranges_coalesced_views) as ranges:
             assert collator({"video": frame.serialize()})["frame"] == [b"lo", b"p", b"lo"]
+            ranges.assert_called_once()
     finally:
         collator.close()
 
@@ -148,8 +249,7 @@ def test_audio_headers_and_windows_use_table_ranges(images, tmp_path):
     with pytest.raises(NotImplementedError, match="native.enabled=false"):
         reader.info(pm.Blob.from_file(Mock(), descriptor.uri, descriptor.offset, descriptor.length))
     with patch.object(table.file_io, "new_input_stream", side_effect=AssertionError), \
-            patch.object(table.file_io, "read_ranges_coalesced", side_effect=AssertionError), \
-            patch.object(table, "_read_blob_ranges", wraps=table._read_blob_ranges) as ranges:
+            patch.object(table.file_io, "read_ranges_coalesced", wraps=table.file_io.read_ranges_coalesced) as ranges:
         assert reader.info(descriptor).frame_count == 4
         assert reader.read(descriptor, start_frame=2, frame_count=1)[0].item() == 0.5
         rows = reader.read_batch([descriptor, descriptor.serialize()], start_frame=[3, 1], frame_count=1)

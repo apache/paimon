@@ -78,9 +78,11 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon.execution
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_missing_native_reader_does_not_open_python():
-    with patch(_NATIVE_FACTORY, return_value=None), patch(_PYTHON_READER) as python:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
+def test_missing_native_reader_does_not_open_python(monkeypatch):
+    # Restoring all of sys.modules would orphan the lazily imported reader on Python 3.10.
+    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', None)
+    with patch(_PYTHON_READER) as python:
+        with pytest.raises(ImportError, match='pypaimon_rust.datafusion'):
             _reader().vector_metric()
         python.assert_not_called()
 
@@ -96,7 +98,7 @@ def test_explicit_python_reader_preserves_public_load_hook():
     backend._run_search.return_value = ['scores']
     reader = Reader(SimpleNamespace(), '/indexes', [GlobalIndexIOMeta('index', 1)],
                     {'option': 'value', 'native.enabled': 'false'})
-    with patch(_NATIVE_FACTORY, return_value=None) as native, patch(_PYTHON_READER, return_value=backend) as python:
+    with patch(_NATIVE_FACTORY) as native, patch(_PYTHON_READER, return_value=backend) as python:
         assert reader.vector_metric() == 'cosine'
         assert reader.visit_vector_search(VectorSearch([1., 2.], 3, 'embedding')).result() == 'scores'
         assert reader.loaded == 2

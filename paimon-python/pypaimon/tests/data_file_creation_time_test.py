@@ -85,8 +85,8 @@ from datetime import datetime
 from unittest.mock import Mock, patch
 import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.auth import BearTokenAuthProvider
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.auth import BearTokenAuthProvider
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.tests.rest.rest_server import RESTCatalogServer
 if hasattr(time, 'tzset'):

@@ -148,6 +148,7 @@ def map_with_blobs(
     *,
     file_io=None,
     all_blob_columns=None,
+    descriptor_columns=None,
     map_blob_columns=None,
     array_blob_columns=None,
     parallelism: int = 64,
@@ -168,8 +169,9 @@ def map_with_blobs(
     ``pyarrow.Table`` instead of ``None``. Call this directly on
     ``scan().to_ray()`` output, or pass ``file_io`` and ``all_blob_columns``.
     Supply ``map_blob_columns`` and ``array_blob_columns`` when transforms
-    erase the source metadata and Arrow nested types. The table method
-    supplies this information automatically.
+    erase the source metadata and Arrow nested types. Use ``descriptor_columns``
+    for fields declared with ``blob-descriptor-field``, including legacy v0/v1
+    descriptors. The table method supplies this information automatically.
     Tune ``batch_size`` for BLOB size and worker memory. Set
     ``blob_uri_affinity=True`` to shuffle descriptors by URI and offset before
     reading. This lets each worker coalesce adjacent ranges across multiple
@@ -200,7 +202,7 @@ def map_with_blobs(
 
     resolved_file_io = file_io
     if resolved_file_io is None:
-        resolved_file_io = getattr(dataset, "_paimon_blob_table", None)
+        resolved_file_io = getattr(dataset, "_paimon_blob_file_io", None)
     if resolved_file_io is None:
         raise ValueError(
             "map_with_blobs requires a FileIO. Use table.scan().to_ray() or "
@@ -239,12 +241,16 @@ def map_with_blobs(
             or (map_blob_columns | array_blob_columns) - all_blob):
         raise ValueError("Nested BLOB columns must be disjoint subsets of all_blob_columns.")
 
+    if descriptor_columns is None:
+        descriptor_columns = getattr(dataset, "_paimon_descriptor_columns", ())
+    descriptor_cols = set(descriptor_columns).intersection(blob_cols)
+
     mapper = _map_blob_batch
     affinity_cols = []
     if blob_uri_affinity:
         if (map_blob_columns | array_blob_columns).intersection(blob_cols):
             raise ValueError("blob_uri_affinity supports scalar BLOB columns only")
-        dataset, affinity_cols = _cluster_by_blob_uri(dataset, blob_cols)
+        dataset, affinity_cols = _cluster_by_blob_uri(dataset, blob_cols, resolved_file_io, descriptor_cols)
         mapper = _map_blob_affinity_block
         # Batch descriptors separately from inference; Ray requires an explicit
         # outer batch size when GPU resources are requested.
@@ -254,6 +260,7 @@ def map_with_blobs(
         "file_io": resolved_file_io,
         "blob_cols": blob_cols,
         "all_blob_cols": list(all_blob_cols),
+        "descriptor_cols": descriptor_cols,
         "map_blob_cols": list(map_blob_columns),
         "array_blob_cols": list(array_blob_columns),
         "parallelism": parallelism,
@@ -270,7 +277,9 @@ def map_with_blobs(
         mapper, fn_kwargs=mapper_kwargs, **kwargs)
 
 
-def _cluster_by_blob_uri(dataset, blob_cols):
+def _cluster_by_blob_uri(dataset, blob_cols, file_io, descriptor_cols):
+    from pypaimon.common.file_io import FileIO
+
     token = uuid.uuid4().hex
     key_col = "__paimon_blob_key_{}".format(token)
     offset_col = "__paimon_blob_offset_{}".format(token)
@@ -279,7 +288,10 @@ def _cluster_by_blob_uri(dataset, blob_cols):
         fn_kwargs={
             "blob_cols": blob_cols,
             "key_col": key_col,
+            "descriptor_cols": descriptor_cols,
             "offset_col": offset_col,
+            # Send only the stateless factory. The sort stage does not need storage credentials.
+            "codec_factory": file_io._blob_codec if isinstance(file_io, FileIO) else None,
         },
         batch_format="pyarrow",
         zero_copy_batch=True,
@@ -287,42 +299,33 @@ def _cluster_by_blob_uri(dataset, blob_cols):
     return with_keys.sort([key_col, offset_col]), [key_col, offset_col]
 
 
-def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col):
-    import pyarrow as pa
-    from pypaimon.table.row.blob import BlobDescriptorSerde
+def _blob_locations(codec, column, name, descriptor_cols):
+    if name in descriptor_cols:
+        return codec.deserialize_blob_descriptors(column)
+    return codec.blob_locations(column)
 
-    empty_key = b"\0" * 16
-    uri_keys = {}
-    keys = []
-    offsets = []
-    columns = [batch.column(name) for name in blob_cols]
-    if any(not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)
-                or pa.types.is_null(column.type)) for column in columns):
-        raise ValueError("blob_uri_affinity supports scalar BLOB columns only")
-    for row in range(batch.num_rows):
-        descriptor = None
-        for column in columns:
-            value = column[row]
-            raw = value.as_py() if value.is_valid else None
-            if raw is not None and BlobDescriptorSerde.is_descriptor(raw):
-                descriptor = BlobDescriptorSerde.deserialize(raw)
-                break
-        if descriptor is not None:
-            key = uri_keys.get(descriptor.uri)
-            if key is None:
-                key = hashlib.blake2b(
-                    descriptor.uri.encode("utf-8"), digest_size=16).digest()
-                uri_keys[descriptor.uri] = key
-            keys.append(key)
-            offsets.append(descriptor.offset)
-        else:
-            keys.append(empty_key)
-            offsets.append(-1)
+
+def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col, codec_factory=None, descriptor_cols=()):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    from pypaimon.multimodal.blob_read import binary_array, blob_codec
+    from pypaimon.utils.arrow_utils import as_array
+
+    codec = codec_factory() if codec_factory else blob_codec(None)
+    keys, offsets = [], []
+    for name in blob_cols:
+        column = binary_array(as_array(batch.column(name)))
+        if not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)):
+            raise ValueError("blob_uri_affinity supports scalar BLOB columns only")
+        files, positions, _ = _blob_locations(codec, column, name, descriptor_cols).flatten()
+        # Hash each distinct URI once, then take the first descriptor across columns.
+        hashes = pa.array([hashlib.blake2b(uri.encode(), digest_size=16).digest()
+                           for uri in files.dictionary.to_pylist()], type=pa.binary(16))
+        keys.append(hashes.take(files.indices))
+        offsets.append(positions)
     return batch.append_column(
-        key_col, pa.array(keys, type=pa.binary(16))
-    ).append_column(
-        offset_col, pa.array(offsets, type=pa.int64())
-    )
+        key_col, pc.coalesce(*keys, pa.scalar(bytes(16), type=pa.binary(16)))
+    ).append_column(offset_col, pc.coalesce(*offsets, -1))
 
 
 def _set_map_batches_remote_args(dataset, kwargs, ray_remote_args):
@@ -337,26 +340,12 @@ def _set_map_batches_remote_args(dataset, kwargs, ray_remote_args):
 
 def _map_blob_batch(
         batch, file_io, blob_cols, all_blob_cols, parallelism, fn, fn_kwargs,
-        map_blob_cols=(), array_blob_cols=()):
+        map_blob_cols=(), array_blob_cols=(), descriptor_cols=()):
     import pyarrow as pa
 
-    from pypaimon.multimodal.blob_read import _map_entries, fetch_blob_bodies
+    from pypaimon.multimodal.blob_read import blob_codec, fetch_blob_bodies
 
-    missing = [name for name in blob_cols if name not in batch.schema.names]
-    if missing:
-        raise ValueError("BLOB column(s) not found in Ray Dataset: {}".format(
-            ", ".join(missing)))
-
-    all_blob = set(all_blob_cols)
-    scalar_cols = [name for name in batch.schema.names if name not in all_blob]
-    unknown = _unknown_blob_descriptor_columns(batch, scalar_cols)
-    if unknown:
-        raise ValueError(
-            "Column {!r} holds BLOB descriptors this table does not own "
-            "(likely from a joined BLOB table). Fetch it with its own "
-            "table.map_with_blobs() in a separate pass, or drop it before "
-            "mapping.".format(unknown[0]))
-
+    scalar_cols = _blob_scalar_columns(batch, blob_cols, all_blob_cols, blob_codec(file_io))
     map_blob_cols = set(map_blob_cols) | {
         name for name in blob_cols if pa.types.is_map(batch.schema.field(name).type)}
     array_blob_cols = set(array_blob_cols) | {
@@ -365,50 +354,28 @@ def _map_blob_batch(
             or pa.types.is_large_list(batch.schema.field(name).type)
             or pa.types.is_fixed_size_list(batch.schema.field(name).type))
     }
-    data = batch.select(blob_cols).to_pydict()
-    # Ray row transforms may infer MAP pairs as list<list<string>> when the
-    # payload bytes are valid UTF-8. Restore the values without changing keys.
-    for name in map_blob_cols.intersection(blob_cols):
-        data[name] = [
-            None if row is None else [
-                (key, value.encode("utf-8") if isinstance(value, str) else value)
-                for key, value in _map_entries(row)
-            ]
-            for row in data[name]
-        ]
-    bodies = fetch_blob_bodies(
-        file_io, data, blob_cols, parallelism,
-        map_blob_cols, array_blob_cols)
-    result = fn(batch.select(scalar_cols), bodies, **fn_kwargs)
-    if result is None:
-        raise ValueError(
-            "map_with_blobs UDF must return a Ray-compatible batch, such as a "
-            "pyarrow.Table. For side-effect-only processing, return an empty "
-            "pyarrow.Table instead of None.")
-    return result
+    bodies = fetch_blob_bodies(file_io, batch, blob_cols, parallelism, map_blob_cols, array_blob_cols,
+                               descriptor_cols=descriptor_cols)
+    return _call_blob_fn(fn, batch.select(scalar_cols), bodies, fn_kwargs)
 
 
 def _map_blob_affinity_block(
         batch, file_io, blob_cols, all_blob_cols, parallelism, fn, fn_kwargs,
         fn_batch_size, prefetch_bytes, affinity_cols,
-        map_blob_cols=(), array_blob_cols=()):
-    from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        map_blob_cols=(), array_blob_cols=(), descriptor_cols=()):
+    from pypaimon.multimodal.blob_read import binary_array, blob_codec
+    from pypaimon.utils.arrow_utils import as_array
 
     if batch.num_rows == 0:
         return
 
-    scalar_cols = _blob_scalar_columns(
-        batch, blob_cols, all_blob_cols, affinity_cols)
-
-    for start, end in _blob_prefetch_windows(
-            batch, blob_cols, fn_batch_size, prefetch_bytes):
+    codec = blob_codec(file_io)
+    scalar_cols = _blob_scalar_columns(batch, blob_cols, all_blob_cols, codec, affinity_cols)
+    columns = {name: binary_array(as_array(batch.column(name))) for name in blob_cols}
+    locations = {name: _blob_locations(codec, col, name, descriptor_cols) for name, col in columns.items()}
+    for start, end in _blob_prefetch_windows(columns, locations, fn_batch_size, prefetch_bytes):
         window = batch.slice(start, end - start)
-        bodies = fetch_blob_bodies(
-            file_io,
-            window.select(blob_cols).to_pydict(),
-            blob_cols,
-            parallelism,
-        )
+        bodies = _read_blob_window(file_io, columns, locations, start, end - start, parallelism)
         scalar = window.select(scalar_cols)
         for batch_start in range(0, window.num_rows, fn_batch_size):
             size = min(fn_batch_size, window.num_rows - batch_start)
@@ -421,7 +388,20 @@ def _map_blob_affinity_block(
         del fn_bodies, bodies
 
 
-def _blob_scalar_columns(batch, blob_cols, all_blob_cols, internal_cols=()):
+def _read_blob_window(file_io, columns, locations, start, size, parallelism):
+    """Reuse the ranges already decoded for prefetch sizing."""
+    from pypaimon.multimodal.blob_read import read_payloads
+
+    inputs = {}
+    for name, column in columns.items():
+        refs = locations[name].slice(start, size)
+        values = column.slice(start, size)
+        # A mixed window needs the original inline bytes. FileIO handles them in one batch.
+        inputs[name] = values if refs.null_count > values.null_count else refs
+    return read_payloads(file_io, inputs, parallelism)
+
+
+def _blob_scalar_columns(batch, blob_cols, all_blob_cols, codec, internal_cols=()):
     missing = [name for name in blob_cols if name not in batch.schema.names]
     if missing:
         raise ValueError("BLOB column(s) not found in Ray Dataset: {}".format(
@@ -430,7 +410,7 @@ def _blob_scalar_columns(batch, blob_cols, all_blob_cols, internal_cols=()):
     all_blob = set(all_blob_cols)
     excluded = all_blob | set(internal_cols)
     scalar_cols = [name for name in batch.schema.names if name not in excluded]
-    unknown = _unknown_blob_descriptor_columns(batch, scalar_cols)
+    unknown = [name for name in scalar_cols if _looks_like_blob_descriptor(batch.column(name), codec)]
     if unknown:
         raise ValueError(
             "Column {!r} holds BLOB descriptors this table does not own "
@@ -450,14 +430,21 @@ def _call_blob_fn(fn, scalar, bodies, fn_kwargs):
     return result
 
 
-def _blob_prefetch_windows(batch, blob_cols, fn_batch_size, max_bytes):
-    start = 0
-    end = 0
-    size = 0
-    while end < batch.num_rows:
-        next_end = min(end + fn_batch_size, batch.num_rows)
-        next_size = _blob_payload_size(
-            batch.slice(end, next_end - end), blob_cols, max_bytes)
+def _blob_prefetch_windows(columns, locations, fn_batch_size, max_bytes):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    sizes = None
+    for name, column in columns.items():
+        lengths = locations[name].flatten()[2]
+        inline = pc.binary_length(column).cast(pa.int64())
+        lengths = pc.coalesce(lengths, inline, 0)
+        lengths = pc.if_else(pc.less(lengths, 0), max_bytes, lengths)
+        sizes = lengths if sizes is None else pc.add(sizes, lengths)
+    start = end = size = 0
+    while end < len(sizes):
+        next_end = min(end + fn_batch_size, len(sizes))
+        next_size = pc.sum(sizes.slice(end, next_end - end)).as_py()
         if end > start and size + next_size > max_bytes:
             yield start, end
             start = end
@@ -468,66 +455,35 @@ def _blob_prefetch_windows(batch, blob_cols, fn_batch_size, max_bytes):
         yield start, end
 
 
-def _blob_payload_size(batch, blob_cols, unknown_size):
-    from pypaimon.table.row.blob import BlobDescriptorSerde
-
-    total = 0
-    for name in blob_cols:
-        for value in batch.column(name):
-            if not value.is_valid:
-                continue
-            raw = value.as_py()
-            if BlobDescriptorSerde.is_descriptor(raw):
-                length = BlobDescriptorSerde.deserialize(raw).length
-                total += length if length >= 0 else unknown_size
-            else:
-                total += len(raw)
-    return total
-
-
-def _unknown_blob_descriptor_columns(batch, scalar_cols):
-    return [
-        name for name in scalar_cols
-        if _looks_like_blob_descriptor(batch.column(name))]
-
-
-def _looks_like_blob_descriptor(column, nested=False):
+def _looks_like_blob_descriptor(column, codec, nested=False):
     import pyarrow as pa
-    from pypaimon.table.row.blob import BlobDescriptorSerde
+    from pypaimon.multimodal.blob_read import map_entries
 
-    chunks = getattr(column, "chunks", [column])
+    if isinstance(column, pa.ChunkedArray):
+        return any(_looks_like_blob_descriptor(chunk, codec, nested) for chunk in column.chunks)
     if (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)
             or pa.types.is_fixed_size_list(column.type)):
-        return any(_looks_like_blob_descriptor(chunk.flatten(), nested=True) for chunk in chunks)
+        return _looks_like_blob_descriptor(column.flatten(), codec, nested=True)
     if pa.types.is_map(column.type):
-        return any(
-            _looks_like_blob_descriptor(value.values.field(1), nested=True)
-            for value in column if value.is_valid)
+        return _looks_like_blob_descriptor(map_entries(column).flatten().field(1), codec, nested=True)
     if isinstance(column.type, pa.ExtensionType):
-        return any(_contains_blob_descriptor(value.as_py()) for value in column if value.is_valid)
+        # Ray can store arbitrary Python objects in extension arrays.
+        column = pa.array(_binary_values(column.to_pylist()), type=pa.large_binary())
     if nested and (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
-        return any(_contains_blob_descriptor(value.as_py()) for value in column if value.is_valid)
-    if not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)):
-        return False
-    for chunk in chunks:
-        for value in chunk:
-            if value.is_valid and BlobDescriptorSerde.is_descriptor(value.as_py()):
-                return True
+        column = column.cast(pa.large_binary())
+    if pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type):
+        return codec.contains_blob_descriptor(column)
     return False
 
 
-def _contains_blob_descriptor(value):
-    from pypaimon.table.row.blob import BlobDescriptorSerde
-
+def _binary_values(value):
     if isinstance(value, str):
-        value = value.encode("utf-8")
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return BlobDescriptorSerde.is_descriptor(bytes(value))
-    if isinstance(value, dict):
-        return any(_contains_blob_descriptor(item) for item in value.values())
-    if isinstance(value, (list, tuple)):
-        return any(_contains_blob_descriptor(item) for item in value)
-    return False
+        yield value.encode()
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        yield value
+    elif isinstance(value, (dict, list, tuple)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _binary_values(item)
 
 
 def write_paimon(

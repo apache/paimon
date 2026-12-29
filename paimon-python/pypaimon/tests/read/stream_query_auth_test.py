@@ -27,7 +27,7 @@ import pytest
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.read.streaming_table_scan import StreamTableScan

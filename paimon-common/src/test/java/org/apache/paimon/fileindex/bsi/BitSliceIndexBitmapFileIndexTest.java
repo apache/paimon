@@ -32,7 +32,11 @@ import org.apache.paimon.utils.RoaringBitmap32;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -394,5 +398,190 @@ public class BitSliceIndexBitmapFileIndexTest {
                 .isEqualTo(RoaringBitmap32.bitmapOf(0));
         assertThat(((BitmapIndexResult) reader.visitNotEqual(fieldRef, second)).get())
                 .isEqualTo(RoaringBitmap32.bitmapOf(1));
+    }
+
+    @Test
+    public void testNullLiteralPredicates() {
+        IntType intType = new IntType();
+        FieldRef fieldRef = new FieldRef(0, "", intType);
+        BitSliceIndexBitmapFileIndex bsiFileIndex = new BitSliceIndexBitmapFileIndex(intType);
+        FileIndexWriter writer = bsiFileIndex.createWriter();
+        for (Object o : new Object[] {-2, 0, 2, null}) {
+            writer.write(o);
+        }
+        byte[] bytes = writer.serializedBytes();
+        FileIndexReader reader =
+                bsiFileIndex.createReader(new ByteArraySeekableStream(bytes), 0, bytes.length);
+
+        RoaringBitmap32 empty = RoaringBitmap32.bitmapOf();
+        assertThat(((BitmapIndexResult) reader.visitEqual(fieldRef, null)).get()).isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitNotEqual(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(
+                        ((BitmapIndexResult)
+                                        reader.visitIn(fieldRef, Collections.singletonList(null)))
+                                .get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitIn(fieldRef, Arrays.asList(2, null))).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(2));
+        assertThat(
+                        ((BitmapIndexResult)
+                                        reader.visitNotIn(
+                                                fieldRef, Collections.singletonList(null)))
+                                .get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitNotIn(fieldRef, Arrays.asList(2, null))).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitLessThan(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitLessOrEqual(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitGreaterThan(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitGreaterOrEqual(fieldRef, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitBetween(fieldRef, null, 2)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitBetween(fieldRef, -2, null)).get())
+                .isEqualTo(empty);
+        assertThat(((BitmapIndexResult) reader.visitBetween(fieldRef, null, null)).get())
+                .isEqualTo(empty);
+    }
+
+    @Test
+    public void testMinOffsetStatsCompressionAndQueries() throws IOException {
+        BigIntType bigIntType = new BigIntType();
+        FieldRef fieldRef = new FieldRef(0, "", bigIntType);
+        BitSliceIndexBitmapFileIndex bsiFileIndex = new BitSliceIndexBitmapFileIndex(bigIntType);
+
+        // High-offset positive and negative values should use actual min instead of 0.
+        FileIndexWriter offsetWriter = bsiFileIndex.createWriter();
+        long base = 1_000_000_000L;
+        offsetWriter.write(null);
+        for (int i = 0; i <= 50; i++) {
+            offsetWriter.write(base + i);
+        }
+        for (int i = 0; i <= 50; i++) {
+            offsetWriter.write(-(base + i));
+        }
+        byte[] offsetBytes = offsetWriter.serializedBytes();
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(offsetBytes))) {
+            assertThat(in.readByte()).isEqualTo((byte) BitSliceIndexBitmapFileIndex.VERSION_1);
+            assertThat(in.readInt()).isEqualTo(103);
+
+            assertThat(in.readBoolean()).isTrue();
+            assertThat(in.readByte()).isEqualTo((byte) 1);
+            assertThat(in.readLong()).isEqualTo(base);
+            assertThat(in.readLong()).isEqualTo(base + 50);
+            new RoaringBitmap32().deserialize(in);
+            assertThat(in.readInt()).isEqualTo(6);
+        }
+
+        FileIndexReader offsetReader =
+                bsiFileIndex.createReader(
+                        new ByteArraySeekableStream(offsetBytes), 0, offsetBytes.length);
+        assertThat(((BitmapIndexResult) offsetReader.visitEqual(fieldRef, base + 10)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(11));
+        assertThat(((BitmapIndexResult) offsetReader.visitEqual(fieldRef, -(base + 10))).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(62));
+        assertThat(
+                        ((BitmapIndexResult) offsetReader.visitNotEqual(fieldRef, base + 10))
+                                .get()
+                                .getCardinality())
+                .isEqualTo(101L);
+        assertThat(
+                        ((BitmapIndexResult) offsetReader.visitLessThan(fieldRef, base))
+                                .get()
+                                .getCardinality())
+                .isEqualTo(51L);
+        assertThat(
+                        ((BitmapIndexResult) offsetReader.visitLessOrEqual(fieldRef, base))
+                                .get()
+                                .getCardinality())
+                .isEqualTo(52L);
+        assertThat(
+                        ((BitmapIndexResult) offsetReader.visitGreaterThan(fieldRef, -base))
+                                .get()
+                                .getCardinality())
+                .isEqualTo(51L);
+        assertThat(
+                        ((BitmapIndexResult) offsetReader.visitGreaterOrEqual(fieldRef, -base))
+                                .get()
+                                .getCardinality())
+                .isEqualTo(52L);
+        assertThat(
+                        ((BitmapIndexResult)
+                                        offsetReader.visitBetween(fieldRef, base + 10, base + 12))
+                                .get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(11, 12, 13));
+        assertThat(((BitmapIndexResult) offsetReader.visitIsNull(fieldRef)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(0));
+        assertThat(
+                        ((BitmapIndexResult) offsetReader.visitIsNotNull(fieldRef))
+                                .get()
+                                .getCardinality())
+                .isEqualTo(102L);
+
+        // Verify negative-only header also stores actual minimum magnitude and 6 slices.
+        FileIndexWriter negWriter = bsiFileIndex.createWriter();
+        for (int i = 0; i <= 50; i++) {
+            negWriter.write(-(base + i));
+        }
+        byte[] negBytes = negWriter.serializedBytes();
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(negBytes))) {
+            in.readByte();
+            in.readInt();
+            assertThat(in.readBoolean()).isFalse();
+            assertThat(in.readBoolean()).isTrue();
+            assertThat(in.readByte()).isEqualTo((byte) 1);
+            assertThat(in.readLong()).isEqualTo(base);
+            assertThat(in.readLong()).isEqualTo(base + 50);
+            new RoaringBitmap32().deserialize(in);
+            assertThat(in.readInt()).isEqualTo(6);
+        }
+
+        // Single constant positive value should require 0 bit slices.
+        FileIndexWriter constWriter = bsiFileIndex.createWriter();
+        constWriter.write(base);
+        constWriter.write(null);
+        byte[] constBytes = constWriter.serializedBytes();
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(constBytes))) {
+            in.readByte();
+            in.readInt();
+            assertThat(in.readBoolean()).isTrue();
+            in.readByte();
+            assertThat(in.readLong()).isEqualTo(base);
+            assertThat(in.readLong()).isEqualTo(base);
+            new RoaringBitmap32().deserialize(in);
+            assertThat(in.readInt()).isEqualTo(0);
+        }
+        FileIndexReader constReader =
+                bsiFileIndex.createReader(
+                        new ByteArraySeekableStream(constBytes), 0, constBytes.length);
+        assertThat(((BitmapIndexResult) constReader.visitEqual(fieldRef, base)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(0));
+        assertThat(((BitmapIndexResult) constReader.visitNotEqual(fieldRef, base)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(((BitmapIndexResult) constReader.visitLessThan(fieldRef, base)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(((BitmapIndexResult) constReader.visitLessOrEqual(fieldRef, base)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(0));
+        assertThat(((BitmapIndexResult) constReader.visitGreaterThan(fieldRef, base)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf());
+        assertThat(((BitmapIndexResult) constReader.visitGreaterOrEqual(fieldRef, base)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(0));
+
+        // All-null index should still round-trip cleanly.
+        FileIndexWriter nullWriter = bsiFileIndex.createWriter();
+        nullWriter.write(null);
+        nullWriter.write(null);
+        byte[] nullBytes = nullWriter.serializedBytes();
+        FileIndexReader nullReader =
+                bsiFileIndex.createReader(
+                        new ByteArraySeekableStream(nullBytes), 0, nullBytes.length);
+        assertThat(((BitmapIndexResult) nullReader.visitIsNull(fieldRef)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf(0, 1));
+        assertThat(((BitmapIndexResult) nullReader.visitIsNotNull(fieldRef)).get())
+                .isEqualTo(RoaringBitmap32.bitmapOf());
     }
 }

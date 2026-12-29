@@ -28,7 +28,7 @@ from typing import Tuple
 
 from pyarrow import ArrowCancelled
 
-from pypaimon.filesystem.caching_file_io import _open_input_stream_with_known_size
+from pypaimon.execution.python.filesystem.caching_file_io import _open_input_stream_with_known_size
 from pypaimon.utils.range import Range
 from pypaimon.table.row.generic_row import GenericRowSerializer, GenericRowDeserializer
 

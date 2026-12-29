@@ -44,8 +44,7 @@ class RowRangesTable(SystemTable):
     def system_table_name(self) -> str:
         return "row_ranges"
 
-    def row_type(self) -> RowType:
-        return TABLE_TYPE
+    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["partition", "start_row_id"]

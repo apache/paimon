@@ -32,7 +32,7 @@ from pyarrow import RecordBatch
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.filesystem.pyarrow_file_io import _pyarrow_lt_7
+from pypaimon.execution.python.filesystem.pyarrow_file_io import _pyarrow_lt_7
 from pypaimon.data.map_shared_shredding import (
     is_map_selected_keys_field,
     is_shared_shredding,
@@ -205,6 +205,28 @@ class _DecodedRowGroupCache:
             self._cache.put(key, batches, size)
 
 
+class _PointLookupCache(_DecodedRowGroupCache):
+    """Only fixed-snapshot point lookups can skip opening a fully cached file."""
+
+    def __init__(self):
+        super().__init__(8 * 1024 * 1024)
+        self.pid = os.getpid()
+
+    def __reduce__(self):
+        # Spawned workers start with an empty cache and fresh locks.
+        return type(self), ()
+
+    def get_all(self, keys):
+        """Keep complete hits alive even if another reader evicts them."""
+        groups = []
+        for key in keys:
+            batches = self._cache.get(key)
+            if batches is None or batches is self._OVERSIZED:
+                return None
+            groups.append(batches)
+        return groups
+
+
 _FILE_FORMAT_DATASET_CACHE = None
 _FILE_FORMAT_DATASET_CACHE_LOCK = threading.Lock()
 _FILE_FORMAT_DATASET_CACHE_PID = os.getpid()
@@ -286,7 +308,7 @@ def _file_format_metadata_cache_max_size(file_io: FileIO) -> int:
 
 
 def _uses_block_cache(file_io: FileIO, file_path: str) -> bool:
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
     return isinstance(file_io, CachingFileIO) and file_io._is_cacheable(file_path)
 
 
@@ -314,7 +336,7 @@ def _file_format_dataset(file_io: FileIO, file_format: str, file_path: str,
         register_file_size(file_path_for_pyarrow, known_size)
 
     if _uses_block_cache(file_io, file_path):
-        from pypaimon.filesystem.caching_file_system import CachedFileSystemHandler
+        from pypaimon.execution.python.filesystem.caching_file_system import CachedFileSystemHandler
         import pyarrow.fs as pafs
         filesystem = pafs.PyFileSystem(CachedFileSystemHandler(file_io, file_path, known_size))
 
@@ -403,8 +425,8 @@ class FormatPyArrowReader(RecordBatchReader):
                  row_ranges: Optional[List[Tuple[int, int]]] = None,
                  row_group_cache: Optional[_DecodedRowGroupCache] = None,
                  file_size: Optional[int] = None):
-        from pypaimon.filesystem.caching_file_io import CachingFileIO
-        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+        from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
         if isinstance(file_io, ResolvingFileIO):
             file_io = file_io._get_fileio(file_path)
         elif isinstance(file_io, CachingFileIO):
@@ -587,6 +609,16 @@ class FormatPyArrowReader(RecordBatchReader):
         self._page_index_reader = None
         self._orc_file = None
         self._orc_source = None
+        if isinstance(row_group_cache, _PointLookupCache) and self._selected_parquet_row_groups:
+            columns = self._row_group_read_columns()
+            groups = row_group_cache.get_all(
+                self._row_group_cache_key(group, columns) for group in self._selected_parquet_row_groups)
+            if groups is not None:
+                # Row selections exclude scanner predicates. Keep the normal
+                # range slicer and logical projection without reopening the file.
+                select = self._select_nested_fields if self._has_nested_path else self._select_existing_fields
+                self._raw_batches = (select(batch) for group in groups for batch in group)
+                return
         if (self._bounded_variant_read
                 or has_fixed_size_lists
                 or self._selected_parquet_row_groups is not None

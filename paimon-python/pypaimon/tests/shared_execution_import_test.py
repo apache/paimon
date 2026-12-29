@@ -29,7 +29,7 @@ def test_table_preparation_does_not_load_python_write_implementations():
     source = """
 import importlib.abc
 import sys
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 class RejectPythonWriters(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -37,20 +37,39 @@ class RejectPythonWriters(importlib.abc.MetaPathFinder):
             raise AssertionError('Native preparation loaded a Python writer: ' + fullname)
 
 sys.meta_path.insert(0, RejectPythonWriters())
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+from pypaimon.common.identifier import Identifier
+from pypaimon.common.options import Options
+from pypaimon.execution.native.file_io import RustFileIO
+from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.execution.native.table import _resolved_schema_file_io_options
 
-file_io = LocalFileIO()
-table = SimpleNamespace(file_io=file_io, catalog_environment=CatalogEnvironment.empty())
-assert _resolved_schema_file_io_options(table) == {}
+handle = Mock()
+handle.branch.return_value = 'main'
+table = RustTable(RustFileIO(handle, Options({})), Identifier('db', 't'), '/db/t', TableSchema(), native=handle)
+assert table._native_table() is handle
+handle._with_catalog.assert_not_called()
 assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_explicit_legacy_file_io_preserves_overrides():
+    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
+    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.filesystem.local_file_io import LocalFileIO
+
+    class CustomLocal(LocalFileIO):
+        pass
+
+    local = LocalFileIO()
+    cached = CachingFileIO(local, object())
+    assert native_file_io_supported(cached)
+    assert not native_file_io_supported(CustomLocal())
+    for target in (cached, local):
+        with patch.object(target, 'exists'):
+            assert not native_file_io_supported(cached)
 
 
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])
@@ -196,6 +215,17 @@ sys.meta_path.insert(0, BlockExecution())
 from pypaimon.execution import native
 for module in pkgutil.walk_packages(native.__path__, native.__name__ + '.'):
     importlib.import_module(module.name)
+
+from unittest.mock import Mock
+from pypaimon.execution.native.metadata import RustChangelogManager, RustConsumerManager, RustTagManager
+from pypaimon.changelog import ChangelogManager
+from pypaimon.consumer import ConsumerManager
+from pypaimon.tag import TagManager
+table = Mock(table_path='/warehouse/db/t')
+table.current_branch.return_value = 'dev'
+assert isinstance(RustTagManager(table), TagManager)
+assert isinstance(RustConsumerManager(table), ConsumerManager)
+assert isinstance(RustChangelogManager(table), ChangelogManager)
 assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon_rust')) for name in sys.modules)
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,

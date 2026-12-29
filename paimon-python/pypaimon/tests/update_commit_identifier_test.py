@@ -34,7 +34,7 @@ pytestmark = pytest.mark.python_only
 _OPERATIONS = [
     ('new_update_by_row_id', '_new_row_id_updater', 0),
     ('update_by_arrow_with_row_id', '_update_by_arrow_with_row_id', 1),
-    ('upsert_by_arrow_with_key', '_upsert_by_arrow_with_key', 2),
+    ('upsert_by_arrow_with_key', '_upsert_by_key', 2),
     ('upsert_by_key', '_upsert_by_key', 2),
     ('update_by_predicate', '_update_by_predicate', 2),
     ('delete_by_predicate', '_delete_by_predicate', 1),
@@ -59,9 +59,9 @@ def _invoke(update, method, identifier):
     if method == 'update_by_arrow_with_row_id':
         return update.update_by_arrow_with_row_id(object(), identifier)
     if method == 'upsert_by_arrow_with_key':
-        return update.upsert_by_arrow_with_key(object(), ['id'], identifier)
+        return update.upsert_by_arrow_with_key(table=object(), upsert_keys=['id'], commit_identifier=identifier)
     if method == 'upsert_by_key':
-        return update.upsert_by_key(object(), ['id'], identifier)
+        return update.upsert_by_key(rows=object(), upsert_keys=['id'], commit_identifier=identifier)
     if method == 'update_by_predicate':
         return update.update_by_predicate(None, {'value': 42}, identifier)
     if method == 'delete_by_predicate':

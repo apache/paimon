@@ -376,7 +376,7 @@ class TestTimeTravelSchemaEvolution:
     @pytest.mark.parametrize('external', [False, True])
     def test_branch_copy_loads_rest_branch_metadata(self, rest_client, external):
         from pypaimon.common.file_io import FileIO
-        from pypaimon.schema.schema_manager import SchemaManager
+        from pypaimon.execution.python.schema_manager import SchemaManager
 
         catalog = rest_client
         name = 'default.branch_copy'

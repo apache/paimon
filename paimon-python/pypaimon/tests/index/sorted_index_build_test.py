@@ -26,7 +26,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse, GetTableSnapshotResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
@@ -425,7 +425,10 @@ def test_query_reads_index_with_version_two_source_meta(rest_catalog, kind, sour
                for file in files)
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'a')
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
-    assert any(isinstance(split, IndexedSplit) for split in plan.splits())
+    # Ordered bitmap probes need the build schema to verify the dictionary
+    # ordering. With an unknown schema Core scans the original rows instead.
+    assert any(isinstance(split, IndexedSplit) for split in plan.splits()) == (
+        kind != 'bitmap' or source_schema_id >= 0)
     assert _ids(table, predicate) == [1, 5]
 
 
@@ -591,7 +594,7 @@ def test_index_maintenance_authorizes_build_and_drop(rest_catalog, kind, restric
 @pytest.mark.parametrize('restricted', [False, True])
 @pytest.mark.execution_defaults
 def test_build_error_does_not_retry_python_authorization(rest_catalog, restricted):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
 
     catalog, server = rest_catalog

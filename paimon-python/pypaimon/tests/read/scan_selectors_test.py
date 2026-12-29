@@ -122,7 +122,7 @@ def test_postpone_reads_only_real_buckets(catalog):
     schema = pa.schema([('id', pa.int64()), ('p', pa.string()), ('v', pa.string())])
     table = create(catalog, schema, primary_keys=['id', 'p'], partition_keys=['p'], options={
         'bucket': '-2', 'source.split.target-size': '1 b', 'source.split.open-file-cost': '1 b'})
-    writer = FileStoreWrite(table, 'postpone')
+    writer = FileStoreWrite(python_table(table), 'postpone')
     rows = [{'id': 1, 'p': 'a', 'v': 'real'}, {'id': 2, 'p': 'a', 'v': 'pending'},
             {'id': 3, 'p': 'b', 'v': 'real'}, {'id': 4, 'p': 'b', 'v': 'pending'}]
     try:

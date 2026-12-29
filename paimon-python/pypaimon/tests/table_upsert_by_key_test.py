@@ -45,7 +45,7 @@ from pypaimon.tests.data_evolution_test_helpers import (
 # ======================================================================
 
 class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
-    """Shared tests for ``TableUpdate.upsert_by_arrow_with_key``.
+    """Shared tests for ``TableUpdate.upsert_by_key``.
 
     Concrete subclasses must inherit from :class:`unittest.TestCase` AND one
     of :class:`_BatchModeMixin` / :class:`_StreamModeMixin`, which add the
@@ -69,8 +69,38 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
     def _apply_upsert(self, table_update, data, upsert_keys, cid):
         raise NotImplementedError
 
-    def _apply_upsert_rows(self, table_update, rows, upsert_keys, cid):
-        raise NotImplementedError
+    def test_upsert_by_arrow_with_key_accepts_original_keywords(self):
+        table = self._create_table()
+        builder = self._make_write_builder(table)
+        cid = self._next_commit_id()
+        kwargs = {} if cid is None else {'commit_identifier': cid}
+        data = pa.Table.from_pydict({
+            'id': [1], 'name': ['Alice'], 'age': [25], 'city': ['NYC'],
+        }, schema=self.pa_schema)
+        messages = builder.new_update().upsert_by_arrow_with_key(table=data, upsert_keys=['id'], **kwargs)
+        commit = builder.new_commit()
+        try:
+            self._apply_commit(commit, messages, cid)
+        finally:
+            commit.close()
+        self.assertEqual(self._read_all(table).to_pylist(), data.to_pylist())
+
+    def test_upsert_rejects_column_arrays_in_scalar_cells(self):
+        from pypaimon.table.row.generic_row import GenericRow
+
+        class Cell:
+            def __init__(self, values):
+                self.values = values
+
+            def __arrow_array__(self, type=None):
+                return pa.array(self.values, type=pa.int32())
+
+        table = self._create_table()
+        rows = [GenericRow([1, 'a', Cell([10, 11]), 'LA'], table.fields),
+                GenericRow([2, 'b', Cell([]), 'LA'], table.fields)]
+        with self.assertRaises((ValueError, TypeError)):
+            self._upsert(table, rows, ['id'])
+        self.assertIsNone(table.resolve_snapshot())
 
     def test_upsert_row_groups_do_not_follow_read_batches(self):
         schema = pa.schema([('id', pa.int32()), ('score', pa.int32())])
@@ -281,18 +311,6 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         tc.close()
         return msgs
 
-    def _upsert_rows(self, table, rows, upsert_keys, update_cols=None):
-        wb = self._make_write_builder(table)
-        tu = wb.new_update()
-        if update_cols:
-            tu.with_update_type(update_cols)
-        cid = self._next_commit_id()
-        msgs = self._apply_upsert_rows(tu, rows, upsert_keys, cid)
-        tc = wb.new_commit()
-        self._apply_commit(tc, msgs, cid)
-        tc.close()
-        return msgs
-
     def _compact_all_data_files(self, table):
         """Replace all current data files with one COMPACT output file."""
         table = python_compaction_table(table)
@@ -413,7 +431,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
             GenericRow([2, 'Bob_row', 31, 'LA2'], table.fields),
             GenericRow([3, 'Carol', 35, 'Chicago'], table.fields),
         ]
-        self._upsert_rows(table, rows, upsert_keys=['id'])
+        self._upsert(table, rows, upsert_keys=['id'])
 
         result = self._read_all(table)
         actual = {
@@ -1475,23 +1493,17 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
 
 # ======================================================================
-# Mode-specific mixins (add the ``upsert_by_arrow_with_key`` primitive)
+# Mode-specific mixins (add the ``upsert_by_key`` primitive)
 # ======================================================================
 
 class _BatchModeMixin(BatchModeMixin):
     def _apply_upsert(self, table_update, data, upsert_keys, cid):
-        return table_update.upsert_by_arrow_with_key(data, upsert_keys)
-
-    def _apply_upsert_rows(self, table_update, rows, upsert_keys, cid):
-        return table_update.upsert_by_key(rows, upsert_keys)
+        return table_update.upsert_by_key(rows=data, upsert_keys=upsert_keys)
 
 
 class _StreamModeMixin(StreamModeMixin):
     def _apply_upsert(self, table_update, data, upsert_keys, cid):
-        return table_update.upsert_by_arrow_with_key(data, upsert_keys, cid)
-
-    def _apply_upsert_rows(self, table_update, rows, upsert_keys, cid):
-        return table_update.upsert_by_key(rows, upsert_keys, cid)
+        return table_update.upsert_by_key(rows=data, upsert_keys=upsert_keys, commit_identifier=cid)
 
 
 # ======================================================================
@@ -1521,7 +1533,7 @@ class TableUpsertByKeyStreamTest(
         Reuses the same ``StreamTableUpdate`` instance ``tu`` across commits.
         """
         for cid, data in zip(commit_ids, tables):
-            msgs = tu.upsert_by_arrow_with_key(data, upsert_keys, cid)
+            msgs = tu.upsert_by_key(data, upsert_keys, cid)
             tc.commit(msgs, cid)
 
     # ------------------------------------------------------------------
@@ -1598,7 +1610,7 @@ class TableUpsertByKeyStreamTest(
         wb, tc, base_snapshot_id = self._stream_commit_session(table)
 
         tu1 = wb.new_update()
-        msgs1 = tu1.upsert_by_arrow_with_key(
+        msgs1 = tu1.upsert_by_key(
             pa.Table.from_pydict({
                 'id': [1],
                 'name': ['Alice'],
@@ -1611,7 +1623,7 @@ class TableUpsertByKeyStreamTest(
         tc.commit(msgs1, 1)
 
         tu2 = wb.new_update().with_update_type(['city'])
-        msgs2 = tu2.upsert_by_arrow_with_key(
+        msgs2 = tu2.upsert_by_key(
             pa.Table.from_pydict({
                 'id': [1],
                 'name': ['ShouldIgnore'],
@@ -1655,7 +1667,7 @@ class TableUpsertByKeyStreamTest(
         tw.close()
 
         # Phase 2: upsert overlapping + new rows
-        msgs = tu.upsert_by_arrow_with_key(
+        msgs = tu.upsert_by_key(
             pa.Table.from_pydict({
                 'id': [2, 3],
                 'name': ['Bob_v2', 'Carol'],

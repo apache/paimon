@@ -772,7 +772,7 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
         table = self._append_table('cs_slice')
         scan = table.new_read_builder().new_scan()
         scan.with_slice(0, 100).with_chunk_shuffle(seed=1, chunk_size=100)
-        with self.assertRaisesRegex(ValueError, "with_slice"):
+        with self.assertRaisesRegex(ValueError, "with_slice|row-position selection"):
             scan.plan()
 
     def test_limit_with_chunk_shuffle_rejected(self):
@@ -798,7 +798,7 @@ class ChunkShuffleCompatibilityTest(unittest.TestCase):
         col_pred = rb.new_predicate_builder().equal('id', 5)
         rb = rb.with_filter(col_pred)
         scan = rb.new_scan().with_chunk_shuffle(seed=1, chunk_size=10)
-        with self.assertRaisesRegex(ValueError, "partition keys"):
+        with self.assertRaisesRegex(ValueError, "partition (keys|predicates)"):
             scan.plan()
 
     def test_partition_predicate_allowed(self):

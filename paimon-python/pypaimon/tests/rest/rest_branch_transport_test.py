@@ -30,11 +30,11 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import ErrorResponse
-from pypaimon.api.auth.dlf_signer import DLFOpenApiV4Signer
-from pypaimon.api.rest_exception import ServiceFailureException
-from pypaimon.api.token_loader import DLFToken
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.api_response import ErrorResponse
+from pypaimon.execution.python.rest.auth.dlf_signer import DLFOpenApiV4Signer
+from pypaimon.execution.python.rest.rest_exception import ServiceFailureException
+from pypaimon.execution.python.rest.token_loader import DLFToken
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 from pypaimon.common.identifier import Identifier
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_server import RESTCatalogServer

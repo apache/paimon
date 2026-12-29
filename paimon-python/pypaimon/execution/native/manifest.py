@@ -19,7 +19,7 @@
 """Physical metadata readers backed by the table's native FileIO."""
 
 from pypaimon.execution.native.metadata import _native_snapshot
-from pypaimon.execution.native.read.file_scan import manifest_entry
+from pypaimon.execution.native.read.file_scan import manifest_entries
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
@@ -52,18 +52,29 @@ class ManifestLists(ManifestListReader):
                 + self.read(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size))
 
 
-def bind_stats(file, schema):
-    fields = schema.data_file_fields(file.write_cols)
-    if file.value_stats_cols is not None:
-        fields_by_name = {field.name: field for field in schema.data_file_fields(None) + schema.fields}
-        fields = [fields_by_name[name] for name in file.value_stats_cols]
-    by_name = {field.name: field for field in schema.fields}
-    keys = [by_name[name] for name in schema.primary_keys if name not in schema.partition_keys]
-    for stats, columns in ((file.key_stats, keys),
-                           (file.value_stats, fields)):
-        stats.min_values.fields = stats.max_values.fields = columns
-        if columns and len(stats.min_values) and not stats.null_counts:
-            stats.null_counts = None
+def bind_file_stats(table, files):
+    """Resolve each schema once per read, including its physical value layout."""
+    current = table.schema()
+    layouts = {}
+    for file in files:
+        if file.schema_id not in layouts:
+            schema = current if file.schema_id == current.id else table.schema_manager.get_schema(file.schema_id)
+            by_name = {field.name: field for field in schema.fields}
+            keys = [by_name[name] for name in schema.primary_keys if name not in schema.partition_keys]
+            default = schema.data_file_fields(None)
+            layouts[file.schema_id] = keys, default, by_name, {f.name: f for f in default + schema.fields}
+
+        keys, default, by_name, stats_fields = layouts[file.schema_id]
+        if file.value_stats_cols is not None:
+            values = [stats_fields[name] for name in file.value_stats_cols]
+        elif file.write_cols is not None:
+            values = [by_name[name] for name in file.write_cols if name in by_name]
+        else:
+            values = list(default)
+        for stats, columns in ((file.key_stats, list(keys)), (file.value_stats, values)):
+            stats.min_values.fields = stats.max_values.fields = columns
+            if columns and len(stats.min_values) and not stats.null_counts:
+                stats.null_counts = None
 
 
 class Manifests(ManifestFileReader):
@@ -72,24 +83,21 @@ class Manifests(ManifestFileReader):
         self.manifest_path = table.table_path.rstrip('/') + '/manifest'
 
     def read(self, manifest_file_name, *, drop_stats=True):
-        return self._entries(self.table._native_table().read_manifest(manifest_file_name), drop_stats)
+        native = self.table._native_table()
+        values = native.read_manifest(manifest_file_name, drop_stats=drop_stats)
+        return self._entries(native, values, drop_stats)
 
     def read_snapshot(self, snapshot, *, drop_stats=True):
         if snapshot is None:
             return []
-        entries = self.table._native_table().read_snapshot_entries(_native_snapshot(snapshot))
-        return self._entries(entries, drop_stats)
+        native = self.table._native_table()
+        entries = native.read_snapshot_entries(_native_snapshot(snapshot), drop_stats=drop_stats)
+        return self._entries(native, entries, drop_stats)
 
-    def _entries(self, values, drop_stats):
-        entries = [manifest_entry(self.table, value) for value in values]
-        if drop_stats:
-            return [entry.copy_without_stats() for entry in entries]
-        schemas = {self.table.schema().id: self.table.schema()}
-        for entry in entries:
-            schema_id = entry.file.schema_id
-            if schema_id not in schemas:
-                schemas[schema_id] = self.table.metadata_reader().schema(schema_id)
-            bind_stats(entry.file, schemas[schema_id])
+    def _entries(self, native, values, drop_stats):
+        entries = manifest_entries(self.table, values, native=native, drop_stats=drop_stats)
+        if not drop_stats:
+            bind_file_stats(self.table, (entry.file for entry in entries))
         return entries
 
 

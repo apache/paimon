@@ -18,6 +18,7 @@
 
 package org.apache.paimon.fs;
 
+import org.apache.paimon.utils.ExceptionUtils;
 import org.apache.paimon.utils.IOUtils;
 
 import java.io.IOException;
@@ -82,10 +83,7 @@ public class LazySeekableInputStream extends SeekableInputStream implements Vect
         if (in instanceof VectoredReadable) {
             return ((VectoredReadable) in).pread(position, buffer, offset, length);
         }
-        synchronized (in) {
-            in.seek(position);
-            return in.read(buffer, offset, length);
-        }
+        return readAtPosition(in, position, buffer, offset, length, false);
     }
 
     @Override
@@ -96,9 +94,38 @@ public class LazySeekableInputStream extends SeekableInputStream implements Vect
             ((VectoredReadable) in).preadFully(position, buffer, offset, length);
             return;
         }
+        readAtPosition(in, position, buffer, offset, length, true);
+    }
+
+    private static int readAtPosition(
+            SeekableInputStream in,
+            long position,
+            byte[] buffer,
+            int offset,
+            int length,
+            boolean fully)
+            throws IOException {
         synchronized (in) {
-            in.seek(position);
-            IOUtils.readFully(in, buffer, offset, length);
+            long originalPosition = in.getPos();
+            int bytesRead;
+            try {
+                in.seek(position);
+                if (fully) {
+                    IOUtils.readFully(in, buffer, offset, length);
+                    bytesRead = length;
+                } else {
+                    bytesRead = in.read(buffer, offset, length);
+                }
+            } catch (Throwable readFailure) {
+                try {
+                    in.seek(originalPosition);
+                } catch (Throwable restoreFailure) {
+                    ExceptionUtils.firstOrSuppressed(restoreFailure, readFailure);
+                }
+                throw readFailure;
+            }
+            in.seek(originalPosition);
+            return bytesRead;
         }
     }
 

@@ -164,7 +164,7 @@ def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, b
         if isinstance(table, RustTable):
             stack.enter_context(patch.object(PythonTableUpsert, '_upsert_partition',
                                              side_effect=AssertionError('Python upsert fallback')))
-        messages = update.upsert_by_arrow_with_key(
+        messages = update.upsert_by_key(
             pa.table({'id': [1, 4], 'pt': ['a', 'b'], 'value': [11, 40]}, schema=_SCHEMA), ['id'])
     commit = builder.new_commit()
     try:

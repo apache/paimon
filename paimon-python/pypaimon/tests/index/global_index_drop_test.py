@@ -47,8 +47,7 @@ def test_preparation_failure_does_not_retry_python_planning():
     native.with_index_type.return_value = native
     native.build.side_effect = OSError('metadata read failed')
     factory = SimpleNamespace(supports_index_type=lambda kind: True)
-    with patch('pypaimon.execution.native.write.native_commit._rest_catalog_supported', return_value=True), \
-            patch('pypaimon.execution.native.table._native_table') as native_table, \
+    with patch('pypaimon.execution.native.table._native_table') as native_table, \
             patch('pypaimon_rust.datafusion.GlobalIndexDropBuilder', factory, create=True), \
             patch.object(IndexFileHandler, 'scan', side_effect=AssertionError('Python fallback')):
         native_table.return_value.new_global_index_drop_builder.return_value = native

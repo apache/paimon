@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 from pypaimon import Schema
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.catalog.table_query_auth import (
     TableQueryAuthResult,
@@ -70,37 +70,14 @@ class _FakeSplit:
         return 100
 
 
-class _FakeTable:
-    def __init__(self, identifier=None):
-        self.identifier = identifier or Identifier("db", "table")
-        self.options = SimpleNamespace(
-            query_auth_enabled=False)
-
-
 class _FakeScan(TableScan):
-    def __init__(self, plan, identifier=None, auth_result=None):
+    def __init__(self, plan, auth_result=None):
         from pypaimon.execution.python.read.table_scan import PythonTableScan
-        self._planner_type = PythonTableScan
-        self._plan = plan
+        self.table = SimpleNamespace(identifier=Identifier("db", "table"))
         self._query_auth_fn = None
-        self.table = _FakeTable(identifier)
-        self.file_scanner = _FakeFileScanner(plan)
-        self._auth_result = auth_result
-
-    def plan(self):
-        return self._plan
-
-    def _authorize(self, all_columns=False):
-        return self._auth_result
-
-
-class _FakeFileScanner:
-    def __init__(self, plan):
-        self._plan = plan
-        self.skip_level0 = False
-
-    def scan(self):
-        return self._plan
+        self.file_scanner = SimpleNamespace(skip_level0=False, scan=lambda: plan)
+        self._execution = PythonTableScan(self)
+        self._execution._authorize = lambda all_columns: auth_result if all_columns else None
 
 
 def _simple_filter_json(field_name="dept", value="eng"):
@@ -393,46 +370,36 @@ class TestQueryAuthSplitAttributeDelegation(unittest.TestCase):
 class TestPlanAllFiles(unittest.TestCase):
 
     def test_no_restriction_returns_plan_unchanged(self):
-        from pypaimon.read.table_scan import TableScan
-
         plain_plan = Plan([_FakeSplit()], snapshot_id=5)
         scan = _FakeScan(plain_plan, auth_result=None)
-        result = TableScan.plan_all(scan)
+        result = scan.plan_all()
         self.assertIs(result, plain_plan)
 
     def test_row_filter_restriction_raises(self):
-        from pypaimon.read.table_scan import TableScan
-
         auth = TableQueryAuthResult([_simple_filter_json()], None)
         plan = Plan([_FakeSplit()], snapshot_id=5)
         scan = _FakeScan(plan, auth_result=auth)
         with self.assertRaises(TableNoPermissionException):
-            TableScan.plan_all(scan)
+            scan.plan_all()
 
     def test_column_masking_restriction_raises(self):
-        from pypaimon.read.table_scan import TableScan
-
         auth = TableQueryAuthResult(None, {"col": '{"name":"NULL"}'})
         plan = Plan([_FakeSplit()], snapshot_id=5)
         scan = _FakeScan(plan, auth_result=auth)
         with self.assertRaises(TableNoPermissionException):
-            TableScan.plan_all(scan)
+            scan.plan_all()
 
     def test_empty_table_with_auth_still_raises(self):
-        from pypaimon.read.table_scan import TableScan
-
         auth = TableQueryAuthResult([_simple_filter_json()], None)
         empty_plan = Plan([], snapshot_id=5)
         scan = _FakeScan(empty_plan, auth_result=auth)
         with self.assertRaises(TableNoPermissionException):
-            TableScan.plan_all(scan)
+            scan.plan_all()
 
     def test_no_restrictions_allows_write(self):
-        from pypaimon.read.table_scan import TableScan
-
         plan = Plan([_FakeSplit()], snapshot_id=5)
         scan = _FakeScan(plan, auth_result=None)
-        result = TableScan.plan_all(scan)
+        result = scan.plan_all()
         self.assertIs(result, plan)
 
 

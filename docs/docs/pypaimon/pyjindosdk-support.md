@@ -22,20 +22,21 @@ Install `pyjindosdk` via pip:
 pip install pyjindosdk
 ```
 
-Once installed, PyPaimon will automatically use PyJindoSDK as the default file I/O implementation for accessing OSS. No additional configuration is required.
+With Python execution (`native.enabled=false`), PyPaimon selects PyJindoSDK
+automatically when it is installed.
 
-The Jindo and C++ OSS adapters in `pypaimon-rust` are read-only. PyPaimon keeps
-the selected adapter for native scans and uses OpenDAL's built-in OSS client
-(`fs.oss.impl=legacy`) for native writes and commits. These operations still run
-in Rust and use the OSS endpoint and credentials from the catalog or REST data
-token. You can keep PyJindoSDK installed.
+Native execution uses OpenDAL's built-in OSS service by default. Set
+`fs.oss.impl=jindo` to use Jindo for reads, writes and commits. Install a
+write-capable JindoSDK on every worker. Rust uses the endpoint and credentials
+from the catalog or REST data token. To select OpenDAL explicitly, set
+`fs.oss.impl=legacy`.
 
-With multiprocessing, use `spawn` or initialize PyPaimon inside each worker;
+With multiprocessing, use `spawn` or initialize PyPaimon inside each worker.
 JindoSDK state created before `fork` cannot be reused.
 
-### Fallback to Legacy Implementation
+### Using PyArrow with Python execution
 
-Since JindoSDK is a native implementation, pre-built Python packages may not be available for all OS or platform versions. If you need to fall back to the legacy PyArrow-based implementation for any reason, there are two ways to do so:
+Choose either method below to use PyArrow's S3FileSystem with Python execution.
 
 **Option 1: Set catalog option `fs.oss.impl` to `legacy`**
 
@@ -47,7 +48,7 @@ catalog_options = {
     'uri': 'http://rest-server:8080',
     'warehouse': 'oss://my-bucket/warehouse',
 
-    # Fallback to the legacy PyArrow S3FileSystem implementation
+    'native.enabled': 'false',
     'fs.oss.impl': 'legacy',
 }
 
@@ -56,7 +57,7 @@ catalog = CatalogFactory.create(catalog_options)
 
 **Option 2: Uninstall pyjindosdk**
 
-Simply uninstalling the `pyjindosdk` package will cause PyPaimon to automatically fall back to the legacy implementation:
+Without `pyjindosdk`, Python execution defaults to PyArrow.
 
 ```shell
 pip uninstall pyjindosdk

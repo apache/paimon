@@ -21,8 +21,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from pypaimon.api.api_response import ConfigResponse
-from pypaimon.api.rest_api import RESTApi
+from pypaimon.execution.python.rest.api_response import ConfigResponse
+from pypaimon.execution.python.rest.rest_api import RESTApi
 from pypaimon.common.json_util import JSON
 
 

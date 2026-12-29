@@ -103,6 +103,13 @@ into a single read is at most the mean positive payload size in the batch,
 capped at 1 MiB. This can transfer fewer unused bytes at the expense of
 more requests. Set `file-io.read-coalesce.max-gap` to use a fixed gap.
 
+For automatic OSS batches with multiple images totaling at most 8 MiB
+and more than one available lane, the reader limits merged ranges to
+1 MiB so adjacent images can be read in parallel. A larger individual
+image stays intact. This can increase the request count. An explicit
+`file-io.read-coalesce.max-block` takes precedence, even when set to
+the default of 8 MiB.
+
 For aligned Python Data Evolution batches, each Dataset can reuse range
 workers and BLOB input streams across requests. Concurrent first reads of
 the same Dataset share one session. Call `dataset.close()` after the last
@@ -116,6 +123,17 @@ further, set `PYPAIMON_TORCH_MAX_IDLE_STREAMS` before the first read.
 Set it to `0` to disable stream reuse while keeping the range workers.
 Each Dataset keeps its own streams and never waits for an idle slot.
 Idle streams are drained before a fork where Python supports fork hooks.
+
+For these aligned batches, each Dataset can retain up to 8 MiB of
+projected integer buffers per process. With at most eight INT or BIGINT
+columns (including the row ID) and unrestricted files of at most 8,192
+rows each, the first access reads the selected file's projected integers.
+Subsequent requests gather only the requested positions. Larger files
+and restricted splits use row-group caching for the same projection.
+The budget covers retained buffers, excluding in-flight reads and outputs.
+The cache holds no image bytes. A forked worker starts with a fresh
+cache and recalculates its automatic OSS budget on first use. Calling
+`close()` releases the cache in the current process.
 
 ### Named nested projections
 
@@ -134,11 +152,14 @@ sample = dataset[0]
 samples = dataset.__getitems__([2, 0, 2])
 ```
 
-Each sample uses the specified aliases in projection order. These requests
-materialize their Arrow result in memory when the dataset is constructed,
-including on Data Evolution tables. Indexing preserves the requested order
-and duplicate indices. Values and supported reads follow `to_arrow`, including
-its table, format, and authorization restrictions.
+Each sample uses the specified aliases in projection order. Indexing preserves
+the requested order and duplicate indices. Values and supported reads follow
+`to_arrow`, including its table, format, and authorization restrictions.
+
+For row-tracked Data Evolution tables, the native reader can load nested
+fields on demand using row IDs. Filters may require a scan of the matching
+IDs during construction. When the reader cannot address samples by row ID,
+the dataset materializes its Arrow result in memory at construction.
 
 Map-style row datasets also support the existing float32 `variant_get` and
 `try_variant_get` projections, including mixtures with ordinary columns and
@@ -155,12 +176,12 @@ sample = dataset[0]
 samples = dataset.__getitems__([2, 0, 2])
 ```
 
-VARIANT extractions require a compatible Native reader. These requests
-materialize through `to_arrow` when the dataset is constructed, including on
-Data Evolution tables; they do not use lazy row-ID reads. Aliases, output order,
-repeated sources, extracted values and nulls follow the same Arrow request.
-`variant_get` cast errors propagate during construction, while `try_variant_get`
-returns null for failed casts. Initialization retains the Arrow result in memory.
+VARIANT extraction requires the native reader and uses the same row ID
+lookup as other named projections. Aliases, output order, repeated sources,
+extracted values and nulls follow `to_arrow`. A failed `variant_get` cast raises
+an error when the reader loads the data. This can happen during indexing for
+a lazy dataset or during construction for a materialized dataset.
+`try_variant_get` returns null for failed casts.
 Batch formats (`"pyarrow"` and `"torch"`) still require `streaming=True`.
 
 ### Sampling by Paimon row ID
@@ -184,6 +205,38 @@ and disjoint row ID ranges. Materialized datasets, limits, row filters,
 deletion vectors and authorization wrappers raise `ValueError`.
 For an Arrow table or an explicit snapshot or tag, use
 [`MultimodalTable.take_batch`](./multimodal-reading#row-ids).
+
+### Reusing BLOB descriptors for repeated sampling
+
+A map-style Dataset normally looks up the requested rows on demand. If you
+sample the same snapshot over many batches, you can trade extra startup time
+and memory for fewer metadata and scalar reads.
+
+```python
+dataset = table_read.to_torch(
+    splits, cache_blob_descriptors=True, descriptor_cache_max_bytes=32 * 1024 * 1024
+)
+try:
+    rows = dataset.__getitems__([2, 0, 2])
+finally:
+    dataset.close()
+```
+
+Construction scans the projected scalar columns and the locations of the
+BLOBs. It stores each file path once and keeps the file number, offset and
+length for each sample in Arrow. Position reads fetch the selected payloads
+on demand. The native reader passes the selected Arrow locations directly to
+the table's Rust FileIO. Row ID lookups still use the regular snapshot reader.
+
+Both the native and Python readers support this option. It requires unfiltered
+Data Evolution splits with disjoint row IDs, one managed BLOB column and
+optional scalar columns.
+It rejects deletions, query authorization, limits and streaming reads.
+The default cache budget is 64 MiB. Exceeding the budget raises `MemoryError`
+during construction. The limit counts Arrow data and encoded paths, excluding
+temporary buffers and Python object overhead. Each spawned worker may hold
+its own copy. For short jobs or large snapshots, keep the default on-demand
+behavior.
 
 ### Distributed Sharding
 
