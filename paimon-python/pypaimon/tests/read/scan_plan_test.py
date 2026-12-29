@@ -348,7 +348,8 @@ class PlanTest(unittest.TestCase):
             context = CatalogContext.create_from_options(Options({}))
             setattr(context, attr, object())
             table.catalog_environment.catalog_loader = _rust_loader(context)
-            self.assertEqual(_resolved_schema_file_io_options(table), {'metastore': 'filesystem'})
+            self.assertIsNone(_resolved_schema_file_io_options(table))
+            self.assertEqual(_catalog_options(table), {'metastore': 'filesystem'})
 
     @pytest.mark.execution_defaults
     def test_switch_defaults_on_and_can_be_disabled(self):
@@ -705,7 +706,7 @@ class PlanTest(unittest.TestCase):
         })
 
     @patch(
-        'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True)
+        'pypaimon.common.jindo.JINDO_AVAILABLE', True)
     def test_plan_prefers_installed_jindo_for_oss(self):
         table = Mock(table_path='oss://bucket/table')
         table.catalog_environment.catalog_loader = _rust_loader(
@@ -717,7 +718,7 @@ class PlanTest(unittest.TestCase):
         })
 
     @patch(
-        'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', False)
+        'pypaimon.common.jindo.JINDO_AVAILABLE', False)
     def test_plan_uses_opendal_without_jindo(self):
         table = Mock(table_path='oss://bucket/table')
         table.catalog_environment.catalog_loader = _rust_loader(
@@ -728,7 +729,7 @@ class PlanTest(unittest.TestCase):
         })
 
     @patch(
-        'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True)
+        'pypaimon.common.jindo.JINDO_AVAILABLE', True)
     def test_plan_respects_explicit_legacy_oss(self):
         table = Mock(table_path='oss://bucket/table')
         table.catalog_environment.catalog_loader = _rust_loader(
@@ -754,13 +755,12 @@ class PlanTest(unittest.TestCase):
             table.catalog_environment.catalog_loader = _rust_loader(
                 CatalogContext.create_from_options(options))
             with patch.object(OssFileIO, '_initialize_oss_fs'), patch(
-                    'pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True):
+                    'pypaimon.common.jindo.JINDO_AVAILABLE', True):
                 table.file_io = OssFileIO(table.table_path, options)
                 native_options = _catalog_options(table)
             for key, value in options.to_map().items():
                 self.assertEqual(native_options[key], value)
-            if metastore == 'filesystem':
-                self.assertEqual(_resolved_schema_file_io_options(table), options.to_map())
+            self.assertIsNone(_resolved_schema_file_io_options(table))
 
     def test_catalog_options_reject_loader_subclass(self):
         class RoutedFileSystemLoader(FileSystemCatalogLoader):
@@ -1082,7 +1082,7 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(plan.snapshot_id, snapshot_id)
                 self.assertEqual(plan.splits(), [])
 
-    @patch('pypaimon.execution.native.table._table_catalog', return_value=None)
+    @patch('pypaimon.execution.native.catalog.rust_catalog.RustCatalogLoader.native_catalog', return_value=None)
     def test_plan_branch_resolution(self, _catalog):
         table = _rust_plan_table()
         table.table_path = '/native/branch-table'
@@ -1105,7 +1105,7 @@ class PlanTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'requested branch'):
                 native_plan(table)
 
-    @patch('pypaimon.execution.native.table._table_catalog', return_value=None)
+    @patch('pypaimon.execution.native.catalog.rust_catalog.RustCatalogLoader.native_catalog', return_value=None)
     def test_read_builder_requires_resolved_schema(self, _catalog):
         for metastore in ('filesystem', 'rest'):
             with self.subTest(metastore=metastore):

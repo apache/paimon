@@ -904,7 +904,7 @@ class MultimodalTableTest(unittest.TestCase):
                 states = [SimpleNamespace(st_mode=0o100644, st_dev=1, st_ino=2,
                                           st_size=5, st_mtime_ns=i, st_ctime_ns=i) for i in (1, 2)]
                 with patch.object(os, "name", platform), \
-                        patch("pypaimon.filesystem.local_file_io.Path",
+                        patch("pypaimon.common.uri_utils.Path",
                               PureWindowsPath if platform == "nt" else PurePosixPath), \
                         patch("os.stat", side_effect=states) as stat, \
                         patch.object(factory, "create", return_value=reader), \
@@ -2466,17 +2466,6 @@ class MultimodalTableTest(unittest.TestCase):
 
         with patch(
                 "pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator",
-                new=batches), patch(
-                    "pypaimon.read.read_support."
-                    "_RECORD_BATCH_READER_FROM_STREAM", None):
-            reader = users.scan().select("id").to_arrow_batch_reader()
-            reader.read_next_batch()
-            reader.close()
-        self.assertEqual([True], closed)
-
-        closed.clear()
-        with patch(
-                "pypaimon.execution.python.read.table_read.PythonTableRead._arrow_batch_generator",
                 new=batches):
             reader = users.scan().select("id").to_arrow_batch_reader()
             reader.read_next_batch()
@@ -2485,10 +2474,7 @@ class MultimodalTableTest(unittest.TestCase):
 
         read_builder = users.raw_table.new_read_builder()
         splits = read_builder.new_scan().plan().splits()
-        with patch(
-                "pypaimon.read.read_support."
-                "_RECORD_BATCH_READER_FROM_STREAM", None):
-            reader = read_builder.new_read().to_arrow_batch_reader(splits)
+        reader = read_builder.new_read().to_arrow_batch_reader(splits)
         self.assertIsInstance(reader, pa.RecordBatchReader)
         reader.close()
 
@@ -2923,6 +2909,37 @@ class MultimodalTableTest(unittest.TestCase):
             ],
             rows,
         )
+
+    def test_descriptor_fields_resolve_all_versions(self):
+        from pathlib import Path
+        from pypaimon.ray.ray_paimon import _map_blob_batch, _append_blob_affinity_keys
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = Path(self.temp_dir) / "external.bin"
+        path.write_bytes(b"0123456789")
+        current = BlobDescriptor(str(path), 2, 5).serialize()
+        refs = [bytes([version]) + current[9:] for version in (0, 1)] + [current]
+        table = self.conn.create_table(
+            "legacy", schema=_schema({"episode_index": pa.int32(), "frame_index": pa.int32(),
+                                      "payload": pa.large_binary()}),
+            data=[{"episode_index": 0, "frame_index": i, "payload": ref} for i, ref in enumerate(refs)],
+            options={"file.format": "parquet", "blob-descriptor-field": "payload",
+                     "row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+        expected = [b"23456"] * 3
+        self.assertEqual(expected, table.scan().read_blobs()[1]["payload"])
+        self.assertEqual(expected, [item for _, bodies in table.scan().stream_blobs()
+                                    for item in bodies["payload"]])
+        windows = table.scan().to_contiguous_window_dataset(columns=["payload"], window_size=3)
+        self.assertEqual(expected, list(windows[0]["payload"]))
+
+        batch = table.copy({"blob-as-descriptor": "true"}).scan().to_arrow()
+        source = table.raw_table.file_io
+        bodies = _map_blob_batch(batch, source, ["payload"], ["payload"], 2,
+                                 lambda scalar, blobs: blobs["payload"], {}, descriptor_cols=["payload"])
+        self.assertEqual(expected, list(bodies))
+        keys = _append_blob_affinity_keys(batch, ["payload"], "key", "offset",
+                                          getattr(source, "_blob_codec", None), descriptor_cols=["payload"])
+        self.assertEqual([2] * 3, keys["offset"].to_pylist())
 
     def test_scan_read_blobs(self):
         obs = self.conn.create_table(
@@ -3626,6 +3643,34 @@ class MultimodalTableTest(unittest.TestCase):
                                          lambda scalar, blobs: scalar, {})
                 self.assertEqual(0, result.num_rows)
 
+    def test_map_with_blobs_accepts_encoded_binary(self):
+        from pypaimon.ray.ray_paimon import _map_blob_batch
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = os.path.join(self.temp_dir, "payload.bin")
+        with open(path, "wb") as stream:
+            stream.write(b"payload")
+        ref = BlobDescriptor(path, 1, 3).serialize()
+        values = [ref, ref, None, ref]
+        columns = [pa.array(values).dictionary_encode(), pa.array(values, type=pa.binary(len(ref)))]
+        if hasattr(pa, "binary_view"):
+            columns.append(pa.array(values, type=pa.binary_view()))
+        for column in columns:
+            with self.subTest(arrow_type=column.type):
+                batch = pa.table({"image": column.slice(1)})
+                bodies = _map_blob_batch(
+                    batch, self.conn.catalog.file_io, ["image"], ["image"], 2, lambda scalar, blobs: blobs, {})
+                self.assertEqual({"image": [b"ayl", None, b"ayl"]}, bodies)
+
+    def test_map_with_blobs_preserves_untyped_null_containers(self):
+        from pypaimon.ray.ray_paimon import _map_blob_batch
+
+        batch = pa.table({"images": [None, None], "assets": [None, None]})
+        result = _map_blob_batch(
+            batch, None, batch.column_names, batch.column_names, 2, lambda scalar, blobs: blobs, {},
+            array_blob_cols=["images"], map_blob_cols=["assets"])
+        self.assertEqual(batch.to_pydict(), result)
+
     def test_map_with_blobs_restores_utf8_map_values(self):
         from unittest.mock import Mock
 
@@ -3880,12 +3925,36 @@ class MultimodalTableTest(unittest.TestCase):
             "assets": [[("cover", b"234"), ("missing", None)]],
         }, bodies)
 
+    def test_fetch_bodies_only_decodes_legacy_bytes_in_descriptor_fields(self):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = os.path.join(self.temp_dir, "legacy.bin")
+        with open(path, "wb") as stream:
+            stream.write(b"abcd")
+        current = BlobDescriptor(path, 1, 2).serialize()
+        legacy = [bytes([version]) + current[9:] for version in (0, 1)]
+        cells = {"mixed": pa.array([*legacy, current, None], type=pa.binary()),
+                 "known": pa.array([*legacy, current, None], type=pa.large_binary())}
+        bodies = fetch_blob_bodies(self.conn.catalog.file_io, cells, list(cells), 2, descriptor_cols=["known"])
+        self.assertEqual({"mixed": [*legacy, b"bc", None], "known": [b"bc", b"bc", b"bc", None]}, bodies)
+        with self.assertRaisesRegex(ValueError, "BlobDescriptor"):
+            fetch_blob_bodies(self.conn.catalog.file_io, {"broken": [current[:-1]]}, ["broken"], 2)
+
+    def test_fetch_bodies_keeps_inline_batch_without_gathering(self):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+
+        column = pa.array([b"skip", b"raw", None, b""], type=pa.large_binary()).slice(1)
+        with patch("pyarrow.compute.indices_nonzero", side_effect=AssertionError("gathering an inline batch")):
+            result = fetch_blob_bodies(self.conn.catalog.file_io, {"image": column}, ["image"], 2)
+        self.assertEqual({"image": [b"raw", None, b""]}, result)
+
     def test_fetch_bodies_rejects_unresolved_blob_view(self):
         from pypaimon.multimodal.blob_read import fetch_blob_bodies
         from pypaimon.table.row.blob import BlobViewStruct
         view_bytes = BlobViewStruct("db.tbl", 1, 2).serialize()
         with self.assertRaisesRegex(ValueError, "blob-view"):
-            fetch_blob_bodies(None, {"image": [view_bytes]}, ["image"], 4)
+            fetch_blob_bodies(self.conn.catalog.file_io, {"image": [view_bytes]}, ["image"], 4)
 
     def test_scan_does_not_expose_pre_filter(self):
         users = self.conn.create_table(

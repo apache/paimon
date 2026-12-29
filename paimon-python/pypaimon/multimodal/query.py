@@ -85,7 +85,7 @@ class ScanQuery:
         read_builder = self._configured_read_builder()
         scan = read_builder.new_scan()
         plan = scan.plan()
-        return read_builder.new_read().to_arrow(plan.splits(), blob_parallelism=blob_parallelism)
+        return read_builder.new_read().to_arrow(plan, blob_parallelism=blob_parallelism)
 
     def to_arrow_batch_reader(self, *, blob_parallelism=None):
         """Stream this scan as Arrow batches without collecting a table."""
@@ -96,9 +96,9 @@ class ScanQuery:
             )
 
         read_builder = self._configured_read_builder()
-        splits = read_builder.new_scan().plan().splits()
+        plan = read_builder.new_scan().plan()
         return read_builder.new_read()._to_managed_arrow_batch_reader(
-            splits, blob_parallelism=blob_parallelism)
+            plan, blob_parallelism=blob_parallelism)
 
     def export_lance(
             self, uri, *, mode="create", blob_mode="materialize",
@@ -146,7 +146,7 @@ class ScanQuery:
         read_builder = self._configured_read_builder()
         scan = read_builder.new_scan().with_global_index_result(result)
         plan = scan.plan()
-        return read_builder.new_read().to_arrow(plan.splits())
+        return read_builder.new_read().to_arrow(plan)
 
     def to_pandas(self):
         return self.to_arrow().to_pandas()
@@ -183,9 +183,9 @@ class ScanQuery:
             CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"
         })
         read_builder = self._configured_read_builder(read_table)
-        splits = read_builder.new_scan().plan().splits()
+        plan = read_builder.new_scan().plan()
         return read_builder.new_read().to_torch(
-            splits,
+            plan,
             streaming=streaming,
             prefetch_concurrency=prefetch_concurrency,
             batch_format=batch_format,
@@ -319,6 +319,7 @@ class ScanQuery:
                 batch_format="pyarrow")
         setattr(ds, "_paimon_blob_file_io", read_table.file_io)
         setattr(ds, "_paimon_blob_columns", self._readable_blob_columns())
+        setattr(ds, "_paimon_descriptor_columns", read_table.options.blob_descriptor_fields())
         map_blob_cols, array_blob_cols = self._nested_blob_columns()
         setattr(ds, "_paimon_map_blob_columns", map_blob_cols)
         setattr(ds, "_paimon_array_blob_columns", array_blob_cols)
@@ -342,7 +343,7 @@ class ScanQuery:
         """
         read_builder, materialize = self._prepare_blob_read(columns, parallelism)
         arrow = read_builder.new_read().to_arrow(
-            read_builder.new_scan().plan().splits())
+            read_builder.new_scan().plan())
         return materialize(arrow)
 
     def stream_blobs(self, columns=None, *, parallelism: int = 64):
@@ -356,7 +357,7 @@ class ScanQuery:
     @staticmethod
     def _iter_blobs(read_builder, materialize):
         with read_builder.new_read()._to_managed_arrow_batch_reader(
-                read_builder.new_scan().plan().splits()) as reader:
+                read_builder.new_scan().plan()) as reader:
             for batch in reader:
                 yield materialize(batch)
 
@@ -408,9 +409,10 @@ class ScanQuery:
         map_blob_cols, array_blob_cols = self._nested_blob_columns()
 
         def materialize(batch):
-            data = {name: batch.column(blob_indices[name]).to_pylist() for name in blob_cols}
+            data = {name: batch.column(blob_indices[name]) for name in blob_cols}
             bodies = fetch_blob_bodies(
-                read_table.file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
+                read_table.file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols,
+                descriptor_cols=read_table.options.blob_descriptor_fields())
             return _select_arrow_columns(batch, scalar_indices), bodies
 
         return read_builder, materialize

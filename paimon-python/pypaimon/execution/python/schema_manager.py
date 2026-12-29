@@ -1083,7 +1083,7 @@ class SchemaManager(SchemaPaths):
         # Do not load optional OSS backends when opening a local table.
         if not self.schema_path.startswith("oss://"):
             return False
-        from pypaimon.filesystem.oss_file_io import OssFileIO
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
         return isinstance(self.file_io, OssFileIO) and not self.file_io._legacy_oss_mode()
 
     def latest(self) -> Optional['TableSchema']:

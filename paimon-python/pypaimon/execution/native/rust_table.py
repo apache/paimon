@@ -106,6 +106,12 @@ class RustTable(Table):
         from pypaimon_rust import TableType
         from pypaimon.execution.native.catalog.rust_catalog import _ProcessLocalHandles
 
+        loader = getattr(catalog_environment, 'catalog_loader', None)
+        if getattr(loader, 'metastore', None) == 'hive':
+            for key in ('scan.primary-branch', 'scan.fallback-branch'):
+                if table_schema.options.get(key) or loader.context().options.to_map().get(key):
+                    raise ValueError(f"Unsupported Hive scan option: {key}")
+
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         self._native_handle = _ProcessLocalHandles()
         self._native = native

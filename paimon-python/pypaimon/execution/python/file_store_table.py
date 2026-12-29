@@ -443,7 +443,7 @@ class FileStoreTable(Table):
             location = schema.options.get(CoreOptions.PATH.key())
             if location != table.table_path:
                 from pypaimon.common.file_io import _is_local_path
-                from pypaimon.filesystem.local_file_io import LocalFileIO
+                from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
                 if not (location and _is_local_path(location) and _is_local_path(table.table_path)
                         and LocalFileIO._to_file(location) == LocalFileIO._to_file(table.table_path)):

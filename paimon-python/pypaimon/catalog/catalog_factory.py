@@ -24,12 +24,15 @@ from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.common.options.config import CatalogOptions
 
 
+_NATIVE_CATALOGS = ("filesystem", "rest", "hive")
+
+
 class _CatalogRegistry(MutableMapping):
     """Resolve built-in backends on lookup while exposing actual catalog classes."""
 
     def __init__(self):
         self._lazy = object()
-        self._entries = dict.fromkeys(("filesystem", "jdbc", "rest"), self._lazy)
+        self._entries = dict.fromkeys(("filesystem", "jdbc", "rest", "hive"), self._lazy)
 
     def __getitem__(self, key):
         entry = self._entries[key]
@@ -40,6 +43,9 @@ class _CatalogRegistry(MutableMapping):
         if key == "filesystem":
             from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
             return FileSystemCatalog
+        if key == "hive":
+            from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
+            return RustCatalog
         if key == "jdbc":
             from pypaimon.catalog.jdbc_catalog import JdbcCatalog
             return JdbcCatalog
@@ -48,7 +54,7 @@ class _CatalogRegistry(MutableMapping):
 
     def __setitem__(self, key, value):
         # Restoring the registry from a copy must also restore native selection.
-        if key in ("filesystem", "rest") and value is self._builtin(key):
+        if key in _NATIVE_CATALOGS and value is self._builtin(key):
             value = self._lazy
         self._entries[key] = value
 
@@ -99,10 +105,13 @@ class CatalogFactory:
 
         # Choose Rust before resolving a lazy Python catalog class. Custom
         # registrations always use their own constructors.
-        if (identifier in ("filesystem", "rest") and registry.is_builtin(identifier)
+        if (identifier in _NATIVE_CATALOGS and registry.is_builtin(identifier)
                 and options.get(CatalogOptions.NATIVE_ENABLED)):
             from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
             return RustCatalog.create(context or CatalogContext.create_from_options(options), config_required)
+
+        if identifier == "hive" and registry.is_builtin(identifier):
+            raise NotImplementedError("Hive catalog requires native.enabled=true.")
 
         catalog_class = registry[identifier]
         if context is None:

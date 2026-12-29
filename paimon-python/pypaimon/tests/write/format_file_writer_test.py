@@ -135,7 +135,7 @@ def test_blob_descriptor_input_routes_by_source_uri(tmp_path, wrapper, destinati
 
     # Use ordinary FileIO URI resolution and path conversion, with each OSS
     # bucket backed by a real, separate directory instead of a network service.
-    with patch('pypaimon.filesystem.pyarrow_file_io.JINDO_AVAILABLE', True), \
+    with patch('pypaimon.execution.python.filesystem.pyarrow_file_io.JINDO_AVAILABLE', True), \
             patch.object(PyArrowFileIO, '_initialize_jindo_fs', local_bucket_filesystem), \
             patch.object(RESTTokenFileIO, 'try_to_refresh_token'):
         options = Options({})

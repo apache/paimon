@@ -194,7 +194,7 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
         messages, count, row_ids = distributed_update_apply(
             updates, table, ['value'], num_partitions=2, base_snapshot_id=snapshot_id, collect_row_ids=True)
         assert count == 2
-        assert sorted(row_ids) == [0, 3]
+        assert sorted(row_ids.to_pylist()) == [0, 3]
         assert all(message.check_from_snapshot == snapshot_id for message in messages)
         table.new_batch_write_builder().new_commit().commit(messages)
 
@@ -202,7 +202,7 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
         messages, count, row_ids = distributed_delete_apply(
             deletes, table, num_partitions=2, collect_row_ids=True)
         assert count == 2
-        assert sorted(row_ids) == [1, 2]
+        assert sorted(row_ids.to_pylist()) == [1, 2]
         assert _ArrowDataset.grouped_keys[-1] == ('_DELETE_GROUP_KEY', pa.int64(), [0])
         table.new_batch_write_builder().new_commit().commit(messages)
 
@@ -243,7 +243,7 @@ def test_ray_delete_transports_arrow_ids_and_collects_only_requested_actions(
             source, table, num_partitions=2, collect_row_ids=collect_row_ids)
     assert [ids.to_pylist() for ids in received] == ([selected_ids] if selected_ids else [])
     assert count == len(selected_ids)
-    assert actions == (selected_ids if collect_row_ids else [])
+    assert (actions.to_pylist() if collect_row_ids else actions) == (selected_ids if collect_row_ids else [])
     assert all(message.check_from_snapshot == snapshot_id for message in messages)
     table.new_batch_write_builder().new_commit().commit(messages)
     read = table.new_read_builder()

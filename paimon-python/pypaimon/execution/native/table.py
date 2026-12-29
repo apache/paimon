@@ -25,7 +25,8 @@ from urllib.parse import urlsplit
 from pypaimon.execution.native.catalog.rust_catalog import (
     _option_value_to_string, _options_to_native, native_filesystem_path,
 )
-from pypaimon.common.options.config import FuseOptions, OssOptions
+from pypaimon.execution.native.file_io import RustFileIO
+from pypaimon.common.options.config import OssOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
@@ -71,9 +72,7 @@ def _catalog_options(table) -> dict:
         raise ValueError("native_plan requires an exact built-in catalog loader")
     normalized = loader.native_options()
     if str(getattr(table, 'table_path', '')).startswith('oss://'):
-        from pypaimon.filesystem.jindo_file_system_handler import (
-            JINDO_AVAILABLE,
-        )
+        from pypaimon.common.jindo import JINDO_AVAILABLE
         impl = normalized.get(OssOptions.OSS_IMPL.key())
         if JINDO_AVAILABLE and (impl is None or impl.lower() == 'jindo'):
             normalized[OssOptions.OSS_IMPL.key()] = 'jindo'
@@ -93,26 +92,15 @@ def _native_write_options(table, options) -> dict:
 
 def _resolved_schema_file_io_options(table) -> Optional[dict]:
     """FileIO properties for tables whose metadata needs no catalog resolution."""
+    from pypaimon.catalog.catalog_environment import CatalogEnvironment
     environment = table.catalog_environment
-    loader = environment.catalog_loader
-    if loader is None:
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.execution.native.file_io import RustFileIO
-        from pypaimon.filesystem.local_file_io import LocalFileIO
-        from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-        # A custom environment or FileIO can supply metadata outside the path.
-        if (type(environment) is not CatalogEnvironment
-                or type(table.file_io) not in (RustFileIO, LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
+    if type(environment) is not CatalogEnvironment or environment.catalog_loader is not None:
+        return None
+    if type(table.file_io) is not RustFileIO:
+        from pypaimon.common.native_support import supports_schema_file_io
+        if not supports_schema_file_io(table.file_io):
             return None
-        return _options_to_native(table.file_io.properties.to_map())
-    if _catalog_metastore(loader) != 'filesystem':
-        # REST tables must retain catalog snapshot loading and token refresh.
-        return None
-    context = loader.context()
-    if context.options is None:
-        return None
-    return _catalog_options(table)
+    return _options_to_native(table.file_io.properties.to_map())
 
 
 def _native_option_changes(overrides):
@@ -168,36 +156,16 @@ def _resolved_schema_json(table, *, for_write=False) -> str:
 
 def _validate_native_fuse_binding(table):
     """Find the catalog table whose construction reproduces the bound FileIO."""
-    from pypaimon.filesystem.fuse_support import FusePathResolver
-    from pypaimon.common.identifier import Identifier
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO
-
-    file_io = table.file_io
-    if type(file_io) is CachingFileIO:
-        file_io = file_io._delegate
-    if not isinstance(file_io, FuseLocalFileIO):
+    if type(table.file_io) is RustFileIO:
         return
-    loader = table.catalog_environment.catalog_loader
-    if type(file_io) is not FuseLocalFileIO or _catalog_metastore(loader) != 'rest':
-        raise RuntimeError('Native reads cannot reconstruct custom FUSE FileIO')
-    options = loader.context().options
-    if not options.get(FuseOptions.FUSE_ENABLED):
-        raise RuntimeError('Native catalog would disable the bound FUSE mount')
-    if file_io.path.rstrip('/') != table.table_path.rstrip('/'):
-        raise RuntimeError('The bound FUSE FileIO belongs to a different table path')
-    candidates = [table.identifier, table._file_io_identifier]
-    # A manually resolved view can omit the original registration. Its usual
-    # main-table binding can still be reconstructed by the same catalog.
-    candidates.append(Identifier.create(table.identifier.get_database_name(), table.identifier.get_table_name()))
-    resolver = FusePathResolver(options, None)
-    local = LocalFileIO()
-    mounted = local._to_file(file_io.fuse_path).absolute()
-    for identifier in candidates:
-        expected = resolver.resolve_local_path(table.table_path, identifier)
-        if mounted == local._to_file(expected).absolute():
-            return identifier
-    raise RuntimeError('Native catalog cannot reconstruct the bound FUSE FileIO')
+
+    from pypaimon.common.native_support import fuse_file_io
+    file_io = fuse_file_io(table.file_io)
+    if file_io is not None:
+        loader = table.catalog_environment.catalog_loader
+        if _catalog_metastore(loader) != 'rest':
+            raise RuntimeError('Native reads cannot reconstruct custom FUSE FileIO')
+        return file_io._catalog_identifier(table, loader.context().options)
 
 
 def _native_table(table, *, for_write=False):
@@ -221,7 +189,7 @@ def _native_table(table, *, for_write=False):
         binding = _resolved_table_cache_binding(table.table_path, options)
         storage = None if binding is None else (options, binding)
     else:
-        if _catalog_metastore(loader) not in ('filesystem', 'rest'):
+        if _catalog_metastore(loader) is None:
             unsupported_native('this catalog or FileIO')
         # Catalog normalization and client lookup belong on the cache miss path.
         storage = (loader, loader.metastore)
@@ -240,11 +208,11 @@ def _native_table(table, *, for_write=False):
             properties = _catalog_options(table)
             if for_write:
                 properties = _native_write_options(table, properties)
-            catalog = _table_catalog(table, properties)
+            catalog = loader.native_catalog(properties)
             base = table._native
         if base is not None and catalog is not None:
             base = base._with_catalog(catalog)
-        if base is None and _catalog_metastore(loader) == 'rest':
+        if base is None and loader is not None and loader.metastore in ('rest', 'hive'):
             # A manually constructed table can lack a native handle.
             base = catalog.get_table((identifier.get_database_name(), identifier.get_object_name()))
             if base.location() != table.table_path:
@@ -294,11 +262,6 @@ def _resolved_table_cache_binding(path, options):
     # options (including securityToken and library paths) are already in the key.
     return ((os.environ.get('JINDOSDK_LIBRARY_PATH'), os.environ.get('JINDOSDK_HOME'))
             if impl == 'jindo' else ())
-
-
-def _table_catalog(table, options):
-    loader = table.catalog_environment.catalog_loader
-    return loader.native_catalog(options) if loader is not None else None
 
 
 def _load_filesystem_table(table, catalog, options, schema):

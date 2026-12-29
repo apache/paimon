@@ -40,9 +40,9 @@ from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
-from pypaimon.filesystem import jindo_file_system_handler as jindo_module
-from pypaimon.filesystem import oss_user_agent
-from pypaimon.filesystem import pyarrow_file_io as pyarrow_file_io_module
+from pypaimon.execution.python.filesystem import jindo_file_system_handler as jindo_module
+from pypaimon.execution.python.filesystem import oss_user_agent
+from pypaimon.execution.python.filesystem import pyarrow_file_io as pyarrow_file_io_module
 from pypaimon.filesystem.jindo_file_system_handler import (
     JindoFileSystemHandler,
     JindoInputFile,
@@ -1425,7 +1425,7 @@ class OssImportIsolationTest(unittest.TestCase):
                 return original(name, *args, **kwargs)
 
             builtins.__import__ = check
-            import pypaimon.filesystem.jindo_file_system_handler
+            import pypaimon.execution.python.filesystem.jindo_file_system_handler
         """)
         subprocess.run([sys.executable, '-c', script], check=True)
 

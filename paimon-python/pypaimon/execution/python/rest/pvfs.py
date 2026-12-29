@@ -38,7 +38,7 @@ from pypaimon.common import user_agent
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, OssOptions, PVFSOptions
 from pypaimon.common.identifier import Identifier
-from pypaimon.filesystem.jindo_file_system_handler import (
+from pypaimon.execution.python.filesystem.jindo_file_system_handler import (
     JINDO_AVAILABLE,
     _load_jindo_ossfs,
     create_jindo_oss_filesystem,

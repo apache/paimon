@@ -64,6 +64,14 @@ class _CountingFileIO:
         ]
 
 
+def _windows(batch, blob_cols, fn_batch_size, max_bytes):
+    from pypaimon.multimodal.blob_read import blob_codec
+
+    columns = {name: batch.column(name).combine_chunks() for name in blob_cols}
+    locations = {name: blob_codec(None).blob_locations(col) for name, col in columns.items()}
+    return _blob_prefetch_windows(columns, locations, fn_batch_size, max_bytes)
+
+
 class BlobAffinityHelperTest(unittest.TestCase):
     def test_appends_uri_and_offset(self):
         batch = pa.table({
@@ -105,7 +113,7 @@ class BlobAffinityHelperTest(unittest.TestCase):
                                  0, 10 * 1024 * 1024, 0).serialize()
             for i in range(3)
         ]})
-        windows = list(_blob_prefetch_windows(
+        windows = list(_windows(
             batch, ["image"], fn_batch_size=1, max_bytes=1024 * 1024))
         self.assertEqual(windows, [(0, 1), (1, 2), (2, 3)])
 
@@ -153,7 +161,7 @@ class BlobAffinityHelperTest(unittest.TestCase):
             ],
         })
 
-        windows = list(_blob_prefetch_windows(
+        windows = list(_windows(
             batch, ["image"], fn_batch_size=2, max_bytes=8))
 
         self.assertEqual(windows, [(0, 2), (2, 4), (4, 5)])

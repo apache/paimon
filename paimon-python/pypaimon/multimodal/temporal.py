@@ -25,7 +25,6 @@ import math
 from numbers import Integral, Real
 from threading import Event
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -34,15 +33,16 @@ from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
 from pypaimon.common.transform_schema import effective_masked_schema as _effective_masked_schema
 from pypaimon.multimodal.query import ScanQuery
+from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, resolve_auth_result
-from pypaimon.read.read_support import _ClosableArrowBatchReader, _ParquetRowGroupCacheRequest
+from pypaimon.read.read_support import read_row_ids
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
+from pypaimon.utils.arrow_utils import reader_from_generator
 
 
 _ROW_ID = SpecialFields.ROW_ID.name
 _MAX_INT64 = (1 << 63) - 1
-_TEMPORAL_ROW_GROUP_CACHE_MAX_SIZE = 64 * 1024 * 1024
 
 
 def join_asof(left, right, *, on, by, direction="backward", tolerance=None,
@@ -205,14 +205,13 @@ class TemporalAlignment:
 
         anchor_metadata = _metadata_batches(
             self._anchor, self._on, self._by, batch_size)
-        row_group_cache = _ParquetRowGroupCacheRequest(
-            _TEMPORAL_ROW_GROUP_CACHE_MAX_SIZE)
+        new_read = self._anchor._table._temporal.payload_reader()
 
         def prepare_source(source):
             source.plan()
-            return _RowIdFetcher(source.query, row_group_cache, source._fetch_names)
+            return _RowIdFetcher(source.query, new_read, source._fetch_names)
 
-        tasks = [partial(_RowIdFetcher, self._anchor, row_group_cache)]
+        tasks = [partial(_RowIdFetcher, self._anchor, new_read)]
         tasks.extend(partial(prepare_source, source) for source in self._sources)
         anchor_fetcher, *source_fetchers = _run_source_tasks(tasks, parallelism)
         schema = self._output_schema(anchor_fetcher.schema, source_fetchers)
@@ -226,9 +225,7 @@ class TemporalAlignment:
             finally:
                 anchor_metadata.close()
 
-        batch_iterator = batches()
-        reader = pa.ipc.RecordBatchReader.from_batches(schema, batch_iterator)
-        return _ClosableArrowBatchReader(reader, batch_iterator)
+        return reader_from_generator(schema, batches())
 
     def to_arrow(self):
         reader = self.to_arrow_batch_reader()
@@ -313,7 +310,7 @@ class TemporalAlignment:
 
     def _build_batch(
             self, anchor_rows, anchor_fetcher, source_fetchers, schema, parallelism=1):
-        anchor_ids = anchor_rows[_ROW_ID].to_numpy()
+        anchor_ids = anchor_rows[_ROW_ID]
         tasks = [partial(anchor_fetcher.fetch, anchor_ids)]
         if self._sources:
             backend = self._anchor._table._temporal
@@ -420,10 +417,9 @@ class _AsOfJoinRight:
 
     def plan(self):
         metadata = _metadata_table(self.query, self.on, self.by)
-        self._times = metadata[self.on].combine_chunks()
-        self._time_keys = _time_search_keys(self._times, self.time_type)
-        self._row_ids = metadata[_ROW_ID].combine_chunks()
         backend = self.query._table._temporal
+        self._time_keys = backend.time_keys(metadata[self.on].combine_chunks(), self.time_type)
+        self._row_ids = metadata[_ROW_ID].combine_chunks()
         self._index = backend.build_index(self, metadata)
 
     @staticmethod
@@ -767,7 +763,8 @@ def _metadata_builders(query, on, by):
     }
     dependencies = _mask_dependencies(
         key_masking, key_columns, _table_schema(query))
-    splits = _with_active_masking(splits, key_columns)
+    if masking:
+        splits = _with_active_masking(splits, key_columns)
     read_projection = list(dict.fromkeys(
         output_columns + dependencies))
     read_builder = table.new_read_builder().with_projection(read_projection)
@@ -813,7 +810,7 @@ def _validate_metadata(query, metadata, key_columns):
 
 class _RowIdFetcher:
 
-    def __init__(self, query, row_group_cache, output_names=None):
+    def __init__(self, query, new_read, output_names=None):
         query_schema, query_paths = _query_schema_and_paths(query)
         visible_projection = query._effective_projection()
         if output_names is None:
@@ -881,38 +878,22 @@ class _RowIdFetcher:
             masking, active_targets, _table_schema(query))
         read_projection = list(dict.fromkeys(
             read_projection + dependencies + [_ROW_ID]))
-        visible_builder = table.new_read_builder().with_projection(
-            read_projection)
-        self._fetch_schema = PyarrowFieldParser.from_paimon_schema(
-            visible_builder._output_fields())
-        self._name_paths = visible_builder._output_name_paths()
+        builder = table.new_read_builder().with_projection(read_projection)
         self._row_id_name = _ROW_ID
-        if self._name_paths is not None:
+        paths = builder._output_name_paths()
+        if paths is not None:
             self._row_id_name = next(
-                field.name
-                for field, path in zip(
-                    self._fetch_schema, self._name_paths)
-                if path == [_ROW_ID]
+                field.name for field, path in zip(builder._output_fields(), paths) if path == [_ROW_ID]
             )
-        if self._name_paths is None:
-            builder = visible_builder
-        else:
-            top_level = list(dict.fromkeys(
-                path[0] for path in self._name_paths))
-            builder = table.new_read_builder().with_projection(top_level)
         if query._predicate is not None:
             builder = builder.with_filter(query._predicate)
-        self._read = builder.new_read()
-        self._read._parquet_row_group_cache = row_group_cache
+        self._read = new_read(builder)
         physical_schema = PyarrowFieldParser.from_paimon_schema(
-            builder.read_type())
+            self._read.read_type)
         effective_schema = _effective_masked_schema(
             physical_schema, masking)
         self._schema = _project_effective_schema(
             self._schema, visible_paths, effective_schema, masking)
-        self._fetch_schema = _project_effective_schema(
-            self._fetch_schema, self._name_paths,
-            effective_schema, masking)
         self._row_id_index = table._read_builder_type.row_id_index(splits)
 
     @property
@@ -926,29 +907,12 @@ class _RowIdFetcher:
                 schema=self._schema,
             )
 
-        requested = np.asarray(row_ids, dtype=np.int64)
-        selected_splits = self._row_id_index.select(requested)
-        arrow = self._project_fetch(self._read.to_arrow(selected_splits))
-        take = self._row_id_index.take_indices(arrow[self._row_id_name], requested)
+        arrow, take = read_row_ids(self._read, self._row_id_index, row_ids, self._row_id_name)
         visible = pa.Table.from_arrays(
             [arrow.column(index) for index in range(len(self._schema))],
             schema=self._schema,
         )
         return visible.take(take)
-
-    def _project_fetch(self, arrow):
-        if self._name_paths is None:
-            return arrow
-        arrays = []
-        for path in self._name_paths:
-            array = arrow[path[0]]
-            for name in path[1:]:
-                index = array.type.get_field_index(name)
-                if index < 0:
-                    raise KeyError("Nested field %r does not exist." % name)
-                array = array.flatten()[index]
-            arrays.append(array)
-        return pa.Table.from_arrays(arrays, schema=self._fetch_schema)
 
 
 def _arrow_rows(table):
@@ -988,7 +952,9 @@ def _plan_with_internal_row_id(
             "Temporal input changed from snapshot %r to %r during planning."
             % (expected_snapshot_id, plan.snapshot_id)
         )
-    splits = plan.splits()
+    splits = plan._row_id_input(builder.table)
+    if isinstance(splits, Plan):
+        return splits, {}
     auth_results.extend(
         split.auth_result for split in splits
         if isinstance(split, QueryAuthSplit)
@@ -1109,7 +1075,7 @@ def _project_effective_schema(
 def _time_search_keys(values, data_type):
     if pa.types.is_timestamp(data_type) or pa.types.is_signed_integer(data_type):
         values = pc.cast(values, pa.int64())
-    return values.to_numpy(zero_copy_only=False)
+    return values
 
 
 def _time_tolerance_key(tolerance, data_type):

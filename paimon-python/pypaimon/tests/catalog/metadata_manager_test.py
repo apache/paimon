@@ -197,7 +197,11 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert reader.to_arrow(splits)["id"].to_pylist() == [20]
     assert reader.to_arrow(restored)["id"].to_pylist() == [20]
     assert reader.to_arrow(pickle.loads(pickle.dumps(restored)))["id"].to_pylist() == [20]
-    assert NativeRowIdReadIndex(splits).take([0]) == [1]
+    index = NativeRowIdReadIndex(splits)
+    assert index.take([0]).equals(pa.array([1]))
+    with patch('pypaimon.execution.native.read.split_adapter.read_split',
+               side_effect=AssertionError("converted already selected native splits")):
+        assert reader.to_arrow(index.select(index.take([0])))["id"].to_pylist() == [20]
 
 
 def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):
@@ -228,7 +232,7 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
         assert io.read_blobs_concurrent(blobs, 2) == [b'234', None, b'inline', b'01']
 
     descriptor = BlobDescriptor("https://example.invalid/test", 2, 3)
-    with patch.object(io, '_read_blob_descriptors', return_value=[b'234']) as read:
+    with patch.object(io, '_read_blob_batch', return_value=[b'234']) as read:
         assert io.read_blobs_concurrent([BlobRef(UriReader.from_http(), descriptor)], 2) == [b'234']
     read.assert_called_once_with([descriptor.serialize()], 2)
 

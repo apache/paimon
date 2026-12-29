@@ -102,12 +102,9 @@ class NativeShardTableUpdator:
         self._read = read
 
     def arrow_reader(self):
-        from pypaimon.execution.native.read.table_read import NativeTableRead, project_reader
-        from pypaimon.read.read_support import _ClosableArrowBatchReader
-        schema = self._read._output_arrow_schema()
+        from pypaimon.execution.native.read.table_read import project_reader
         reader = project_reader(self._writer.arrow_reader(), self._read)
-        batches = NativeTableRead(self._read).convert_batches(reader, schema)
-        return _ClosableArrowBatchReader(pa.ipc.RecordBatchReader.from_batches(schema, batches), batches)
+        return pa.RecordBatchReader.from_stream(reader)
 
     def update_by_arrow_batch(self, data):
         self._writer.update_by_arrow_batch(data)

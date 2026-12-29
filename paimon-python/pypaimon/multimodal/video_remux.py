@@ -26,7 +26,6 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 
 from pypaimon.common.uri_reader import FileUriReader
-from pypaimon.filesystem.caching_file_io import CachingInputStream, LocalMemoryCacheManager
 
 
 _REMUX_INPUT_BUFFER_BYTES = 1024 * 1024
@@ -184,7 +183,7 @@ class _EpisodeVideoSources(dict):
         self._task_clips = {}
         self._whole_copies = set()
         self._staged_files = {}
-        self._source_cache = LocalMemoryCacheManager(_REMUX_SOURCE_CACHE_BYTES, _REMUX_INPUT_BUFFER_BYTES)
+        self._source_cache = None
         self.payloads = {}
         self.clips = {}
         self.sequence = 0
@@ -219,6 +218,9 @@ class _EpisodeVideoSources(dict):
                 and urlparse(uri).scheme not in ("", "file")):
             # Each clip gets its own cursor; adjacent clips can reuse MP4
             # headers and overlapping GOP data from the same source URI.
+            from pypaimon.execution.python.filesystem.caching_file_io import CachingInputStream, LocalMemoryCacheManager
+            if self._source_cache is None:
+                self._source_cache = LocalMemoryCacheManager(_REMUX_SOURCE_CACHE_BYTES, _REMUX_INPUT_BUFFER_BYTES)
             return CachingInputStream(reader.file_io, uri, self._source_cache, file_size=source_length)
         return reader.new_input_stream(uri)
 

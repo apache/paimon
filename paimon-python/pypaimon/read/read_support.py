@@ -15,11 +15,10 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared Arrow output adaptation, stream ownership and offset accounting."""
+"""Shared Arrow output adaptation and offset accounting."""
 
 import os
 import struct
-import threading
 from typing import List, Optional
 
 import pyarrow
@@ -27,67 +26,12 @@ import pyarrow
 from pypaimon.read.constants import ROW_KIND_COLUMN
 from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 
-_RECORD_BATCH_READER_FROM_STREAM = getattr(pyarrow.ipc.RecordBatchReader, 'from_stream', None)
 
-
-class _ParquetRowGroupCacheRequest:
-    """Share cache configuration until a Python reader needs decoded rows."""
-
-    def __init__(self, max_size):
-        self.max_size = max_size
-        self._cache = None
-        self._lock = threading.Lock()
-
-    def __getstate__(self):
-        # Decoded batches and locks belong to the process that reads them.
-        return {'max_size': self.max_size}
-
-    def __setstate__(self, state):
-        self.__init__(state['max_size'])
-
-
-class _ClosableArrowBatchReader:
-
-    def __init__(self, reader, batch_iterator):
-        self._reader = reader
-        self._batch_iterator = batch_iterator
-
-    def __getattr__(self, name):
-        return getattr(self._reader, name)
-
-    def __iter__(self):
-        return self
-
-    def __next__(self):
-        return self._reader.read_next_batch()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
-
-    def close(self):
-        try:
-            close = getattr(self._batch_iterator, "close", None)
-            if close is not None:
-                close()
-        finally:
-            close = getattr(self._reader, "close", None)
-            if close is not None:
-                close()
-
-
-def to_arrow_batch_reader(self, splits, blob_parallelism=None, parallelism=None, *, managed=False):
-    """Keep ownership of the batch iterator when early close needs to reach the backend."""
-    reader, iterator = self._new_arrow_batch_reader(splits, blob_parallelism, parallelism)
-    if self._reader_type.requires_batch_iterator_cleanup(self, splits, parallelism):
-        return _ClosableArrowBatchReader(reader, iterator)
-    if not managed:
-        return reader
-    if _RECORD_BATCH_READER_FROM_STREAM is not None and hasattr(reader, "close"):
-        return _RECORD_BATCH_READER_FROM_STREAM(reader)
-    return _ClosableArrowBatchReader(reader, iterator)
+def read_row_ids(read, index, row_ids, id_column, *, blob_parallelism=None, exact=False):
+    """Read the selected rows once and map their positions back to the request."""
+    requested = pyarrow.array(row_ids, type=pyarrow.int64())
+    data = read.to_arrow(index.select(requested, exact=exact), blob_parallelism=blob_parallelism)
+    return data, index.take_indices(data.column(id_column), requested)
 
 
 def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
@@ -151,18 +95,6 @@ def close_read_source(source, primary_error=None):
         # failure: an explicit close must still surface its own cleanup error.
         if primary_error is None or isinstance(primary_error, GeneratorExit):
             raise
-
-
-def _batches_to_arrow(batches, schema):
-    """Both readers yield aligned batches. Retain the schema for empty streams."""
-    failure = None
-    try:
-        return pyarrow.Table.from_batches(batches, schema=schema)
-    except BaseException as error:
-        failure = error
-        raise
-    finally:
-        close_read_source(batches, failure)
 
 
 def _resolve_parallelism(self, runtime: Optional[int], num_splits: int) -> int:
