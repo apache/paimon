@@ -22,7 +22,12 @@ import org.apache.paimon.rest.auth.RESTAuthFunction;
 
 import java.util.Map;
 
-/** Interface for a basic HTTP Client for interfacing with the REST catalog. */
+/**
+ * Basic HTTP transport for the REST catalog.
+ *
+ * <p>Use {@link RESTApi} for resource registration and lookup. The built-in client rejects direct
+ * resource POSTs. Generic GETs do not require HTTP 200 or check the identifier or version.
+ */
 public interface RESTClient {
 
     <T extends RESTResponse> T get(
