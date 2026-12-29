@@ -23,15 +23,20 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.deletionvectors.BitmapDeletionVector;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
 import org.apache.paimon.globalindex.GlobalIndexResult;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.testvector.TestVectorGlobalIndexerFactory;
 import org.apache.paimon.index.IndexFileMeta;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -40,12 +45,16 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
+import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -53,6 +62,8 @@ import java.util.Map;
 
 import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 /** End-to-end tests for bucket-local primary-key vector search. */
 class PrimaryKeyVectorSearchTest extends TableTestBase {
@@ -128,6 +139,101 @@ class PrimaryKeyVectorSearchTest extends TableTestBase {
                         .readBatch(raw);
         assertThat(readIds(table, batch.get(0))).containsExactly(2);
         assertThat(readIds(table, batch.get(1))).containsExactly(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "detail"})
+    void testPruneFilesWithoutLiveRowsBeforeExactSearchAndResidualFiltering(String mode)
+            throws Exception {
+        createTableDefault();
+        FileStoreTable table =
+                getTableDefault().copy(Collections.singletonMap("vector-index.search-mode", mode));
+        write(table, ioManager, GenericRow.of(1, vector(0, 0)), GenericRow.of(2, vector(2, 0)));
+        VectorSearchBuilder builder =
+                table.newVectorSearchBuilder()
+                        .withVectorColumn("embedding")
+                        .withVector(new float[] {0, 0})
+                        .withLimit(2);
+        BucketVectorSearchSplit bucket =
+                (BucketVectorSearchSplit) builder.newVectorScan().scan().splits().get(0);
+        DataSplit source = bucket.dataSplit();
+
+        // Only retainedFile, retainedDv and rangePrunedDv exist on disk. Any attempt to open
+        // fullyDeletedFile, fullyDeletedDv or rangePrunedFile should fail the test.
+        DataFileMeta retainedFile = source.dataFiles().get(0);
+        DataFileMeta fullyDeletedFile = retainedFile.rename("fully-deleted.parquet");
+        DataFileMeta rangePrunedFile = retainedFile.rename("range-pruned.parquet");
+
+        DeletionFile retainedDv = deleteFirstRow(table, "retained.dv");
+        DeletionFile fullyDeletedDv =
+                new DeletionFile("fully-deleted.dv", 0, 0, fullyDeletedFile.rowCount());
+        DeletionFile rangePrunedDv = deleteFirstRow(table, "range-pruned.dv");
+
+        DataSplit data =
+                DataSplit.builder()
+                        .withSnapshot(source.snapshotId())
+                        .withPartition(source.partition())
+                        .withBucket(source.bucket())
+                        .withBucketPath(source.bucketPath())
+                        .withDataFiles(
+                                Arrays.asList(retainedFile, fullyDeletedFile, rangePrunedFile))
+                        .withDataDeletionFiles(
+                                Arrays.asList(retainedDv, fullyDeletedDv, rangePrunedDv))
+                        .build();
+        // The range [0, 0] selects only the deleted row in rangePrunedFile.
+        BucketVectorSearchSplit raw =
+                new BucketVectorSearchSplit(
+                        data,
+                        Collections.emptyList(),
+                        Collections.singletonMap(
+                                rangePrunedFile.fileName(),
+                                Collections.singletonList(new Range(0, 0))));
+        PrimaryKeyVectorScan.Plan plan =
+                new PrimaryKeyVectorScan.Plan(source.snapshotId(), Collections.singletonList(raw));
+
+        PrimaryKeyVectorResult result =
+                (PrimaryKeyVectorResult)
+                        builder.withFilter(
+                                        new PredicateBuilder(table.rowType()).greaterOrEqual(0, 1))
+                                .newVectorRead()
+                                .read(plan);
+        assertThat(result.positions())
+                .extracting(PrimaryKeySearchPosition::rowPosition)
+                .containsExactly(1L);
+        assertThat(result.splits().get(0).dataSplit().deletionFiles().get())
+                .containsExactly(retainedDv);
+        assertThat(result.positions().get(0).score()).isEqualTo(0.2F);
+
+        FileIO fileIO = spy(table.fileIO());
+        FileStoreTable tracked =
+                FileStoreTableFactory.create(fileIO, table.location(), table.schema());
+        List<GlobalIndexResult> batch =
+                tracked.newBatchVectorSearchBuilder()
+                        .withVectorColumn("embedding")
+                        .withVectors(new float[][] {{0, 0}, {2, 0}})
+                        .withLimit(2)
+                        .newBatchVectorRead()
+                        .readBatch(plan);
+        assertThat(batch).hasSize(2);
+        for (GlobalIndexResult matches : batch) {
+            assertThat(((PrimaryKeyVectorResult) matches).positions())
+                    .extracting(PrimaryKeySearchPosition::rowPosition)
+                    .containsExactly(1L);
+        }
+        verify(fileIO).newInputStream(new Path(rangePrunedDv.path()));
+        verify(fileIO).newInputStream(new Path(retainedDv.path()));
+        assertThat(data.deletionFiles().get())
+                .containsExactly(retainedDv, fullyDeletedDv, rangePrunedDv);
+    }
+
+    private DeletionFile deleteFirstRow(FileStoreTable table, String fileName) throws IOException {
+        BitmapDeletionVector dv = new BitmapDeletionVector();
+        dv.delete(0);
+        Path path = new Path(warehouse, fileName);
+        try (DataOutputStream out =
+                new DataOutputStream(table.fileIO().newOutputStream(path, false))) {
+            return new DeletionFile(path.toString(), 0, dv.serializeTo(out), null);
+        }
     }
 
     private Schema vectorSchema(String mergeEngine, boolean deletionVectorsEnabled) {
