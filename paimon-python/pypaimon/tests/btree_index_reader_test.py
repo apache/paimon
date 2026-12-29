@@ -103,6 +103,55 @@ class BTreeIndexReaderTest(unittest.TestCase):
             self.io_meta = GlobalIndexIOMeta(
                 entry.file_name, len(self.data), entry.meta)
 
+    def test_dense_integer_in_avoids_per_key_seek(self):
+        from pypaimon.execution.python.globalindex.btree.block_reader import BlockIterator, BlockReader
+
+        for dtype, size in [('INT', 1024), ('BIGINT', 1024), ('INT', 65536), ('BIGINT', 65536)]:
+            with self.subTest(dtype=dtype, size=size), tempfile.TemporaryDirectory() as directory:
+                serializer = create_serializer(AtomicType(dtype))
+                file_io = LocalFileIO()
+                writer = BTreeIndexWriter(file_io, directory, serializer, block_size=size)
+                for i in range(1000):
+                    writer.write(i * 2 - 500, i)
+                entry = writer.finish()[0]
+                path = os.path.join(directory, entry.file_name)
+                meta = GlobalIndexIOMeta(entry.file_name, os.path.getsize(path), entry.meta)
+                reader = BTreeIndexReader(serializer, file_io, directory, meta)
+                self.addCleanup(reader.close)
+                values = list(range(-510, 1510, 3)) + [-500, -500, None]
+                original = BlockIterator.seek_to
+                with patch.object(BlockIterator, 'seek_to', autospec=True, side_effect=original) as seek:
+                    result = reader.visit_in(values)
+                expected = [i for i in range(1000) if i * 2 - 500 in values]
+                self.assertEqual(expected, result.results().to_list())
+                # Binary searches are still needed to select the block in a multi-block SST.
+                for args, _ in seek.call_args_list:
+                    self.assertIs(reader.reader.index_block, args[0].reader)
+                with patch.object(BlockReader, 'values_for_keys', side_effect=AssertionError('sparse scan')):
+                    self.assertEqual([251], reader.visit_in([2]).results().to_list())
+
+    def test_integer_batch_checks_single_block_bound_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file_io = LocalFileIO()
+            writer = BTreeIndexWriter(file_io, directory, self.serializer, block_size=4096)
+            for key in (10, 20, 30):
+                writer.write(key, key)
+            entry = writer.finish()[0]
+            path = os.path.join(directory, entry.file_name)
+            meta = GlobalIndexIOMeta(entry.file_name, os.path.getsize(path), entry.meta)
+            reader = BTreeIndexReader(self.serializer, file_io, directory, meta)
+            self.addCleanup(reader.close)
+            sst = reader.reader
+            self.assertEqual(1, sst.index_block.record_count)
+            with patch.object(sst, 'comparator', wraps=sst.comparator) as compare:
+                self.assertEqual([10, 20, 30],
+                                 reader.visit_in([10, 20, 30]).results().to_list())
+                self.assertEqual(1, compare.call_count)
+            self.assertEqual([20], reader.visit_in([20, 40, 50, 60]).results().to_list())
+            with patch.object(sst, '_read_block', wraps=sst._read_block) as read:
+                self.assertEqual([], reader.visit_in([40, 50, 60]).results().to_list())
+                read.assert_not_called()
+
     def test_version_1_queries_and_close(self):
         for input_type in (_TrackingInput, _PreadInput):
             with self.subTest(input_type=input_type):

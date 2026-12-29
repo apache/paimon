@@ -31,7 +31,7 @@ from pypaimon.common.file_io import FileIO, supports_pread, pread
 from pypaimon.execution.python.globalindex.btree.btree_index_meta import BTreeIndexMeta
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.execution.python.globalindex.key_serializer import KeySerializer
+from pypaimon.execution.python.globalindex.key_serializer import IntSerializer, KeySerializer, LongSerializer
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 from pypaimon.execution.python.globalindex.btree.btree_file_footer import BTreeFileFooter
 from pypaimon.execution.python.globalindex.btree.sst_file_reader import SstFileReader
@@ -227,7 +227,9 @@ class BTreeIndexReader:
     def visit_in(self, literals: List[object]) -> Optional[GlobalIndexResult]:
         result = RoaringBitmap64()
         keys = (self.key_serializer.serialize(literal) for literal in literals if literal is not None)
-        for posting in self.reader.lookup_many(keys):
+        # Only these encodings guarantee that byte equality matches key equality.
+        exact_bytes = type(self.key_serializer) in (IntSerializer, LongSerializer)
+        for posting in self.reader.lookup_many(keys, exact_bytes=exact_bytes):
             add_row_ids(posting, self.footer.version, result)
         return GlobalIndexResult.create(result)
 

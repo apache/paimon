@@ -18,7 +18,7 @@
 """Reader for a block."""
 
 import struct
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional, Set
 
 from pypaimon.execution.python.globalindex.btree.block_aligned_type import BlockAlignedType
 from pypaimon.execution.python.globalindex.btree.block_entry import BlockEntry
@@ -52,6 +52,15 @@ class BlockReader:
     def iterator(self) -> 'BlockIterator':
         """Create a BlockIterator for this reader."""
         return BlockIterator(self)
+
+    def values_for_keys(self, keys: Set[bytes]) -> Iterator[bytes]:
+        """Scan for exact byte matches without decoding unrelated values."""
+        stream = self.block_input()
+        for i in range(self.record_count):
+            stream.set_position(self.seek_to(i))
+            key = stream.read_slice(stream.read_var_len_int())
+            if key in keys:
+                yield stream.read_slice(stream.read_var_len_int())
 
     def seek_to(self, record_position: int) -> int:
         """Seek to slice position from record position.
