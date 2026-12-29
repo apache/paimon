@@ -27,8 +27,8 @@ from pypaimon.table.source.full_text_search_split import FullTextSearchSplit
 from pypaimon.table.source.search_execution import SearchTaskExecutor
 
 
-class VectorSearchScanPlan:
-    """Plan of vector search scan."""
+class _SearchScanPlan:
+    """Keep a captured execution plan until the mutable split list is requested."""
 
     def __init__(self, splits, snapshot=None):
         self._splits = splits if isinstance(splits, (list, tuple)) else list(splits)
@@ -36,10 +36,24 @@ class VectorSearchScanPlan:
 
     def splits(self):
         # type: () -> list
+        if callable(self._splits):
+            self._splits = self._splits()
+            del self._native_plan
         return self._splits
+
+    def __copy__(self):
+        # A shallow copy shares the mutable public list with the original.
+        self.splits()
+        other = type(self).__new__(type(self))
+        vars(other).update(vars(self))
+        return other
 
     def snapshot(self):
         return self._snapshot
+
+
+class VectorSearchScanPlan(_SearchScanPlan):
+    """Plan of vector search scan."""
 
 
 class VectorSearchScan(ABC):
@@ -93,18 +107,11 @@ class BatchVectorSearchRead(ABC):
         pass
 
 
-class FullTextScanPlan:
+class FullTextScanPlan(_SearchScanPlan):
     """Plan of full-text scan."""
 
     def __init__(self, splits: List[FullTextSearchSplit], snapshot=None):
-        self._splits = splits
-        self._snapshot = snapshot
-
-    def snapshot(self):
-        return self._snapshot
-
-    def splits(self) -> List[FullTextSearchSplit]:
-        return self._splits
+        super().__init__(splits, snapshot)
 
 
 class FullTextScan(ABC):

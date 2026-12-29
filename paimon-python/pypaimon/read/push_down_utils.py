@@ -15,7 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Dict, List, Optional, Set
+from datetime import datetime
+from typing import Dict, List, Optional, Set, Union
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
@@ -37,16 +38,17 @@ _MAX_ARROW_FILTER_LEAVES = 256
 
 def extract_partition_spec_from_predicate(
     predicate: Predicate, partition_keys: List[str]
-) -> Optional[Dict[str, str]]:
+) -> Optional[Dict[str, Union[str, datetime]]]:
     if not predicate or not partition_keys:
         return None
     parts = _split_and(predicate)
-    spec: Dict[str, str] = {}
+    spec: Dict[str, Union[str, datetime]] = {}
     for p in parts:
         if p.method != "equal" or p.field is None or p.literals is None or len(p.literals) != 1:
             continue
         if p.field in partition_keys:
-            spec[p.field] = str(p.literals[0])
+            value = p.literals[0]
+            spec[p.field] = value if isinstance(value, datetime) and value.tzinfo is None else str(value)
     if set(spec.keys()) == set(partition_keys):
         return spec
     return None
@@ -102,7 +104,11 @@ def rewrite_predicate_indices(
     """
     if input_predicate is None:
         return None
-    name_to_pos = {f.name: i for i, f in enumerate(read_fields)}
+    return bind_predicate_indices(input_predicate, {f.name: i for i, f in enumerate(read_fields)})
+
+
+def bind_predicate_indices(input_predicate: Predicate, name_to_pos: Dict[str, int]) -> Predicate:
+    """Bind by name, preserving constants and the original predicate tree."""
     result = []
     pending = [(input_predicate, result)]
     while pending:

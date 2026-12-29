@@ -134,7 +134,7 @@ public class MergeSorter {
         for (ReaderSupplier<KeyValue> supplier : lazyReaders) {
             try {
                 readers.add(supplier.get());
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
                 // if one of the readers creating failed, we need to close them all.
                 readers.forEach(IOUtils::closeQuietly);
                 throw e;

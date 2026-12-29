@@ -29,9 +29,9 @@ templates Java uses, and that ``ignoreIfExists`` is NOT serialized
 import json
 import unittest
 
-from pypaimon.api.api_request import CreateTagRequest
-from pypaimon.api.api_response import GetTagResponse, ListTagsResponse
-from pypaimon.api.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.api_request import CreateTagRequest
+from pypaimon.execution.python.rest.api_response import GetTagResponse, ListTagsResponse
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.snapshot import Snapshot
 

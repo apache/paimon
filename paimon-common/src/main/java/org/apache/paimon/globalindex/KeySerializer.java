@@ -334,6 +334,11 @@ public interface KeySerializer {
         }
 
         @Override
+        public Comparator<MemorySlice> createSliceComparator() {
+            return MemorySlice::compareTo;
+        }
+
+        @Override
         public Comparator<Object> createComparator() {
             return Comparator.comparing(o -> (BinaryString) o);
         }

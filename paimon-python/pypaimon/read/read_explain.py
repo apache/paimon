@@ -25,6 +25,7 @@ from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.split import Split
 from pypaimon.read.table_scan import TableScan
+from pypaimon.table.bucket_mode import BucketMode
 
 
 def explain(builder, verbose: bool = False) -> ExplainResult:
@@ -66,7 +67,6 @@ def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStat
     """Translate one (Plan, ScanStats) pair into an ExplainResult."""
     splits: List[Split] = plan.splits()
 
-    table_schema = table.table_schema
     bucket_mode_str = _safe_bucket_mode(table)
 
     native_planned = stats is None or stats.native_planned
@@ -145,7 +145,7 @@ def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStat
         deletion_vectors_enabled=bool(table.options.deletion_vectors_enabled()),
         data_evolution_enabled=bool(table.options.data_evolution_enabled()),
         snapshot_id=plan.snapshot_id,
-        schema_id=table_schema.id if plan.snapshot_id is not None else None,
+        schema_id=table.schema().id if plan.snapshot_id is not None else None,
         predicate=render_predicate(predicate) if predicate is not None else None,
         projection=list(projection) if projection else None,
         limit=limit,
@@ -198,8 +198,8 @@ def _bucket_pruning(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
     # HASH_FIXED predicate-driven selector OR the POSTPONE_BUCKET
     # synthetic-bucket skip. Tables with neither (e.g. BUCKET_UNAWARE
     # append) leave this counter as ``None``.
-    from pypaimon.read.read_dispatch import file_scan_has_bucket_pruning
-    if not file_scan_has_bucket_pruning(scan):
+    scanner = scan._planner()._file_scanner()
+    if scanner._bucket_selector is None and not scanner.only_read_real_buckets:
         return None
     return PruningStat(before=stats.entries_after_partition, after=stats.entries_after_bucket)
 
@@ -219,7 +219,7 @@ def _file_skipping(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
 
 def _safe_bucket_mode(table) -> str:
     try:
-        return table.bucket_mode().name
+        return BucketMode.from_table(table).name
     except Exception:
         return "UNKNOWN"
 

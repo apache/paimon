@@ -64,7 +64,7 @@ class JSON:
     @staticmethod
     def to_json(obj: Any, **kwargs) -> str:
         """Convert to JSON string"""
-        return json.dumps(JSON.__to_dict(obj), ensure_ascii=False, **kwargs)
+        return json.dumps(JSON.to_dict(obj), ensure_ascii=False, **kwargs)
 
     @staticmethod
     def from_json(json_str: str, target_class: Type[T]) -> T:
@@ -72,10 +72,10 @@ class JSON:
         data = json.loads(json_str)
         if data is None:
             return None
-        return JSON.__from_dict(data, target_class)
+        return JSON.from_dict(data, target_class)
 
     @staticmethod
-    def __to_dict(obj: Any) -> Dict[str, Any]:
+    def to_dict(obj: Any) -> Dict[str, Any]:
         """Convert to dictionary with custom field names"""
         # If object has custom to_dict method, use it
         if hasattr(obj, "to_dict") and callable(getattr(obj, "to_dict")):
@@ -107,11 +107,11 @@ class JSON:
             if hasattr(field_value, "to_dict"):
                 result[json_name] = field_value.to_dict()
             elif is_dataclass(field_value):
-                result[json_name] = JSON.__to_dict(field_value)
+                result[json_name] = JSON.to_dict(field_value)
             elif isinstance(field_value, list):
                 result[json_name] = [
                     item.to_dict() if hasattr(item, "to_dict")
-                    else JSON.__to_dict(item) if is_dataclass(item)
+                    else JSON.to_dict(item) if is_dataclass(item)
                     else item
                     for item in field_value
                 ]
@@ -121,7 +121,7 @@ class JSON:
         return result
 
     @staticmethod
-    def __from_dict(data: Dict[str, Any], target_class: Type[T]) -> T:
+    def from_dict(data: Dict[str, Any], target_class: Type[T]) -> T:
         """Create instance from dictionary"""
         # If target class has custom from_dict method, use it
         if hasattr(target_class, "from_dict") and callable(getattr(target_class, "from_dict")):
@@ -172,12 +172,12 @@ class JSON:
                             kwargs[field_name] = [
                                 item_type.from_dict(item)
                                 if hasattr(item_type, "to_dict")
-                                else JSON.__from_dict(item, item_type)
+                                else JSON.from_dict(item, item_type)
                                 for item in value]
                         else:
                             kwargs[field_name] = value
                     else:
-                        kwargs[field_name] = JSON.__from_dict(value, type_mapping[json_name])
+                        kwargs[field_name] = JSON.from_dict(value, type_mapping[json_name])
                 else:
                     kwargs[field_name] = value
 

@@ -29,6 +29,7 @@ import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ProjectedManifestEntry;
 import org.apache.paimon.manifest.ProjectedManifestEntry.Projection;
 import org.apache.paimon.partition.PartitionPredicate;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
@@ -53,6 +54,7 @@ import java.util.function.LongFunction;
 
 import static org.apache.paimon.append.dataevolution.CompactCandidateRangeCollector.IGNORED_DEDICATED_FILE;
 import static org.apache.paimon.append.dataevolution.CompactCandidateRangeCollector.NORMAL_FILE;
+import static org.apache.paimon.append.dataevolution.CompactCandidateRangeCollector.UNKNOWN_DELETION_COUNT;
 import static org.apache.paimon.append.dataevolution.CompactCandidateRangeCollector.VECTOR_FILE;
 import static org.apache.paimon.format.blob.BlobFileFormat.isBlobFile;
 import static org.apache.paimon.manifest.ManifestFileMeta.allContainsRowId;
@@ -82,6 +84,16 @@ final class DataEvolutionCompactRangePlanner {
                     DataFileMeta.SCHEMA_ID,
                     DataFileMeta.FIRST_ROW_ID,
                     DataFileMeta.WRITE_COLS);
+    private static final Projection CANDIDATE_BLOB_DV_ADD_PROJECTION =
+            manifestProjection(
+                    false,
+                    DataFileMeta.FILE_NAME,
+                    DataFileMeta.FILE_SIZE,
+                    DataFileMeta.ROW_COUNT,
+                    DataFileMeta.SCHEMA_ID,
+                    DataFileMeta.DELETE_ROW_COUNT,
+                    DataFileMeta.FIRST_ROW_ID,
+                    DataFileMeta.WRITE_COLS);
     private static final Projection CANDIDATE_IDENTIFIER_PROJECTION =
             manifestProjection(
                     true,
@@ -102,6 +114,20 @@ final class DataEvolutionCompactRangePlanner {
                     DataFileMeta.SCHEMA_ID,
                     DataFileMeta.LEVEL,
                     DataFileMeta.EXTRA_FILES,
+                    DataFileMeta.EMBEDDED_FILE_INDEX,
+                    DataFileMeta.EXTERNAL_PATH,
+                    DataFileMeta.FIRST_ROW_ID,
+                    DataFileMeta.WRITE_COLS);
+    private static final Projection CANDIDATE_BLOB_DV_IDENTIFIER_PROJECTION =
+            manifestProjection(
+                    true,
+                    DataFileMeta.FILE_NAME,
+                    DataFileMeta.FILE_SIZE,
+                    DataFileMeta.ROW_COUNT,
+                    DataFileMeta.SCHEMA_ID,
+                    DataFileMeta.LEVEL,
+                    DataFileMeta.EXTRA_FILES,
+                    DataFileMeta.DELETE_ROW_COUNT,
                     DataFileMeta.EMBEDDED_FILE_INDEX,
                     DataFileMeta.EXTERNAL_PATH,
                     DataFileMeta.FIRST_ROW_ID,
@@ -158,7 +184,9 @@ final class DataEvolutionCompactRangePlanner {
                         candidateOptions.blobTargetFileSize,
                         candidateOptions.openFileCost,
                         candidateOptions.compactMinFileNum,
-                        candidateOptions.largeFileThreshold);
+                        candidateOptions.largeFileThreshold,
+                        candidateOptions.trackDeletionCounts(),
+                        candidateOptions.blobDeletionRatio);
         try {
             collectDeletedIdentifiers(manifestGroup, deletedIdentifiers, identifier);
             collectCandidateRanges(manifestGroup, deletedIdentifiers, identifier, candidateRanges);
@@ -239,12 +267,24 @@ final class DataEvolutionCompactRangePlanner {
                             rowCount);
                     Integer partitionId =
                             partitionIds.computeIfAbsent(partition, k -> partitionIds.size());
+                    int fileKind = candidateFileKind(file);
+                    long deletionCount = 0L;
+                    if (candidateOptions.trackDeletionCounts()) {
+                        if (fileKind == NORMAL_FILE) {
+                            deletionCount =
+                                    candidateOptions.normalDeletionCount(
+                                            partition, file.fileNameBinary().toString());
+                        } else if (fileKind >= 0) {
+                            deletionCount = file.deleteRowCount().orElse(0L);
+                        }
+                    }
                     candidateRanges.add(
                             partitionId,
-                            candidateFileKind(file),
+                            fileKind,
                             file.nonNullFirstRowId(),
                             rowCount,
-                            file.fileSize());
+                            file.fileSize(),
+                            deletionCount);
                 }
             } catch (Exception e) {
                 throw scanException(manifestMeta, e);
@@ -253,6 +293,11 @@ final class DataEvolutionCompactRangePlanner {
     }
 
     private Projection candidateProjection(boolean includeIdentifier) {
+        if (candidateOptions.trackDeletionCounts()) {
+            return includeIdentifier
+                    ? CANDIDATE_BLOB_DV_IDENTIFIER_PROJECTION
+                    : CANDIDATE_BLOB_DV_ADD_PROJECTION;
+        }
         if (candidateOptions.compactBlob) {
             return includeIdentifier
                     ? CANDIDATE_BLOB_IDENTIFIER_PROJECTION
@@ -502,6 +547,8 @@ final class DataEvolutionCompactRangePlanner {
         private final long compactMinFileNum;
         private final LongFunction<RowType> schemaFetcher;
         private final @Nullable Set<Integer> currentBlobFieldIds;
+        private final Map<BinaryRow, Map<String, DeletionFile>> deletionFilesByPartition;
+        private final double blobDeletionRatio;
 
         CandidateOptions(
                 boolean compactBlob,
@@ -513,6 +560,32 @@ final class DataEvolutionCompactRangePlanner {
                 long compactMinFileNum,
                 LongFunction<RowType> schemaFetcher,
                 @Nullable Set<Integer> currentBlobFieldIds) {
+            this(
+                    compactBlob,
+                    compactVector,
+                    largeFileThreshold,
+                    targetFileSize,
+                    blobTargetFileSize,
+                    openFileCost,
+                    compactMinFileNum,
+                    schemaFetcher,
+                    currentBlobFieldIds,
+                    Collections.emptyMap(),
+                    1.0d);
+        }
+
+        CandidateOptions(
+                boolean compactBlob,
+                boolean compactVector,
+                long largeFileThreshold,
+                long targetFileSize,
+                long blobTargetFileSize,
+                long openFileCost,
+                long compactMinFileNum,
+                LongFunction<RowType> schemaFetcher,
+                @Nullable Set<Integer> currentBlobFieldIds,
+                Map<BinaryRow, Map<String, DeletionFile>> deletionFilesByPartition,
+                double blobDeletionRatio) {
             this.compactBlob = compactBlob;
             this.compactVector = compactVector;
             this.largeFileThreshold = largeFileThreshold;
@@ -524,6 +597,29 @@ final class DataEvolutionCompactRangePlanner {
             this.schemaFetcher =
                     schemaId -> schemaCache.computeIfAbsent(schemaId, schemaFetcher::apply);
             this.currentBlobFieldIds = currentBlobFieldIds;
+            this.deletionFilesByPartition =
+                    deletionFilesByPartition == null
+                            ? Collections.emptyMap()
+                            : deletionFilesByPartition;
+            this.blobDeletionRatio = blobDeletionRatio;
+        }
+
+        private boolean trackDeletionCounts() {
+            return compactBlob && !deletionFilesByPartition.isEmpty();
+        }
+
+        private long normalDeletionCount(BinaryRow partition, String fileName) {
+            Map<String, DeletionFile> partitionDeletionFiles =
+                    deletionFilesByPartition.get(partition);
+            if (partitionDeletionFiles == null) {
+                return 0L;
+            }
+            DeletionFile deletionFile = partitionDeletionFiles.get(fileName);
+            if (deletionFile == null) {
+                return 0L;
+            }
+            Long cardinality = deletionFile.cardinality();
+            return cardinality == null ? UNKNOWN_DELETION_COUNT : cardinality;
         }
 
         private int blobFieldId(ProjectedDataFileMeta blobFile) {

@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.filesystem.uri_utils import table_relative_path
+from pypaimon.common.uri_utils import table_relative_path
 from pypaimon.schema.data_types import is_blob_type
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
@@ -75,36 +75,43 @@ class BlobObject:
 
     def open(self) -> BinaryIO:
         descriptor = self.to_descriptor()
-        if self.table_root is not None:
-            parsed = urlparse(descriptor.uri)
-            if not (parsed.params or parsed.query or parsed.fragment):
-                try:
-                    relative_path = table_relative_path(
-                        self.table_root, descriptor.uri)
-                except ValueError:
-                    pass
-                else:
-                    # Use the table root's exact spelling for FUSE prefix mapping.
-                    managed_uri = self.table_root.rstrip("/") + "/" + relative_path
-                    return Blob.from_file(
-                        self.file_io, managed_uri, descriptor.offset,
-                        descriptor.length).new_input_stream()
-        uri_reader = self.file_io.uri_reader_factory.create(descriptor.uri)
-        return Blob.from_descriptor(uri_reader, descriptor).new_input_stream()
+        from pypaimon.common.file_io import FileIO
+        if isinstance(self.file_io, FileIO):
+            return self.file_io._open_blob(descriptor, self.table_root)
+        return _resolve_blob_ref(self.file_io, self.table_root, descriptor).new_input_stream()
 
     def read(self) -> bytes:
         with self.open() as stream:
             return stream.read()
 
-    def to_presigned_url(self, validity: timedelta) -> str:
+    def to_presigned_url(self, validity: timedelta, *, endpoint: Optional[str] = None) -> str:
         """Create a temporary URL for this object, honoring its selected byte range.
 
         Requires a table-bound object and a FileIO that supports presigning.
+        Set endpoint to a same-region OSS hostname or HTTPS endpoint to override
+        the download address for this call.
         """
         if self.table_root is None:
             raise ValueError("BlobObject must be bound to a table root for presigning.")
         return self.file_io.create_blob_presigned_url(
-            self.table_root, self.to_descriptor(), validity)
+            self.table_root, self.to_descriptor(), validity, endpoint=endpoint)
+
+
+def _resolve_blob_ref(file_io, table_root, descriptor):
+    if table_root is not None:
+        parsed = urlparse(descriptor.uri)
+        if not (parsed.params or parsed.query or parsed.fragment):
+            try:
+                relative_path = table_relative_path(table_root, descriptor.uri)
+            except ValueError:
+                pass
+            else:
+                # Use the table root's exact spelling for FUSE prefix mapping.
+                managed_uri = table_root.rstrip("/") + "/" + relative_path
+                return Blob.from_file(file_io, managed_uri, descriptor.offset, descriptor.length)
+
+    reader = file_io.uri_reader_factory.create(descriptor.uri)
+    return Blob.from_descriptor(reader, descriptor)
 
 
 class BlobStore:
@@ -201,7 +208,7 @@ class BlobStore:
             columns=info.columns,
             file_io=self._raw_table.file_io,
             range_header=range,
-            table_root=self._raw_table.table_path,
+            table_root=self._raw_table.location(),
         )
 
     def head_object(
@@ -239,7 +246,7 @@ class BlobStore:
         if limit is not None and prefix is None:
             read_builder = read_builder.with_limit(limit)
         reader = read_builder.new_read()._to_managed_arrow_batch_reader(
-            read_builder.new_scan().plan().splits())
+            read_builder.new_scan().plan())
         objects = []
         try:
             for batch in reader:
@@ -362,7 +369,7 @@ class BlobStore:
         read_builder = read_builder.with_filter(self._keys_predicate(keys))
         scan = read_builder.new_scan()
         plan = scan.plan_all()
-        table = read_builder.new_read().to_arrow(plan.splits())
+        table = read_builder.new_read().to_arrow(plan)
 
         targets = {}
         duplicates = []
@@ -419,7 +426,7 @@ class BlobStore:
         if keys is not None:
             read_builder = read_builder.with_filter(self._keys_predicate(keys))
         plan = read_builder.new_scan().plan()
-        table = read_builder.new_read().to_arrow(plan.splits())
+        table = read_builder.new_read().to_arrow(plan)
         return table.to_pylist()
 
     def _projection(

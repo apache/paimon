@@ -20,6 +20,7 @@ package org.apache.paimon.table.system;
 
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.LazyGenericRow;
@@ -106,6 +107,11 @@ public class FileKeyRangesTable implements ReadonlyTable {
     @Override
     public String name() {
         return storeTable.name() + SYSTEM_TABLE_SPLITTER + FILE_KEY_RANGES;
+    }
+
+    @Override
+    public Identifier identifier() {
+        return SystemTableLoader.systemTableIdentifier(storeTable, FILE_KEY_RANGES);
     }
 
     @Override

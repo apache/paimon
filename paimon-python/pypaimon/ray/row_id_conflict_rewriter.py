@@ -23,30 +23,15 @@ import logging
 import random
 import sys
 import time
-from dataclasses import dataclass, replace
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import List, Optional, Sequence
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.split import DataSplit
-from pypaimon.schema.data_types import RowType, collect_field_ids
-from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.range import Range
-from pypaimon.write.row_id_conflict import (
-    RowIdExistenceConflict, check_row_id_conflicts, validate_row_id_update_fields,
-)
+from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup
 from pypaimon.write.commit_message import CommitMessage
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _StagedFile:
-    message_index: int
-    message: CommitMessage
-    file: DataFileMeta
 
 
 @dataclass(frozen=True)
@@ -78,7 +63,7 @@ def commit_updates_with_compaction_retry(
             "0 B",
     })
     base_snapshot_ids = _base_snapshot_ids(current_updates)
-    latest_snapshot = table.snapshot_manager().get_latest_snapshot()
+    latest_snapshot = table.latest_snapshot()
     if (
             rewrite_enabled
             and len(base_snapshot_ids) == 1
@@ -114,8 +99,7 @@ def commit_updates_with_compaction_retry(
             # DDL need not publish a data snapshot. Validate every staged
             # update, including unchanged ranges and explicitly disabled
             # recovery, against the schema used by this commit attempt.
-            current_table = _with_latest_schema(commit_table)
-            _validate_update_fields(current_table, current_updates)
+            current_table = commit_table.copy_with_latest_schema()
             if rewritten:
                 remaining_millis = _check_commit_deadline(deadline)
                 if timeout_millis < sys.maxsize:
@@ -159,7 +143,7 @@ def commit_updates_with_compaction_retry(
         ):
             raise conflict
 
-        latest_snapshot = table.snapshot_manager().get_latest_snapshot()
+        latest_snapshot = table.latest_snapshot()
         if latest_snapshot is None:
             raise conflict
 
@@ -205,141 +189,19 @@ def _rewrite_updates(
         ray_remote_args=None,
         deadline=None,
 ) -> Optional[_RewriteResult]:
-    if table.options.deletion_vectors_enabled(False):
+    if len(_base_snapshot_ids(update_messages)) != 1:
         return None
-    if latest_snapshot.next_row_id is None:
+    table = table.copy_with_latest_schema()
+    plan = table._write.plan_row_id_rewrite(table, update_messages, latest_snapshot)
+    if plan is None:
         return None
-    if any(
-            message.deleted_files or message.changelog_files
-            for message in update_messages
-    ):
-        return None
-
-    base_snapshot_ids = _base_snapshot_ids(update_messages)
-    if len(base_snapshot_ids) != 1:
-        return None
-    base_snapshot = table.snapshot_manager().get_snapshot_by_id(
-        next(iter(base_snapshot_ids))
-    )
-    if base_snapshot is None:
-        return None
-
-    table = _with_latest_schema(table)
-    _validate_update_fields(table, update_messages)
-    scan_table = table.copy_without_time_travel({
-        CoreOptions.SCAN_SNAPSHOT_ID.key(): str(latest_snapshot.id),
-    })
-    scan_plan = (scan_table.new_read_builder()
-                 .with_partition_filter(_update_partition_filter(table, update_messages))
-                 .new_scan().plan_all())
-    if scan_plan.snapshot_id != latest_snapshot.id:
-        return None
-    current_splits = list(scan_plan.splits())
-    current_files = [
-        (split, file)
-        for split in current_splits
-        for file in split.files
-        if _is_normal_row_id_file(file)
-    ]
-    current_exact_ranges = {
-        _range_key(tuple(split.partition.values), split.bucket, file)
-        for split, file in current_files
-    }
-
-    staged = [
-        _StagedFile(index, message, file)
-        for index, message in enumerate(update_messages)
-        for file in message.new_files
-    ]
-    if any(
-            _is_dedicated_file(item.file)
-            and item.file.first_row_id is not None
-            and item.file.first_row_id < latest_snapshot.next_row_id
-            for item in staged
-    ):
-        return None
-
-    candidates = [
-        item for item in staged
-        if _is_rewrite_candidate(
-            table,
-            item,
-            current_exact_ranges,
-            latest_snapshot.next_row_id,
-        )
-    ]
-    if not candidates:
-        return None
-    if not _ranges_are_still_covered(current_files, candidates):
-        return None
-
-    # An append can advance the snapshot without changing update file ranges.
-    # Ordinary commits retain their own validation; only actual rewrites need
-    # this extra check before advancing the conflict baseline.
-    _validate_no_logical_conflict(
-        table,
-        update_messages,
-        latest_snapshot,
-        base_snapshot,
-    )
-
-    candidate_ids = {id(candidate.file) for candidate in candidates}
-
-    remaining_messages = []
-    for message in update_messages:
-        kept_files = [
-            file for file in message.new_files
-            if id(file) not in candidate_ids
-        ]
-        remaining = replace(
-            message,
-            new_files=kept_files,
-            check_from_snapshot=latest_snapshot.id,
-        )
-        if not remaining.is_empty():
-            remaining_messages.append(remaining)
-
-    rewritten_messages = []
-    groups: Dict[Tuple[str, ...], List[_StagedFile]] = {}
-    for candidate in candidates:
-        groups.setdefault(tuple(_partial_file_write_cols(
-            table, candidate.file)), []).append(
-            candidate
-        )
-    for columns, files in groups.items():
+    messages = list(plan.remaining_messages)
+    for group in plan.groups:
         _check_commit_deadline(deadline)
-        partitions = {(tuple(item.message.partition), item.message.bucket) for item in files}
-        # Keep complete splits, including concurrent partial-column files and
-        # dedicated files, from the same snapshot used by the conflict check.
-        routing_plan = scan_plan._with_splits([
-            split for split in current_splits
-            if (tuple(split.partition.values), split.bucket) in partitions
-        ])
-        messages, rewritten_rows, _ = _rewrite_group(
-            table,
-            list(columns),
-            files,
-            latest_snapshot.id,
-            num_partitions=num_partitions,
-            ray_remote_args=ray_remote_args,
-            scan_plan=routing_plan,
-        )
+        messages.extend(_rewrite_group(table, group, num_partitions=num_partitions,
+                                       ray_remote_args=ray_remote_args))
         _check_commit_deadline(deadline)
-        expected_rows = sum(item.file.row_count for item in files)
-        if rewritten_rows != expected_rows:
-            raise RuntimeError(
-                "Distributed row-id conflict rewrite read {} rows from "
-                "staged files, expected {}.".format(
-                    rewritten_rows,
-                    expected_rows,
-                )
-            )
-        rewritten_messages.extend(messages)
-
-    return _RewriteResult(
-        update_messages=remaining_messages + rewritten_messages,
-        rewritten_file_count=len(candidates),
-    )
+    return _RewriteResult(messages, plan.rewritten_file_count)
 
 
 def _base_snapshot_ids(update_messages: Sequence[CommitMessage]):
@@ -359,36 +221,13 @@ def _check_commit_deadline(deadline):
         return int(remaining * 1000)
 
 
-def _update_partition_filter(table, update_messages):
-    if not table.partition_keys:
-        return None
-    builder = PredicateBuilder(table.partition_keys_fields)
-    partitions = {tuple(message.partition) for message in update_messages if message.new_files}
-    return builder.or_predicates([
-        builder.and_predicates([
-            builder.is_null(key) if value is None else builder.equal(key, value)
-            for key, value in zip(table.partition_keys, partition)
-        ])
-        for partition in partitions
-    ])
-
-
-def _validate_update_fields(table, update_messages):
-    validate_row_id_update_fields(
-        table.table_schema, table.schema_manager,
-        (file for message in update_messages for file in message.new_files))
-
-
 def _rewrite_group(
         table,
-        columns: List[str],
-        candidates: List[_StagedFile],
-        snapshot_id: int,
+        group: RowIdRewriteGroup,
         *,
         num_partitions: Optional[int],
-        scan_plan,
         ray_remote_args=None,
-):
+) -> List[CommitMessage]:
     import ray
 
     from pypaimon.ray.data_evolution_merge_join import (
@@ -400,27 +239,16 @@ def _rewrite_group(
         PreResolvedSplitProvider,
     )
 
-    read_type = [table.field_dict[name] for name in columns]
-    read_type.append(SpecialFields.ROW_ID)
-    splits = [
-        DataSplit(
-            files=[candidate.file],
-            partition=GenericRow(
-                list(candidate.message.partition),
-                table.partition_keys_fields,
-            ),
-            bucket=candidate.message.bucket,
-            raw_convertible=True,
-        )
-        for candidate in candidates
-    ]
+    # Match the column order of the shuffle sentinel in distributed_update_apply.
+    splits = group.staged.splits()
+    read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
     provider = PreResolvedSplitProvider(
         table,
         splits,
         read_type,
     )
-    estimated_size_bytes = sum(candidate.file.file_size for candidate in candidates)
-    estimated_num_rows = sum(candidate.file.row_count for candidate in candidates)
+    estimated_size_bytes = sum(split.file_size for split in splits)
+    estimated_num_rows = sum(split.row_count for split in splits)
     parallelism = max(1, min(
         _resolve_num_partitions(num_partitions, estimated_size_bytes), len(splits)))
     staged_updates = ray.data.read_datasource(
@@ -429,34 +257,22 @@ def _rewrite_group(
         concurrency=parallelism,
         override_num_blocks=parallelism,
     )
-    return distributed_update_apply(
+    messages, rewritten_rows, _ = distributed_update_apply(
         staged_updates,
         table,
-        columns,
+        group.columns,
         num_partitions=num_partitions,
         ray_remote_args=ray_remote_args,
-        base_snapshot_id=snapshot_id,
+        base_snapshot_id=group.current.snapshot_id,
         estimated_size_bytes=estimated_size_bytes,
         estimated_num_rows=estimated_num_rows,
-        scan_plan=scan_plan,
+        scan_plan=group.current,
     )
-
-
-def _validate_no_logical_conflict(
-        table,
-        update_messages: List[CommitMessage],
-        latest_snapshot,
-        base_snapshot,
-) -> None:
-    """Reject non-compaction changes before advancing the rewrite baseline."""
-    # The native checker requires identical snapshot schema IDs. Choose the
-    # Python read-only check for this unsupported case before dispatch, while
-    # leaving the actual commit backend unchanged. Native check failures must
-    # still propagate without retrying the check through another backend.
-    if (table.options.native_commit_enabled()
-            and base_snapshot.schema_id != latest_snapshot.schema_id):
-        table = table.copy({CoreOptions.COMMIT_NATIVE_ENABLED.key(): 'false'})
-    check_row_id_conflicts(table, update_messages, latest_snapshot.id, base_snapshot.id)
+    if rewritten_rows != estimated_num_rows:
+        raise RuntimeError(
+            "Distributed row-id conflict rewrite read {} rows from staged files, expected {}.".format(
+                rewritten_rows, estimated_num_rows))
+    return messages
 
 
 def _find_row_id_conflict(error) -> Optional[RowIdExistenceConflict]:
@@ -471,114 +287,6 @@ def _find_row_id_conflict(error) -> Optional[RowIdExistenceConflict]:
             or getattr(current, "__cause__", None)
         )
     return None
-
-
-def _is_rewrite_candidate(
-        table,
-        item: _StagedFile,
-        current_exact_ranges,
-        next_row_id: int,
-) -> bool:
-    file = item.file
-    if (not _is_normal_row_id_file(file)
-            or file.first_row_id >= next_row_id
-            or _range_key(item.message.partition, item.message.bucket, file) in current_exact_ranges):
-        return False
-    write_cols = _partial_file_write_cols(table, file)
-    return (
-        bool(write_cols)
-        and not any(
-            SpecialFields.is_system_field(name)
-            for name in write_cols
-        )
-    )
-
-
-def _partial_file_write_cols(table, file: DataFileMeta):
-    schema = (
-        table.table_schema
-        if file.schema_id == table.table_schema.id
-        else table.schema_manager.get_schema(file.schema_id)
-    )
-    if schema is None:
-        raise RuntimeError(f"Schema {file.schema_id} not found")
-    columns = schema.partial_file_write_cols(file.write_cols)
-    if columns is not None and any(SpecialFields.is_system_field(name) for name in columns):
-        return columns
-    current_fields = {field.id: field for field in table.table_schema.fields}
-    file_fields = {field.name: field for field in schema.fields}
-    fields = []
-    for name in columns if columns is not None else file_fields:
-        if name not in file_fields:
-            raise RuntimeError("Column '{}' not found in schema {}".format(name, file.schema_id))
-        fields.append(file_fields[name])
-    validate_row_id_update_fields(table.table_schema, table.schema_manager, [file])
-    if columns is not None:
-        for field in fields:
-            if isinstance(field.type, RowType):
-                written_ids, current_ids = set(), set()
-                collect_field_ids(field.type, written_ids)
-                collect_field_ids(current_fields[field.id].type, current_ids)
-                if not current_ids.issubset(written_ids):
-                    # Reading the old file with the current ROW type fills added
-                    # children with nulls. A whole-ROW rewrite would publish those
-                    # nulls over concurrent partial writes to the new children.
-                    raise RuntimeError(
-                        "Row-id conflict rewrite cannot expand ROW field '{}' with added nested fields; "
-                        "restage the update against the current schema".format(field.name))
-    # Resolve renamed fields by identity, including when an old name has been
-    # reused. TableRead applies the normal schema-evolution casts to the data.
-    return None if columns is None else [current_fields[field.id].name for field in fields]
-
-
-def _with_latest_schema(table):
-    from pypaimon.table.file_store_table import FileStoreTable
-
-    schema = table.schema_manager.latest()
-    if schema is None:
-        raise RuntimeError('Cannot load the current schema for row-id conflict rewrite')
-    if schema.id == table.table_schema.id:
-        return table
-    return FileStoreTable(
-        table.file_io, table.identifier, table.table_path,
-        schema.copy(new_options=table.options.options.to_map()), table.catalog_environment)
-
-
-def _ranges_are_still_covered(current_files, candidates) -> bool:
-    current_ranges = {}
-    for split, file in current_files:
-        key = (tuple(split.partition.values), split.bucket)
-        current_ranges.setdefault(key, []).append(file.row_id_range())
-    current_ranges = {
-        key: Range.sort_and_merge_overlap(ranges, True, True)
-        for key, ranges in current_ranges.items()
-    }
-    for candidate in candidates:
-        key = (tuple(candidate.message.partition), candidate.message.bucket)
-        if candidate.file.row_id_range().exclude(
-                current_ranges.get(key, [])):
-            return False
-    return True
-
-
-def _range_key(partition, bucket, file):
-    return (
-        tuple(partition),
-        bucket,
-        file.first_row_id,
-        file.row_count,
-    )
-
-
-def _is_normal_row_id_file(file) -> bool:
-    return file.first_row_id is not None and not _is_dedicated_file(file)
-
-
-def _is_dedicated_file(file) -> bool:
-    return (
-        DataFileMeta.is_blob_file(file.file_name)
-        or DataFileMeta.is_vector_file(file.file_name)
-    )
 
 
 def _retry_wait(table, retry_count: int) -> None:

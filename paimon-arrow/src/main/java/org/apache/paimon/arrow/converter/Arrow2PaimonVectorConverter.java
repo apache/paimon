@@ -79,7 +79,6 @@ import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.DateDayVector;
-import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.FixedSizeBinaryVector;
 import org.apache.arrow.vector.Float4Vector;
@@ -98,6 +97,7 @@ import org.apache.arrow.vector.complex.FixedSizeListVector;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.StructVector;
 
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -277,7 +277,7 @@ public interface Arrow2PaimonVectorConverter {
                         @Override
                         public Decimal getDecimal(int index, int precision, int scale) {
                             return Decimal.fromBigDecimal(
-                                    ((DecimalVector) vector).getObject(index), precision, scale);
+                                    (BigDecimal) vector.getObject(index), precision, scale);
                         }
                     };
         }

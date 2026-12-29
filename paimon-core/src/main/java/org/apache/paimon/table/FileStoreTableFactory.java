@@ -34,6 +34,9 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.apache.paimon.CoreOptions.PATH;
@@ -93,18 +96,19 @@ public class FileStoreTableFactory {
             TableSchema tableSchema,
             Options dynamicOptions,
             CatalogEnvironment catalogEnvironment) {
+        // A runtime schema can carry selectors from a previous copy. Forward them to every
+        // branch, allowing explicit overrides to replace or clear them.
+        if (!Collections.disjoint(tableSchema.options().keySet(), CoreOptions.TIME_TRAVEL_KEYS)) {
+            Map<String, String> selectors = new HashMap<>(tableSchema.options());
+            selectors.keySet().retainAll(CoreOptions.TIME_TRAVEL_KEYS);
+            dynamicOptions = new Options(selectors, dynamicOptions);
+        }
+
         FileStoreTable table =
                 createWithoutFallbackBranch(
                         fileIO, tablePath, tableSchema, dynamicOptions, catalogEnvironment);
 
         Options options = new Options(table.options());
-        Options branchReadOptions = new Options(dynamicOptions.toMap());
-        // Reuse the resolved selector, including persisted options and numeric scan.version.
-        if (options.contains(CoreOptions.SCAN_SNAPSHOT_ID)) {
-            branchReadOptions.set(
-                    CoreOptions.SCAN_SNAPSHOT_ID, options.get(CoreOptions.SCAN_SNAPSHOT_ID));
-            branchReadOptions.set(CoreOptions.SCAN_VERSION.key(), null);
-        }
         String fallbackBranch = options.get(CoreOptions.SCAN_FALLBACK_BRANCH);
         String primaryBranch = options.get(CoreOptions.SCAN_PRIMARY_BRANCH);
         if (ChainTableUtils.isChainTable(options.toMap())) {
@@ -115,7 +119,7 @@ public class FileStoreTableFactory {
             if (otherTable != null) {
                 table =
                         new FallbackReadFileStoreTable(table, otherTable, true)
-                                .copy(branchReadOptions.toMap());
+                                .copy(dynamicOptions.toMap());
             } else {
                 LOG.error("Fallback branch {} not found for table {}", fallbackBranch, tablePath);
             }
@@ -125,7 +129,7 @@ public class FileStoreTableFactory {
             if (otherTable != null) {
                 table =
                         new FallbackReadFileStoreTable(table, otherTable, false)
-                                .copy(branchReadOptions.toMap());
+                                .copy(dynamicOptions.toMap());
             } else {
                 LOG.error("Primary branch {} not found for table {}", primaryBranch, tablePath);
             }

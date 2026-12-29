@@ -72,6 +72,13 @@ def search(frames, kind="vector", **options):
     return query.pre_filter("eligible = true").select(["state", "action"]).limit(2)
 
 
+def test_search_dataset_uses_compact_row_ranges(frames):
+    dataset = search(frames).to_torch(streaming=False)
+    assert dataset.table_read.predicate is None
+    assert len(dataset) == 2
+    assert sorted(row["state"] for row in dataset) == [2, 5]
+
+
 def datasets(result, kind):
     return result if kind == "batch" else [result]
 
@@ -336,6 +343,7 @@ def test_training_validates_search_execution_options(frames, target):
 
 
 @pytest.mark.parametrize("target", ["to_torch", "to_contiguous_window_dataset"])
+@pytest.mark.python_only
 def test_initially_empty_search_keeps_empty_training_view(tmp_path, target):
     from pypaimon.execution.python.read.search.vector_search_scan import DataEvolutionVectorScan
 
@@ -347,10 +355,10 @@ def test_initially_empty_search_keeps_empty_training_view(tmp_path, target):
     query = table.search([0., 0.]).select(["state"])
     scan = DataEvolutionVectorScan.scan
 
-    def append_before_search(execution):
+    def append_before_search(execution, **kwargs):
         table.add(pa.Table.from_pylist([
             {"episode_index": 0, "frame_index": 0, "state": 10, "embedding": [0., 0.]}], schema=schema))
-        return scan(execution)
+        return scan(execution, **kwargs)
 
     options = {"streaming": False} if target == "to_torch" else {}
     with patch.object(DataEvolutionVectorScan, "scan", append_before_search):

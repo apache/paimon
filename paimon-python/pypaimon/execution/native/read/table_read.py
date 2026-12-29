@@ -19,255 +19,152 @@
 
 from typing import List, Optional
 
-import pyarrow
+import pyarrow as pa
 
-from pypaimon.schema.arrow_schema import read_arrow_schema
-from pypaimon.read.read_support import close_read_source
-from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.predicate import Predicate
+from pypaimon.read.read_support import close_read_source, read_row_ids
 from pypaimon.execution.native import runtime
-from pypaimon.execution.native import table as native_table
 from pypaimon.execution.native.read import builder as native_builder
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.read_type import OutputProjection, adapter_output_paths, extract_array, output_schema
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import DataField, MapType
-from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.data_evolution_utils import is_dedicated, row_id_groups
-
-_NATIVE_READ_FILE_FORMATS = frozenset({
-    CoreOptions.FILE_FORMAT_PARQUET, CoreOptions.FILE_FORMAT_ORC,
-    CoreOptions.FILE_FORMAT_AVRO, CoreOptions.FILE_FORMAT_ROW,
-    CoreOptions.FILE_FORMAT_MOSAIC,
-})
-_NATIVE_READ_FILE_SUFFIXES = tuple('.%s' % file_format for file_format in _NATIVE_READ_FILE_FORMATS)
-_NATIVE_BLOB_FILE_SUFFIXES = ('.blob', '.video')
 
 
-def _prepare_native_read(table, predicate: Optional[Predicate] = None,
-                         limit: Optional[int] = None,
-                         projection: Optional[List[str]] = None,
-                         blob_parallelism: Optional[int] = None,
-                         read_type: Optional[List[DataField]] = None,
-                         include_row_kind: bool = False):
-    """Create the configured Core reader entrypoint."""
-    if not runtime.native_runtime_available():
-        raise RuntimeError(
-            "read.native.enabled needs the pypaimon-rust extension")
-    if not native_table._native_query_auth_supported(table):
-        raise RuntimeError('Native reads cannot reconstruct custom query authorization')
-    if read_type is None:
-        from pypaimon.read.read_builder import ReadBuilder
-        resolved = ReadBuilder(table)
-        if projection is not None:
-            resolved.with_projection(projection)
-        read_type = resolved.read_type()
+def _table_reader(read, blob_parallelism=None):
+    from pypaimon_rust import TableType
+    # Object metadata has a fixed schema, including the required path and size.
+    objects = read.table.table_type is TableType.OBJECT_TABLE
     builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table), predicate, limit, projection,
-        read_type=read_type,
-        include_row_kind=include_row_kind)
-    if blob_parallelism is None and not runtime.native_http_blob_retry_supported():
-        # Older runtimes fail immediately on HTTP 429. Preserve their serial
-        # default until the installed extension can retry throttled origins.
-        blob_parallelism = 1
+        native_builder._native_read_builder(read.table), read.predicate, read.limit,
+        [field.name for field in read.read_type] if objects else None,
+        read_type=None if objects else read.read_type, include_row_kind=read.include_row_kind)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
-    reader = builder.new_read()
-    return reader.read_arrow
+    return builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
 
 
-def native_read(table, splits, predicate: Optional[Predicate] = None,
-                limit: Optional[int] = None,
-                projection: Optional[List[str]] = None,
-                blob_parallelism: Optional[int] = None,
-                read_type: Optional[List[DataField]] = None,
-                include_row_kind: bool = False,
-                parallelism: int = 1,
-                ordered: bool = False):
-    """Run one Core read; ``ordered`` retains the supplied split order."""
-    read_splits = _prepare_native_read(
-        table,
-        predicate=predicate,
-        limit=limit,
-        projection=projection,
-        blob_parallelism=blob_parallelism,
-        read_type=read_type,
-        include_row_kind=include_row_kind)
-    return read_splits(splits, parallelism=parallelism, ordered=ordered)
+def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
+    """Apply the public read configuration once and stream from Rust."""
+    batches = _table_reader(read, blob_parallelism).read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    return project_reader(batches, read)
+
+
+def project_reader(reader, read):
+    if read.output_projection is None:
+        return reader
+    columns = read.output_projection.columns
+    if all(path == [name] for name, path in columns):
+        names = [name for name, _ in columns]
+        return reader.project(['rowkind', *names] if read.include_row_kind else names)
+
+    aliases = {name: path[0] if len(path) == 1 else tuple(path) for name, path in columns}
+    if read.include_row_kind:
+        # The leading transport field must not overwrite a user's alias.
+        kind = read._row_kind_column
+        while kind in aliases:
+            kind = '_' + kind
+        aliases = {kind: 'rowkind', **aliases}
+    return reader.project(aliases)
 
 
 class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
+    @staticmethod
+    def rebatch(batches, batch_size):
+        from pypaimon_rust.data import rebatch
+        return rebatch(batches, batch_size)
+
+    @staticmethod
+    def shuffle_batches(batches, buffer_size, seed, *, batch_size=None):
+        from pypaimon_rust.data import shuffle_batches
+        return shuffle_batches(batches, buffer_size, seed, batch_size=batch_size)
+
+    @staticmethod
+    def shuffle_rows(rows, buffer_size, seed):
+        from pypaimon_rust.data import shuffle_rows
+        return shuffle_rows(rows, buffer_size, seed)
+
+    @staticmethod
+    def plan_input(plan):
+        from pypaimon.execution.native.read.plan import captured_plan
+        captured = captured_plan(plan)
+        return captured if captured is not None else plan.splits()
+
+    @staticmethod
+    def supports_row_id_projection(read):
+        return True
+
+    @staticmethod
+    def preload_torch_descriptors(dataset, max_bytes):
+        from pypaimon.read.plan import Plan
+        from pypaimon.read.split import DataSplit
+        from pypaimon.schema.data_types import is_blob_type
+
+        read = dataset.table_read
+        projection = read.output_projection
+        if projection and (projection.named or projection.columns != [(f.name, [f.name]) for f in read.read_type]):
+            raise ValueError("cache_blob_descriptors requires a flat projection")
+        if not isinstance(dataset.splits, Plan) and any(not isinstance(s, DataSplit) for s in dataset.splits):
+            raise ValueError("cache_blob_descriptors requires unrestricted splits")
+        data = dataset._row_id_index.preload_blob_descriptors(_table_reader(read), max_bytes)
+        name = next(field.name for field in read.read_type if is_blob_type(field.type))
+        return data.combine_chunks(), name, data.nbytes
+
+    @staticmethod
+    def read_cached_blobs(dataset, refs):
+        limit = min(dataset.table_read._MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
+        return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
+
+    @staticmethod
+    def read_torch_rows(dataset, row_ids):
+        batch, take = read_row_ids(dataset._row_id_read, dataset._row_id_index, row_ids, -1,
+                                   blob_parallelism=dataset._blob_parallelism, exact=True)
+        return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
+
     def __init__(self, read):
         self._read = read
+
+    def _materialize(self, splits, parallelism=None, blob_parallelism=None):
+        with self._arrow_reader(splits, parallelism, blob_parallelism, ordered=True) as reader:
+            return reader.read_all()
+
+    def to_arrow_batch_reader(self, splits, parallelism=None, blob_parallelism=None):
+        return self._arrow_reader(splits, parallelism, blob_parallelism, ordered=False)
+
+    managed_arrow_batch_reader = to_arrow_batch_reader
+
+    def _arrow_reader(self, splits, parallelism, blob_parallelism, *, ordered):
+        reader = self.read_batches(splits, parallelism=parallelism, blob_parallelism=blob_parallelism,
+                                   ordered=ordered)
+        if self._read.include_row_kind:
+            # Row kind is positional, even when a projection repeats field names.
+            names = reader.schema.names
+            if names[0] != self._read._row_kind_column:
+                reader.rename_columns([self._read._row_kind_column, *names[1:]])
+        return pa.RecordBatchReader.from_stream(reader)
 
     def read_batches(
             self,
             splits: List[Split],
-            schema: pyarrow.Schema,
             parallelism: Optional[int] = None,
             blob_parallelism=1,
             ordered: bool = False):
-        """Return Rust-read batches, or ``None`` when this read must fall back."""
+        """Read batches using the selected Rust table."""
         read = self._read
-        if not read.table.options.native_read_enabled():
-            return self._fallback("read.native.enabled is false")
-        if read.table.options.file_format() not in _NATIVE_READ_FILE_FORMATS:
-            return self._fallback(
-                "the table file format is not supported")
-        if not splits:
-            return []
-        if not self._blob_view_supported():
-            return self._fallback(
-                "the table uses an unsupported BLOB view")
-        try:
-            if not self._orc_shared_shredding_supported(splits):
-                return self._fallback("ORC shared-shredding MAP columns require the Python reader")
-            from pypaimon.execution.native.read.split_adapter import native_split_from_python
-        except Exception as e:
-            runtime._raise_if_native_fork_safety_error(e)
-            return self._fallback(str(e), e, log=True)
-        rust_splits = []
-        for split in splits:
-            # A normal file in a different row range cannot anchor a dedicated update.
-            if read.table.options.data_evolution_enabled() and any(map(is_dedicated, split.files)):
-                if len(split.files) == 1:
-                    needs_merge = (DataFileMeta.is_vector_file(split.files[0].file_name)
-                                   or any(f.id == SpecialFields.SEQUENCE_NUMBER.id for f in read._scan_read_type))
-                else:
-                    needs_merge = any(all(map(is_dedicated, group)) for group in row_id_groups(split.files))
-                if needs_merge:
-                    return self._fallback("unanchored BLOB or vector updates require the Python reader")
-            if not self._split_files_supported(split):
-                return self._fallback(
-                    "a split contains a file unsupported by the native reader")
-            rust_split = getattr(split, '_native_split', None)
-            if rust_split is None:
-                try:
-                    rust_split = native_split_from_python(split, ranges_use_row_ids=(
-                        read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()))
-                except Exception as e:
-                    return self._fallback(
-                        "native split conversion failed: %s" % e,
-                        e,
-                        log=True)
-            rust_splits.append(rust_split)
+        read._resolve_blob_parallelism(blob_parallelism)
+        parallelism = read._resolve_parallelism(parallelism)
+        from pypaimon_rust import Plan
+        if not isinstance(splits, Plan):
+            from pypaimon.execution.native.read.split_adapter import read_split
+            use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
+            splits = [read_split(split, use_ids) for split in splits]
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
-        effective = 1 if parallelism is None else parallelism
         try:
-            batches = native_read(
-                read.table, rust_splits,
-                parallelism=effective,
-                ordered=ordered,
-                **self._read_kwargs(blob_parallelism))
+            return native_read(
+                read, splits, parallelism=parallelism,
+                ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
-            return self._fallback(str(error), error, log=True)
-        return self.convert_batches(batches, schema)
-
-    def _fallback(self, reason, error=None, log=False):
-        from pypaimon.read.read_dispatch import native_read_fallback
-        return native_read_fallback(self._read, reason, error, log)
-
-    def _read_kwargs(self, blob_parallelism=None):
-        read = self._read
-        kwargs = {
-            'predicate': read.predicate,
-            'limit': read.limit,
-        }
-        if blob_parallelism is not None:
-            kwargs['blob_parallelism'] = blob_parallelism
-        kwargs['read_type'] = read.read_type
-        if read.include_row_kind:
-            kwargs['include_row_kind'] = True
-        return kwargs
-
-    @staticmethod
-    def _split_files_supported(split):
-        for data_file in split.files:
-            file_name = data_file.file_name.lower()
-            if (not file_name.endswith(_NATIVE_READ_FILE_SUFFIXES)
-                    and not file_name.endswith(_NATIVE_BLOB_FILE_SUFFIXES)):
-                return False
-        return True
-
-    def _orc_shared_shredding_supported(self, splits):
-        # Rust 0.5.0 cannot restore Java's ORC shared-shredding MAP metadata.
-        # Check retained files and schemas: current write options may have changed.
-        table = self._read.table
-        if not any(isinstance(field.type, MapType) for field in table.fields):
-            return True
-        schema_ids = {file.schema_id for split in splits for file in split.files
-                      if file.file_name.lower().endswith('.orc')}
-        if not schema_ids:
-            return True
-        if any(table.options.map_storage_layout(field.name) == 'shared-shredding' for field in table.fields):
-            return False
-        for schema_id in schema_ids:
-            schema = table.schema_manager.get_schema(schema_id)
-            options = CoreOptions.from_dict(schema.options)
-            if any(options.map_storage_layout(field.name) == 'shared-shredding' for field in schema.fields):
-                return False
-        return True
-
-    def convert_batches(self, batches, schema):
-        read = self._read
-        failure = None
-        try:
-            for batch in batches:
-                if batch.num_rows == 0:
-                    continue
-                batch = self._prepare_batch(batch)
-                batch = read._project_batch_to_output(batch)
-                yield read._try_to_pad_batch_by_schema(batch, schema)
-        except BaseException as error:
-            failure = error
             raise
-        finally:
-            close_read_source(batches, failure)
-
-    def _prepare_batch(self, batch):
-        read = self._read
-        if read.include_row_kind and 'rowkind' in batch.schema.names:
-            index = batch.schema.get_field_index('rowkind')
-            batch = batch.rename_columns([
-                read._row_kind_column if position == index else name
-                for position, name in enumerate(batch.schema.names)
-            ])
-        if read.nested_name_paths:
-            batch = self._flatten_nested_batch(batch)
-        return batch
-
-    def _flatten_nested_batch(self, batch):
-        read = self._read
-        _, paths = read._reader_adapter()
-        # Rust already evaluated the complete predicate and projected away
-        # filter-only fields. Flatten just the user output dependencies; the
-        # Python split reader retains the additional adapter inputs internally.
-        outputs = adapter_output_paths(read.output_projection, read._adapter_read_type, paths)
-        needed = {path[0] for _, path in outputs}
-        fields_and_paths = [(field, path) for field, path in zip(read._adapter_read_type, paths)
-                            if field.name in needed]
-        adapter_fields = [field for field, _ in fields_and_paths]
-        paths = [path for _, path in fields_and_paths]
-        arrays = [extract_array(batch, path) for path in paths]
-        fields = list(read_arrow_schema(adapter_fields))
-        # Authorization can mask a NOT NULL field. Keep the captured source
-        # nullability when flattening, including whole-parent/MAP projections.
-        projected = output_schema(batch.schema, OutputProjection([
-            (field.name, path) for field, path in zip(fields, paths)]))
-        fields = [field.with_nullable(field.nullable or projected[i].nullable) for i, field in enumerate(fields)]
-        if read.include_row_kind:
-            arrays.insert(0, batch.column(read._row_kind_column))
-            fields.insert(0, batch.schema.field(read._row_kind_column))
-        return pyarrow.RecordBatch.from_arrays(arrays, schema=pyarrow.schema(fields))
-
-    def _blob_view_supported(self) -> bool:
-        read = self._read
-        from pypaimon.execution.native.table import _native_blob_view_supported
-        return _native_blob_view_supported(read.table, (field.name for field in read._scan_read_type))
 
     def read_rows(self, splits):
         read = self._read
@@ -279,11 +176,10 @@ class NativeTableRead:
         read = copy(read)
         read.include_row_kind = True
         read._row_kind_column = 'rowkind'
-        schema = read._add_row_kind_to_schema(read._output_arrow_schema(splits), read._row_kind_column)
         fields = output_fields(read.read_type, read.output_projection)
-        batches = NativeTableRead(read).read_batches(splits, schema, parallelism=1, ordered=True)
-        if batches is None:
-            return None
+        if not splits:
+            return iter(())
+        batches = NativeTableRead(read).read_batches(splits, parallelism=1, ordered=True)
 
         def rows():
             failure = None

@@ -174,7 +174,7 @@ write_paimon(
 `write_paimon` opens its own catalog, resolves the table, and commits the
 write through Daft's DataSink API.
 
-With `write.native.enabled=true`, primary-key writes use Rust for fixed-bucket
+With `native.enabled=true` on the catalog, primary-key writes use Rust for fixed-bucket
 routing and for both stages of dynamic-bucket assignment: input hashing and
 restoring HASH indexes from the captured writer snapshot. Daft still schedules
 and groups the input so one writer owns each partition/bucket. Overwrite starts

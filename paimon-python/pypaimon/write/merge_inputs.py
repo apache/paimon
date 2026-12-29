@@ -18,12 +18,12 @@
 
 """Shared MERGE input validation and normalization without table execution."""
 
-from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
 from pypaimon.table.special_fields import SpecialFields
+from pypaimon.table.table import Table
 from pypaimon.write.merge_types import (
     LiteralValue,
     OnSpec,
@@ -34,25 +34,16 @@ from pypaimon.write.merge_types import (
 )
 
 
-@dataclass(frozen=True)
-class _PrepareCtx:
-    target_on_cols: List[str]
-    source_on_cols: List[str]
-    settable_field_names: List[str]
-    full_target_field_names: List[str]
-    update_pa_schema: pa.Schema
-    full_pa_schema: pa.Schema
-    is_self_merge: bool = False
-
-
 def _prepare(
     target_table,
     source,
     when_matched,
     when_not_matched,
-    on,
+    target_on_cols,
+    source_on_cols,
+    is_self_merge,
     *,
-    source_schema=None,
+    source_names=None,
     source_loader=None,
 ):
     if not when_matched and not when_not_matched:
@@ -68,23 +59,6 @@ def _prepare(
                     "Clause at index {} has no condition, making subsequent "
                     "clauses unreachable.".format(label, i)
                 )
-
-    target_on_cols, source_on_cols = _normalize_on(on)
-    if not target_table.options.data_evolution_enabled():
-        raise ValueError(
-            "merge_into requires 'data-evolution.enabled' = 'true' on target table."
-        )
-    if not target_table.options.row_tracking_enabled():
-        raise ValueError(
-            "merge_into requires 'row-tracking.enabled' = 'true' on target table."
-        )
-    if any(c.delete for c in when_matched) and not (
-        target_table.options.deletion_vectors_enabled(False)
-    ):
-        raise ValueError(
-            "merge_into DELETE requires 'deletion-vectors.enabled' = "
-            "'true' on target table."
-        )
 
     full_target_field_names = list(target_table.field_names)
     settable_field_names = list(full_target_field_names)
@@ -151,26 +125,22 @@ def _prepare(
             _NormalizedClause(spec=spec, condition=c.condition)
         )
 
-    is_self_merge = _is_self_merge(
-        target_table, source, target_on_cols, source_on_cols
-    )
     if is_self_merge and not_matched_specs:
         raise ValueError(
             "Self-merge (source == target with ON _ROW_ID) does not "
             "support WHEN NOT MATCHED clauses."
         )
 
+    source_table = None
     if is_self_merge:
-        source_table = None
         source_col_names = set(full_target_field_names) | set(source_on_cols)
     else:
-        # Native table input needs schema validation without Python I/O.
-        source_table = (source_schema.empty_table() if source_schema is not None
-                        else (source_loader(source, source_on_cols)
-                              if source_loader is not None
-                              else _normalize_memory_source(source)))
-        _validate_source_on_cols(source_table, source_on_cols)
-        source_col_names = set(source_table.schema.names)
+        if source_names is None:
+            source_table = (source_loader(source, source_on_cols) if source_loader is not None
+                            else _normalize_memory_source(source))
+            source_names = source_table.schema.names
+        source_col_names = set(source_names)
+        _validate_source_on_cols(source_col_names, source_on_cols)
 
     _validate_source_has_target_cols(
         source_col_names, matched_specs + not_matched_specs
@@ -196,25 +166,7 @@ def _prepare(
                             "condition references unknown target column '{}'"
                             .format(col)
                         )
-
-    from pypaimon.schema.data_types import PyarrowFieldParser
-
-    full_pa_schema = PyarrowFieldParser.from_paimon_schema(
-        target_table.table_schema.fields
-    )
-    update_pa_schema = pa.schema(
-        [full_pa_schema.field(c) for c in settable_field_names]
-    )
-    ctx = _PrepareCtx(
-        target_on_cols=target_on_cols,
-        source_on_cols=source_on_cols,
-        settable_field_names=settable_field_names,
-        full_target_field_names=full_target_field_names,
-        update_pa_schema=update_pa_schema,
-        full_pa_schema=full_pa_schema,
-        is_self_merge=is_self_merge,
-    )
-    return source_table, matched_specs, not_matched_specs, ctx
+    return source_table, matched_specs, not_matched_specs
 
 
 def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:
@@ -227,58 +179,6 @@ def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:
     if not target_cols:
         raise ValueError("'on' must be non-empty.")
     return target_cols, source_cols
-
-
-def _union_update_cols(clauses: List[_NormalizedClause]) -> List[str]:
-    seen: List[str] = []
-    seen_set: set = set()
-    for clause in clauses:
-        for col in clause.spec.keys():
-            if col not in seen_set:
-                seen.append(col)
-                seen_set.add(col)
-    return seen
-
-
-def _needed_target_cols(
-    clauses: List[_NormalizedClause],
-    on: Sequence[str],
-    update_cols: Sequence[str],
-    all_target_cols: Sequence[str],
-) -> list:
-    # Target needs only: join keys, t.col refs, and cols that may fall back
-    # (not set by every clause). Cols all clauses set from source aren't read.
-    needed = set(on)
-    set_by_all = set(update_cols)
-    for clause in clauses:
-        for value in clause.spec.values():
-            if isinstance(value, TargetColumnRef):
-                needed.add(value.column)
-        set_by_all &= set(clause.spec.keys())
-    needed |= set(update_cols) - set_by_all
-    return [c for c in all_target_cols if c in needed]
-
-
-def _resolve_target_projection(
-    clauses: List[_NormalizedClause],
-    target_on: Sequence[str],
-    update_cols: Sequence[str],
-    target_field_names: Sequence[str],
-    callable_columns: Optional[Sequence[str]] = None,
-) -> list:
-    needed = set(_needed_target_cols(
-        clauses, target_on, update_cols, target_field_names,
-    ))
-    if any(callable(value) and not isinstance(value, type)
-           for clause in clauses for value in clause.spec.values()):
-        needed.update(target_field_names if callable_columns is None else callable_columns)
-    if any(c.condition is not None for c in clauses):
-        from pypaimon.write.merge_condition import extract_target_columns
-        target_set = set(target_field_names)
-        for clause in clauses:
-            if clause.condition is not None:
-                needed |= extract_target_columns(clause.condition) & target_set
-    return [c for c in target_field_names if c in needed]
 
 
 def _normalize_set_spec(
@@ -372,8 +272,7 @@ def _validate_source_has_target_cols(
         )
 
 
-def _validate_source_on_cols(source_table: pa.Table, on: Sequence[str]) -> None:
-    names = set(source_table.schema.names)
+def _validate_source_on_cols(names, on: Sequence[str]) -> None:
     missing = [c for c in on if c not in names]
     if missing:
         raise ValueError(
@@ -397,29 +296,17 @@ def _is_self_merge(target_table, source, target_on, source_on) -> bool:
 
 def _has_selected_read_view(table):
     from pypaimon.snapshot.time_travel_util import SCAN_KEYS
-    return ('_read_snapshot' in vars(table)
-            or any(key in table.table_schema.options for key in SCAN_KEYS))
+    return table.is_snapshot_pinned() or not set(SCAN_KEYS).isdisjoint(table.options())
 
 
 def _is_table_like(obj) -> bool:
-    return hasattr(obj, "new_read_builder") and hasattr(obj, "snapshot_manager")
+    return isinstance(obj, Table)
 
 
 def _same_table(left, right) -> bool:
     if left is right:
         return True
-    return (
-        getattr(left, "table_path", None) == getattr(right, "table_path", None)
-        and str(getattr(left, "identifier", "")) == str(
-            getattr(right, "identifier", "")
-        )
-        and _current_branch(left) == _current_branch(right)
-    )
-
-
-def _current_branch(table):
-    current_branch = getattr(table, "current_branch", None)
-    return current_branch() if current_branch is not None else None
+    return left.location() == right.location() and left.identifier == right.identifier
 
 
 def _normalize_memory_source(source: Any) -> pa.Table:

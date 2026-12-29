@@ -27,8 +27,10 @@ import struct
 import sys
 import types
 import unittest
-from typing import Iterator, List, Optional, Tuple
+from typing import List, Optional
 from unittest import mock
+
+import pytest
 
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
@@ -86,6 +88,10 @@ def boost_query(positive, negative, negative_boost):
 # ----------------------------- table stubs ---------------------------------
 
 
+# These fixtures use Python index readers and synthetic table metadata.
+pytestmark = pytest.mark.python_only
+
+
 class _StubSchema:
     def __init__(self):
         self.options = {}
@@ -94,8 +100,11 @@ class _StubSchema:
 class _StubTable:
     """Minimal FileStoreTable stand-in."""
 
+    from pypaimon.execution.python.read.search import factories as _search
+
     def __init__(self, fields, entries, partition_fields=None):
         self.fields = fields
+        self.primary_keys: List[str] = []
         self.partition_keys_fields = partition_fields or []
         self.partition_keys: List[str] = [
             f.name for f in self.partition_keys_fields]
@@ -217,10 +226,9 @@ def _install_raw_vector_read_builder(table, vector_column_name, row_id_to_vector
                 "_ROW_ID": pa.array(row_ids, type=pa.int64()),
             })
 
-        def _new_arrow_batch_reader(self, splits):
+        def _to_managed_arrow_batch_reader(self, splits):
             table = self.to_arrow(splits)
-            batches = (batch for batch in table.to_batches(max_chunksize=2))
-            return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+            return table.to_reader(max_chunksize=2)
 
     class _Builder:
         def with_partition_filter(self, predicate):
@@ -607,7 +615,7 @@ class LuminaOptionsTest(unittest.TestCase):
         self.assertEqual("128", merged["hnsw.ef_search"])
 
 
-class NativeFullTextIndexOptionsTest(unittest.TestCase):
+class FullTextIndexOptionsTest(unittest.TestCase):
     """Native full-text option metadata."""
 
     def test_empty_metadata_uses_empty_options(self):
@@ -1122,7 +1130,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         captured_io_metas = []
 
         def _capture_create(index_type, file_io, index_path,
-                            index_io_meta_list, options=None):
+                            index_io_meta_list, options=None, *, metric_only=False):
             captured_io_metas.append(list(index_io_meta_list))
 
             class _FakeReader:
@@ -1191,7 +1199,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         captured = []
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader:
                 def visit_vector_search(self_inner, vs):
                     captured.append(vs.include_row_ids)
@@ -1241,7 +1249,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         captured = []
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader(GlobalIndexReader):
                 def visit_batch_vector_search(self_inner, bvs):
                     captured.append(bvs.include_row_ids)
@@ -1281,7 +1289,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         captured_searches = []
 
         def _capture_create(index_type, file_io, index_path,
-                            index_io_meta_list, options=None):
+                            index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader:
                 def visit_vector_search(self_inner, vs):
                     captured_searches.append(vs)
@@ -1324,7 +1332,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         captured_limits = []
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader:
                 def visit_vector_search(self_inner, vs):
                     captured_limits.append(vs.limit)
@@ -1380,7 +1388,7 @@ class VectorSearchFilterTest(unittest.TestCase):
         captured_limits = []
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader:
                 def visit_vector_search(self_inner, vs):
                     captured_limits.append(vs.limit)
@@ -1440,25 +1448,19 @@ class VectorSearchFilterTest(unittest.TestCase):
             DictBasedScoredIndexResult,
         )
 
-        class _Options:
-            options = Options({"ivf.refine_factor": "2"})
-
-            def vector_index_search_mode(self_inner):
-                return CoreOptions(self_inner.options).vector_index_search_mode()
-
         entry = _entry(None, field_id=1, index_type="ivf-pq",
                        file_name="vec.index", row_range_start=0,
                        row_range_end=9)
         table = _StubTable(fields=[self.id_field, self.embedding_field],
                            entries=[entry])
-        table.options = _Options()
+        table.options = CoreOptions(Options({"ivf.refine_factor": "2"}))
         _patch_snapshot(self, [entry])
         _install_raw_vector_read_builder(
             table, "embedding", {i: [float(i)] for i in range(10)})
         captured_limits = []
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader:
                 def visit_vector_search(self_inner, vs):
                     captured_limits.append(vs.limit)
@@ -2539,7 +2541,7 @@ class VectorSearchPartitionedFilterTest(unittest.TestCase):
         searches = []
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader:
                 def visit_vector_search(self_inner, search):
                     searches.append(search)
@@ -2660,6 +2662,18 @@ class VectorSearchPartitionedFilterTest(unittest.TestCase):
                 self.assertEqual(
                     ["vec-pt2.index"],
                     [f.file_name for f in splits[0].vector_index_files])
+
+    def test_none_keeps_full_text_and_hybrid_partition_filters(self):
+        from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
+        from pypaimon.table.source.hybrid_search_builder import HybridSearchBuilderImpl
+
+        predicate = PredicateBuilder(self.table.fields).equal("pt", 2)
+        for builder_class in (FullTextSearchBuilderImpl, HybridSearchBuilderImpl):
+            builder = builder_class(self.table).with_partition_filter(predicate)
+            previous = builder._partition_filter
+            self.assertIsNotNone(previous)
+            self.assertIs(builder, builder.with_partition_filter(None))
+            self.assertIs(previous, builder._partition_filter)
 
     def test_with_partition_filter_rejects_non_partition_field(self):
         """Non-partition conjuncts would be silently dropped by the splitter,
@@ -2872,7 +2886,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         _patch_snapshot(self, entries)
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             row_id = index_io_meta_list[0].file_name
             row_id = int(row_id.split("-")[1].split(".")[0])
 
@@ -2928,7 +2942,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table = _StubTable(fields=[embedding_field], entries=[entry])
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader:
                 def visit_vector_search(self_inner, vs):
                     return _completed_future(
@@ -2980,7 +2994,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table = _StubTable(fields=[embedding_field], entries=[entry])
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader(GlobalIndexReader):
                 def visit_vector_search(self_inner, vs):
                     row_id = int(vs.vector[0])
@@ -3036,14 +3050,14 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             table, limit=2, vector_column=embedding_field,
             query_vector=[1.0], filter_=filter_pred)
 
-        offset_reader = mock.Mock()
-        with mock.patch.object(reader, '_open_offset_reader', return_value=(None, offset_reader)):
+        with mock.patch('pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader.'
+                        'LuminaVectorGlobalIndexReader', autospec=True) as create:
             indexed, raw = reader._prepare_search_splits([split], None)
         self.assertEqual([], indexed)
         self.assertEqual(1, len(raw))
         self.assertEqual([Range(0, 4)], raw[0].row_ranges)
         self.assertEqual('lumina-vector-ann', raw[0].index_type)
-        offset_reader.close.assert_called_once()
+        create.return_value.close.assert_called_once_with()
 
     def test_raw_search_uses_partition_filter_and_index_type_metric(self):
         import pyarrow as pa
@@ -3083,12 +3097,11 @@ class VectorSearchManySplitsTest(unittest.TestCase):
             def _resolve_parallelism(self, parallelism: Optional[int], num_splits: int) -> int:
                 return 1
 
-            def _new_arrow_batch_reader(
+            def _to_managed_arrow_batch_reader(
                     self, splits: List[Split]
-            ) -> Tuple[pa.ipc.RecordBatchReader, Iterator[pa.RecordBatch]]:
+            ) -> pa.RecordBatchReader:
                 table = self.to_arrow(splits)
-                batches = iter(table.to_batches())
-                return pa.ipc.RecordBatchReader.from_batches(table.schema, batches), batches
+                return table.to_reader()
 
         class _Builder:
             def with_partition_filter(self_inner, predicate):
@@ -3186,8 +3199,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table.copy_without_time_travel.reset_mock()
         result = reader.read([split])
 
-        table.copy_without_time_travel.assert_called_once_with({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        table.copy_without_time_travel.assert_not_called()
         self.assertEqual([1], sorted(list(result.results())))
 
     def test_read_batch_does_not_reuse_snapshot_from_previous_plan(self):
@@ -3216,8 +3228,7 @@ class VectorSearchManySplitsTest(unittest.TestCase):
         table.copy_without_time_travel.reset_mock()
         results = reader.read_batch([split])
 
-        table.copy_without_time_travel.assert_called_once_with({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+        table.copy_without_time_travel.assert_not_called()
         self.assertEqual([1], sorted(list(results[0].results())))
 
     def test_read_plan_clears_conflicting_time_travel_options(self):
@@ -3513,7 +3524,7 @@ class BatchVectorSearchTest(unittest.TestCase):
         # fan-out; it routes each query vector to a row id derived from the
         # vector itself, so result i must reflect query_vectors[i].
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader(GlobalIndexReader):
                 def visit_vector_search(self_inner, vs):
                     row_id = int(vs.vector[0])
@@ -3566,7 +3577,7 @@ class BatchVectorSearchTest(unittest.TestCase):
         # A reader that implements native batch must be driven through one
         # batch call per split, not per-vector single calls.
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader(GlobalIndexReader):
                 def visit_vector_search(self_inner, vs):
                     calls["single"] += 1
@@ -3623,7 +3634,7 @@ class BatchVectorSearchTest(unittest.TestCase):
         captured_limits = []
 
         def _fake_create(index_type, file_io, index_path,
-                         index_io_meta_list, options=None):
+                         index_io_meta_list, options=None, *, metric_only=False):
             class _FakeReader(GlobalIndexReader):
                 def vector_metric(self_inner):
                     return "l2"

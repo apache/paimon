@@ -20,6 +20,8 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.table_factory import is_rust_table
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
 
@@ -30,11 +32,7 @@ SCHEMA = pa.schema([('id', pa.int64()), ('v', pa.string())])
 def catalog(tmp_path, request):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
     catalog.create_database('default', True)
-    options = {
-        'write.native.enabled': 'false',
-        'read.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false',
-    }
+    options = {}
     primary_keys = []
     if request.param == 'pk':
         options['bucket'] = '1'
@@ -73,7 +71,12 @@ def _overwrite(catalog, rows):
 def _read(catalog):
     table = catalog.get_table('default.t').copy({'scan.mode': 'latest-delta'})
     builder = table.new_read_builder()
-    plan = builder.new_scan().plan()
+    scan = builder.new_scan()
+    plan = scan.plan()
+    if is_rust_table(table):
+        from pypaimon.execution.native.read.plan import NativeTableScan
+        assert isinstance(scan._execution, NativeTableScan)
+        assert scan._execution.plan_files(False, False) is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 
@@ -103,3 +106,83 @@ def test_latest_delta_on_empty_table_is_empty(catalog):
 
     assert plan.snapshot_id is None
     assert rows == []
+
+
+def test_latest_delta_blob_only_positions(tmp_path):
+    from contextlib import closing
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    data = pa.table({'id': [10, 11], 'image': pa.array([b'a', b'b'], pa.large_binary())})
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_write()) as writer, closing(builder.new_commit()) as commit:
+        writer.write_arrow(data)
+        commit.commit(writer.prepare_commit())
+    table.create_global_index('id', index_type='bitmap')
+    builder = table.new_batch_write_builder()
+    with closing(builder.new_commit()) as commit:
+        commit.commit(builder.new_update().new_update_by_row_id().update_columns(
+            pa.table({'_ROW_ID': [0, 1], 'image': pa.array([b'x', b'y'], pa.large_binary())}), ['image']))
+    reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder().with_projection(
+        ['_ROW_ID', 'image'])
+    for scan, row_id in [(reader.new_scan().with_slice(0, 1), 0), (reader.new_scan().with_shard(1, 2), 1)]:
+        assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
+            '_ROW_ID': [row_id], 'image': [[b'x', b'y'][row_id]]}
+
+    # Accessing the public file scanner must not enable snapshot index pruning.
+    reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder()
+    reader.with_filter(reader.new_predicate_builder().is_null('id'))
+    scan = reader.new_scan()
+    scan.file_scanner.limit = 2
+    assert reader.new_read().to_arrow(scan.plan().splits()).to_pydict() == {
+        'id': [None, None], 'image': [b'x', b'y']}
+    assert scan.file_scanner.is_streaming and not scan.file_scanner.skip_level0
+
+
+def test_latest_delta_keeps_only_updated_data_evolution_columns(tmp_path):
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    data = pa.table({
+        'id': [10, 11],
+        'embedding': pa.array([[1., 2.], [3., 4.]], pa.list_(pa.float32(), 2)),
+        'image': pa.array([b'a', b'b'], pa.large_binary()),
+    })
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(data.schema, options={
+        'row-tracking.enabled': 'true',
+        'data-evolution.enabled': 'true',
+        'vector.file.format': 'parquet',
+    }), False)
+    table = catalog.get_table('default.t')
+    builder = table.new_batch_write_builder()
+    for columns in [['id'], ['embedding', 'image']]:
+        writer, commit = builder.new_write().with_write_type(columns), builder.new_commit()
+        try:
+            writer.write_arrow(data.select(columns))
+            messages = writer.prepare_commit()
+            if 'id' not in columns:
+                for message in messages:
+                    for file in message.new_files:
+                        file.first_row_id = 0
+            commit.commit(messages)
+        finally:
+            writer.close()
+            commit.close()
+
+    reader = table.copy({'scan.mode': 'latest-delta'}).new_read_builder().with_projection(
+        ['id', 'embedding', 'image', '_ROW_ID', '_SEQUENCE_NUMBER'])
+    scan = reader.new_scan()
+    plan = scan.plan()
+    if isinstance(table, RustTable):
+        from pypaimon.execution.native.read.plan import NativeTableScan
+        assert isinstance(scan._execution, NativeTableScan)
+    assert plan.snapshot_id == 2
+    assert all(s.is_streaming for s in plan.splits())
+    assert reader.new_read().to_arrow(plan.splits()).to_pydict() == {
+        'id': [None, None], 'embedding': [[1., 2.], [3., 4.]], 'image': [b'a', b'b'],
+        '_ROW_ID': [0, 1], '_SEQUENCE_NUMBER': [2, 2],
+    }

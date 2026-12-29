@@ -25,6 +25,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.BlobAccessLogger;
 import org.apache.paimon.data.BlobArrayPlaceholder;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.BlobDescriptor;
@@ -71,6 +72,11 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
 import org.apache.paimon.utils.UriReader;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.appender.OutputStreamAppender;
+import org.apache.logging.log4j.core.layout.PatternLayout;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -79,7 +85,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import javax.annotation.Nonnull;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1116,6 +1124,146 @@ public class BlobTableTest extends TableTestBase {
                                         false))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("Cannot rename BLOB column");
+    }
+
+    @Test
+    void testBlobAccessLog() throws Exception {
+        createTableDefault();
+        FileStoreTable source = getTableDefault();
+        write(source, GenericRow.of(0, null, new BlobData(new byte[] {0})));
+        write(
+                source,
+                GenericRow.of(1, null, new BlobData(new byte[] {1})),
+                GenericRow.of(2, null, new BlobData(blobBytes)),
+                GenericRow.of(3, null, new BlobData(new byte[] {3})));
+        int fieldId = source.rowType().getFields().get(2).id();
+        Identifier viewId = identifier("access_view");
+        catalog.createTable(
+                viewId,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("image", DataTypes.BLOB())
+                        .options(schemaDefault().options())
+                        .option(CoreOptions.BLOB_VIEW_FIELD.key(), "image")
+                        .build(),
+                false);
+        FileStoreTable view = getTable(viewId);
+        write(view, GenericRow.of(1, Blob.fromView(new BlobViewStruct(identifier(), fieldId, 2L))));
+
+        FileStoreTable descriptors =
+                source.copy(Collections.singletonMap(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true"));
+
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        OutputStreamAppender appender =
+                OutputStreamAppender.newBuilder()
+                        .setName("blob-access-test")
+                        .setTarget(output)
+                        .setLayout(PatternLayout.newBuilder().withPattern("%msg%n").build())
+                        .build();
+        Logger logger = (Logger) LogManager.getLogger(BlobAccessLogger.class);
+        Level previousLevel = logger.getLevel();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            logger.setLevel(Level.DEBUG);
+            BlobDescriptor descriptor = readBlobs(descriptors, 2, 2, 2).get(0).toDescriptor();
+            assertThat(readBlobs(view, 1, 0, 0).get(0).toData()).isEqualTo(blobBytes);
+            assertThat(output.size()).isZero();
+
+            logger.setLevel(Level.TRACE);
+            String target =
+                    String.format(
+                            "source_table=%s field_id=%s", identifier().getFullName(), fieldId);
+            Function<Long, String> contentLog =
+                    id -> String.format("event=CONTENT_ACCESS %s row_id=%d%n", target, id);
+            String contentEvent = contentLog.apply(2L);
+            String descriptorEvent = String.format("event=DESCRIPTOR_ACCESS %s row_id=2%n", target);
+
+            assertThat(readBlobs(source, 2, 2, 2).get(0).toData()).isEqualTo(blobBytes);
+            assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(contentEvent);
+            output.reset();
+
+            // Select positions 0 and 2 in the second Blob file (firstRowId = 1).
+            ReadBuilder sparse =
+                    new RowTrackingTable(source)
+                            .newReadBuilder()
+                            .withProjection(new int[] {3, 2})
+                            .withRowRanges(Arrays.asList(new Range(1, 1), new Range(3, 3)));
+            List<Long> rowIds = new ArrayList<>();
+            sparse.newRead()
+                    .createReader(sparse.newScan().plan())
+                    .forEachRemaining(
+                            row -> {
+                                long rowId = row.getLong(0);
+                                assertThat(row.getBlob(1).toData()).containsExactly((byte) rowId);
+                                rowIds.add(rowId);
+                            });
+            assertThat(rowIds).isEqualTo(Arrays.asList(1L, 3L));
+            assertThat(output.toString(StandardCharsets.UTF_8.name()))
+                    .isEqualTo(rowIds.stream().map(contentLog).collect(Collectors.joining()));
+            output.reset();
+
+            List<Blob> refs = readBlobs(descriptors, 2, 1, 2);
+            assertThat(output.size()).isZero();
+            // Access the previous row after the reader has advanced.
+            assertThat(refs.get(0).toData()).containsExactly((byte) 1);
+            assertThat(output.toString(StandardCharsets.UTF_8.name()))
+                    .isEqualTo(contentLog.apply(1L));
+            output.reset();
+
+            Blob ref = refs.get(1);
+            assertThat(ref.toDescriptor()).isEqualTo(descriptor);
+            assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(descriptorEvent);
+            try (SeekableInputStream stream = ref.newInputStream()) {
+                assertThat(stream.getPos()).isZero();
+            }
+            assertThat(output.toString(StandardCharsets.UTF_8.name()))
+                    .isEqualTo(descriptorEvent + contentEvent);
+            output.reset();
+
+            // The writer opens a bounded stream per value, reusing the underlying file stream.
+            Identifier copyId = identifier("access_copy");
+            createTable(copyId);
+            write(getTable(copyId), GenericRow.of(1, null, ref), GenericRow.of(2, null, ref));
+            assertThat(output.toString(StandardCharsets.UTF_8.name()).replace(descriptorEvent, ""))
+                    .isEqualTo(contentEvent + contentEvent);
+            output.reset();
+
+            Blob resolved = readBlobs(view, 1, 0, 0).get(0);
+            assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(descriptorEvent);
+            assertThat(resolved.toData()).isEqualTo(blobBytes);
+            assertThat(output.toString(StandardCharsets.UTF_8.name()))
+                    .isEqualTo(descriptorEvent + contentEvent);
+
+            output.reset();
+            Path blobFile = new Path(descriptor.uri());
+            source.fileIO().delete(blobFile, false);
+            assertThatThrownBy(ref::newInputStream).isInstanceOf(IOException.class);
+            assertThatThrownBy(ref::toData).hasCauseInstanceOf(IOException.class);
+            assertThat(output.size()).isZero();
+
+            // Opening the stream counts even if the payload is truncated.
+            byte[] truncated = new byte[Math.toIntExact(descriptor.offset()) + 1];
+            writeFile(source.fileIO(), blobFile, truncated);
+            assertThatThrownBy(ref::toData).hasCauseInstanceOf(IOException.class);
+            assertThat(output.toString(StandardCharsets.UTF_8.name())).isEqualTo(contentEvent);
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previousLevel);
+            appender.stop();
+        }
+    }
+
+    private static List<Blob> readBlobs(FileStoreTable table, int column, int from, int to)
+            throws IOException {
+        ReadBuilder builder = table.newReadBuilder().withProjection(new int[] {column});
+        builder.withRowRanges(Collections.singletonList(new Range(from, to)));
+        List<Blob> blobs = new ArrayList<>();
+        builder.newRead()
+                .createReader(builder.newScan().plan())
+                .forEachRemaining(row -> blobs.add(row.getBlob(0)));
+        assertThat(blobs.size()).isEqualTo(to - from + 1);
+        return blobs;
     }
 
     @Test

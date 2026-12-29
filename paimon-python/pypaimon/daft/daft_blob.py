@@ -20,12 +20,11 @@
 
 from __future__ import annotations
 
-import struct
-
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from pypaimon.daft.daft_compat import file_range_position_field, file_range_size_field
-from pypaimon.table.row.blob import BlobDescriptor
+from pypaimon.multimodal.blob_read import blob_codec, map_entries
 
 
 FILE_PHYSICAL_TYPE = pa.struct(
@@ -38,139 +37,60 @@ FILE_PHYSICAL_TYPE = pa.struct(
 )
 
 
-def _deserialize_one(data: bytes) -> tuple[str, int, int]:
-    """Deserialize a single BlobDescriptor -> (url, offset, length)."""
-    try:
-        descriptor = BlobDescriptor.deserialize(data)
-    except (struct.error, UnicodeDecodeError) as e:
-        raise ValueError("Invalid BlobDescriptor data") from e
-    return descriptor.uri, descriptor.offset, descriptor.length
-
-
-def blob_column_to_file_array(column: pa.Array, io_config_bytes: bytes | None = None) -> pa.Array:
-    """Convert a large_binary column of serialized BlobDescriptors to a File-compatible struct.
-
-    ``io_config_bytes`` (serialized IOConfig) is embedded into each File so native File ops carry
-    credentials; when None the io_config is left null and ops fall back to Daft's global IOConfig.
-    """
-    urls: list[str | None] = []
-    offsets: list[int | None] = []
-    lengths: list[int | None] = []
-
-    for value in column:
-        if value is None or not value.is_valid:
-            urls.append(None)
-            offsets.append(None)
-            lengths.append(None)
-        else:
-            raw = value.as_py()
-            uri, off, length = _deserialize_one(raw)
-            urls.append(uri)
-            offsets.append(off)
-            lengths.append(length)
-
-    n = len(urls)
-    if io_config_bytes is None:
-        io_configs: pa.Array = pa.nulls(n, type=pa.large_binary())
-    else:
-        # Only populate io_config for valid rows; keep null rows null.
-        io_configs = pa.array(
-            [io_config_bytes if u is not None else None for u in urls],
-            type=pa.large_binary(),
-        )
+def _files(column, config, file_io, *, nested):
+    locations = blob_codec(file_io).deserialize_blob_descriptors(column)
+    files, offsets, lengths = locations.flatten()
+    configs = pc.if_else(locations.is_valid(), pa.scalar(config, pa.large_binary()), None)
+    # Daft's top-level File uses a null URL. A null nested element must stay null itself.
     return pa.StructArray.from_arrays(
-        [
-            pa.array(urls, type=pa.large_utf8()),
-            io_configs,
-            pa.array(offsets, type=pa.int64()),
-            pa.array(lengths, type=pa.int64()),
-        ],
-        names=["url", "io_config", file_range_position_field(), file_range_size_field()],
+        [files.cast(pa.large_string()), configs, offsets, lengths],
+        fields=list(FILE_PHYSICAL_TYPE), mask=locations.is_null() if nested else None,
     )
+
+
+def blob_column_to_file_array(column: pa.Array, io_config_bytes: bytes | None = None, *, file_io=None) -> pa.Array:
+    """Convert serialized descriptors to Daft File structs with optional per-file credentials."""
+    return _files(column, io_config_bytes, file_io, nested=False)
+
+
+def _offsets(rows, values):
+    # Null starts encode null rows on all supported Arrow versions. Use visible
+    # lengths so slices and children hidden by a null parent match flatten().
+    sizes = pc.list_value_length(rows)
+    starts = pc.subtract(pc.cumulative_sum(sizes, skip_nulls=True), sizes)
+    return pa.concat_arrays([starts, pa.array([len(values)], type=sizes.type)])
 
 
 def blob_array_column_to_file_array(
     column: pa.Array,
     io_config_bytes: bytes | None = None,
+    *,
+    file_io=None,
 ) -> pa.Array:
     """Convert a list of serialized BlobDescriptors to a list of File structs."""
     if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)):
         raise TypeError(f"Expected a list column, but got {column.type}.")
-
-    rows = []
-    for row in column:
-        if row is None or not row.is_valid:
-            rows.append(None)
-            continue
-
-        files = []
-        for raw in row.as_py():
-            if raw is None:
-                files.append(None)
-                continue
-            uri, offset, length = _deserialize_one(raw)
-            files.append({
-                "url": uri,
-                "io_config": io_config_bytes,
-                file_range_position_field(): offset,
-                file_range_size_field(): length,
-            })
-        rows.append(files)
-
-    value_field = pa.field(
-        column.type.value_field.name,
-        FILE_PHYSICAL_TYPE,
-        nullable=column.type.value_field.nullable,
-        metadata=column.type.value_field.metadata,
+    large = pa.types.is_large_list(column.type)
+    field = column.type.value_field.with_type(FILE_PHYSICAL_TYPE)
+    values = _files(column.flatten(), io_config_bytes, file_io, nested=True)
+    return type(column).from_arrays(
+        _offsets(column, values), values, type=pa.large_list(field) if large else pa.list_(field),
     )
-    target_type = (
-        pa.large_list(value_field)
-        if pa.types.is_large_list(column.type)
-        else pa.list_(value_field)
-    )
-    return pa.array(rows, type=target_type)
 
 
 def blob_map_column_to_file_array(
     column: pa.Array,
     io_config_bytes: bytes | None = None,
+    *,
+    file_io=None,
 ) -> pa.Array:
     """Convert a map of serialized BlobDescriptors to a map of File structs."""
     if not pa.types.is_map(column.type):
         raise TypeError(f"Expected a map column, but got {column.type}.")
-
-    rows = []
-    for row in column:
-        if row is None or not row.is_valid:
-            rows.append(None)
-            continue
-
-        files = []
-        for key, raw in row.as_py():
-            if raw is None:
-                files.append((key, None))
-                continue
-            uri, offset, length = _deserialize_one(raw)
-            files.append((
-                key,
-                {
-                    "url": uri,
-                    "io_config": io_config_bytes,
-                    file_range_position_field(): offset,
-                    file_range_size_field(): length,
-                },
-            ))
-        rows.append(files)
-
-    item_field = pa.field(
-        column.type.item_field.name,
-        FILE_PHYSICAL_TYPE,
-        nullable=column.type.item_field.nullable,
-        metadata=column.type.item_field.metadata,
+    rows = map_entries(column)
+    entries = rows.flatten()
+    field = column.type.item_field.with_type(FILE_PHYSICAL_TYPE)
+    return pa.MapArray.from_arrays(
+        _offsets(rows, entries), entries.field(0), _files(entries.field(1), io_config_bytes, file_io, nested=True),
+        type=pa.map_(column.type.key_field, field, keys_sorted=column.type.keys_sorted),
     )
-    target_type = pa.map_(
-        column.type.key_field,
-        item_field,
-        keys_sorted=column.type.keys_sorted,
-    )
-    return pa.array(rows, type=target_type)

@@ -56,7 +56,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from pypaimon.execution.python.read.search.vector_scoring import Vector
-    from pypaimon.read.read_support import _ClosableArrowBatchReader
     from pypaimon.read.split import Split
     from pypaimon.read.table_read import TableRead
 
@@ -130,8 +129,10 @@ class AbstractVectorSearchReadImpl:
 
     def _load_index_metric(self, split, metric_lock=None):
         if split.vector_index_files:
+            # This reader is closed after metric validation and never reused for search.
             _, offset_reader = self._open_offset_reader(
-                split.vector_index_files, split.row_range_start, split.row_range_end, metric_lock)
+                split.vector_index_files, split.row_range_start, split.row_range_end,
+                metric_lock, metric_only=True)
             offset_reader.close()
 
     def _load_raw_search_metrics(self, splits):
@@ -210,39 +211,14 @@ class AbstractVectorSearchReadImpl:
 
     def _scalar_index_result(self, splits, snapshot=None):
         """Evaluate scalar indexes without data reads; None means no usable result."""
-        # Collect scalar index files across splits, deduplicated by file name.
-        seen = set()
-        scalar_files = []
-        for split in splits:
-            for index_file in split.scalar_index_files:
-                if index_file.file_name in seen:
-                    continue
-                seen.add(index_file.file_name)
-                scalar_files.append(index_file)
+        from pypaimon.execution.python.read.search.global_index_row_filter import scalar_index_result
 
-        if not scalar_files:
-            return None
-
-        from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
-            DataEvolutionGlobalIndexScanner,
-        )
-        scanner = DataEvolutionGlobalIndexScanner.create(
-            self._table,
-            index_files=scalar_files,
-            partition_filter=self._partition_filter,
-            snapshot=snapshot,
-        )
-        if scanner is None:
-            return None
-        try:
-            return scanner.scan(self._filter)
-        finally:
-            scanner.close()
+        files = {file.file_name: file for split in splits for file in split.scalar_index_files}
+        return scalar_index_result(self._table, self._filter, list(files.values()), self._partition_filter,
+                                   snapshot, keep_exact_or_matches=True)
 
     def _refine_scalar_result(self, splits, result, snapshot=None):
-        from pypaimon.execution.python.read.search.global_index_row_filter import is_exact
-
-        if is_exact(self._filter, result):
+        if result is not None and result.is_exact():
             return result.results()
         if not self._table.options.global_index_filter_refine_from_data():
             logging.getLogger(__name__).warning(
@@ -340,7 +316,7 @@ class AbstractVectorSearchReadImpl:
         return raw_ranges, pre_filter
 
     def _open_offset_reader(self, vector_index_files, row_range_start, row_range_end,
-                            metric_lock=None):
+                            metric_lock=None, *, metric_only=False):
         """Open a vector index reader for the split, wrapped with the row-id offset.
 
         The caller must close the returned reader once its future completes.
@@ -364,6 +340,7 @@ class AbstractVectorSearchReadImpl:
             self._table.path_factory().global_index_path_factory().index_path(),
             index_io_meta_list,
             self._resolved_index_options(vector_index_files[0].index_type),
+            metric_only=metric_only,
         )
         try:
             self._record_index_metric(reader, vector_index_files[0].index_type, metric_lock)
@@ -411,7 +388,7 @@ class AbstractVectorSearchReadImpl:
         metric = self._search_metric(index_type)
         workers = min(len(splits), table_read._resolve_parallelism(None, len(splits)))
         if workers <= 1:
-            source = _open_raw_batch_reader(table_read, splits)
+            source = table_read._to_managed_arrow_batch_reader(splits)
         else:
             source = closing(_parallel_raw_batches(table_read, splits, workers))
 
@@ -455,8 +432,6 @@ class AbstractVectorSearchReadImpl:
     def _plan_raw_read(self, raw_row_ranges, include_filter, snapshot=None):
         read_table = global_index_live_row_filter.table_at_snapshot(
             self._table, snapshot)
-        read_table = read_table.copy_without_time_travel({
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
         read_builder = read_table.new_read_builder()
         if self._partition_filter is not None:
             read_builder = read_builder.with_partition_filter(
@@ -657,11 +632,8 @@ class AbstractVectorSearchReadImpl:
         return [_scored_result(heap) for heap in heaps]
 
     def _score_refine_splits(self, table_read, splits, queries_by_row, query_vectors):
-        from pypaimon.read.read_support import _ClosableArrowBatchReader
-
         heaps = [[] for _ in query_vectors]
-        reader, batches = table_read._new_arrow_batch_reader(splits)
-        with _ClosableArrowBatchReader(reader, batches) as batch_reader:
+        with table_read._to_managed_arrow_batch_reader(splits) as batch_reader:
             for batch in batch_reader:
                 row_ids = batch.column(SpecialFields.ROW_ID.name).to_pylist()
                 vectors = batch.column(self._vector_column.name)
@@ -859,11 +831,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return [_scored_result(heap) for heap in heaps]
 
     def _score_raw_splits(self, table_read, splits, queries):
-        from pypaimon.read.read_support import _ClosableArrowBatchReader
-
-        reader, batches = table_read._new_arrow_batch_reader(splits)
-        # Close the underlying iterator as well if scoring fails mid-batch.
-        with _ClosableArrowBatchReader(reader, batches) as batch_reader:
+        with table_read._to_managed_arrow_batch_reader(splits) as batch_reader:
             return self._score_raw_batch_queries(batch_reader, queries)
 
     def _score_raw_batch_queries(self, batches, queries):
@@ -881,13 +849,6 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
                         _offer_score(heap, self._limit, row_id, score)
             del batch, row_ids, vectors
         return [_scored_result(heap) for heap in heaps]
-
-
-def _open_raw_batch_reader(table_read: "TableRead", splits: "List[Split]") -> "_ClosableArrowBatchReader":
-    from pypaimon.read.read_support import _ClosableArrowBatchReader
-
-    reader, source = table_read._new_arrow_batch_reader(splits)
-    return _ClosableArrowBatchReader(reader, source)
 
 
 def _parallel_raw_batches(
@@ -926,7 +887,7 @@ def _open_prefetched_batches(
 ) -> "_BatchStream":
     """Open on the caller thread and register cleanup before submitting the first read."""
     reader_scope = streams.enter_context(ExitStack())
-    reader = reader_scope.enter_context(_open_raw_batch_reader(table_read, splits))
+    reader = reader_scope.enter_context(table_read._to_managed_arrow_batch_reader(splits))
     batches = _read_one_batch_ahead(reader, reader_scope.close)
     return streams.enter_context(closing(batches))
 
@@ -958,7 +919,7 @@ def _merge_index_scores(merged_scores, result):
             merged_scores[row_id] = score_getter(row_id)
 
 
-def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, options=None):
+def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, options=None, *, metric_only=False):
     """Create a global index reader for vector search."""
     from pypaimon.execution.python.globalindex.lumina.lumina_vector_global_index_reader import (
         LUMINA_IDENTIFIERS,
@@ -973,7 +934,7 @@ def _create_vector_reader(index_type, file_io, index_path, index_io_meta_list, o
         )
     if index_type in VINDEX_IDENTIFIERS:
         return PythonVindexVectorGlobalIndexReader(
-            file_io, index_path, index_io_meta_list, options
+            file_io, index_path, index_io_meta_list, options, metric_only=metric_only
         )
     raise ValueError("Unsupported vector index type: '%s'" % index_type)
 

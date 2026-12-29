@@ -31,8 +31,8 @@ from unittest.mock import patch, MagicMock
 
 from cachetools import TTLCache
 
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
-from pypaimon.catalog.rest.rest_token import RESTToken
+from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.execution.python.rest.rest_token import RESTToken
 
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
@@ -40,7 +40,7 @@ from pypaimon.common.options.config import CatalogOptions, OssOptions
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.table.row.blob import BlobDescriptor
 
-_FILE_IO_GET = 'pypaimon.catalog.rest.rest_token_file_io.FileIO.get'
+_FILE_IO_GET = 'pypaimon.execution.python.rest.rest_token_file_io.FileIO.get'
 
 
 class _NonOwningStream:
@@ -109,7 +109,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
                 (now[0] + 2 * 3600) * 1000))
             file_io.token = issued[-1]
 
-        with patch('pypaimon.catalog.rest.rest_token_file_io.time.time',
+        with patch('pypaimon.execution.python.rest.rest_token_file_io.time.time',
                    side_effect=lambda: now[0]), \
                 patch.object(file_io, '_build_cache_key', return_value='refresh-test'), \
                 patch.object(file_io, 'refresh_token', side_effect=refresh), \
@@ -122,6 +122,27 @@ class RESTTokenFileIOTest(unittest.TestCase):
 
             self.assertEqual(2, len(issued))
             self.assertEqual(b'x', stream.read())
+
+    def test_avro_opens_with_current_filesystem_after_path_resolution(self):
+        import fastavro
+        from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
+        from pypaimon.schema.data_types import AtomicType, DataField
+
+        path = os.path.join(self.temp_dir, 'data.avro')
+        schema = {'type': 'record', 'name': 'row', 'fields': [{'name': 'id', 'type': 'int'}]}
+        with open(path, 'wb') as output:
+            fastavro.writer(output, schema, [{'id': 7}])
+
+        file_io = RESTTokenFileIO(self.identifier, self.warehouse_path, self.catalog_options)
+        current = LocalFileIO()
+        previous = MagicMock(wraps=current)
+        previous.filesystem.open_input_file.side_effect = AssertionError('opened with the previous filesystem')
+        with patch.object(file_io, 'file_io', side_effect=[previous, current]):
+            reader = FormatAvroReader(file_io, path, ['id'], [DataField(0, 'id', AtomicType('INT'))], None)
+            try:
+                self.assertEqual(reader.read_arrow_batch().to_pylist(), [{'id': 7}])
+            finally:
+                reader.close()
 
     def test_file_io_cache_separates_paths_and_options_with_same_token(self):
         token = self._valid_token("shared")
@@ -247,7 +268,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
 
     def _touch_with_summary_stats(self, cache, stats, clock, open_files, steps):
         # Each step sets the clock and open files, then reads through a FileIO with that token name.
-        module = 'pypaimon.catalog.rest.rest_token_file_io'
+        module = 'pypaimon.execution.python.rest.rest_token_file_io'
         with patch.object(RESTTokenFileIO, '_FILE_IO_CACHE', cache), \
                 patch.object(RESTTokenFileIO, '_FILE_IO_STATS', stats), \
                 patch.object(RESTTokenFileIO, 'try_to_refresh_token'), \
@@ -271,7 +292,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
                      fds=None, next_scan=0.0)
         open_files = [(10, 1000)]
         scan = MagicMock(side_effect=lambda: open_files[0])
-        with patch('pypaimon.catalog.rest.rest_token_file_io._open_files', scan):
+        with patch('pypaimon.execution.python.rest.rest_token_file_io._open_files', scan):
             records = self._touch_with_summary_stats(cache, stats, [0.0], open_files, [
                 (1000, None, "a"),
                 (1100, None, "b"),
@@ -305,7 +326,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
             clock[0] += 0.002
             return 10, 1000
 
-        module = 'pypaimon.catalog.rest.rest_token_file_io'
+        module = 'pypaimon.execution.python.rest.rest_token_file_io'
         with patch(module + '._open_files', side_effect=scan) as open_files, \
                 patch(module + '.time', types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time)):
             for now in (100.0, 100.1, 100.19, 100.21):
@@ -341,7 +362,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
         file_io.api_instance.load_table_token.side_effect = responses
 
         with patch.object(RESTTokenFileIO, '_SHORT_TOKEN_STATS', {"count": 0, "next_log": 0.0}), \
-                self.assertLogs('pypaimon.catalog.rest.rest_token_file_io', level='WARNING') as logs:
+                self.assertLogs('pypaimon.execution.python.rest.rest_token_file_io', level='WARNING') as logs:
             for _ in lifetimes:
                 file_io.refresh_token()
 
@@ -411,7 +432,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
         now = 1700000000
         valid = RESTToken({'key': 'value'}, (now + 7200) * 1000)
         expiring = RESTToken({'key': 'value'}, (now + 1800) * 1000)
-        with patch('pypaimon.catalog.rest.rest_token_file_io.time.time', return_value=now), \
+        with patch('pypaimon.execution.python.rest.rest_token_file_io.time.time', return_value=now), \
                 patch.object(file_io, 'try_to_refresh_token') as refresh, \
                 patch.object(file_io, '_get_cached_token') as shared_cache:
             self.assertIsNone(file_io._existing_valid_token())
@@ -436,7 +457,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
                 file_io.create_blob_presigned_url(root, descriptor, validity),
                 "https://signed-url")
             delegate.create_blob_presigned_url.assert_called_once_with(
-                root, descriptor, validity)
+                root, descriptor, validity, endpoint=None)
 
     def test_blob_presigned_url_rejects_other_table_before_resolving_io(self):
         file_io = RESTTokenFileIO(
@@ -483,12 +504,12 @@ class RESTTokenFileIOTest(unittest.TestCase):
         def refresh():
             file_io.token = new_token
 
-        with patch('pypaimon.catalog.rest.rest_token_file_io.time.time', return_value=now), \
+        with patch('pypaimon.execution.python.rest.rest_token_file_io.time.time', return_value=now), \
                 patch.object(file_io, '_build_cache_key', return_value='presigning-test'), \
                 patch.object(file_io, '_get_cached_token', return_value=old_token), \
                 patch.object(file_io, '_set_cached_token') as cache_token, \
                 patch.object(file_io, 'refresh_token', side_effect=refresh) as refresh_token, \
-                patch('pypaimon.catalog.rest.rest_token_file_io.FileIO.get') as get_io:
+                patch('pypaimon.execution.python.rest.rest_token_file_io.FileIO.get') as get_io:
             presign = get_io.return_value.create_blob_presigned_url
             presign.side_effect = ["https://first-url", "https://refreshed-url"]
             if rejected:
@@ -499,7 +520,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
                 self.assertEqual("https://first-url", file_io.create_blob_presigned_url(
                     root, descriptor, validity))
                 self.assertEqual(1, presign.call_count)
-                presign.assert_called_with(root, descriptor, validity)
+                presign.assert_called_with(root, descriptor, validity, endpoint=None)
             self.assertEqual(int(should_refresh), refresh_token.call_count)
             if should_refresh:
                 cache_token.assert_called_once_with(file_io._build_cache_key(), new_token)
@@ -520,23 +541,24 @@ class RESTTokenFileIOTest(unittest.TestCase):
         def refresh():
             file_io.token = new_token
 
-        def presign(*_):
+        def presign(*_, endpoint):
+            self.assertEqual(endpoint, "download.example.com")
             if now[0] == 1700000000:
                 now[0] += 2 * 3600
                 return "https://first-url"
             return "https://refreshed-url"
 
-        with patch('pypaimon.catalog.rest.rest_token_file_io.time.time',
+        with patch('pypaimon.execution.python.rest.rest_token_file_io.time.time',
                    side_effect=lambda: now[0]), \
                 patch.object(file_io, '_build_cache_key', return_value='presigning-test'), \
                 patch.object(file_io, '_get_cached_token', return_value=old_token), \
                 patch.object(file_io, '_set_cached_token'), \
                 patch.object(file_io, 'refresh_token', side_effect=refresh) as refresh_token, \
-                patch('pypaimon.catalog.rest.rest_token_file_io.FileIO.get') as get_io:
+                patch('pypaimon.execution.python.rest.rest_token_file_io.FileIO.get') as get_io:
             get_io.return_value.create_blob_presigned_url.side_effect = presign
             self.assertEqual(
                 "https://refreshed-url",
-                file_io.create_blob_presigned_url(root, descriptor, validity))
+                file_io.create_blob_presigned_url(root, descriptor, validity, endpoint="download.example.com"))
             self.assertEqual(
                 2, get_io.return_value.create_blob_presigned_url.call_count)
             refresh_token.assert_called_once_with()
@@ -709,7 +731,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
             )
 
     def test_catalog_options_not_modified(self):
-        from pypaimon.api.rest_util import RESTUtil
+        from pypaimon.execution.python.rest.rest_util import RESTUtil
 
         original_catalog_options = Options({
             CatalogOptions.URI.key(): "http://test-uri",
@@ -798,8 +820,8 @@ class RESTTokenFileIOTest(unittest.TestCase):
 
     def test_build_cache_key_with_dlf_auth(self):
         """Test that _build_cache_key includes DLF access_key_id for cache isolation."""
-        from pypaimon.api.auth.dlf_provider import DLFAuthProvider
-        from pypaimon.api.token_loader import DLFToken
+        from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
+        from pypaimon.execution.python.rest.token_loader import DLFToken
 
         catalog_options = Options({
             CatalogOptions.URI.key(): "http://test-uri",
@@ -833,7 +855,7 @@ class RESTTokenFileIOTest(unittest.TestCase):
 
     def test_build_cache_key_with_bear_auth(self):
         """Test that _build_cache_key includes bearer token for cache isolation."""
-        from pypaimon.api.auth.bearer import BearTokenAuthProvider
+        from pypaimon.execution.python.rest.auth.bearer import BearTokenAuthProvider
 
         catalog_options = Options({
             CatalogOptions.URI.key(): "http://test-uri",
@@ -862,8 +884,8 @@ class RESTTokenFileIOTest(unittest.TestCase):
     def test_different_ak_same_table_token_isolation(self):
         """Test that two RESTTokenFileIO instances with different AKs on the same table
         do not share cached tokens."""
-        from pypaimon.api.auth.dlf_provider import DLFAuthProvider
-        from pypaimon.api.token_loader import DLFToken
+        from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
+        from pypaimon.execution.python.rest.token_loader import DLFToken
 
         # Clear class-level token cache before test
         RESTTokenFileIO._TOKEN_CACHE.clear()
@@ -929,8 +951,8 @@ class RESTTokenFileIOTest(unittest.TestCase):
     def test_same_ak_same_table_token_reuse(self):
         """Test that two RESTTokenFileIO instances with the same AK on the same table
         can share cached tokens."""
-        from pypaimon.api.auth.dlf_provider import DLFAuthProvider
-        from pypaimon.api.token_loader import DLFToken
+        from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
+        from pypaimon.execution.python.rest.token_loader import DLFToken
 
         # Clear class-level token cache before test
         RESTTokenFileIO._TOKEN_CACHE.clear()

@@ -44,9 +44,9 @@ class DataEvolutionIncrementalDiffTest extends PaimonSparkTestBase {
       checkAnswer(sql(s"SELECT __paimon_search_score FROM $search"), Row(1.0f) :: Nil)
       val indexed = loadTable("t_vector_diff").snapshotManager().latestSnapshot().id()
       sql("INSERT INTO t_vector_diff VALUES (40, array(0f, -1f))")
-      sql(s"ALTER TABLE t_vector_diff SET TBLPROPERTIES ('scan.snapshot-id'='$indexed')")
-      checkAnswer(sql(s"SELECT __paimon_search_score FROM $search"), Row(1.0f) :: Nil)
-      sql("ALTER TABLE t_vector_diff UNSET TBLPROPERTIES ('scan.snapshot-id')")
+      withSparkSQLConf("spark.paimon.scan.snapshot-id" -> indexed.toString) {
+        checkAnswer(sql(s"SELECT __paimon_search_score FROM $search"), Row(1.0f) :: Nil)
+      }
       checkAnswer(
         spark.read
           .option("incremental-between", s"$start,$end")

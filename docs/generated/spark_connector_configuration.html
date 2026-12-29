@@ -27,6 +27,18 @@ under the License.
     </thead>
     <tbody>
         <tr>
+            <td><h5>aggregate.before-lookup.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Compute eligible subtotals before an inner lookup join on append tables. Requires non-ANSI mode and disabled CBO join reordering.</td>
+        </tr>
+        <tr>
+            <td><h5>decimal.compact-arithmetic.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Evaluate exact compact decimal arithmetic on append table columns using unscaled longs. Operations that can round or overflow keep Spark decimal evaluation.</td>
+        </tr>
+        <tr>
             <td><h5>format-table.repair.collect-statistics</h5></td>
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
@@ -129,6 +141,12 @@ under the License.
             <td>The minimum number of rows returned in a single batch, which used to create MinRowsReadLimit with read.stream.maxTriggerDelayMs together.</td>
         </tr>
         <tr>
+            <td><h5>read.target-rows-per-task</h5></td>
+            <td style="word-wrap: break-word;">0</td>
+            <td>Long</td>
+            <td>Target rows per task for a single Parquet file in an ordinary append table. Does not apply to Data Evolution tables. Set to zero to disable splitting.</td>
+        </tr>
+        <tr>
             <td><h5>requiredSparkConfsCheck.enabled</h5></td>
             <td style="word-wrap: break-word;">true</td>
             <td>Boolean</td>
@@ -157,6 +175,12 @@ under the License.
             <td style="word-wrap: break-word;">false</td>
             <td>Boolean</td>
             <td>Whether to adjust the target split size based on pruned (projected) columns. If enabled, split size estimation uses only the columns actually being read.</td>
+        </tr>
+        <tr>
+            <td><h5>vector-search.lateral-join.centroid-shuffle.enabled</h5></td>
+            <td style="word-wrap: break-word;">false</td>
+            <td>Boolean</td>
+            <td>Whether to partition lateral vector queries by routed centroid ID before searching index shards. Unsupported queries fail when this option is enabled.</td>
         </tr>
         <tr>
             <td><h5>vector-search.lateral-join.parallelism</h5></td>

@@ -27,6 +27,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.format.parquet.ParquetSchemaConverter;
+import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DecimalType;
@@ -297,7 +298,14 @@ public class ParquetRowDataWriter {
         }
 
         private void writeString(BinaryString value) {
-            recordConsumer.addBinary(Binary.fromReusedByteArray(value.toBytes()));
+            MemorySegment[] segments = value.getSegments();
+            byte[] heapMemory = segments.length == 1 ? segments[0].getHeapMemory() : null;
+            // Parquet copies a reused binary before keeping it, so the bytes need no copy here
+            recordConsumer.addBinary(
+                    heapMemory == null
+                            ? Binary.fromReusedByteArray(value.toBytes())
+                            : Binary.fromReusedByteArray(
+                                    heapMemory, value.getOffset(), value.getSizeInBytes()));
         }
     }
 

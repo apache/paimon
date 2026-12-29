@@ -153,7 +153,6 @@ def _required_count(info, name, source):
 
 def _plan_target_table(connection, table_name, source_schema, options, video_fields):
     from pypaimon.multimodal.connection import _to_paimon_schema, _validate_multimodal_schema
-    from pypaimon.schema.schema_manager import _validate_blob_fields, _validate_options, _validate_row_tracking
 
     identifier = connection._identifier(table_name)
     frames_name = _companion_identifier(identifier, "_frames")
@@ -184,9 +183,7 @@ def _plan_target_table(connection, table_name, source_schema, options, video_fie
     create_options.update(managed_options)
     schema = _to_paimon_schema(source_schema, None, create_options, None)
     _validate_multimodal_schema(schema, frames_name)
-    _validate_options(schema.options)
-    _validate_blob_fields(schema.fields, schema.options, schema.primary_keys, schema.partition_keys)
-    _validate_row_tracking(schema.options, schema.primary_keys)
+    connection.catalog._validate_table_schema(schema)
     return frames_name, schema
 
 

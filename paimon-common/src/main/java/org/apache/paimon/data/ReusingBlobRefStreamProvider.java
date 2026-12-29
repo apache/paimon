@@ -100,6 +100,7 @@ public final class ReusingBlobRefStreamProvider implements Closeable {
             discardQuietly();
             throw e;
         }
+        ref.logContentAccess();
         return new BoundedSource(epoch, descriptor.length());
     }
 

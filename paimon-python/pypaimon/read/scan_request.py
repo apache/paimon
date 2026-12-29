@@ -18,7 +18,9 @@
 """Captured scan configuration and metadata-only rules shared by backends."""
 
 from dataclasses import dataclass, replace
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple, Union
+
+import pyarrow as pa
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.push_down_utils import (
@@ -26,9 +28,15 @@ from pypaimon.read.push_down_utils import (
     predicate_for_physical_fields, predicate_matches_physical_names,
     rewrite_predicate_indices, trim_and_transform_predicate, trim_predicate_by_fields)
 from pypaimon.read.scan_distribution import validate_shard, validate_slice
-from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import DataField
+from pypaimon.utils.arrow_utils import as_array
 from pypaimon.utils.range import Range
+
+
+def capture_row_ranges(ranges):
+    if ranges is None or isinstance(ranges, pa.Array):
+        return ranges
+    return tuple((r.from_, r.to) for r in ranges)
 
 
 @dataclass(frozen=True)
@@ -58,7 +66,7 @@ class ScanRequest:
     end_pos_of_this_subtask: Optional[int] = None
     chunk_shuffle: Optional[Tuple[int, int]] = None
     global_index_result: Any = None
-    row_ranges: Optional[Tuple[Tuple[int, int], ...]] = None
+    row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array]] = None
     read_predicate: Optional[Predicate] = None
     read_limit: Optional[int] = None
     partition_filter: Optional[Predicate] = None
@@ -72,11 +80,41 @@ class ScanRequest:
             partition_keys=tuple(table.partition_keys or ()),
             predicate=predicate,
             user_predicate=predicate,
-            partition_key_predicate=scan_partition_predicate(table, predicate, partition_predicate),
+            partition_key_predicate=(scan_partition_predicate(table, predicate, partition_predicate)
+                                     if partition_predicate is not None else None),
             explicit_partition_filter=partition_predicate is not None,
             limit=limit,
             data_evolution=table.options.data_evolution_enabled(),
             deletion_vectors_enabled=table.options.deletion_vectors_enabled(),
+        )
+
+    @staticmethod
+    def from_custom_scanner(scan, scanner):
+        """Snapshot an externally supplied scanner without sharing its mutable ranges."""
+        row_ranges = getattr(scanner, '_row_ranges', None)
+        chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
+        return ScanRequest(
+            is_primary_key_table=scan.table.is_primary_key_table,
+            partition_keys=tuple(scan.table.partition_keys or ()),
+            predicate=scanner.predicate,
+            user_predicate=scanner._user_predicate,
+            partition_key_predicate=scanner.partition_key_predicate,
+            explicit_partition_filter=scanner._explicit_partition_filter,
+            auth_has_non_partition_filter=scanner.auth_has_non_partition_filter,
+            limit=scanner.limit,
+            data_evolution=scanner.data_evolution,
+            deletion_vectors_enabled=getattr(scanner, 'deletion_vectors_enabled', False),
+            idx_of_this_subtask=scanner.idx_of_this_subtask,
+            number_of_para_subtasks=scanner.number_of_para_subtasks,
+            start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
+            end_pos_of_this_subtask=scanner.end_pos_of_this_subtask,
+            chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
+            global_index_result=scanner._global_index_result,
+            row_ranges=capture_row_ranges(row_ranges),
+            read_predicate=scan.predicate,
+            read_limit=scan.limit,
+            partition_filter=scan.partition_predicate,
+            read_type=tuple(scan._read_type) if scan._read_type is not None else None,
         )
 
     def with_shard(self, index, count):
@@ -93,7 +131,7 @@ class ScanRequest:
 
     def with_row_ranges(self, row_ranges):
         ranges = normalize_row_ranges(row_ranges, self.data_evolution, self.global_index_result)
-        return replace(self, row_ranges=tuple((range_.from_, range_.to) for range_ in ranges))
+        return replace(self, row_ranges=capture_row_ranges(ranges))
 
     def with_chunk_shuffle(self, seed, chunk_size):
         validate_chunk_shuffle(seed, chunk_size)
@@ -111,79 +149,11 @@ class ScanRequest:
             partition_keys=self.partition_keys,
         )
 
-    def apply_push_down_limit(self, splits: List[DataSplit]) -> List[DataSplit]:
-        non_partition_filter = (
-            self.limit is not None
-            and not (self.data_evolution and self.deletion_vectors_enabled)
-            and has_non_partition_filter(self.predicate, self.partition_keys))
-        return apply_push_down_limit(
-            splits,
-            limit=self.limit,
-            data_evolution=self.data_evolution,
-            deletion_vectors_enabled=self.deletion_vectors_enabled,
-            non_partition_filter=non_partition_filter,
-            auth_has_non_partition_filter=self.auth_has_non_partition_filter,
-            explicit_partition_filter=self.explicit_partition_filter,
-            predicate=self.predicate,
-        )
 
-
-def validate_chunk_shuffle_compat(
-        *, is_primary_key_table, start_pos_of_this_subtask, limit,
-        global_index_result, row_ranges, auth_has_non_partition_filter,
-        user_predicate, partition_keys) -> None:
-    if is_primary_key_table:
-        raise ValueError("chunk_shuffle only supports append tables")
-    if start_pos_of_this_subtask is not None:
-        raise ValueError("chunk_shuffle cannot combine with with_slice")
-    if limit is not None:
-        raise ValueError("chunk_shuffle cannot combine with limit")
-    if global_index_result is not None:
-        raise ValueError("chunk_shuffle cannot combine with global index")
-    if row_ranges is not None:
-        raise ValueError("chunk_shuffle cannot combine with row ranges")
-    if auth_has_non_partition_filter:
-        raise ValueError("chunk_shuffle cannot combine with authorization filters evaluated during reading")
-    # Row predicates would shrink each chunk's effective row count, breaking
-    # the chunk_size contract expected by DataLoader callers.
-    if user_predicate is not None:
-        partition_keys = set(partition_keys or [])
-        non_partition_fields = _get_all_fields(user_predicate) - partition_keys
-        if non_partition_fields or not predicate_matches_physical_names(user_predicate):
-            raise ValueError(
-                "chunk_shuffle predicate must reference only partition keys; "
-                "got non-partition fields: "
-                f"{sorted(non_partition_fields)}"
-            )
-
-
-def apply_push_down_limit(
-        splits: List[DataSplit], *, limit, data_evolution,
-        deletion_vectors_enabled, non_partition_filter,
-        auth_has_non_partition_filter, explicit_partition_filter,
-        predicate) -> List[DataSplit]:
-    """Apply Java's DV-aware metadata LIMIT only when no row filter remains."""
-    if limit is None:
-        return splits
-    if data_evolution and deletion_vectors_enabled:
-        return splits
-    if (non_partition_filter or auth_has_non_partition_filter
-            # An explicit selector replaces ordinary partition pruning.
-            # Count rows only after the reader has checked the full filter.
-            or (explicit_partition_filter and predicate is not None)):
-        return splits
-
-    scanned_row_count = 0
-    limited_splits: List[DataSplit] = []
-    for split in splits:
-        merged = split.merged_row_count()
-        if merged is None:
-            return splits
-        limited_splits.append(split)
-        scanned_row_count += merged
-        if scanned_row_count >= limit:
-            return limited_splits
-    return splits
+def validate_chunk_shuffle_compat(**options):
+    """Compatibility entry point for callers validating a Python scan."""
+    from pypaimon.execution.python.read.scanner.file_scanner import validate_chunk_shuffle_compat as validate
+    validate(**options)
 
 
 def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Sequence[str]) -> bool:
@@ -198,6 +168,8 @@ def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Seq
 
 def scan_partition_predicate(table, predicate, partition_predicate):
     """Bind the public partition selection without constructing a scanner."""
+    if isinstance(partition_predicate, dict):
+        return partition_predicate
     if partition_predicate is None:
         physical = predicate_for_physical_fields(predicate, table.fields)
         return trim_and_transform_predicate(physical, table.field_names, table.partition_keys)
@@ -232,6 +204,13 @@ def normalize_row_ranges(row_ranges, data_evolution, global_index_result):
         raise ValueError("row_ranges cannot be None")
     if global_index_result is not None:
         raise ValueError("with_row_ranges and with_global_index_result are mutually exclusive")
+
+    if isinstance(row_ranges, (pa.Array, pa.ChunkedArray)):
+        if row_ranges.type != pa.int64():
+            raise TypeError("Expected int64 row IDs")
+        if row_ranges.null_count:
+            raise ValueError("Row IDs cannot contain nulls")
+        return as_array(row_ranges)
     return Range.sort_and_merge_overlap(list(row_ranges), True)
 
 

@@ -59,6 +59,7 @@ import org.apache.arrow.vector.BaseVariableWidthVector;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.DateDayVector;
+import org.apache.arrow.vector.Decimal256Vector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float4Vector;
@@ -248,25 +249,31 @@ public class ArrowFieldWriters {
                 @Nullable int[] pickedInColumn,
                 int startIndex,
                 int batchRows) {
-            DecimalVector decimalVector = (DecimalVector) fieldVector;
             for (int i = 0; i < batchRows; i++) {
                 int row = getRowNumber(startIndex, i, pickedInColumn);
                 if (columnVector.isNullAt(row)) {
-                    decimalVector.setNull(i);
+                    fieldVector.setNull(i);
                 } else {
                     BigDecimal value =
                             ((DecimalColumnVector) columnVector)
                                     .getDecimal(row, precision, scale)
                                     .toBigDecimal();
-                    decimalVector.setSafe(i, value);
+                    setDecimal(i, value);
                 }
             }
         }
 
         @Override
         protected void doWrite(int rowIndex, DataGetters getters, int pos) {
-            ((DecimalVector) fieldVector)
-                    .setSafe(rowIndex, getters.getDecimal(pos, precision, scale).toBigDecimal());
+            setDecimal(rowIndex, getters.getDecimal(pos, precision, scale).toBigDecimal());
+        }
+
+        private void setDecimal(int index, BigDecimal value) {
+            if (fieldVector instanceof Decimal256Vector) {
+                ((Decimal256Vector) fieldVector).setSafe(index, value);
+            } else {
+                ((DecimalVector) fieldVector).setSafe(index, value);
+            }
         }
     }
 

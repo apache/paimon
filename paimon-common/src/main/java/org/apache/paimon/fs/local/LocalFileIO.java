@@ -37,13 +37,17 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.AccessMode;
 import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static org.apache.paimon.fs.local.LocalFileIOLoader.SCHEME;
@@ -206,6 +210,71 @@ public class LocalFileIO implements FileIO {
             return (parent == null || mkdirsInternal(parent))
                     && (file.mkdir() || file.isDirectory());
         }
+    }
+
+    @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        java.nio.file.Path target = toPath(path).toAbsolutePath();
+        if (Files.isSymbolicLink(target)) {
+            target = target.toRealPath();
+            path = new Path(target.toUri());
+        }
+        Path tmp;
+        java.nio.file.Path staged;
+        boolean existing = !Files.notExists(target);
+        if (existing) {
+            // A rename only checks directory permissions. Also require write access to the file.
+            target.getFileSystem().provider().checkAccess(target, AccessMode.WRITE);
+            staged = Files.createTempFile(target.getParent(), ".paimon-", ".tmp");
+            tmp = new Path(path.getParent(), staged.getFileName().toString());
+        } else {
+            // Use the normal creation mode and umask for a new file.
+            Files.createDirectories(target.getParent());
+            tmp = new Path(path.getParent(), ".paimon-" + UUID.randomUUID() + ".tmp");
+            staged = Files.createFile(toPath(tmp));
+        }
+
+        try {
+            writeFile(tmp, content, true);
+            if (existing) {
+                copyPosixPermissions(target, staged);
+            }
+            Files.move(
+                    staged,
+                    target,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException e) {
+            deleteQuietly(tmp);
+            throw e;
+        }
+    }
+
+    private static void copyPosixPermissions(java.nio.file.Path source, java.nio.file.Path target)
+            throws IOException {
+        PosixFileAttributeView view =
+                Files.getFileAttributeView(target, PosixFileAttributeView.class);
+        if (view == null) {
+            return;
+        }
+        PosixFileAttributes original = Files.readAttributes(source, PosixFileAttributes.class);
+        PosixFileAttributes current = view.readAttributes();
+        if (!current.group().equals(original.group())) {
+            view.setGroup(original.group());
+        }
+        if (!current.owner().equals(original.owner())) {
+            try {
+                view.setOwner(original.owner());
+            } catch (IOException e) {
+                throw new IOException(
+                        "Cannot atomically overwrite "
+                                + source
+                                + ": failed to preserve file owner "
+                                + original.owner(),
+                        e);
+            }
+        }
+        view.setPermissions(original.permissions());
     }
 
     @Override

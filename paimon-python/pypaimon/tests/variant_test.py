@@ -57,8 +57,9 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import pytest
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.data.variant_shredding import (
     VARIANT_ARROW_TYPE,
@@ -108,16 +109,6 @@ def _variant_arrow_type() -> pa.StructType:
         pa.field('value', pa.binary(), nullable=False),
         pa.field('metadata', pa.binary(), nullable=False),
     ])
-
-
-def _native_variant_projection_available() -> bool:
-    if not native_runtime_available():
-        return False
-    try:
-        from pypaimon_rust.datafusion import ReadBuilder as NativeReadBuilder
-        return callable(getattr(NativeReadBuilder, 'with_read_type', None))
-    except (ImportError, AttributeError, TypeError, ValueError):
-        return False
 
 
 def _make_metadata(*keys: str) -> bytes:
@@ -1438,33 +1429,21 @@ class TestVariantPaimonTable(unittest.TestCase):
                 commit.close()
 
                 projection = {'ratio': "try_variant_get(payload, '$.ratio', 'float')"}
-                builder = table.copy({'read.native.enabled': 'false'}).new_read_builder().with_projection(projection)
+                builder = table.new_read_builder().with_projection(projection)
                 splits = builder.new_scan().plan().splits()
                 self.assertTrue(splits)
                 read = builder.new_read()
-
-                with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
-                    read.to_torch(splits, streaming=False)
-
-                dataset = read.to_torch(splits, streaming=True)
-                with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
-                    list(dataset)
-
-                builder = table.copy({'read.native.enabled': 'true'}).new_read_builder().with_projection(projection)
-                read = builder.new_read()
-                with patch('pypaimon.execution.native.runtime.native_runtime_available', return_value=False):
+                if isinstance(table, RustTable):
+                    self.assertEqual(read.to_torch(splits, streaming=False)[0], {'ratio': 1.25})
+                    self.assertEqual(list(read.to_torch(splits, streaming=True)), [{'ratio': 1.25}])
+                else:
                     with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
                         read.to_torch(splits, streaming=False)
                     dataset = read.to_torch(splits, streaming=True)
                     with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
                         list(dataset)
 
-                if _native_variant_projection_available():
-                    self.assertEqual(read.to_torch(splits, streaming=False)[0], {'ratio': 1.25})
-                    self.assertEqual(list(read.to_torch(splits, streaming=True)), [{'ratio': 1.25}])
-
-    def _check_variant_projection_literal_top_level_names(
-            self, suffix, native_read):
+    def test_variant_projection_literal_top_level_names(self):
         pa_schema = pa.schema([
             pa.field('id.dot', pa.int64()),
             pa.field('payload', _variant_arrow_type()),
@@ -1472,8 +1451,8 @@ class TestVariantPaimonTable(unittest.TestCase):
             pa.field('payload[raw]', _variant_arrow_type()),
         ])
         schema = Schema.from_pyarrow_schema(
-            pa_schema, options={'read.native.enabled': 'true'})
-        identifier = 'default.variant_projection_literal_names_' + suffix
+            pa_schema)
+        identifier = 'default.variant_projection_literal_names'
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
         values = GenericVariant.to_arrow_array([
@@ -1504,11 +1483,8 @@ class TestVariantPaimonTable(unittest.TestCase):
                 splits = builder.new_scan().plan().splits()
                 self.assertTrue(splits)
                 read = builder.new_read()
-                kwargs = NativeTableRead(read)._read_kwargs()
-                self.assertEqual(
-                    [field.name for field in kwargs['read_type']], projection)
-                self.assertNotIn('nested_projection', kwargs)
-                field = next(field for field in kwargs['read_type']
+                self.assertEqual([field.name for field in read.read_type], projection)
+                field = next(field for field in read.read_type
                              if field.name == column)
                 self.assertEqual(
                     field.type.fields[0].description,
@@ -1516,32 +1492,30 @@ class TestVariantPaimonTable(unittest.TestCase):
                 self.assertEqual(
                     read._output_arrow_schema().field('ratio').type,
                     pa.float32())
-                if native_read:
+                if isinstance(table, RustTable):
                     projected = read.to_arrow(splits)
                     self.assertEqual(projected.column_names,
                                      list(expressions))
                     self.assertEqual(
                         projected['ratio'].to_pylist(), [1.25])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'Variant extraction requires a compatible native reader'):
+                        read.to_arrow(splits)
                 plain = table.new_read_builder().with_projection(projection)
                 self.assertEqual(
                     plain.new_read().to_arrow(splits).column_names,
                     projection)
 
-    def test_variant_projection_literal_top_level_names_bridge(self):
-        self._check_variant_projection_literal_top_level_names(
-            'bridge', native_read=False)
+    @pytest.fixture
+    def projection_catalog(self):
+        # The SQL and streaming projection tests exercise the Rust Variant reader.
+        self.catalog = CatalogFactory.create({'warehouse': self.catalog.warehouse, 'native.enabled': True})
 
-    @unittest.skipUnless(_native_variant_projection_available(),
-                         'compatible native Variant projection API not installed')
-    def test_variant_projection_literal_top_level_names_native(self):
-        self._check_variant_projection_literal_top_level_names(
-            'native', native_read=True)
-
-    @unittest.skipUnless(_native_variant_projection_available(),
-                         'compatible native Variant projection API not installed')
+    @pytest.mark.usefixtures('projection_catalog')
+    @unittest.skipUnless(native_runtime_available(), 'pypaimon-rust not installed')
     def test_named_variant_projection_sql_escaped_path(self):
         schema = Schema.from_pyarrow_schema(
-            self._pa_schema(), options={'read.native.enabled': 'true'})
+            self._pa_schema())
         identifier = 'default.named_variant_escaped_path'
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
@@ -1572,11 +1546,11 @@ class TestVariantPaimonTable(unittest.TestCase):
             self.assertEqual([1.0], actual)
             self.assertEqual(sql['x'].to_pylist(), actual)
 
-    @unittest.skipUnless(_native_variant_projection_available(),
-                         'compatible native Variant projection API not installed')
+    @pytest.mark.usefixtures('projection_catalog')
+    @unittest.skipUnless(native_runtime_available(), 'pypaimon-rust not installed')
     def test_named_variant_projection_batch_and_stream(self):
         schema = Schema.from_pyarrow_schema(
-            self._pa_schema(), options={'read.native.enabled': 'true'})
+            self._pa_schema())
         identifier = 'default.named_variant_projection'
         self.catalog.create_table(identifier, schema, False)
         table = self.catalog.get_table(identifier)
@@ -1641,7 +1615,7 @@ class TestVariantPaimonTable(unittest.TestCase):
         with self.assertRaisesRegex(Exception, 'Cannot cast Variant'):
             strict.new_read().to_arrow(strict.new_scan().plan().splits())
 
-    def _check_shredding_type_preservation(self, native):
+    def test_writer_preserves_shredded_variant_types(self):
         def typed(value):
             if isinstance(value, dict):
                 return ('object', sorted((k, typed(v)) for k, v in value.items()))
@@ -1665,10 +1639,8 @@ class TestVariantPaimonTable(unittest.TestCase):
             ('nested', {'type': 'ROW', 'fields': [{'name': 'x', 'type': 'DOUBLE'}]}),
         ])
         for shredded in (False, True):
-            name = 'default.type_preservation_{}_{}'.format(native, shredded)
-            options = {'bucket': '-1', 'file.format': 'parquet',
-                       'write.native.enabled': str(native).lower(),
-                       'read.native.enabled': 'false'}
+            name = 'default.type_preservation_{}'.format(shredded)
+            options = {'bucket': '-1', 'file.format': 'parquet'}
             if shredded:
                 options['parquet.variant.shreddingSchema'] = shredding
             schema = Schema.from_pyarrow_schema(self._pa_schema())
@@ -1678,7 +1650,7 @@ class TestVariantPaimonTable(unittest.TestCase):
             builder = table.new_batch_write_builder()
             writer = builder.new_write()
             self.assertEqual(type(writer).__name__,
-                             'NativeBatchTableWrite' if native and not shredded else 'BatchTableWrite')
+                             'NativeBatchTableWrite' if isinstance(table, RustTable) else 'BatchTableWrite')
             commit = builder.new_commit()
             try:
                 for start in range(0, len(gvs), 3):
@@ -1720,16 +1692,6 @@ class TestVariantPaimonTable(unittest.TestCase):
             self.assertIsNone(physical[12])
             self.assertEqual(physical[0]['typed_value']['score']['typed_value'], 1.5)
             self.assertIsNone(physical[0]['typed_value']['score']['value'])
-
-    def test_python_writer_preserves_shredded_variant_types(self):
-        self._check_shredding_type_preservation(native=False)
-
-    def test_native_writer_preserves_shredded_variant_types(self):
-        try:
-            import pypaimon_rust  # noqa: F401
-        except ImportError:
-            self.skipTest('native writer is not available')
-        self._check_shredding_type_preservation(native=True)
 
     def test_plain_variant_write_and_read(self):
         """Plain VARIANT: GenericVariant → write_arrow → to_arrow → GenericVariant."""
@@ -1957,6 +1919,7 @@ class TestVariantPaimonTable(unittest.TestCase):
         self.assertEqual(py['city'], 'Beijing')
         self.assertEqual(py['active'], True)
 
+    @pytest.mark.usefixtures("python_catalog")
     def test_shredded_write_rejects_unknown_object_ids(self):
         for nested in (False, True):
             with self.subTest(nested=nested):
@@ -1971,8 +1934,6 @@ class TestVariantPaimonTable(unittest.TestCase):
                     'nested' if nested else 'top')
                 schema = Schema.from_pyarrow_schema(self._pa_schema(), options={
                     'variant.shreddingSchema': _schema_json('payload', fields),
-                    'write.native.enabled': 'false',
-                    'read.native.enabled': 'false',
                 })
                 self.catalog.create_table(identifier, schema, False)
                 table = self.catalog.get_table(identifier)

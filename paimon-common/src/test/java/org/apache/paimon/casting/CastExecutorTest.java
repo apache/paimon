@@ -51,6 +51,7 @@ import org.apache.paimon.utils.DecimalUtils;
 
 import org.junit.jupiter.api.Test;
 
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
@@ -587,6 +588,11 @@ public class CastExecutorTest {
                 CastExecutors.resolve(new VarCharType(25), new LocalZonedTimestampType(3)),
                 BinaryString.fromString(date),
                 DateTimeUtils.parseTimestampData(date, 3, TimeZone.getDefault()));
+
+        compareCastResult(
+                CastExecutors.resolve(VarCharType.STRING_TYPE, new TimestampType(3)),
+                BinaryString.fromString("0000-01-01 00:00:00.000"),
+                Timestamp.fromLocalDateTime(LocalDateTime.of(0, 1, 1, 0, 0)));
     }
 
     @Test
@@ -714,6 +720,66 @@ public class CastExecutorTest {
     }
 
     @Test
+    public void testStringToArrayAndRowWholeNull() {
+        CastExecutor<BinaryString, InternalArray> stringToIntArray =
+                (CastExecutor<BinaryString, InternalArray>)
+                        CastExecutors.resolve(
+                                VarCharType.STRING_TYPE, DataTypes.ARRAY(DataTypes.INT()));
+        CastExecutor<BinaryString, InternalRow> stringToRow =
+                (CastExecutor<BinaryString, InternalRow>)
+                        CastExecutors.resolve(
+                                VarCharType.STRING_TYPE,
+                                RowType.of(DataTypes.INT(), DataTypes.STRING()));
+
+        // SQL NULL is case-insensitive as a whole value, as it already is for MAP
+        for (String value : new String[] {"null", "NULL", "Null", " NULL "}) {
+            assertThat(stringToIntArray.cast(BinaryString.fromString(value))).isNull();
+            assertThat(stringToRow.cast(BinaryString.fromString(value))).isNull();
+        }
+
+        // a nested element that is NULL is resolved by the element rule
+        CastExecutor<BinaryString, InternalArray> stringToNestedArray =
+                (CastExecutor<BinaryString, InternalArray>)
+                        CastExecutors.resolve(
+                                VarCharType.STRING_TYPE,
+                                DataTypes.ARRAY(DataTypes.ARRAY(DataTypes.INT())));
+        InternalArray nested = stringToNestedArray.cast(BinaryString.fromString("[[1], NULL]"));
+        assertThat(nested.size()).isEqualTo(2);
+        assertThat(nested.getArray(0).getInt(0)).isEqualTo(1);
+        assertThat(nested.isNullAt(1)).isTrue();
+
+        // an element of a string array keeps reading a non-lowercase NULL as text
+        CastExecutor<BinaryString, InternalArray> stringToStringArray =
+                (CastExecutor<BinaryString, InternalArray>)
+                        CastExecutors.resolve(
+                                VarCharType.STRING_TYPE, DataTypes.ARRAY(DataTypes.STRING()));
+        InternalArray strings = stringToStringArray.cast(BinaryString.fromString("[NULL]"));
+        assertThat(strings.getString(0).toString()).isEqualTo("NULL");
+    }
+
+    @Test
+    public void testStringToComplexTypesWithLineBreak() {
+        BinaryString value = BinaryString.fromString("a\nb");
+        compareCastResult(
+                CastExecutors.resolve(VarCharType.STRING_TYPE, DataTypes.ARRAY(DataTypes.STRING())),
+                BinaryString.fromString("ARRAY(\"a\nb\", null)"),
+                new GenericArray(new Object[] {value, null}));
+        compareCastResult(
+                CastExecutors.resolve(
+                        VarCharType.STRING_TYPE, RowType.of(DataTypes.STRING(), DataTypes.INT())),
+                BinaryString.fromString("STRUCT(\"a\nb\", 1)"),
+                GenericRow.of(value, 1));
+        Map<Object, Object> expected = new HashMap<>();
+        expected.put(1, value);
+        compareCastResult(
+                CastExecutors.resolve(
+                        VarCharType.STRING_TYPE,
+                        DataTypes.MAP(DataTypes.INT(), DataTypes.STRING())),
+                BinaryString.fromString("MAP(1, \"a\nb\")"),
+                new GenericMap(expected));
+    }
+
+    @Test
     public void testStringToComplexTypesErrorHandling() {
         // Test invalid array format
         CastExecutor<BinaryString, InternalArray> stringToIntArray =
@@ -771,6 +837,22 @@ public class CastExecutorTest {
                 CastExecutors.resolve(new VarBinaryType(20), new VarCharType(10)),
                 "12345678".getBytes(),
                 BinaryString.fromString("12345678"));
+    }
+
+    @Test
+    public void testBinaryToBoundedVarchar() {
+        compareCastResult(
+                CastExecutors.resolve(new VarBinaryType(8), new VarCharType(2)),
+                "a😀b".getBytes(StandardCharsets.UTF_8),
+                BinaryString.fromString("a😀"));
+    }
+
+    @Test
+    public void testBinaryToChar() {
+        compareCastResult(
+                CastExecutors.resolve(new BinaryType(3), new CharType(3)),
+                "猫".getBytes(StandardCharsets.UTF_8),
+                BinaryString.fromString("猫  "));
     }
 
     // To binary rules

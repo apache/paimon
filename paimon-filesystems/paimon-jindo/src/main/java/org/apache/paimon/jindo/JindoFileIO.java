@@ -47,6 +47,8 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -230,6 +232,23 @@ public class JindoFileIO extends HadoopCompliantFileIO implements HadoopOptionsP
         } else {
             return hadoopOptions;
         }
+    }
+
+    @Override
+    public void overwriteFileUtf8(Path path, String content) throws IOException {
+        org.apache.hadoop.fs.Path hadoopPath = path(path);
+        JindoMpuStore store = getFileSystem(hadoopPath, false).getMpuStore(hadoopPath);
+        if (store == null) {
+            super.overwriteFileUtf8(path, content);
+            return;
+        }
+
+        // Closing an overwrite stream after a failed write can publish partial metadata.
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buffer = ByteBuffer.allocateDirect(bytes.length);
+        buffer.put(bytes);
+        buffer.flip();
+        store.putObject(hadoopPath, buffer);
     }
 
     @Override

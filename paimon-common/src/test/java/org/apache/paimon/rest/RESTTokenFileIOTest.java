@@ -257,7 +257,7 @@ class RESTTokenFileIOTest {
     }
 
     @Test
-    void testTryToWriteAtomicReachesInnerOverride() throws IOException {
+    void testAtomicWritesReachInnerOverrides() throws IOException {
         Path tableRoot = new Path("oss://bucket/table");
         FileIO delegate = mock(FileIO.class);
         FileIOLoader loader = mock(FileIOLoader.class);
@@ -286,6 +286,11 @@ class RESTTokenFileIOTest {
         verify(delegate).tryToWriteAtomic(target, "content");
         // the interface default would have written a temp file and renamed it instead
         verify(delegate, never()).rename(any(), any());
+
+        fileIO.overwriteFileUtf8(target, "content");
+        fileIO.overwriteHintFile(target, "42");
+        verify(delegate).overwriteFileUtf8(target, "content");
+        verify(delegate).overwriteHintFile(target, "42");
     }
 
     @Test

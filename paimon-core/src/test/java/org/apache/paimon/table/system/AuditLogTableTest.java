@@ -25,11 +25,13 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.ReadBatchSizer;
 import org.apache.paimon.reader.RecordReader;
@@ -47,6 +49,7 @@ import org.apache.paimon.table.TableTestBase;
 import org.apache.paimon.table.source.ChainSplit;
 import org.apache.paimon.table.source.InnerTableRead;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
@@ -91,6 +94,75 @@ public class AuditLogTableTest extends TableTestBase {
         List<InternalRow> expectRow = getExpectedResult();
         List<InternalRow> result = read(auditLogTable);
         assertThat(result).containsExactlyInAnyOrderElementsOf(expectRow);
+    }
+
+    @Test
+    public void testExecuteFilter() throws Exception {
+        AuditLogTable table = createAuditLogTable("audit_filter", false);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        int kind = builder.indexOf("rowkind");
+        Predicate before = builder.equal(kind, BinaryString.fromString("-U"));
+        Predicate insert = builder.equal(kind, BinaryString.fromString("+I"));
+
+        assertThat(readWithFilter(table, before, false))
+                .containsExactlyInAnyOrderElementsOf(getExpectedResult());
+        assertThat(readWithFilter(table, null, true))
+                .containsExactlyInAnyOrderElementsOf(getExpectedResult());
+        assertThat(readWithFilter(table, before, true)).isEmpty();
+        assertThat(readWithFilter(table, insert, true, 2, 1)).containsExactly(GenericRow.of(3, 2));
+    }
+
+    @Test
+    public void testExecuteFilterWithUnprojectedFields() throws Exception {
+        catalog.createTable(
+                identifier("t"),
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option(CoreOptions.CHANGELOG_PRODUCER.key(), "input")
+                        .build(),
+                false);
+        FileStoreTable base = (FileStoreTable) catalog.getTable(identifier("t"));
+        write(base, GenericRow.of(1, 1), GenericRow.of(2, 2));
+        AuditLogTable table = new AuditLogTable(base);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        int id = builder.indexOf("id");
+        int kind = builder.indexOf("rowkind");
+        Predicate value = builder.equal(builder.indexOf("v"), 1);
+        Predicate delete = builder.equal(kind, BinaryString.fromString("-D"));
+        Predicate insert = builder.equal(kind, BinaryString.fromString("+I"));
+
+        assertThat(readWithFilter(table, value, true, id)).containsExactly(GenericRow.of(1));
+        assertThat(readWithFilter(table, delete, true, id)).isEmpty();
+        assertThat(readWithFilter(table, PredicateBuilder.and(delete, value), true, id)).isEmpty();
+        assertThat(readWithFilter(table, PredicateBuilder.and(insert, value), true, id))
+                .containsExactly(GenericRow.of(1));
+        assertThat(readWithFilter(table, PredicateBuilder.or(delete, value), true, id))
+                .containsExactly(GenericRow.of(1));
+    }
+
+    @Test
+    public void testResetFilterWithProjection() throws Exception {
+        AuditLogTable table = createAuditLogTable("audit_reset_filter", false);
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        InnerTableRead read = table.newRead().withReadType(table.rowType().project(new int[] {1}));
+        read.withFilter(builder.equal(0, BinaryString.fromString("+I"))).executeFilter();
+        TableScan.Plan plan = table.newReadBuilder().newScan().plan();
+        List<Integer> keys = new ArrayList<>();
+        read.createReader(plan).forEachRemaining(row -> keys.add(row.getInt(0)));
+        assertThat(keys).containsExactly(2);
+
+        read.withFilter((Predicate) null);
+        keys.clear();
+        read.createReader(plan)
+                .forEachRemaining(
+                        row -> {
+                            assertThat(row.getFieldCount()).isEqualTo(1);
+                            keys.add(row.getInt(0));
+                        });
+        assertThat(keys).containsExactlyInAnyOrder(1, 1, 2);
     }
 
     @Test
@@ -234,6 +306,11 @@ public class AuditLogTableTest extends TableTestBase {
         List<InternalRow> result = read(auditLogTable);
         List<InternalRow> expectRow = getExpectedResultWithSequenceNumber();
         assertThat(result).containsExactlyInAnyOrderElementsOf(expectRow);
+
+        PredicateBuilder builder = new PredicateBuilder(auditLogTable.rowType());
+        Predicate filter = builder.equal(builder.indexOf("_SEQUENCE_NUMBER"), 2L);
+        assertThat(readWithFilter(auditLogTable, filter, true, 4, 2))
+                .containsExactly(GenericRow.of(6, 1));
     }
 
     @Test
@@ -299,6 +376,24 @@ public class AuditLogTableTest extends TableTestBase {
         List<InternalRow> result = read(updatedAuditLogTable);
         List<InternalRow> expectRow = getExpectedResultWithSequenceNumber();
         assertThat(result).containsExactlyInAnyOrderElementsOf(expectRow);
+    }
+
+    private List<InternalRow> readWithFilter(
+            AuditLogTable table, Predicate predicate, boolean executeFilter, int... projection)
+            throws Exception {
+        ReadBuilder builder = table.newReadBuilder().withFilter(predicate);
+        if (projection.length > 0) {
+            builder.withProjection(projection);
+        }
+        TableRead read = builder.newRead();
+        if (executeFilter) {
+            read.executeFilter();
+        }
+        InternalRowSerializer serializer = new InternalRowSerializer(builder.readType());
+        List<InternalRow> rows = new ArrayList<>();
+        read.createReader(builder.newScan().plan())
+                .forEachRemaining(row -> rows.add(serializer.copy(row)));
+        return rows;
     }
 
     private AuditLogTable createAuditLogTable(String tableName, boolean enableSequenceNumber)

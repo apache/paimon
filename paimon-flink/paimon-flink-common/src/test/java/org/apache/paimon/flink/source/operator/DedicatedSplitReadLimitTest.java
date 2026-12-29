@@ -96,7 +96,8 @@ public class DedicatedSplitReadLimitTest {
 
         ReadBatchCountingRead countingRead =
                 new ReadBatchCountingRead(table.newReadBuilder().newRead());
-        ReadOperator readOperator = new ReadOperator(() -> countingRead, null, (long) LIMIT);
+        ReadOperator readOperator =
+                new ReadOperator(() -> countingRead, null, (long) LIMIT, table.rowType(), false);
 
         OneInputStreamOperatorTestHarness<Split, RowData> harness =
                 new OneInputStreamOperatorTestHarness<>(readOperator);

@@ -17,10 +17,14 @@
 
 """Shared Arrow read schemas, STRING compatibility and canonical writer input."""
 
+from copy import copy
+from dataclasses import replace
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, RowType
+from pypaimon.utils.arrow_utils import cast_arrow
 
 
 def parquet_storage_schema(schema):
@@ -48,15 +52,21 @@ def parquet_storage_schema(schema):
                      metadata=schema.metadata)
 
 
-def _read_arrow_type(data_type):
+def runtime_read_type(data_type, nullable=True):
+    """Request a result that can contain NULLs from missing fields and Java casts."""
     if isinstance(data_type, RowType):
-        return pa.struct([pa.field(field.name, _read_arrow_type(field.type)) for field in data_type.fields])
+        return RowType(nullable, [replace(field, type=runtime_read_type(field.type)) for field in data_type.fields])
     if isinstance(data_type, ArrayType):
-        return pa.list_(pa.field('element', _read_arrow_type(data_type.element)))
+        return ArrayType(nullable, runtime_read_type(data_type.element))
     if isinstance(data_type, MapType):
-        return pa.map_(pa.field('key', _read_arrow_type(data_type.key), nullable=False),
-                       pa.field('value', _read_arrow_type(data_type.value)))
-    return PyarrowFieldParser.from_paimon_type(data_type)
+        # A key stays required in Arrow. Fields inside a ROW key can contain NULL.
+        key = runtime_read_type(data_type.key, data_type.key.nullable)
+        return MapType(nullable, key, runtime_read_type(data_type.value))
+    if data_type.nullable == nullable:
+        return data_type
+    result = copy(data_type)
+    result.nullable = nullable
+    return result
 
 
 def read_arrow_schema(fields):
@@ -66,7 +76,11 @@ def read_arrow_schema(fields):
     overflow. ROW fields, ARRAY elements and MAP values therefore stay nullable
     in read results, including declared NOT NULL children.
     """
-    return pa.schema([pa.field(field.name, _read_arrow_type(field.type)) for field in fields])
+    return pa.schema([
+        pa.field(field.name, PyarrowFieldParser.from_paimon_type(
+            runtime_read_type(field.type), array_element_name='element'))
+        for field in fields
+    ])
 
 
 def _normalize_string_type(data_type, ignore_child_nullability=False):
@@ -119,6 +133,33 @@ def arrow_schemas_compatible(source, target, check_top_level_nullability=True, a
             continue
         return False
     return True
+
+
+def cast_arrow_read_table(table, schema):
+    """Apply a declared schema to a read table without casting hidden child nulls."""
+    if table.schema == schema:
+        return table
+    # Arrow cast checks every struct child, including the unused slots of NULL
+    # parents. Restore child declarations after validating only visible values.
+    if table.column_names != schema.names:
+        return cast_arrow(table, schema)
+    columns = []
+    for i, (column, field) in enumerate(zip(table.columns, schema)):
+        if not field.nullable and column.null_count:
+            raise ValueError(f"Casting field '{field.name}' with null values to non-nullable")
+        if column.type != field.type:
+            # Preserve Arrow's read semantics for casts that can produce NULLs,
+            # e.g. an overflowing decimal inside an array after schema evolution.
+            try:
+                column = cast_arrow(column, field.type)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
+                if not pa.types.is_nested(column.type):
+                    raise
+                column = normalize_arrow_write_nullability(table.select([i]), pa.schema([field])).column(0)
+                if column.type != field.type:
+                    column = cast_arrow(column, field.type)
+        columns.append(column)
+    return pa.Table.from_arrays(columns, schema=schema)
 
 
 def normalize_arrow_write_nullability(data, target):
@@ -246,11 +287,11 @@ def normalize_arrow_strings(data):
         if isinstance(data, pa.RecordBatch):
             # RecordBatch.cast is unavailable in Arrow 6/12. Casting through
             # Table produces one chunk per column, or no chunks for empty input.
-            table = pa.Table.from_batches([data]).cast(schema, safe=True)
+            table = cast_arrow(pa.Table.from_batches([data]), schema)
             arrays = [column.chunk(0) if column.num_chunks else pa.array([], type=field.type)
                       for column, field in zip(table.columns, schema)]
             return pa.RecordBatch.from_arrays(arrays, schema=schema)
-        return data.cast(schema, safe=True)
+        return cast_arrow(data, schema)
     except (ValueError, TypeError, NotImplementedError) as error:
         raise ValueError(
             "Cannot convert large_string input to string with PyArrow %s: %s"

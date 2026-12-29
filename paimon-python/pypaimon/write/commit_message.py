@@ -19,13 +19,14 @@ from dataclasses import dataclass, field
 from typing import List, Tuple, Optional, TYPE_CHECKING
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+from pypaimon.table.sink import BatchCommitMessage, WrittenFile
 
 if TYPE_CHECKING:
     from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 
 
 @dataclass
-class CommitMessage:
+class CommitMessage(BatchCommitMessage):
     partition: Tuple
     bucket: int
     new_files: List[DataFileMeta]
@@ -41,6 +42,9 @@ class CommitMessage:
     compact_changelog_files: List[DataFileMeta] = field(default_factory=list)
     compact_index_adds: List['IndexManifestEntry'] = field(default_factory=list)
     compact_index_deletes: List['IndexManifestEntry'] = field(default_factory=list)
+
+    def written_files(self) -> List[WrittenFile]:
+        return [WrittenFile(f.file_name, f.row_count, f.file_size) for f in self.new_files]
 
     def is_empty(self):
         return (

@@ -29,13 +29,12 @@ from pypaimon.write.table_update import StreamTableUpdate
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 _OPERATIONS = [
     ('new_update_by_row_id', '_new_row_id_updater', 0),
     ('update_by_arrow_with_row_id', '_update_by_arrow_with_row_id', 1),
-    ('upsert_by_arrow_with_key', '_upsert_by_arrow_with_key', 2),
+    ('upsert_by_arrow_with_key', '_upsert_by_key', 2),
     ('upsert_by_key', '_upsert_by_key', 2),
     ('update_by_predicate', '_update_by_predicate', 2),
     ('delete_by_predicate', '_delete_by_predicate', 1),
@@ -60,9 +59,9 @@ def _invoke(update, method, identifier):
     if method == 'update_by_arrow_with_row_id':
         return update.update_by_arrow_with_row_id(object(), identifier)
     if method == 'upsert_by_arrow_with_key':
-        return update.upsert_by_arrow_with_key(object(), ['id'], identifier)
+        return update.upsert_by_arrow_with_key(table=object(), upsert_keys=['id'], commit_identifier=identifier)
     if method == 'upsert_by_key':
-        return update.upsert_by_key(object(), ['id'], identifier)
+        return update.upsert_by_key(rows=object(), upsert_keys=['id'], commit_identifier=identifier)
     if method == 'update_by_predicate':
         return update.update_by_predicate(None, {'value': 42}, identifier)
     if method == 'delete_by_predicate':
@@ -72,11 +71,10 @@ def _invoke(update, method, identifier):
     return update.merge_into(object(), on=['id'], commit_identifier=identifier)
 
 
-@pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('identifier, error', _INVALID_IDENTIFIERS)
 @pytest.mark.parametrize('method, hook, position', _OPERATIONS)
-def test_stream_update_rejects_invalid_identifiers_before_delegation(native, identifier, error, method, hook, position):
-    table = SimpleNamespace(options=SimpleNamespace(native_write_enabled=lambda: native))
+def test_stream_update_rejects_invalid_identifiers_before_delegation(identifier, error, method, hook, position):
+    table = SimpleNamespace(options=SimpleNamespace())
     update = StreamTableUpdate(table, 'writer')
     with patch.object(update, hook, side_effect=AssertionError('An invalid update reached execution')) as execute:
         with pytest.raises(error):
@@ -87,7 +85,8 @@ def test_stream_update_rejects_invalid_identifiers_before_delegation(native, ide
 @pytest.mark.parametrize('identifier', [-(1 << 63), (1 << 63) - 1, _IndexValue(37)])
 @pytest.mark.parametrize('method, hook, position', _OPERATIONS)
 def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identifier, method, hook, position):
-    update = StreamTableUpdate(object(), 'writer')
+    table = SimpleNamespace(options=SimpleNamespace())
+    update = StreamTableUpdate(table, 'writer')
     expected = identifier.value if isinstance(identifier, _IndexValue) else identifier
     with patch.object(update, hook, return_value=['prepared']) as execute:
         assert _invoke(update, method, identifier) == ['prepared']
@@ -114,8 +113,6 @@ def test_invalid_identifier_leaves_input_callbacks_files_and_snapshot_untouched(
     schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
     catalog.create_table('default.records', Schema.from_pyarrow_schema(schema, options={
         'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-        'scan.native-plan.enabled': 'false', 'read.native.enabled': 'false',
     }), False)
     table = catalog.get_table('default.records')
     batch = table.new_batch_write_builder()

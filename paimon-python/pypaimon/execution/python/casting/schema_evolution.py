@@ -25,6 +25,7 @@ from pypaimon.execution.python.casting.decimal_cast import cast_decimal
 from pypaimon.execution.python.casting.temporal_cast import cast_temporal
 from pypaimon.execution.python.casting.temporal_string import temporal_to_string
 from pypaimon.table.row.generic_row import _parse_type_precision_scale
+from pypaimon.utils.arrow_utils import cast_arrow
 
 
 def _narrow_integer(value, bits):
@@ -156,4 +157,4 @@ def cast_array_for_schema_evolution(array, target_type, source_paimon_type=None,
     if (pa.types.is_signed_integer(target_type)
             and (pa.types.is_floating(array.type) or pa.types.is_decimal(array.type))):
         return _numeric_to_integer(array, target_type)
-    return array.cast(target_type, safe=False)
+    return cast_arrow(array, target_type, safe=False)

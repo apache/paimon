@@ -21,6 +21,8 @@ package org.apache.paimon.casting;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.BinaryStringUtils;
 
 /** {@link DataTypeFamily#BINARY_STRING} to {@link DataTypeFamily#CHARACTER_STRING} cast rule. */
 public class BinaryToStringCastRule extends AbstractCastRule<byte[], BinaryString> {
@@ -37,6 +39,10 @@ public class BinaryToStringCastRule extends AbstractCastRule<byte[], BinaryStrin
 
     @Override
     public CastExecutor<byte[], BinaryString> create(DataType inputType, DataType targetType) {
-        return BinaryString::fromBytes;
+        if (targetType.equalsIgnoreNullable(DataTypes.STRING())) {
+            return BinaryString::fromBytes;
+        }
+        return value ->
+                BinaryStringUtils.toCharacterString(BinaryString.fromBytes(value), targetType);
     }
 }

@@ -79,6 +79,10 @@ def cmd_db_create(args):
     if args.properties:
         try:
             properties = json.loads(args.properties)
+            if not isinstance(properties, dict):
+                print("Error: --properties value must be a JSON object.", file=sys.stderr)
+                sys.exit(1)
+            properties = {key: str(value) for key, value in properties.items()}
         except json.JSONDecodeError as e:
             print(f"Error: Invalid JSON format for properties: {e}", file=sys.stderr)
             sys.exit(1)
@@ -127,7 +131,7 @@ def cmd_db_alter(args):
         args: Parsed command line arguments.
     """
     from pypaimon.cli.cli import load_catalog_config, create_catalog
-    from pypaimon.catalog.rest.property_change import PropertyChange
+    from pypaimon.catalog.property_change import PropertyChange
 
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)

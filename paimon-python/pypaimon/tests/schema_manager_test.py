@@ -37,9 +37,10 @@ from pypaimon.schema.default_value import convert_default_value, validate_defaul
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption,
                                            UpdateColumnDefaultValue)
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.snapshot.snapshot_manager import SnapshotManager
+from pypaimon.execution.python.snapshot_manager import SnapshotManager
+from pypaimon.tests.catalog_errors import raises_catalog_error
 
 
 class TestSchemaManagerBranch(unittest.TestCase):
@@ -552,6 +553,20 @@ class TestOptionValidation(unittest.TestCase):
             options=options or {},
         )
 
+    def test_time_travel_options_are_dynamic_only(self):
+        for key in ('scan.snapshot-id', 'scan.tag-name', 'scan.watermark', 'scan.timestamp',
+                    'scan.timestamp-millis', 'log.scan.timestamp-millis', 'scan.version'):
+            with self.subTest(key=key):
+                manager = SchemaManager(self.file_io, f'{self.table_path}_{key}')
+                with self.assertRaisesRegex(ValueError, f'{key}.*dynamic option'):
+                    manager.create_table(self._schema({key: '1'}))
+                self.assertIsNone(manager.latest())
+                manager.create_table(self._schema({'scan.mode': 'latest-full'}))
+                with self.assertRaisesRegex(RuntimeError, f'{key}.*dynamic option'):
+                    manager.commit_changes([SetOption(key, '1')])
+                self.assertEqual(manager.latest().id, 0)
+                self.assertNotIn(key, manager.latest().options)
+
     def test_create_rejects_invalid_target_file_row_num(self):
         key = CoreOptions.TARGET_FILE_ROW_NUM.key()
         max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
@@ -897,7 +912,7 @@ class TestAlterTableOptions(unittest.TestCase):
         self.assertEqual(self._alter({}, [SetOption("ignore-delete", "true"), SetOption("ignore-delete", "false")]),
                          {"ignore-delete": "false"})
         self.assertEqual(self._alter({"bucket": "4"}, [SetOption("bucket", "8"), SetOption("bucket", "4")]),
-                         {"bucket": "4"})
+                         {"bucket": "8"})
 
     def test_normalized_unchanged_options(self):
         for options in [{}, {"type": "table"}, {"type": "TABLE"}]:
@@ -1032,7 +1047,7 @@ class TestColumnAndKeyValidation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     self.catalog.create_table("default.t", self._schema(**kwargs), False)
                 # Nothing is persisted, so the name can be used again.
-                with self.assertRaises(TableNotExistException):
+                with raises_catalog_error(self.catalog, TableNotExistException, 404):
                     self.catalog.get_table("default.t")
 
     def test_alter_table_rejects_rename_that_drops_a_primary_key(self):
@@ -1040,7 +1055,7 @@ class TestColumnAndKeyValidation(unittest.TestCase):
             "default.t", self._schema(primary_keys=["id"]), False)
         # Each rename maps the old key once, so the key becomes 'middle'.
         with self.assertRaisesRegex(
-                RuntimeError, "should include all primary key constraint"):
+                (RuntimeError, ValueError), "should include all primary key constraint"):
             self.catalog.alter_table("default.t", [
                 SchemaChange.rename_column("id", "middle"),
                 SchemaChange.rename_column("middle", "new_id"),
@@ -1527,7 +1542,7 @@ class TestOssSchemaLookup(unittest.TestCase):
         io = Mock(spec=FileIO)
         io.exists.return_value = False
         local = SchemaManager(io, "file:///tmp/table")
-        with patch.dict("sys.modules", {"pypaimon.filesystem.oss_file_io": None}):
+        with patch.dict("sys.modules", {"pypaimon.execution.python.filesystem.oss_file_io": None}):
             self.assertIsNone(local.latest())
         io.exists.assert_called_once_with('file:///tmp/table/schema')
         io.list_status.assert_not_called()

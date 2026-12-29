@@ -26,9 +26,6 @@ import org.apache.paimon.flink.sink.SortCompactSinkBuilder;
 import org.apache.paimon.flink.sorter.TableSortInfo;
 import org.apache.paimon.flink.sorter.TableSorter;
 import org.apache.paimon.flink.source.FlinkSourceBuilder;
-import org.apache.paimon.options.ConfigOption;
-import org.apache.paimon.options.FallbackKey;
-import org.apache.paimon.options.Options;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
@@ -55,16 +52,6 @@ import java.util.stream.Collectors;
 public class SortCompactAction extends CompactAction {
 
     private static final Logger LOG = LoggerFactory.getLogger(SortCompactAction.class);
-
-    /** Options selecting the snapshot to read, replaced by the resolved snapshot id. */
-    private static final List<ConfigOption<?>> TIME_TRAVEL_OPTIONS =
-            Arrays.asList(
-                    CoreOptions.SCAN_MODE,
-                    CoreOptions.SCAN_TAG_NAME,
-                    CoreOptions.SCAN_WATERMARK,
-                    CoreOptions.SCAN_TIMESTAMP,
-                    CoreOptions.SCAN_TIMESTAMP_MILLIS,
-                    CoreOptions.SCAN_VERSION);
 
     private String sortStrategy;
     private List<String> orderColumns;
@@ -115,13 +102,9 @@ public class SortCompactAction extends CompactAction {
         // copyWithoutTimeTravel keeps the current schema, which the sorter and sink use too.
         Snapshot readSnapshot = readSnapshot(fileStoreTable);
         Map<String, String> pinOptions = new HashMap<>();
-        for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
-            pinOptions.put(option.key(), null);
-            // Legacy spellings such as log.scan would otherwise still select the scan mode.
-            for (FallbackKey fallbackKey : option.fallbackKeys()) {
-                pinOptions.put(fallbackKey.getKey(), null);
-            }
-        }
+        CoreOptions.TIME_TRAVEL_KEYS.forEach(key -> pinOptions.put(key, null));
+        pinOptions.put(CoreOptions.SCAN_MODE.key(), null);
+        CoreOptions.SCAN_MODE.fallbackKeys().forEach(key -> pinOptions.put(key.getKey(), null));
         if (readSnapshot != null) {
             pinOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(readSnapshot.id()));
         }
@@ -204,20 +187,7 @@ public class SortCompactAction extends CompactAction {
             case FROM_SNAPSHOT:
             case FROM_SNAPSHOT_FULL:
             case FROM_TIMESTAMP:
-                // TimeTravelUtil only reads the primary keys, so move legacy spellings such as
-                // log.scan.timestamp-millis to them first.
-                Options options = Options.fromMap(table.options());
-                for (ConfigOption<?> option : TIME_TRAVEL_OPTIONS) {
-                    for (FallbackKey fallbackKey : option.fallbackKeys()) {
-                        String value = options.remove(fallbackKey.getKey());
-                        if (value != null && !options.containsKey(option.key())) {
-                            options.setString(option.key(), value);
-                        }
-                    }
-                }
-                Optional<Snapshot> snapshot =
-                        TimeTravelUtil.tryTravelToSnapshot(
-                                options, table.snapshotManager(), table.tagManager());
+                Optional<Snapshot> snapshot = TimeTravelUtil.tryTravelToSnapshot(table);
                 if (snapshot.isPresent()) {
                     return snapshot.get();
                 }

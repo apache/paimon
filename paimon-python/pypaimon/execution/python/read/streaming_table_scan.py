@@ -24,8 +24,8 @@ from typing import AsyncGenerator, Callable, Iterator, List, Optional
 from pypaimon.common.options.core_options import ChangelogProducer
 from pypaimon.common.predicate import Predicate
 from pypaimon.consumer.consumer import Consumer
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import wrap_plan_with_auth
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
@@ -337,7 +337,7 @@ class AsyncStreamingTableScan:
         return wrap_plan_with_auth(self.__auth_query(), plan)
 
     def __auth_query(self):
-        from pypaimon.read.auth_support import authorize
+        from pypaimon.execution.python.read.auth_support import authorize
         return authorize(self.table, self._query_auth_fn, self._read_type, self.predicate)
 
     def _start_prefetch(self, snapshot_id: int) -> None:

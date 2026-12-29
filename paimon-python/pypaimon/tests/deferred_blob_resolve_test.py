@@ -111,7 +111,7 @@ class _PayloadAuthResult(TableQueryAuthResult):
             batch.column("payload"), self._expected_payload)
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 class DeferredBlobResolveTest(unittest.TestCase):
 
     @classmethod
@@ -138,7 +138,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         cls.inline_blob_read_patch = patch.object(BlobRecordIterator, '_read_inline_blob', counted_inline_read)
         cls.inline_blob_read_patch.start()
         cls.catalog = CatalogFactory.create({
-            "warehouse": os.path.join(cls.tempdir, "warehouse")
+            "native.enabled": False, "warehouse": os.path.join(cls.tempdir, "warehouse")
         })
         cls.catalog.create_database("default", False)
         cls.schema = pa.schema([
@@ -615,7 +615,7 @@ class DeferredBlobResolveTest(unittest.TestCase):
         )
 
 
-@pytest.mark.python_read
+@pytest.mark.python_only
 @pytest.mark.parametrize("options, expected_ranges", [
     ({}, [(0, 10)]),
     ({"file-io.read-coalesce.max-gap": "0b"}, [(0, 6), (8, 2)]),

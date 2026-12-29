@@ -102,15 +102,17 @@ class _ArraySystemTable(SystemTable):
 def _fake_base(database: str = "db", table: str = "t", branch=None):
     """Construct a minimal stand-in for FileStoreTable.
 
-    SystemTable only touches ``identifier``, ``file_io`` and ``table_path``
+    SystemTable only touches ``identifier``, ``file_io`` and ``location``
     on its base, so a SimpleNamespace covers the surface without dragging
     in catalog/schema bootstrap.
     """
     identifier = Identifier.create(database, table, branch=branch)
+    from pypaimon.execution.python.file_store_table import PythonReadBuilder
     return types.SimpleNamespace(
+        _read_builder_type=PythonReadBuilder,
         identifier=identifier,
         file_io=object(),
-        table_path="/tmp/" + database + "/" + table,
+        location=lambda: "/tmp/" + database + "/" + table,
     )
 
 
@@ -135,7 +137,7 @@ class SystemTableTest(unittest.TestCase):
         sys_table = _DummySystemTable(base)
         self.assertIs(base, sys_table.base_table)
         self.assertIs(base.file_io, sys_table.file_io)
-        self.assertEqual(base.table_path, sys_table.table_path)
+        self.assertEqual(base.location(), sys_table.table_path)
 
     def test_row_type_and_primary_keys_defaults(self):
         sys_table = _DummySystemTable(_fake_base())

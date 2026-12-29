@@ -799,7 +799,7 @@ run_data_evolution_deletion_vector_test() {
     cd "$PROJECT_ROOT"
 
     echo "Running Maven test for JavaPyE2ETest.testDataEvolutionDeletionVectorWrite..."
-    if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testDataEvolutionDeletionVectorWrite -pl paimon-core -q -Drun.e2e.tests=true; then
+    if mvn test -Dtest=org.apache.paimon.JavaPyE2ETest#testDataEvolutionDeletionVectorWrite+testDataEvolutionBitmap64DeletionVectorWrite -pl paimon-core -q -Drun.e2e.tests=true; then
         echo -e "${GREEN}✓ Java data evolution deletion vector write completed successfully${NC}"
     else
         echo -e "${RED}✗ Java data evolution deletion vector write failed${NC}"
@@ -808,7 +808,7 @@ run_data_evolution_deletion_vector_test() {
 
     cd "$PAIMON_PYTHON_DIR"
     echo "Running Python test for JavaPyReadWriteTest.test_read_data_evolution_deletion_vector_table..."
-    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest::test_read_data_evolution_deletion_vector_table -v; then
+    if python -m pytest java_py_read_write_test.py::JavaPyReadWriteTest::test_read_data_evolution_deletion_vector_table java_py_read_write_test.py::JavaPyReadWriteTest::test_read_data_evolution_bitmap64_deletion_vector_table -v; then
         echo -e "${GREEN}✓ Python data evolution deletion vector read completed successfully${NC}"
         return 0
     else

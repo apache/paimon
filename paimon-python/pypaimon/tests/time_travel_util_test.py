@@ -222,6 +222,14 @@ class TimeTravelUtilTest(unittest.TestCase):
         )
         self.assertIs(result, snap2)
 
+    def test_scan_version_replaces_watermark_without_mutating_options(self):
+        options = Options({'scan.version': 'watermark-150', 'scan.watermark': '100'})
+        snapshots = [_StubSnapshot(1, watermark=100), _StubSnapshot(2, watermark=200)]
+        result = TimeTravelUtil.try_travel_to_snapshot(
+            options, _StubTagManager({}), _StubSnapshotManager(snapshots))
+        self.assertIs(result, snapshots[1])
+        self.assertEqual(options.to_map(), {'scan.version': 'watermark-150', 'scan.watermark': '100'})
+
     def test_watermark_no_match_raises(self):
         snap1 = _StubSnapshot(1, watermark=100)
         mgr = _StubSnapshotManager([snap1])

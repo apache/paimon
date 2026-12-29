@@ -249,8 +249,10 @@ class SnapshotManagerBranchAwarenessTest(unittest.TestCase):
         from pypaimon.common.identifier import Identifier
         from pypaimon.snapshot.snapshot_loader import SnapshotLoader
 
-        sm = self.table.snapshot_manager()
-        # FileSystem path has no loader; inject one to exercise the
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
+
+        sm = SnapshotManager(self.table.file_io, self.table.table_path)
+        # FileSystem path has no loader. Inject one to exercise the
         # rebranch code path. Mirrors Java SnapshotLoaderImpl.copyWithBranch.
         sm.snapshot_loader = SnapshotLoader(
             catalog_loader=object(),
@@ -274,13 +276,7 @@ class SnapshotManagerBranchAwarenessTest(unittest.TestCase):
 
 
 class FileSystemBranchManagerEndToEndTest(unittest.TestCase):
-    """Catalog-driven end-to-end tests that exercise ``_copy_with_branch``.
-
-    These regress the from-tag and fast-forward paths that previously
-    raised ``SameFileError``: the SnapshotManager produced by
-    ``_copy_with_branch`` still pointed at the main-branch snapshot dir,
-    so ``copy_file(src, dst)`` collapsed to ``src == dst``.
-    """
+    """Check that branch copies use separate snapshot, schema and tag directories."""
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp(prefix="unittest_fs_branch_e2e_")

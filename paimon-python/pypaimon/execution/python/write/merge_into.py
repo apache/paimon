@@ -18,6 +18,7 @@
 
 """Single-process Python execution for data-evolution MERGE INTO."""
 
+from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence
 
 import pyarrow as pa
@@ -35,19 +36,78 @@ from pypaimon.write.merge_transform import (
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.backend_dispatch import create_python_write
-from pypaimon.write.table_delete import TableDeleteByRowId
+from pypaimon.execution.python.write.builder import new_writer
+from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.write.merge_inputs import (
-    _PrepareCtx,
     _is_self_merge,
     _is_table_like,
     _normalize_memory_source,
     _normalize_on,
     _prepare,
-    _resolve_target_projection,
-    _union_update_cols,
 )
-from pypaimon.write.merge_types import OnSpec, SourceColumnRef, WhenMatched, WhenNotMatched, _NormalizedClause
+from pypaimon.write.merge_types import (
+    OnSpec, SourceColumnRef, TargetColumnRef, WhenMatched, WhenNotMatched, _NormalizedClause)
+
+
+@dataclass(frozen=True)
+class _PrepareCtx:
+    target_on_cols: List[str]
+    source_on_cols: List[str]
+    full_target_field_names: List[str]
+    full_pa_schema: pa.Schema
+    is_self_merge: bool = False
+
+
+def _union_update_cols(clauses: List[_NormalizedClause]) -> List[str]:
+    seen: List[str] = []
+    seen_set: set = set()
+    for clause in clauses:
+        for col in clause.spec.keys():
+            if col not in seen_set:
+                seen.append(col)
+                seen_set.add(col)
+    return seen
+
+
+def _needed_target_cols(
+    clauses: List[_NormalizedClause],
+    on: Sequence[str],
+    update_cols: Sequence[str],
+    all_target_cols: Sequence[str],
+) -> list:
+    # Target needs only: join keys, t.col refs, and cols that may fall back
+    # (not set by every clause). Cols all clauses set from source aren't read.
+    needed = set(on)
+    set_by_all = set(update_cols)
+    for clause in clauses:
+        for value in clause.spec.values():
+            if isinstance(value, TargetColumnRef):
+                needed.add(value.column)
+        set_by_all &= set(clause.spec.keys())
+    needed |= set(update_cols) - set_by_all
+    return [c for c in all_target_cols if c in needed]
+
+
+def _resolve_target_projection(
+    clauses: List[_NormalizedClause],
+    target_on: Sequence[str],
+    update_cols: Sequence[str],
+    target_field_names: Sequence[str],
+    callable_columns: Optional[Sequence[str]] = None,
+) -> list:
+    needed = set(_needed_target_cols(
+        clauses, target_on, update_cols, target_field_names,
+    ))
+    if any(callable(value) and not isinstance(value, type)
+           for clause in clauses for value in clause.spec.values()):
+        needed.update(target_field_names if callable_columns is None else callable_columns)
+    if any(c.condition is not None for c in clauses):
+        from pypaimon.write.merge_condition import extract_target_columns
+        target_set = set(target_field_names)
+        for clause in clauses:
+            if clause.condition is not None:
+                needed |= extract_target_columns(clause.condition) & target_set
+    return [c for c in target_field_names if c in needed]
 
 
 class PythonTableMergeInto:
@@ -87,12 +147,28 @@ class PythonTableMergeInto:
         commit_identifier = self._commit_identifier
         # Empty-target INSERT skips the target scan, but still needs the same
         # unrestricted whole-table grant before any user callback or staging.
-        from pypaimon.write.update_validation import _authorize_update
+        from pypaimon.execution.python.read.auth_support import _authorize_update
         _authorize_update(target_table)
         if any(clause.condition is not None
                for clauses in (when_matched, when_not_matched) for clause in clauses):
             from pypaimon.write.merge_condition import _load_datafusion
             _load_datafusion()
+        if not target_table.options.data_evolution_enabled():
+            raise ValueError(
+                "merge_into requires 'data-evolution.enabled' = 'true' on target table."
+            )
+        if not target_table.options.row_tracking_enabled():
+            raise ValueError(
+                "merge_into requires 'row-tracking.enabled' = 'true' on target table."
+            )
+        if any(c.delete for c in when_matched) and not (
+            target_table.options.deletion_vectors_enabled(False)
+        ):
+            raise ValueError(
+                "merge_into DELETE requires 'deletion-vectors.enabled' = "
+                "'true' on target table."
+            )
+
         target_on, source_on = _normalize_on(on)
         self_merge = _is_self_merge(target_table, source, target_on, source_on)
         from pypaimon.snapshot.time_travel_util import TimeTravelUtil
@@ -100,14 +176,18 @@ class PythonTableMergeInto:
         target_table = target_table._copy_with_snapshot(base_snapshot)
         if self_merge:
             source = target_table
-        source_table, matched_specs, not_matched_specs, ctx = _prepare(
+        source_table, matched_specs, not_matched_specs = _prepare(
             target_table,
             source,
             list(when_matched),
             list(when_not_matched),
-            on,
+            target_on, source_on, self_merge,
             source_loader=_normalize_source,
         )
+        from pypaimon.schema.data_types import PyarrowFieldParser
+        schema = PyarrowFieldParser.from_paimon_schema(target_table.fields)
+        names = list(target_table.field_names)
+        ctx = _PrepareCtx(target_on, source_on, names, schema, self_merge)
 
         update_table, delete_table, insert_table, update_cols_union = _build_tables(
             target_table,
@@ -240,7 +320,7 @@ def _build_self_merge_update_table(
 
     target = _read_table(target_table, projection=projection, snapshot_id=snapshot_id)
     update_schema = build_update_schema(
-        ctx.update_pa_schema, update_cols, row_id_name
+        ctx.full_pa_schema, update_cols, row_id_name
     )
     if target.num_rows == 0:
         return update_schema.empty_table()
@@ -321,12 +401,12 @@ def _build_matched_update_table(
         clauses,
         ctx.target_on_cols,
         update_cols,
-        ctx.settable_field_names,
+        ctx.full_target_field_names,
     )
     projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
     target = _read_table(target_table, projection=projection, snapshot_id=snapshot_id)
     update_schema = build_update_schema(
-        ctx.update_pa_schema, update_cols, row_id_name
+        ctx.full_pa_schema, update_cols, row_id_name
     )
     if target.num_rows == 0 or source_table.num_rows == 0:
         return update_schema.empty_table()
@@ -364,7 +444,7 @@ def _build_matched_delete_table(
         clauses,
         ctx.target_on_cols,
         [],
-        ctx.settable_field_names,
+        ctx.full_target_field_names,
     )
     projection = [row_id_name] + [c for c in needed_cols if c != row_id_name]
     target = _read_table(target_table, projection=projection, snapshot_id=snapshot_id)
@@ -477,9 +557,9 @@ def _prepare_commit_messages(
         update_snapshot_table = _copy_at_snapshot(
             table, base_snapshot.id if base_snapshot is not None else None
         )
-        from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+        from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 
-        updater = TableUpdateByRowId._from_python(
+        updater = PythonTableUpdateByRowId(
             update_snapshot_table, commit_user, commit_identifier)
         update_msgs = updater.update_columns(
             update_table, list(update_cols_union)
@@ -490,10 +570,10 @@ def _prepare_commit_messages(
         delete_snapshot_table = _copy_at_snapshot(
             table, base_snapshot.id if base_snapshot is not None else None
         )
-        deleter = TableDeleteByRowId._from_python(delete_snapshot_table)
+        deleter = PythonTableDeleteByRowId(delete_snapshot_table)
         row_id_name = SpecialFields.ROW_ID.name
         delete_msgs = deleter.delete(
-            delete_table.column(row_id_name).to_pylist()
+            delete_table.column(row_id_name)
         )
         all_msgs.extend(delete_msgs)
 
@@ -513,7 +593,7 @@ def _prepare_commit_messages(
 
 
 def _new_table_write(table, commit_user: str, commit_identifier: int):
-    return create_python_write(table, commit_user, stream=commit_identifier != BATCH_COMMIT_IDENTIFIER)
+    return new_writer(table, commit_user, stream=commit_identifier != BATCH_COMMIT_IDENTIFIER)
 
 
 def _normalize_source(source: Any, on_columns=()) -> pa.Table:

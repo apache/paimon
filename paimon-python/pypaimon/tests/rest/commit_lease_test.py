@@ -23,13 +23,16 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import CommitLockResponse
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import (AlreadyExistsException, BadRequestException, ForbiddenException,
-                                         NoSuchResourceException, NotAuthorizedException)
-from pypaimon.catalog.rest.commit_lease import (
-    RESTCommitLease, _CLEANUP_RELEASE_BUDGET_SECONDS)
+from pypaimon.execution.python.rest.api_response import CommitLockResponse
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import (
+    AlreadyExistsException, BadRequestException, ForbiddenException, NoSuchResourceException,
+    NotAuthorizedException
+)
+from pypaimon.execution.python.rest.commit_lease import (
+    RESTCommitLease, _CLEANUP_RELEASE_BUDGET_SECONDS
+)
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
@@ -57,10 +60,9 @@ def test_commit_lock_wire_format():
 
 @pytest.fixture
 def table(tmp_path):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
     catalog.create_database('default', True)
-    options = {'write.native.enabled': 'false', 'commit.native.enabled': 'true',
-               'rest.commit.lock-enabled': 'true', 'rest.commit.retry-acquire-lock': 'true',
+    options = {'rest.commit.lock-enabled': 'true', 'rest.commit.retry-acquire-lock': 'true',
                'commit.max-retries': '2', 'commit.min-retry-wait': '1 ms'}
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), options=options), False)
@@ -86,13 +88,13 @@ def publish(table, catalog, callback=None):
 
 
 @pytest.mark.execution_defaults
-def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
+def test_retry_refreshes_snapshot_under_lease(rest_client, monkeypatch):
     from pypaimon.tests.rest.rest_server import RESTCatalogServer
 
-    catalog = native_rest_catalog
+    catalog = rest_client
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int64())]), options={
-            'write.native.enabled': 'false', 'rest.commit.lock-enabled': 'true'}), False)
+            'rest.commit.lock-enabled': 'true'}), False)
     table = catalog.get_table('default.t')
     retrying = table.copy({'rest.commit.retry-acquire-lock': 'true'})
     events = []
@@ -105,10 +107,19 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
             if len(path_parts) == 5:
                 return '', 204
             return server._mock_response(CommitLockResponse(True, body['commitUser'], 60000), 200)
+        if path_parts[3:4] == ['commit']:
+            snapshot_id = json.loads(data)['snapshot']['id']
+            if not events:
+                events.append(('first', snapshot_id))
+                concurrent = server._get_file_table(identifier)
+                write(concurrent, 2)
+            else:
+                events.append(('publish', snapshot_id))
+        if path_parts[3:4] == ['snapshot'] and events and events[-1][:2] == ('POST', 'commit-lock'):
+            events.append(('refresh',))
         return handle(server, method, path_parts, identifier, data, parameters)
 
     monkeypatch.setattr(RESTCatalogServer, '_handle_table_resource', handle_request)
-    original = RESTApi.commit_snapshot
 
     def write(target, value):
         builder = target.new_batch_write_builder()
@@ -120,21 +131,12 @@ def test_retry_refreshes_snapshot_under_lease(native_rest_catalog, monkeypatch):
             writer.close()
             commit.close()
 
-    def race(api, identifier, uuid, base, snapshot, statistics):
-        if not events:
-            events.append(('first', snapshot.id))
-            write(table.copy({'commit.native.enabled': 'false'}), 2)
-        else:
-            events.append(('publish', snapshot.id))
-        return original(api, identifier, uuid, base, snapshot, statistics)
-
-    monkeypatch.setattr(RESTApi, 'commit_snapshot', race)
     write(retrying, 1)
     latest = table.snapshot_manager().get_latest_snapshot()
     assert latest.id == 2
     assert latest.total_record_count == 2
-    body = {'tableId': table.catalog_environment.uuid, 'commitUser': latest.commit_user}
-    assert events == [('first', 1), ('publish', 1), ('POST', 'commit-lock', body),
+    body = {'tableId': table.uuid(), 'commitUser': latest.commit_user}
+    assert events == [('first', 1), ('POST', 'commit-lock', body), ('refresh',),
                       ('publish', 2), ('POST', 'commit-lock/release', body)]
 
 
@@ -165,7 +167,7 @@ def test_explicit_rejection_at_deadline_does_not_release(error):
     api = Mock()
     api.acquire_commit_lock.side_effect = error
     lease = RESTCommitLease(api, 't', 'uuid', 'writer')
-    with patch('pypaimon.catalog.rest.commit_lease.time') as timer:
+    with patch('pypaimon.execution.python.rest.commit_lease.time') as timer:
         timer.monotonic.side_effect = [0.0, 1.0]
         with pytest.raises(type(error)) as caught:
             lease.acquire(deadline=1.0)
@@ -198,7 +200,7 @@ def test_renewal_and_release():
 def test_no_lease_without_opt_in(table):
     catalog = Mock()
     catalog.commit_snapshot.side_effect = [False, True]
-    publish(table.copy({'rest.commit.retry-acquire-lock': 'false', 'commit.native.enabled': 'false'}), catalog)
+    publish(table.copy({'rest.commit.retry-acquire-lock': 'false'}), catalog)
     assert catalog.commit_snapshot.call_count == 2
     catalog.rest_api.acquire_commit_lock.assert_not_called()
 
@@ -276,7 +278,7 @@ def test_grant_after_commit_timeout_is_released(table):
 
     catalog.rest_api.acquire_commit_lock.side_effect = delayed_grant
     with patch('pypaimon.execution.python.write.file_store_commit.time') as timer, \
-            patch('pypaimon.catalog.rest.commit_lease.time') as lease_timer:
+            patch('pypaimon.execution.python.rest.commit_lease.time') as lease_timer:
         lease_timer.monotonic = clock
         timer.monotonic = clock
         timer.time.return_value = 100.0
@@ -426,7 +428,7 @@ def test_renewal_rejects_string_false():
 @pytest.mark.parametrize('slow', ['acquire', 'stream', 'release', 'sign-acquire', 'sign-release'])
 def test_lease_rpc_respects_commit_timeout(table, slow):
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    from pypaimon.api.client import HttpClient
+    from pypaimon.execution.python.rest.client import HttpClient
 
     requested = threading.Event()
     releasing = threading.Event()
@@ -547,7 +549,7 @@ def test_renewal_checks_new_deadline(received, valid):
         return CommitLockResponse(True, 'writer', 300)
 
     api.acquire_commit_lock.side_effect = renew
-    with patch('pypaimon.catalog.rest.commit_lease.time') as timer:
+    with patch('pypaimon.execution.python.rest.commit_lease.time') as timer:
         timer.monotonic = clock
         lease._renew()
         if valid:
@@ -559,7 +561,7 @@ def test_renewal_checks_new_deadline(received, valid):
 
 
 def test_redirected_release_warns_without_retrying_commit(table, caplog):
-    from pypaimon.api.client import HttpClient
+    from pypaimon.execution.python.rest.client import HttpClient
     from pypaimon.tests.rest.client_test import flaky_server
 
     headers = {'Location': '/redirected-release', 'x-request-id': 'lease-redirect'}

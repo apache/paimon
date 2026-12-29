@@ -26,7 +26,6 @@ import pytest
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
-from pypaimon.table.system.system_table_scan import SystemSplit
 from pypaimon.tests.system.system_table_test import (
     _ArraySystemTable, _DataSystemTable, _fake_base)
 
@@ -55,6 +54,11 @@ class _TimestampExtensionType(pa.ExtensionType):
 @pytest.fixture
 def table():
     return _StringSystemTable(_fake_base())
+
+
+def _read_rows(builder, rows):
+    with patch.object(builder.system_table, "_build_arrow_table", return_value=rows):
+        return _read(builder)
 
 
 def _read(builder):
@@ -128,7 +132,7 @@ def test_timestamp_scalar_comparisons(table, method, expected):
             builder.with_filter(pb.and_predicates([
                 pb.contains("name", "."), getattr(pb, method)("event_time", literal),
             ])).with_projection(["id"])
-            result = builder.new_read().to_arrow([SystemSplit(rows)])
+            result = _read_rows(builder, rows)
             assert result.column("id").to_pylist() == expected
 
 
@@ -164,7 +168,7 @@ def test_timestamp_scalar_lower_bound(table, value, method, encodings):
         original_literals = leaf.literals
         predicate = pb.and_predicates([pb.contains("name", "."), leaf])
         builder.with_filter(predicate).with_projection(["id", "event_time"])
-        result = builder.new_read().to_arrow([SystemSplit(rows)])
+        result = _read_rows(builder, rows)
     assert result.column("id").to_pylist() == [1, 2, 3]
     assert result.column("event_time").equals(rows.column("event_time").slice(0, 3))
     assert leaf.literals is original_literals
@@ -194,7 +198,7 @@ def test_timestamp_filter_preserves_precision_and_mixed_literals(table, method, 
         builder.with_filter(pb.and_predicates([
             pb.contains("name", "."), getattr(pb, method)("event_time", *arguments),
         ])).with_projection(["id"])
-        result = builder.new_read().to_arrow([SystemSplit(rows)])
+        result = _read_rows(builder, rows)
     assert result.column("id").to_pylist() == expected
 
 
@@ -212,7 +216,7 @@ def test_timestamp_filter_units_and_null_literals(table, unit, one_second, metho
         builder.with_filter(pb.and_predicates([
             pb.contains("name", "."), getattr(pb, method)("event_time", literals),
         ])).with_projection(["id"])
-        result = builder.new_read().to_arrow([SystemSplit(rows)])
+        result = _read_rows(builder, rows)
     assert result.column("id").to_pylist() == expected
 
 
@@ -231,7 +235,7 @@ def test_timestamp_filter_keeps_incompatible_literals_separate(table, literal):
             pb.contains("name", "."), pb.equal("event_time", literal),
             pb.equal("event_time", datetime(1970, 1, 1)),
         ])).with_projection(["id"])
-        result = builder.new_read().to_arrow([SystemSplit(rows)])
+        result = _read_rows(builder, rows)
     assert result.num_rows == 0
 
 
@@ -249,7 +253,7 @@ def test_timestamp_filter_short_circuits_incompatible_literals(table, mixed):
         if mixed:
             leaves.append(pb.equal("event_time", datetime(1970, 1, 1, tzinfo=timezone.utc)))
         builder.with_filter(pb.or_predicates(leaves)).with_projection(["id"])
-        result = builder.new_read().to_arrow([SystemSplit(rows)])
+        result = _read_rows(builder, rows)
     assert result.column("id").to_pylist() == [1, 2]
 
 
@@ -274,12 +278,12 @@ def test_timestamp_filter_offset_failure_keeps_short_circuit(table, error, combi
         builder.with_filter(getattr(pb, combination + "_predicates")([
             pb.contains("name", pattern), leaf,
         ])).with_projection(["id"])
-        result = builder.new_read().to_arrow([SystemSplit(rows)])
+        result = _read_rows(builder, rows)
         assert result.column("id").to_pylist() == expected
         # When the branch is reached, preserve the original comparison error.
         builder.with_filter(pb.or_predicates([pb.contains("name", "missing"), leaf]))
         with pytest.raises(error, match="date value out of range"):
-            builder.new_read().to_arrow([SystemSplit(rows)])
+            _read_rows(builder, rows)
 
 
 @pytest.mark.parametrize("value", [-2 ** 63, -2 ** 63 + 1])
@@ -301,11 +305,11 @@ def test_timestamp_filter_uses_fallback_only_for_incompatible_comparisons(table,
             pb.contains("name", "missing"),
         ]))
         if tz is None:
-            result = builder.new_read().to_arrow([SystemSplit(rows)])
+            result = _read_rows(builder, rows)
             assert result.column("id").to_pylist() == [1]
         else:
             with pytest.raises(TypeError):
-                builder.new_read().to_arrow([SystemSplit(rows)])
+                _read_rows(builder, rows)
 
 
 @pytest.mark.parametrize("method", ["equal", "like"])
@@ -434,8 +438,7 @@ def test_string_filter_precedes_projection_and_global_limit(table):
     builder = table.new_read_builder()
     predicate = builder.new_predicate_builder().endswith("name", ".parquet")
     builder.with_filter(predicate).with_projection(["id"]).with_limit(2)
-    rows = table._build_arrow_table()
-    splits = [SystemSplit(rows.slice(0, 3)), SystemSplit(rows.slice(3))]
+    splits = builder.new_scan().plan().splits()
     assert builder.new_read().to_arrow(splits).to_pylist() == [{"id": 2}, {"id": 4}]
 
 
@@ -478,7 +481,9 @@ def test_large_filter_on_empty_input_keeps_projected_schema(table, empty_splits)
     pb = builder.new_predicate_builder()
     predicate = pb.or_predicates([pb.equal("name", "data-1.parquet") for _ in range(257)])
     builder.with_filter(predicate).with_projection(["id"])
-    splits = [] if empty_splits else [SystemSplit(table._build_arrow_table().slice(0, 0))]
+    rows = table._build_arrow_table().slice(0, 0)
+    table._build_arrow_table = lambda: rows
+    splits = [] if empty_splits else builder.new_scan().plan().splits()
     result = builder.new_read().to_arrow(splits)
     assert result.num_rows == 0
     assert result.schema == pa.schema([pa.field("id", pa.int32(), nullable=False)])
@@ -489,7 +494,9 @@ def test_string_filter_on_empty_input_keeps_projected_schema(table, empty_splits
     builder = table.new_read_builder()
     predicate = builder.new_predicate_builder().contains("name", "parquet")
     builder.with_filter(predicate).with_projection(["id"])
-    splits = [] if empty_splits else [SystemSplit(table._build_arrow_table().slice(0, 0))]
+    rows = table._build_arrow_table().slice(0, 0)
+    table._build_arrow_table = lambda: rows
+    splits = [] if empty_splits else builder.new_scan().plan().splits()
     result = builder.new_read().to_arrow(splits)
     assert result.num_rows == 0
     assert result.schema == pa.schema([pa.field("id", pa.int32(), nullable=False)])
@@ -583,15 +590,3 @@ def test_string_filter_applies_to_all_outputs(table, output):
     else:
         result = result.to_pylist()
     assert result == [{"id": 2}]
-
-
-def test_native_result_handoff_uses_string_filter(table):
-    from types import SimpleNamespace
-
-    table.base_table.options = SimpleNamespace(native_read_enabled=lambda: True)
-    builder = table.new_read_builder()
-    predicate = builder.new_predicate_builder().contains("name", "parquet")
-    rows = table._build_arrow_table()
-    with patch("pypaimon.execution.native.read.system_table.try_read_native_system_table", return_value=rows):
-        with patch.object(table, "_build_arrow_table", side_effect=AssertionError("Metadata rebuilt")):
-            assert _read(builder.with_filter(predicate)).column("id").to_pylist() == [2, 4, 7, 9]

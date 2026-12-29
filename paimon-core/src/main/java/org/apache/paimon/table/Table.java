@@ -21,6 +21,7 @@ package org.apache.paimon.table;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.annotation.Experimental;
 import org.apache.paimon.annotation.Public;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
@@ -57,6 +58,11 @@ public interface Table extends Serializable {
 
     /** A name to identify this table. */
     String name();
+
+    /** The catalog identifier. Implementations should return the original database and object. */
+    default Identifier identifier() {
+        return Identifier.fromString(fullName());
+    }
 
     /** Full name of the table, default is database.tableName. */
     default String fullName() {

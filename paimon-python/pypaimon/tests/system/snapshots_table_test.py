@@ -28,7 +28,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import DataField
 from pypaimon.snapshot.snapshot import Snapshot
-from pypaimon.table.system.system_table import metadata_local_millis
+from pypaimon.execution.python.read.system.timestamps import metadata_local_millis
 from pypaimon.table.system.snapshots_table import SnapshotsTable
 
 

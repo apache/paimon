@@ -114,21 +114,42 @@ def test_export_lance_unresolvable_legacy_descriptor_does_not_publish(conn, tmp_
             lance.dataset(str(path))
 
 
+def test_export_lance_keeps_video_descriptor_shaped_external_payload(conn, tmp_path):
+    raw = VideoFrameDescriptor("file:///not-read", 0, 3, 1).serialize()
+    external = tmp_path / "external.bin"
+    external.write_bytes(raw)
+    table = lance_tests._table(conn, "raw_external", {"id": pa.int32(), "payload": pa.large_binary()}, [
+        {"id": 1, "payload": _descriptor(external, 2, 0, len(raw))},
+    ], options={"blob-descriptor-field": "payload"})
+    path = tmp_path / "raw_external.lance"
+
+    table.copy({"blob-as-descriptor": "false"}).scan().select("payload").export_lance(str(path))
+
+    assert lance_tests._rows(path) == [{"payload": raw}]
+
+
 @pytest.mark.parametrize("mode", ["create", "overwrite"])
-def test_export_lance_rejects_video_frame_in_ordinary_descriptor_field(conn, tmp_path, mode):
+@pytest.mark.parametrize("as_descriptor, predicate", [
+    ("true", None), ("false", "id = 1"), ("false", "payload IS NOT NULL"),
+])
+@pytest.mark.python_only
+def test_export_lance_rejects_video_frame_in_ordinary_descriptor_field(conn, tmp_path, mode, as_descriptor, predicate):
     video = tmp_path / "video.bin"
     video.write_bytes(b"encoded-video")
     descriptor = VideoFrameDescriptor(str(video), 0, video.stat().st_size, 2)
     # Seed the invalid legacy value through Python; Native rejects it before export.
     table = lance_tests._table(conn, "frame_reference", {"id": pa.int32(), "payload": pa.large_binary()}, [
         {"id": 1, "payload": descriptor},
-    ], options={"blob-descriptor-field": "payload", "write.native.enabled": "false"})
+    ], options={"blob-descriptor-field": "payload"})
     path = tmp_path / "frame_reference.lance"
     if mode == "overwrite":
         lance.write_dataset(pa.table({"id": [99]}), str(path))
 
+    query = table.copy({"blob-as-descriptor": as_descriptor}).scan()
+    if predicate:
+        query = query.where(predicate)
     with pytest.raises((ValueError, OSError), match="(?i)video"):
-        table.scan().export_lance(str(path), mode=mode)
+        query.export_lance(str(path), mode=mode)
 
     if mode == "overwrite":
         assert lance.dataset(str(path)).to_table().to_pylist() == [{"id": 99}]

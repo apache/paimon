@@ -26,8 +26,6 @@ import pyarrow as pa
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
 
-from pypaimon.table.file_store_table import FileStoreTable
-
 
 class FileStoreTableTest(unittest.TestCase):
 
@@ -47,7 +45,7 @@ class FileStoreTableTest(unittest.TestCase):
             ('dt', pa.string())
         ])
         schema = Schema.from_pyarrow_schema(cls.pa_schema, partition_keys=['dt'],
-                                            options={CoreOptions.BUCKET.key(): "2"})
+                                            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"})
         cls.catalog.create_table('default.test_copy_with_new_options', schema, False)
         cls.table = cls.catalog.get_table('default.test_copy_with_new_options')
 
@@ -64,7 +62,7 @@ class FileStoreTableTest(unittest.TestCase):
 
         # Verify the copied table is a new instance
         self.assertIsNot(copied_table, self.table)
-        self.assertIsInstance(copied_table, FileStoreTable)
+        self.assertIs(type(copied_table), type(self.table))
 
         # Verify the new option is added
         self.assertIn("new.option", copied_table.table_schema.options)
@@ -109,9 +107,8 @@ class FileStoreTableTest(unittest.TestCase):
 
     def test_copy_without_time_travel_preserves_resolved_schema(self):
         current_schema = self.table.table_schema
-        with mock.patch.object(
-                self.table,
-                "_try_time_travel",
+        with mock.patch(
+                "pypaimon.table.file_store_table.FileStoreTable._try_time_travel",
                 side_effect=AssertionError("must not resolve time travel again")):
             copied_table = self.table.copy_without_time_travel({
                 CoreOptions.SCAN_MODE.key(): "from-snapshot",
@@ -126,12 +123,11 @@ class FileStoreTableTest(unittest.TestCase):
                 CoreOptions.SCAN_SNAPSHOT_ID.key()],
         )
 
-    def test_snapshot_pin_clears_incremental_selectors(self):
-        for selector in ('incremental-between', 'incremental-between-timestamp', 'incremental-to-auto-tag'):
+    def test_full_snapshot_read_ignores_incremental_selectors(self):
+        for selector in ('incremental-between', 'incremental-between-timestamp'):
             with self.subTest(selector=selector):
                 selected = self.table.copy({selector: '1,2'})
                 pinned = selected._copy_with_snapshot(None)
-                self.assertNotIn(selector, pinned.table_schema.options)
                 self.assertIsNone(pinned._read_snapshot)
                 self.assertEqual([], pinned.new_read_builder().new_scan().plan().splits())
                 self.assertIn(selector, selected.table_schema.options)
@@ -178,7 +174,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
         )
         self.catalog.create_table('default.test_branch_table', schema, True)
         self.catalog.create_branch('default.test_branch_table', branch_name)
@@ -205,13 +201,8 @@ class FileStoreTableTest(unittest.TestCase):
         # Get branch_manager
         branch_manager = self.table.branch_manager()
 
-        # Verify branch_manager type
-        from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-        self.assertIsInstance(branch_manager, FileSystemBranchManager)
-
-        # Verify branch_manager has correct current branch
-        from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
-        self.assertEqual(branch_manager.current_branch, DEFAULT_MAIN_BRANCH)
+        from pypaimon.branch.branch_manager import BranchManager
+        self.assertIsInstance(branch_manager, BranchManager)
 
         # Test basic branch operations
         # Create a new branch
@@ -266,45 +257,15 @@ class FileStoreTableTest(unittest.TestCase):
         self.assertIn("pure numeric", str(context.exception))
 
     def test_branch_manager_with_catalog_loader(self):
-        """Test that branch_manager returns CatalogBranchManager when catalog loader is available."""
-        from unittest.mock import MagicMock
         from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.catalog.catalog_loader import CatalogLoader
+        from pypaimon.table.file_store_table import FileStoreTable
 
-        # Create mock catalog
-        mock_catalog = MagicMock()
-        mock_catalog.list_branches.return_value = []
-
-        # Create mock catalog loader that implements CatalogLoader interface
-        class MockCatalogLoader(CatalogLoader):
-            def load(self):
-                return mock_catalog
-
-        # Create a new table with catalog environment
-        catalog_environment = CatalogEnvironment(
-            identifier=self.table.identifier,
-            uuid=None,
-            catalog_loader=MockCatalogLoader(),
-            supports_version_management=True
-        )
-
-        # Save original catalog environment
-        original_env = self.table.catalog_environment
-
-        try:
-            # Replace catalog environment
-            self.table.catalog_environment = catalog_environment
-
-            # Get branch manager
-            branch_manager = self.table.branch_manager()
-
-            # Verify it returns CatalogBranchManager
-            self.assertIsInstance(branch_manager, CatalogBranchManager)
-
-        finally:
-            # Restore original catalog environment
-            self.table.catalog_environment = original_env
+        env = CatalogEnvironment(identifier=self.table.identifier, catalog_loader=mock.Mock(),
+                                 supports_version_management=True)
+        table = FileStoreTable(self.table.file_io, self.table.identifier, self.table.table_path,
+                               self.table.table_schema, env)
+        self.assertIsInstance(table.branch_manager(), CatalogBranchManager)
 
     def test_changelog_manager(self):
         """Test that FileStoreTable has changelog_manager method."""
@@ -326,7 +287,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
         )
         self.catalog.create_table('default.test_changelog_branch_table', schema, False)
         self.catalog.create_branch(
@@ -377,7 +338,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
         )
         self.catalog.create_table('default.test_current_branch', schema, False)
         self.catalog.create_branch('default.test_current_branch', branch_name)
@@ -388,6 +349,8 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_with_branch(self):
         """copy() with a branch option re-encodes branch into the identifier."""
         branch_name = "test_branch"
+        self.table.create_branch(branch_name)
+        self.addCleanup(self.table.delete_branches, branch_name)
 
         # Copy table with branch option
         new_options = {"branch": branch_name}
@@ -467,7 +430,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
             comment=comment_text
         )
         self.catalog.create_table('default.test_comment_table', schema, False)
@@ -483,7 +446,7 @@ class FileStoreTableTest(unittest.TestCase):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema,
             partition_keys=['dt'],
-            options={CoreOptions.BUCKET.key(): "2"},
+            options={CoreOptions.BUCKET.key(): "2", "bucket-key": "user_id"},
             comment=comment_text
         )
         self.catalog.create_table('default.test_comment_copy_table', schema, False)

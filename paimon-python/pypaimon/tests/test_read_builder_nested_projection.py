@@ -24,14 +24,14 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.execution.python.read.table_read import PythonTableRead
+from pypaimon.execution.python.read import projection as file_projection
+from pypaimon.tests.table_utils import python_table
 from pypaimon.read.datasource.split_provider import (
     CatalogSplitProvider, PreResolvedSplitProvider)
 from pypaimon.read.read_type import OutputProjection
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.read.stream_read_builder import StreamReadBuilder
-from pypaimon.execution.python.read.table_read import _RemainingRows
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 
 
@@ -106,6 +106,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
             DataField(0, 'id', AtomicType('INT')),
             DataField(1, 'payload', AtomicType('VARIANT')),
         ]
+        table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         table.options.row_tracking_enabled.return_value = False
         expressions = {
             'identifier': 'id',
@@ -125,11 +126,13 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
 
         pre_resolved = PreResolvedSplitProvider(table, [], expected)
         self.assertIs(expected, pre_resolved.read_type())
+        table.new_read_builder.reset_mock()
         catalog = CatalogSplitProvider('default.t', {}, projection=expressions)
         with patch.object(catalog, '_ensure_table', return_value=table), \
                 patch('pypaimon.read.read_builder.ReadBuilder.new_scan') as scan:
             scan.return_value.plan.return_value.splits.return_value = []
             self.assertEqual(expected, catalog.read_type())
+            table.new_read_builder.assert_called_once_with()
 
         batch.with_projection(['id'])
         stream.with_projection(['id'])
@@ -211,6 +214,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         ]
         table.options.row_tracking_enabled.return_value = False
 
+        table.new_read_builder.side_effect = lambda: ReadBuilder(table)
         for projection, column, sources in (
             ({'x': 'try_variant_get("payload.dot", "$.ratio", "float")'},
              'payload.dot', ['payload.dot']),
@@ -277,27 +281,28 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         self.assertIsNone(rb._nested_name_paths())
 
     def test_direct_read_elides_identity_but_retains_nested_adapter(self):
-        fields = [self.table.fields[2], self.table.fields[0]]
+        table = python_table(self.table)
+        fields = [table.fields[2], table.fields[0]]
         projection = OutputProjection([(field.name, [field.name]) for field in fields])
-        read = TableRead(self.table, None, fields, output_projection=projection)
+        read = TableRead(table, None, fields, output_projection=projection)
         batch = pa.record_batch([pa.array(['x']), pa.array([7], type=pa.int64())], names=['val', 'pk'])
-        self.assertIs(read._project_batch_to_output(batch), batch)
+        self.assertIs(file_projection.project_batch_to_output(read, batch), batch)
 
-        builder = self.table.new_read_builder().with_projection(['mv.latest_version'])
+        builder = table.new_read_builder().with_projection(['mv.latest_version'])
         fields = builder.read_type()
         projection = OutputProjection([('mv', ['mv'])])
-        read = TableRead(self.table, None, fields, output_projection=projection)
+        read = TableRead(table, None, fields, output_projection=projection)
         self.assertEqual(projection, read.output_projection)
-        self.assertEqual([['mv', 'latest_version']], read.nested_name_paths)
+        self.assertEqual([['mv', 'latest_version']], file_projection.nested_name_paths(read))
 
     def test_named_ordinary_columns_keep_aliases_without_native_read(self):
-        read = self.table.new_read_builder().with_projection({
+        read = python_table(self.table).new_read_builder().with_projection({
             'value': 'val', 'key': 'pk'}).new_read()
         self.assertEqual(['value', 'key'], read._output_arrow_schema().names)
         batch = pa.record_batch([
             pa.array(['x']), pa.array([7], type=pa.int64()),
         ], names=['val', 'pk'])
-        projected = read._project_batch_to_output(batch)
+        projected = file_projection.project_batch_to_output(read, batch)
         self.assertEqual(['value', 'key'], projected.schema.names)
         self.assertEqual(['x'], projected.column('value').to_pylist())
         self.assertEqual([7], projected.column('key').to_pylist())
@@ -310,7 +315,6 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         schema = Schema.from_pyarrow_schema(
             pa_schema, primary_keys=['pk'], options={
                 'bucket': '1', 'file.format': 'parquet',
-                'read.native.enabled': 'false',
             })
         self.catalog.create_table('default.rb_named_duplicate_pk', schema, False)
         table = self.catalog.get_table('default.rb_named_duplicate_pk')
@@ -337,9 +341,6 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         self.assertEqual(
             expected, read.to_arrow_batch_reader(
                 splits, parallelism=1).read_all().to_pydict())
-        batches = PythonTableRead(read)._read_one_split_to_batches(
-            splits[0], read._output_arrow_schema(), _RemainingRows(None))
-        self.assertEqual(expected, pa.Table.from_batches(batches).to_pydict())
 
     def test_dotted_name_resolves_to_nested_path(self):
         rb = self.table.new_read_builder().with_projection(

@@ -22,10 +22,8 @@ from copy import copy
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
-from pypaimon.multimodal.blob_read import fetch_blob_bodies
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
 from pypaimon.read.read_support import close_read_source
 from pypaimon.schema.data_types import (
@@ -40,9 +38,7 @@ from pypaimon.schema.data_types import (
     is_blob_type,
     is_map_blob_type,
 )
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
-from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.table.row.blob import BlobDescriptorSerde, VideoFrameDescriptor
+from pypaimon.table.row.blob import VideoFrameDescriptor
 
 
 def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_parallelism):
@@ -63,27 +59,13 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
     # reads must use the same view even if another writer commits meanwhile.
     query = copy(query)
     table = query._table
-    snapshot = TimeTravelUtil.resolve_snapshot(table)
-    historical = any(table.options.options.contains_key(key) for key in SCAN_KEYS)
-    if (snapshot is not None and not hasattr(table, "_read_snapshot")
-            and snapshot.schema_id != table.table_schema.id
-            and (historical or snapshot.schema_id > table.table_schema.id)):
-        # Follow moving tags and newer data commits, but preserve the logical
-        # schema of latest or pinned scans after a schema-only ALTER. A tag's
-        # schema can still be resolved when its snapshot manifest has expired.
-        schema = table.schema_manager.get_schema(snapshot.schema_id)
-        dynamic_options = getattr(table, "_applied_dynamic_options", {})
-        options = table._exclude_current_schema_field_options(schema, table.options.options, set(dynamic_options))
-        table = FileStoreTable(
-            table.file_io, table.identifier, table.table_path,
-            schema.copy(new_options=options), table.catalog_environment)
-        table._applied_dynamic_options = dict(dynamic_options)
-        # Predicates were bound when the query was created. Rebind after a
-        # schema refresh so partition pruning uses the resolved field order.
+    query._table = table.pin_read_view()
+    if query._table.fields != table.fields:
+        # Predicates were bound before the read schema was refreshed.
         query._predicate = rewrite_predicate_indices(
-            query._predicate, table.new_read_builder()._table_read_fields())
-    query._table = table._copy_with_snapshot(snapshot)
-    fields = query._configured_read_builder()._output_fields()
+            query._predicate, query._table.new_read_builder()._table_read_fields())
+    builder = query._configured_read_builder()
+    fields = builder._output_fields()
     names = [field.name for field in fields]
     if not names or len(names) != len(set(names)):
         raise ValueError("export_lance requires at least one column and unique output column names.")
@@ -105,24 +87,20 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
 
     map_blobs = [field.name for field in fields if is_map_blob_type(field.type)]
     array_blobs = [field.name for field in fields if is_array_blob_type(field.type)]
-    # Include predicate-only columns internally, then remove them before
-    # materializing payloads and writing the requested projection.
-    builder, file_io, _ = query._blob_descriptor_query_read_builder()
-    predicate_fields = query._predicate_fields()
-    payload_predicate = any(
-        field.name in predicate_fields and is_blob_file_type(field.type)
-        for field in query._table.fields)
-    payload_mode = not query._table.options.blob_as_descriptor()
-    read_payloads = payload_mode and payload_predicate
-    if read_payloads:
-        builder.table = builder.table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
+    read_payloads = not query._table.options.blob_as_descriptor()
     splits = builder.new_scan().plan().splits()
-    if payload_mode and any(isinstance(split, QueryAuthSplit) for split in splits):
-        read_payloads = True
-        builder.table = builder.table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
     blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
         query._table, fields, splits, read_payloads)
-    reader = builder.new_read()._to_managed_arrow_batch_reader(
+    read = builder.new_read()
+    if read_payloads and descriptor_columns:
+        # Python can also resolve legacy video descriptors in ordinary BLOB fields.
+        # Check before materialization, without changing the predicate or mask inputs.
+        def validate_descriptors(name, values):
+            if name in descriptor_columns:
+                _check_descriptor_column(name, values)
+
+        read._validate_blob_descriptors = validate_descriptors
+    reader = read._to_managed_arrow_batch_reader(
         splits, blob_parallelism=blob_parallelism if read_payloads else None)
     batches = None
     failure = None
@@ -139,7 +117,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
                 })
             export_fields.append(output_field)
         schema = pa.schema(export_fields, metadata=reader.schema.metadata)
-        batches = _export_batches(reader, names, schema, file_io, blob_columns,
+        batches = _export_batches(reader, names, schema, query._table, blob_columns,
                                   map_blobs, array_blobs, descriptor_columns, unresolved_views, blob_parallelism)
         # Use the validated format for native Blobs and nullable structures.
         return lance.write_dataset(
@@ -155,6 +133,11 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
             close_read_source(reader, failure)
 
 
+def _check_descriptor_column(name, values):
+    if contains_header(values, VideoFrameDescriptor):
+        raise ValueError("export_lance does not support video-frame column %r; project it out." % name)
+
+
 def _blob_reference_columns(table, fields, splits, materialized):
     by_name = {field.name: field for field in table.new_read_builder()._table_read_fields()}
     by_id = {field.id: field for field in table.fields}
@@ -162,7 +145,7 @@ def _blob_reference_columns(table, fields, splits, materialized):
     video_fields = table.options.video_frame_fields()
     unresolved_views = (table.options.blob_view_fields()
                         if (not table.options.blob_view_resolve_enabled()
-                            or table.catalog_environment.catalog_context() is None) else set())
+                            or table.catalog_context() is None) else set())
     # Plans normally share one captured policy. Compare provenance if a
     # planner returns multiple policies rather than guessing from masked bytes.
     policies = {id(getattr(split, "auth_result", None)): getattr(split, "auth_result", None) for split in splits}
@@ -194,17 +177,18 @@ def _blob_reference_columns(table, fields, splits, materialized):
                 raise ValueError("export_lance does not support video-frame column %r; project it out." % source.name)
             blobs.append(field.name)
             if source.name in descriptor_fields:
-                descriptors.append(field.name)
+                # Before resolution the reader sees physical names, after projection it sees aliases.
+                descriptors.append(source.name if materialized else field.name)
             if source.name in unresolved_views:
                 views.append(field.name)
-        current = ([], [], views) if materialized else (blobs, descriptors, views)
+        current = ([] if materialized else blobs, descriptors, views)
         if result is not None and result != current:
             raise ValueError("export_lance requires consistent BLOB masking provenance across splits.")
         result = current
     return result
 
 
-def _export_batches(reader, names, schema, file_io, blob_columns, map_blobs,
+def _export_batches(reader, names, schema, read_table, blob_columns, map_blobs,
                     array_blobs, descriptor_columns, unresolved_views, parallelism):
     for batch in reader:
         batch = batch.select(names)
@@ -213,14 +197,11 @@ def _export_batches(reader, names, schema, file_io, blob_columns, map_blobs,
                 raise ValueError("export_lance does not support unresolved blob-view column %r." % column)
         bodies = {}
         if blob_columns:
-            data = batch.select(blob_columns).to_pydict()
             for column in descriptor_columns:
-                # Known descriptor fields also accept older wire versions
-                # without a magic header. Normalize only those fields so raw
-                # payloads that resemble legacy references remain unchanged.
-                data[column] = [_export_descriptor(value, column) for value in data[column]]
+                _check_descriptor_column(column, batch.column(column))
             bodies = fetch_blob_bodies(
-                file_io, data, blob_columns, parallelism, map_blobs, array_blobs)
+                read_table.file_io, batch, blob_columns, parallelism, map_blobs, array_blobs,
+                descriptor_cols=descriptor_columns)
         arrays = []
         for index, field in enumerate(schema):
             if field.name in bodies:
@@ -231,15 +212,6 @@ def _export_batches(reader, names, schema, file_io, blob_columns, map_blobs,
                     array = pa.array(array.to_pylist(), type=field.type)
             arrays.append(array)
         yield pa.RecordBatch.from_arrays(arrays, schema=schema)
-
-
-def _export_descriptor(value, column):
-    if value is None:
-        return None
-    raw = bytes(value)
-    if VideoFrameDescriptor.is_video_frame_descriptor(raw):
-        raise ValueError("export_lance does not support video-frame column %r; project it out." % column)
-    return BlobDescriptorSerde.deserialize(raw).serialize()
 
 
 def _lance_arrow_type(data_type):

@@ -54,7 +54,7 @@ class SplitGeneratorTest(unittest.TestCase):
             ('value', pa.string())
         ])
         options = {
-            'bucket': '1',  # Single bucket for testing
+            'write-only': 'true', 'bucket': '1',  # Single bucket for testing
             'merge-engine': merge_engine,
             'deletion-vectors.enabled': str(deletion_vectors_enabled).lower()
         }

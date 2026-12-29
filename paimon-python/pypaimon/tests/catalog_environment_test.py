@@ -18,13 +18,14 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_util import RESTUtil
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.read.blob_view_lookup import dependency_read_context
+from pypaimon.execution.python.rest.rest_util import RESTUtil
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
-from pypaimon.catalog.rest.rest_catalog_loader import RESTCatalogLoader
+from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options import Options
@@ -113,7 +114,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
             catalog_loader=RESTCatalogLoader(context),
         )
 
-        dependency_context = environment.dependency_read_context()
+        dependency_context = dependency_read_context(environment)
 
         self.assertIsNot(dependency_context, context)
         self.assertIs(
@@ -145,7 +146,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
             catalog_loader=RESTCatalogLoader(context),
         )
 
-        self.assertIs(environment.dependency_read_context(), context)
+        self.assertIs(dependency_read_context(environment), context)
         self.assertEqual(
             context.options.to_map()[self._READ_VIA_OPTION], read_via)
 
@@ -156,7 +157,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
             catalog_loader=FileSystemCatalogLoader(context),
         )
 
-        self.assertIs(environment.dependency_read_context(), context)
+        self.assertIs(dependency_read_context(environment), context)
         self.assertFalse(context.options.contains_key(self._READ_VIA_OPTION))
 
     def test_dependency_read_context_for_external_rest_table(self):
@@ -176,7 +177,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         self.assertIsNone(copied.catalog_loader)
         self.assertIs(copied.catalog_context(), context)
         self.assertIs(copied.blob_index_cache(), context.blob_index_cache)
-        dependency_context = copied.dependency_read_context()
+        dependency_context = dependency_read_context(copied)
         self.assertIsNot(dependency_context, context)
         self.assertIs(dependency_context.blob_index_cache, context.blob_index_cache)
         self.assertEqual(dependency_context.options.get(CatalogOptions.METASTORE), "rest")
@@ -211,7 +212,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
             CatalogOptions.METASTORE.key(): "rest",
         }))
         with mock.patch(
-                "pypaimon.catalog.rest.rest_catalog.RESTApi") as rest_api:
+                "pypaimon.execution.python.catalog.rest_catalog.RESTApi") as rest_api:
             rest_api.return_value.options = context.options
 
             catalog = RESTCatalog(context)
@@ -230,7 +231,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
             catalog_loader=RESTCatalogLoader(context),
         )
 
-        dependency_context = environment.dependency_read_context()
+        dependency_context = dependency_read_context(environment)
 
         self.assertIsNot(dependency_context, context)
         self.assertEqual(
@@ -408,6 +409,68 @@ class CatalogEnvironmentTest(unittest.TestCase):
         self.assertTrue(
             dependency_context.options.contains_key(self._READ_VIA_OPTION))
         self.assertIs(result, dependency_table)
+
+    def test_filesystem_catalog_does_not_load_remote_catalogs(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        subprocess.run([sys.executable, '-c', """
+import sys
+import tempfile
+from pypaimon import CatalogFactory
+with tempfile.TemporaryDirectory() as path:
+    catalog = CatalogFactory.create({'warehouse': path})
+    catalog.list_databases()
+assert 'rest' in CatalogFactory.CATALOG_REGISTRY
+assert 'jdbc' in CatalogFactory.CATALOG_REGISTRY
+for module in ('execution.python.rest.api_response', 'catalog.rest.rest_catalog',
+               'catalog.jdbc_catalog', 'execution.python.rest.rest_api'):
+    assert 'pypaimon.' + module not in sys.modules, module
+"""], cwd=str(Path(__file__).resolve().parents[2]), check=True)
+
+    def test_catalog_registry_exposes_classes_and_respects_overrides(self):
+        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.catalog.jdbc_catalog import JdbcCatalog
+        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+
+        registry = CatalogFactory.CATALOG_REGISTRY
+        self.assertIs(registry["filesystem"], FileSystemCatalog)
+        self.assertIs(registry.get("rest"), RESTCatalog)
+        self.assertIs(registry.copy()["jdbc"], JdbcCatalog)
+        self.assertIs(dict(registry)["jdbc"], JdbcCatalog)
+        replacement = mock.Mock()
+        with mock.patch.dict(registry, {"filesystem": replacement}):
+            self.assertIs(CatalogFactory.create({}), replacement.return_value)
+        self.assertIs(registry["filesystem"], FileSystemCatalog)
+
+    def test_catalog_registry_shallow_copy_is_independent(self):
+        from copy import copy
+
+        registry = CatalogFactory.CATALOG_REGISTRY
+        with mock.patch.dict(registry, {"custom": mock.sentinel.custom}):
+            copied = copy(registry)
+            self.assertIs(copied["custom"], mock.sentinel.custom)
+            copied["custom"] = mock.sentinel.replacement
+            del copied["jdbc"]
+
+            self.assertIs(registry["custom"], mock.sentinel.custom)
+            self.assertIn("jdbc", registry)
+
+    def test_catalog_response_type_hints(self):
+        from typing import get_type_hints
+
+        from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
+        from pypaimon.catalog.catalog import Catalog
+        from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
+        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+
+        for cls in (Catalog, FileSystemCatalog):
+            self.assertIs(get_type_hints(cls.get_tag)["return"], GetTagResponse)
+            self.assertEqual(get_type_hints(cls.list_partitions_paged)["return"], PagedList[Partition])
+        self.assertEqual(get_type_hints(list_partitions_from_file_system)["return"], PagedList[Partition])
+        self.assertEqual(get_type_hints(Catalog.list_tags_paged)["return"], PagedList[str])
+        self.assertIs(get_type_hints(FileSystemCatalog.list_tags_paged)["return"], PagedList)
 
 
 if __name__ == "__main__":

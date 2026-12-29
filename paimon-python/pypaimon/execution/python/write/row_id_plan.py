@@ -74,7 +74,7 @@ def row_id_groups(plan):
     return sorted(groups, key=lambda group: group[0])
 
 
-def validate_live_row_ids(table, info, first_row_id, row_ids):
+def validate_live_row_ids(table, split, files, row_ids):
     """Reject deleted updates using only the routed snapshot's DV files.
 
     The writer must still merge physical rows, including tombstones, to preserve
@@ -82,9 +82,6 @@ def validate_live_row_ids(table, info, first_row_id, row_ids):
     """
     from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
 
-    split, files = info.first_row_id_index[first_row_id]
-    if split.data_deletion_files is None:
-        return
     row_ids = row_ids.to_pylist()
     target_names = {file.file_name for file in files}
     for file, deletion in zip(split.files, split.data_deletion_files):
@@ -94,6 +91,26 @@ def validate_live_row_ids(table, info, first_row_id, row_ids):
         for row_id in row_ids:
             if file.row_id_range().contains(row_id) and vector.is_deleted(row_id - file.first_row_id):
                 raise ValueError("Cannot update deleted _ROW_ID {}.".format(row_id))
+
+
+def _mutation_routing_split(split):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.query_auth_split import QueryAuthSplit
+
+    if isinstance(split, QueryAuthSplit):
+        complete = _mutation_routing_split(split.split)
+        return split if complete is split.split else QueryAuthSplit(complete, split.auth_result)
+    if isinstance(split, IndexedSplit):
+        # A trusted scan's index selection limits reads, not the physical file
+        # group rewritten by an update. Keep every file and deletion vector;
+        # the caller's read predicate still selects the rows to mutate.
+        return _mutation_routing_split(split.data_split())
+    return split
+
+
+def _mutation_plan(plan):
+    from dataclasses import replace
+    return replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
 
 
 class PythonRowIdPlan:
@@ -115,6 +132,14 @@ class PythonRowIdPlan:
             identity = (GenericRowSerializer.to_bytes(split.partition), split.bucket)
             bucket_owners.append(owners.setdefault(identity, first))
         self._bucket_owners = np.asarray(bucket_owners, dtype=np.int64)
+        self.bucket_count = len(owners)
+
+    @property
+    def snapshot_id(self):
+        return self.plan.snapshot_id
+
+    def __len__(self):
+        return len(self.groups)
 
     def _positions(self, row_ids):
         import numpy as np
@@ -157,5 +182,6 @@ class PythonRowIdPlan:
                 splits.append(IndexedSplit(split, ranges))
         return self.plan._with_splits(splits)
 
-    def for_plan(self, plan, groups):
-        return PythonRowIdPlan(plan, groups)
+    def for_group(self, index):
+        group = self.groups[index]
+        return PythonRowIdPlan(self.plan._with_splits([group[2]]), [group])

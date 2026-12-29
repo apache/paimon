@@ -84,7 +84,11 @@ public class CreateTagFromWatermarkProcedure extends ProcedureBase {
                 String.format(
                         "Could not find any snapshot whose watermark later than %s.", watermark));
 
-        fileStoreTable.createTag(tagName, snapshot.id(), toDuration(timeRetained));
+        if (timeRetained == null) {
+            fileStoreTable.createTag(tagName, snapshot.id());
+        } else {
+            fileStoreTable.createTag(tagName, snapshot.id(), toDuration(timeRetained));
+        }
 
         return new Row[] {
             Row.of(

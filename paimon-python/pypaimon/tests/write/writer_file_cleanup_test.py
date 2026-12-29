@@ -33,7 +33,7 @@ class WriterFileCleanupTest(unittest.TestCase):
     def test_metadata_failure_deletes_written_file(self):
         for writer_type in (DataVectorWriter, DedicatedFormatWriter):
             with self.subTest(writer=writer_type.__name__), tempfile.TemporaryDirectory() as tmp:
-                catalog = CatalogFactory.create({'warehouse': tmp})
+                catalog = CatalogFactory.create({'warehouse': tmp, 'native.enabled': False})
                 catalog.create_database('db', False)
                 data = pa.table({'id': [1]})
                 schema = data.schema

@@ -257,6 +257,15 @@ public class RoaringNavigableMap64 implements Iterable<Long>, Serializable {
         resetBitmapCaches(roaring64NavigableMap);
     }
 
+    /** Returns whether the bitmap contains a single run of non-negative row IDs. */
+    public boolean isContiguous() {
+        if (isEmpty()) {
+            return false;
+        }
+        long last = last();
+        return last >= 0 && last - roaring64NavigableMap.first() == getLongCardinality() - 1;
+    }
+
     /** Adds the shifted values of a different bitmap directly to this bitmap. */
     public void orWithOffset(RoaringNavigableMap64 other, long offset) {
         if (offset == 0) {

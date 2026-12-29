@@ -24,6 +24,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -34,6 +35,7 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -231,6 +233,57 @@ class LeafPredicateTest {
                         BinaryArray.fromLongArray(new Long[] {0L}))) {
             assertThat(predicate.test(3, GenericRow.of(1), GenericRow.of(3), nullCounts)).isFalse();
         }
+    }
+
+    @Test
+    public void testYearMinMax() {
+        for (DataType type : new DataType[] {DataTypes.DATE(), DataTypes.TIMESTAMP()}) {
+            YearTransform year = new YearTransform(new FieldRef(0, "f0", type));
+            GenericRow min = day(type, 2023, 6, 1);
+            GenericRow max = day(type, 2024, 3, 1);
+            InternalArray noNulls = new GenericArray(new long[] {0});
+
+            assertThat(yearStats(year, Equal.INSTANCE, min, max, noNulls, 2022)).isFalse();
+            assertThat(yearStats(year, Equal.INSTANCE, min, max, noNulls, 2023)).isTrue();
+            assertThat(yearStats(year, Equal.INSTANCE, min, max, noNulls, 2024)).isTrue();
+            assertThat(yearStats(year, Equal.INSTANCE, min, max, noNulls, 2025)).isFalse();
+            assertThat(yearStats(year, GreaterThan.INSTANCE, min, max, noNulls, 2024)).isFalse();
+            assertThat(yearStats(year, GreaterOrEqual.INSTANCE, min, max, noNulls, 2024)).isTrue();
+            assertThat(yearStats(year, LessThan.INSTANCE, min, max, noNulls, 2023)).isFalse();
+            assertThat(yearStats(year, LessOrEqual.INSTANCE, min, max, noNulls, 2023)).isTrue();
+            assertThat(yearStats(year, In.INSTANCE, min, max, noNulls, 2021, 2025)).isFalse();
+            assertThat(yearStats(year, In.INSTANCE, min, max, noNulls, 2021, 2024)).isTrue();
+            assertThat(yearStats(year, NotEqual.INSTANCE, min, max, noNulls, 2023)).isTrue();
+            assertThat(yearStats(year, NotEqual.INSTANCE, min, min, noNulls, 2023)).isFalse();
+            assertThat(yearStats(year, IsNull.INSTANCE, min, max, noNulls)).isFalse();
+            assertThat(yearStats(year, IsNotNull.INSTANCE, min, max, noNulls)).isTrue();
+
+            // a file of nulls, and a file without min/max
+            GenericRow unknown = GenericRow.of((Object) null);
+            InternalArray allNulls = new GenericArray(new long[] {10});
+            assertThat(yearStats(year, Equal.INSTANCE, unknown, unknown, allNulls, 2023)).isFalse();
+            assertThat(yearStats(year, IsNull.INSTANCE, unknown, unknown, allNulls)).isTrue();
+            assertThat(yearStats(year, Equal.INSTANCE, unknown, unknown, noNulls, 2023)).isTrue();
+        }
+    }
+
+    private static GenericRow day(DataType type, int year, int month, int dayOfMonth) {
+        LocalDate date = LocalDate.of(year, month, dayOfMonth);
+        return GenericRow.of(
+                type.equals(DataTypes.DATE())
+                        ? (Object) (int) date.toEpochDay()
+                        : Timestamp.fromLocalDateTime(date.atStartOfDay()));
+    }
+
+    private static boolean yearStats(
+            YearTransform year,
+            LeafFunction function,
+            GenericRow min,
+            GenericRow max,
+            InternalArray nullCounts,
+            Object... literals) {
+        return LeafPredicate.of(year, function, Arrays.asList(literals))
+                .test(10, min, max, nullCounts);
     }
 
     private LeafPredicate create() {

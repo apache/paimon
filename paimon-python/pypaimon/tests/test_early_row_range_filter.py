@@ -26,8 +26,8 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.predicate import Predicate
-from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-from pypaimon.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 
 
@@ -42,7 +42,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
     def setUpClass(cls):
         cls.tempdir = tempfile.mkdtemp()
         cls.warehouse = os.path.join(cls.tempdir, 'warehouse')
-        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse})
+        cls.catalog = CatalogFactory.create({'warehouse': cls.warehouse, 'native.enabled': False})
         cls.catalog.create_database('default', True)
 
         pa_schema = pa.schema([
@@ -50,7 +50,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
             ('value', pa.string()),
         ])
         schema = Schema.from_pyarrow_schema(pa_schema, options={
-            'row-tracking.enabled': 'true',
+            'write-only': 'true', 'row-tracking.enabled': 'true',
             'data-evolution.enabled': 'true',
         })
         cls.catalog.create_table('default.test_row_range_perf', schema, False)
@@ -92,7 +92,7 @@ class TestManifestReadRowRangePerformance(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tempdir, ignore_errors=True)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_scan_constructs_only_matching_entries_in_compacted_manifest(self):
         """Querying _ROW_ID BETWEEN 5 AND 14 should construct only the two
         matching files from the externally compacted base manifest."""

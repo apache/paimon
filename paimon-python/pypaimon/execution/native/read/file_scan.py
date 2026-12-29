@@ -17,23 +17,24 @@
 """Lossless metadata adaptation for Core file scans."""
 
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
-from pypaimon.write.commit_message_serializer import deserialize_commit_message
+from pypaimon.execution.native.file_metadata import data_file
+from pypaimon.table.row.generic_row import GenericRowDeserializer
+
+
+def manifest_entries(table, entries, *, native=None, drop_stats=False):
+    if not entries:
+        return []
+    if native is None:
+        native = table._native_table()
+    keys = table.trimmed_primary_keys_fields
+    fields = table.partition_keys_fields
+    result = []
+    for entry, path in zip(entries, native.data_file_paths(entries)):
+        partition = GenericRowDeserializer.from_bytes(entry.partition, fields)
+        file = data_file(entry.file, keys, file_path=path, drop_stats=drop_stats)
+        result.append(ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file))
+    return result
 
 
 def from_native_file_plan(table, plan):
-    entries = []
-    for entry in plan.files():
-        # Reuse the existing v14 file-metadata bridge, including historical
-        # stats, external paths, BLOB descriptors and row-tracking metadata.
-        message = deserialize_commit_message(
-            entry._to_commit_message().serialize(), table.partition_keys_fields,
-            table.trimmed_primary_keys_fields)
-        file = message.new_files[0]
-        file.file_path = (file.physical_path() if file.external_path else canonical_data_file_path(
-            table, message.partition, entry.bucket, file.file_name))
-        entries.append(ManifestEntry(
-            entry.kind, GenericRow(list(message.partition), table.partition_keys_fields),
-            entry.bucket, entry.total_buckets, file))
-    return entries, plan.snapshot_id()
+    return manifest_entries(table, plan.files()), plan.snapshot_id()

@@ -25,25 +25,21 @@ from typing import List
 
 import numpy as np
 
-from pypaimon.catalog.table_query_auth import reject_search_under_query_auth
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult, ScoredGlobalIndexResult
 from pypaimon.table.source.hybrid_search_builder import (
     HybridSearchRouteBuilder, HybridSearchRouteResult,
     WEIGHTED_SCORE_RANKER, MRR_RANKER,
 )
-from pypaimon.table.source.search_dispatch import _python_search_execution
 
 
 _MAX_ROUTE_WORKERS = 4
 _RRF_K = np.float32(60.0)
 
 
-@_python_search_execution()
 def _execute_route(route):
     return route.execute_local()
 
 
-@_python_search_execution()
 def execute(self, executor=None):
     if executor is None:
         return execute_local(self)
@@ -53,7 +49,6 @@ def execute(self, executor=None):
     workers = min(executor.concurrency, len(routes))
     route_concurrency = executor.concurrency // max(1, workers)
 
-    @_python_search_execution()
     def execute_route(route):
         child = executor.with_concurrency(route_concurrency)
         builder = route.search_builder
@@ -88,7 +83,6 @@ def execute(self, executor=None):
     return self.rank(results)
 
 
-@_python_search_execution()
 def execute_local(self) -> ScoredGlobalIndexResult:
     """Execute hybrid index search locally."""
     routes = self.route_builders()
@@ -126,7 +120,6 @@ def execute_local(self) -> ScoredGlobalIndexResult:
 
 
 def route_builders(self) -> List[HybridSearchRouteBuilder]:
-    reject_search_under_query_auth(self._table)
     self._validate_search()
     from pypaimon.snapshot.time_travel_util import TimeTravelUtil
     execution = copy(self)

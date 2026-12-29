@@ -86,6 +86,14 @@ public class SparkConnectorOptions {
                             "Whether to prune an inner join when planning a filtered append scan proves that it "
                                     + "has no input splits. This can require extra metadata reads.");
 
+    public static final ConfigOption<Boolean> AGGREGATE_BEFORE_LOOKUP_ENABLED =
+            key("aggregate.before-lookup.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Compute eligible subtotals before an inner lookup join on append tables. Requires "
+                                    + "non-ANSI mode and disabled CBO join reordering.");
+
     public static final ConfigOption<Boolean> FILTER_RANK_CANDIDATES_ENABLED =
             key("rank.filter-candidates.enabled")
                     .booleanType()
@@ -94,6 +102,14 @@ public class SparkConnectorOptions {
                             "Whether to discard rows that cannot qualify for a bounded rank before shuffling an "
                                     + "append table. Spark still computes the final rank.");
 
+    public static final ConfigOption<Boolean> COMPACT_DECIMAL_ARITHMETIC_ENABLED =
+            key("decimal.compact-arithmetic.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Evaluate exact compact decimal arithmetic on append table columns using unscaled "
+                                    + "longs. Operations that can round or overflow keep Spark decimal evaluation.");
+
     public static final ConfigOption<Integer> VECTOR_SEARCH_LATERAL_JOIN_PARALLELISM =
             key("vector-search.lateral-join.parallelism")
                     .intType()
@@ -101,6 +117,15 @@ public class SparkConnectorOptions {
                     .withDescription(
                             "Parallelism used to repartition a single-partition LIMIT input before "
                                     + "executing a lateral vector search.");
+
+    public static final ConfigOption<Boolean> VECTOR_SEARCH_LATERAL_JOIN_CENTROID_SHUFFLE_ENABLED =
+            key("vector-search.lateral-join.centroid-shuffle.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to partition lateral vector queries by routed centroid ID "
+                                    + "before searching index shards. Unsupported queries fail "
+                                    + "when this option is enabled.");
 
     public static final ConfigOption<Boolean> MERGE_SCHEMA =
             key("write.merge-schema")
@@ -249,6 +274,14 @@ public class SparkConnectorOptions {
                                     + "the total input bytes divided by filesMaxPartitionBytes, rounded up. "
                                     + "Skips the shuffle if this count is no greater than the existing input partition count. "
                                     + "Does not change the number of scan tasks.");
+
+    public static final ConfigOption<Long> READ_TARGET_ROWS_PER_TASK =
+            key("read.target-rows-per-task")
+                    .longType()
+                    .defaultValue(0L)
+                    .withDescription(
+                            "Target rows per task for a single Parquet file in an ordinary append "
+                                    + "table. Does not apply to Data Evolution tables. Set to zero to disable splitting.");
 
     public static final ConfigOption<Boolean> FORMAT_TABLE_REPAIR_COLLECT_STATISTICS =
             key("format-table.repair.collect-statistics")

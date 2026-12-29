@@ -28,6 +28,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.split import DataSplit
 from pypaimon.read.table_read import TableRead
+from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.schema.arrow_schema import normalize_arrow_write_nullability
 from pypaimon.schema.data_types import (
     DataField,
@@ -187,11 +188,11 @@ class _RowIdUpdateFileWriter:
 class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
     FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
 
-    def initialize(
+    def __init__(
             self, table, commit_user: str, commit_identifier: int,
             _precomputed_files_info: Optional[RowIdFileIndex] = None,
     ):
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         self.table: FileStoreTable = table
         self.commit_user = commit_user
@@ -205,16 +206,6 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
 
         self.commit_messages: List[CommitMessage] = []
         self._updated_first_row_ids_by_column: Dict[str, Set[int]] = {}
-        return self
-
-    def _snapshot_files_info(self) -> RowIdFileIndex:
-        """Return the already loaded snapshot file index for broadcast."""
-        return RowIdFileIndex(
-            snapshot_id=self.snapshot_id,
-            first_row_ids=self.first_row_ids,
-            first_row_id_index=self._first_row_id_index,
-            valid_row_id_ranges=self.valid_row_id_ranges,
-        )
 
     def _load_existing_files_info(self) -> RowIdFileIndex:
         """Scan the latest snapshot once and index files by ``first_row_id``.
@@ -330,9 +321,12 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
             entry = self._first_row_id_index.get(first_row_id)
             if entry is None:
                 raise ValueError(f"No existing file found for first_row_id {first_row_id}")
-            split, _files = entry
+            split, files = entry
 
             group_data = data.filter(pc.equal(first_row_id_array, first_row_id))
+            if split.data_deletion_files is not None:
+                from pypaimon.execution.python.write.row_id_plan import validate_live_row_ids
+                validate_live_row_ids(self.table, split, files, group_data[SpecialFields.ROW_ID.name])
             group_blob_object_columns = None
             if blob_object_columns:
                 group_indices = [
@@ -770,7 +764,7 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
     @staticmethod
     def _coerce_column(col: pa.Array, target_type: pa.DataType) -> pa.Array:
         try:
-            return col.cast(target_type)
+            return cast_arrow(col, target_type)
         except pa.lib.ArrowInvalid as error:
             if PythonTableUpdateByRowId._is_offset_overflow(error):
                 raise

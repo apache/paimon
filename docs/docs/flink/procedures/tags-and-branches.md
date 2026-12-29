@@ -385,7 +385,7 @@ CALL sys.fast_forward(`table` => 'default.T', branch => 'branch1');
 
 ## merge_branch
 
-Merge data files from source branch into target branch for append-only tables. The table must be created with `'branch-merge.enabled' = 'true'`. This option enforces a pure-append table history by rejecting compaction and INSERT OVERWRITE, and it is incompatible with deletion vectors. Requires compatible schema history and consistent row-tracking settings between source and target. Arguments:
+Merge data files from source branch into target branch for append-only tables. Both branches must retain a complete append-only snapshot history from the first snapshot: the merge fails if either branch has expired snapshots or contains commits that rewrite or remove data, such as compaction, INSERT OVERWRITE, DELETE, or UPDATE. Data Evolution tables are not supported. Requires compatible schema history and consistent row-tracking settings between source and target. Arguments:
 
 - `table`: the table identifier. Cannot be empty.
 

@@ -38,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link GenericGlobalIndexScanner}. */
 public class GenericGlobalIndexScannerTest extends TableTestBase {
@@ -85,6 +86,32 @@ public class GenericGlobalIndexScannerTest extends TableTestBase {
         assertThat(scanResult.entries()).isNotEmpty();
         assertThat(scanResult.rowRangeIndex().ranges()).containsExactly(new Range(0, 9));
         assertThat(scanResult.deletedIndexEntries()).isEmpty();
+    }
+
+    @Test
+    public void testCompactionRejectsHistoricalTableWithoutIndexes() throws Exception {
+        FileStoreTable historical =
+                writeRows().copy(Collections.singletonMap(CoreOptions.SCAN_SNAPSHOT_ID.key(), "1"));
+        GenericGlobalIndexScanner scanner =
+                new GenericGlobalIndexScanner(historical)
+                        .withIndex("fm", Collections.singletonList("v"), new Options());
+
+        assertThatThrownBy(scanner::compactionScan)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("does not support time travel");
+    }
+
+    @Test
+    public void testCompactionRejectsTimeTravelOnEmptyTable() throws Exception {
+        createTableDefault();
+        Options options = new Options().set(CoreOptions.SCAN_SNAPSHOT_ID, 1L);
+        GenericGlobalIndexScanner scanner =
+                new GenericGlobalIndexScanner(getTableDefault())
+                        .withIndex("fm", Collections.singletonList("v"), options);
+
+        assertThatThrownBy(scanner::compactionScan)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("does not support time travel");
     }
 
     @Test

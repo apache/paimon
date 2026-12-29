@@ -37,19 +37,19 @@ from pypaimon.catalog.catalog_exception import (
     TableNotExistException
 )
 from pypaimon.catalog.database import Database
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH, Identifier
 from pypaimon.common.options.config import CatalogOptions, JdbcCatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.table import table_factory
 from pypaimon.table.table import Table
 
 
@@ -417,7 +417,7 @@ class JdbcCatalog(Catalog):
             catalog_loader=JdbcCatalogLoader(self.context),
             supports_version_management=False
         )
-        return FileStoreTable(self.file_io, identifier, table_path, table_schema, catalog_environment)
+        return table_factory.create_table(self.file_io, identifier, table_path, table_schema, catalog_environment)
 
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         from pypaimon.common.options.options_utils import OptionsUtils

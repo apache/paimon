@@ -18,6 +18,15 @@
 """Shared validation of scan sharding and row-position requests."""
 
 
+from typing import Tuple
+
+
+def shard_range(total: int, index: int, count: int) -> Tuple[int, int]:
+    base, remainder = divmod(total, count)
+    start = index * base + min(index, remainder)
+    return start, start + base + int(index < remainder)
+
+
 def validate_shard(index: int, count: int) -> None:
     if not isinstance(count, int) or count <= 0:
         raise ValueError("number_of_para_subtasks must be a positive integer")

@@ -26,10 +26,13 @@ from pypaimon.utils.range import Range
 
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_input import RowIdInput
+from pypaimon.write.row_input import RowIdInput, normalize_row_ids
+from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
+from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 __all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUpdator"]
 
@@ -37,17 +40,15 @@ __all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUp
 class TableUpdate:
     """Public batch and stream update configuration and execution entry points."""
 
-    def __init__(self, table, commit_user):
-        from pypaimon.table.file_store_table import FileStoreTable
-
-        self.table: FileStoreTable = table
+    def __init__(self, table: Table, commit_user):
+        self.table = table
         self.commit_user = commit_user
         self.update_cols = None
         self.projection = None
 
     def _new_row_id_updater(self, commit_identifier: int, _precomputed_files_info=None) -> TableUpdateByRowId:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._new_row_id_updater(commit_identifier, _precomputed_files_info)
+        return self.table._write.row_id_updater(self.table, self.commit_user, commit_identifier,
+                                                _precomputed_files_info)
 
     def with_update_type(self, update_cols: List[str]):
         update_cols = list(dict.fromkeys(update_cols))
@@ -67,45 +68,36 @@ class TableUpdate:
 
     def new_shard_updator(self, shard_num: int, total_shard_count: int):
         """Create a shard updater for scan and rewrite style updates."""
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self).new_shard_updator(shard_num, total_shard_count)
+        if total_shard_count <= 0 or shard_num < 0 or shard_num >= total_shard_count:
+            raise ValueError('Shard index must be smaller than a positive shard count')
+        if self.update_cols == []:
+            raise ValueError('Shard update columns must not be empty')
+        return self.table._write.new_shard_updator(
+            self, shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate))
 
     def _update_by_arrow_with_row_id(self, table: pa.Table, commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._update_by_arrow_with_row_id(table, commit_identifier)
+        cols = self.update_cols if self.update_cols is not None else [
+            c for c in table.column_names if c != SpecialFields.ROW_ID.name]
+        if not cols:
+            raise ValueError("column_names cannot be empty")
+        if SpecialFields.ROW_ID.name not in table.column_names:
+            raise ValueError(f"Input data must contain {SpecialFields.ROW_ID.name} column")
+        if not table.num_rows:
+            return []
+        return self._row_update(cols, commit_identifier).update_by_arrow_with_row_id(table)
 
-    def _upsert_by_arrow_with_key(
-            self, table: pa.Table, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
-        """Shared implementation for ``upsert_by_arrow_with_key``.
+    def _row_update(self, columns, commit_identifier):
+        return self.table._write.row_update(self, columns, commit_identifier)
 
-        For each row in the input Arrow table:
-
-        * If one or more rows with the same composite ``upsert_keys`` value
-          already exist → update all of them in-place.
-        * Otherwise → append as a new row.
-
-        The public method lives on the concrete subclasses so each can
-        expose the signature appropriate to its mode (batch vs stream).
-
-        Args:
-            table: Input Arrow table containing rows to upsert.
-            upsert_keys: One or more column names forming the composite match key.
-            commit_identifier: Identifier to tag the produced commit messages with.
-
-        Returns:
-            List of :class:`CommitMessage` objects to be committed.
-        """
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._upsert_by_arrow_with_key(table, upsert_keys, commit_identifier)
-
-    def _upsert_by_key(self, rows, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._upsert_by_key(rows, upsert_keys, commit_identifier)
+    def _upsert_by_key(self, data, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
+        return TableUpsertByKey(self.table, self.commit_user, commit_identifier).upsert(
+            data, upsert_keys, self.update_cols)
 
     def _merge_into(self, source: Any, on, when_matched: Sequence, when_not_matched: Sequence,
                     commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._merge_into(source, on, when_matched, when_not_matched, commit_identifier)
+        from pypaimon.table.data_evolution_merge_into import merge_into
+        return merge_into(self.table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
+                          commit_user=self.commit_user, commit_identifier=commit_identifier)
 
     def _update_by_predicate(
             self, predicate: Optional[Predicate], assignments: Mapping[str, Any],
@@ -116,20 +108,18 @@ class TableUpdate:
         literals or callables receiving one matched logical file group as an
         Arrow table.
         """
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._update_by_predicate(predicate, assignments, commit_identifier, read_columns)
+        operation = self.table._write.predicate_update(
+            self, predicate, assignments, commit_identifier, read_columns)
+        return operation.update(assignments, read_columns)
 
     def _delete_by_predicate(self, predicate: Optional[Predicate], commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._delete_by_predicate(predicate, commit_identifier)
+        operation = self.table._write.predicate_delete(self, predicate, commit_identifier)
+        return operation.delete()
 
     def _delete_by_row_id(self, row_ids: RowIdInput, commit_identifier: int) -> List[CommitMessage]:
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self)._delete_by_row_id(row_ids, commit_identifier)
-
-    def _validate_predicate_update(self, assignments, read_columns, has_callable, has_array):
-        from pypaimon.write.update_validation import _validate_predicate_update
-        return _validate_predicate_update(self, assignments, read_columns, has_callable, has_array)
+        row_ids = normalize_row_ids(row_ids)
+        operation = self.table._write.row_id_delete(self, commit_identifier)
+        return operation.delete_by_row_id(row_ids)
 
 
 class BatchTableUpdate(TableUpdate):
@@ -153,24 +143,15 @@ class BatchTableUpdate(TableUpdate):
         file groups. Conflicting overlap is rejected. Files staged by earlier
         batches are retained if a later batch fails.
         """
-        from pypaimon.write.update_dispatch import TableUpdateOperations
-        return TableUpdateOperations(self).update_by_arrow_batches_with_row_id(tables)
+        return self._row_update(self.update_cols, BATCH_COMMIT_IDENTIFIER).update_by_arrow_batches_with_row_id(tables)
 
-    def upsert_by_arrow_with_key(
-            self, table: pa.Table, upsert_keys: List[str]
-    ) -> List[CommitMessage]:
-        """Upsert rows into an append-only table by one or more key columns."""
-        return self._upsert_by_arrow_with_key(
-            table, upsert_keys, BATCH_COMMIT_IDENTIFIER
-        )
+    def upsert_by_key(self, rows, upsert_keys: List[str]) -> List[CommitMessage]:
+        """Upsert an Arrow table or rows into an append-only table by key."""
+        return self._upsert_by_key(rows, upsert_keys, BATCH_COMMIT_IDENTIFIER)
 
-    def upsert_by_key(
-            self, rows, upsert_keys: List[str]
-    ) -> List[CommitMessage]:
-        """Upsert rows into an append-only table by key columns."""
-        return self._upsert_by_key(
-            rows, upsert_keys, BATCH_COMMIT_IDENTIFIER
-        )
+    def upsert_by_arrow_with_key(self, table: pa.Table, upsert_keys: List[str]) -> List[CommitMessage]:
+        """Backward-compatible Arrow entry point for upsert_by_key."""
+        return self.upsert_by_key(table, upsert_keys)
 
     def update_by_predicate(
             self,
@@ -240,31 +221,18 @@ class StreamTableUpdate(TableUpdate):
         commit_identifier = validate_commit_identifier(commit_identifier)
         return self._update_by_arrow_with_row_id(table, commit_identifier)
 
-    def upsert_by_arrow_with_key(
-            self,
-            table: pa.Table,
-            upsert_keys: List[str],
-            commit_identifier: int,
-    ) -> List[CommitMessage]:
-        """Upsert rows into an append-only table by one or more key columns,
-        tagging the produced commit messages with ``commit_identifier``."""
-        commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._upsert_by_arrow_with_key(
-            table, upsert_keys, commit_identifier
-        )
-
     def upsert_by_key(
-            self,
-            rows,
-            upsert_keys: List[str],
-            commit_identifier: int,
+            self, rows, upsert_keys: List[str], commit_identifier: int,
     ) -> List[CommitMessage]:
-        """Upsert rows into an append-only table by key columns,
-        tagging the produced commit messages with ``commit_identifier``."""
+        """Upsert an Arrow table or rows by key for this stream commit."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._upsert_by_key(
-            rows, upsert_keys, commit_identifier
-        )
+        return self._upsert_by_key(rows, upsert_keys, commit_identifier)
+
+    def upsert_by_arrow_with_key(
+            self, table: pa.Table, upsert_keys: List[str], commit_identifier: int,
+    ) -> List[CommitMessage]:
+        """Backward-compatible Arrow entry point for upsert_by_key."""
+        return self.upsert_by_key(table, upsert_keys, commit_identifier)
 
     def update_by_predicate(
             self,
@@ -329,17 +297,8 @@ class ShardTableUpdator:
             raise ValueError('Shard index must be smaller than a positive shard count')
         if write_cols == []:
             raise ValueError('Shard update columns must not be empty')
-        from pypaimon.write.backend_dispatch import create_shard_update_execution
         self._execution = create_shard_update_execution(
             table, projection, write_cols, commit_user, shard_num, total_shard_count)
-
-    @classmethod
-    def _from_python(cls, table, projection, write_cols, commit_user, shard_num, total_shard_count):
-        instance = cls.__new__(cls)
-        from pypaimon.write.backend_dispatch import create_python_shard_updator
-        instance._execution = create_python_shard_updator(
-            table, projection, write_cols, commit_user, shard_num, total_shard_count)
-        return instance
 
     @staticmethod
     def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
@@ -356,3 +315,8 @@ class ShardTableUpdator:
 
     def update_by_arrow_batch(self, data: pa.RecordBatch):
         return self._execution.update_by_arrow_batch(data)
+
+
+def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
+    """Select the direct shard constructor's backend before capturing files."""
+    return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count, plan)

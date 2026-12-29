@@ -33,10 +33,7 @@ from pypaimon.table.row.row_kind import RowKind
 
 
 pytestmark = [
-    pytest.mark.python_plan,
-    pytest.mark.python_read,
-    pytest.mark.python_write,
-    pytest.mark.python_commit,
+    pytest.mark.python_only,
 ]
 
 

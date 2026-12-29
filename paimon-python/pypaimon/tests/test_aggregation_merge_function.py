@@ -35,6 +35,9 @@ from pypaimon.execution.python.read.reader.aggregation_merge_function import (
     build_field_aggregators,
     resolve_agg_func_name,
 )
+from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import (
+    ReducerMergeFunctionWrapper,
+)
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
@@ -133,26 +136,68 @@ class AggregateMergeFunctionTest(unittest.TestCase):
         result = mf.get_result()
         self.assertEqual(_result_value(result), (7,))
 
-    def test_delete_row_raises_not_implemented(self):
-        mf = AggregateMergeFunction(
-            key_arity=1, value_arity=1,
-            field_aggregators=[_make_agg("sum", "BIGINT")],
-        )
-        mf.reset()
-        with self.assertRaises(NotImplementedError) as ctx:
-            mf.add(_kv((1,), 100, RowKind.DELETE, (5,)))
-        self.assertIn("retract", str(ctx.exception))
-        self.assertIn("-D", str(ctx.exception))
+    def test_retract_rows_are_retracted_per_field(self):
+        for row_kind in (RowKind.UPDATE_BEFORE, RowKind.DELETE):
+            with self.subTest(row_kind=row_kind):
+                mf = AggregateMergeFunction(
+                    key_arity=1, value_arity=3,
+                    field_aggregators=[
+                        _make_agg("sum", "BIGINT"),
+                        _make_agg("last_non_null_value", "VARCHAR"),
+                        _make_agg("last_value", "VARCHAR"),
+                    ],
+                )
+                mf.reset()
+                mf.add(_kv((1,), 100, RowKind.INSERT, (10, "a", "x")))
+                mf.add(_kv((1,), 101, row_kind, (4, "a", "x")))
+                result = mf.get_result()
+                self.assertEqual(_result_value(result), (6, None, None))
+                self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
 
-    def test_update_before_row_raises_not_implemented(self):
+    def test_reducer_wrapper_returns_single_retract_row_unchanged(self):
+        # Like Java ReducerMergeFunctionWrapper: one record is not merged,
+        # so a lone retract keeps its row kind and is dropped on read.
+        mf = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1, value_arity=2,
+            field_aggregators=[
+                _make_agg("sum", "BIGINT"),
+                _make_agg("max", "BIGINT"),
+            ],
+        ))
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.DELETE, (4, 9)))
+        result = mf.get_result()
+        self.assertEqual(_result_value(result), (4, 9))
+        self.assertEqual(result.value_row_kind_byte, RowKind.DELETE.value)
+
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, (10, 9)))
+        mf.add(_kv((1,), 101, RowKind.INSERT, (5, 3)))
+        self.assertEqual(_result_value(mf.get_result()), (15, 9))
+
+    def test_retract_on_aggregator_without_retract_raises(self):
         mf = AggregateMergeFunction(
             key_arity=1, value_arity=1,
-            field_aggregators=[_make_agg("sum", "BIGINT")],
+            field_aggregators=[_make_agg("max", "BIGINT")],
         )
         mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, (5,)))
         with self.assertRaises(NotImplementedError) as ctx:
-            mf.add(_kv((1,), 100, RowKind.UPDATE_BEFORE, (5,)))
-        self.assertIn("-U", str(ctx.exception))
+            mf.add(_kv((1,), 101, RowKind.UPDATE_BEFORE, (5,)))
+        self.assertIn("ignore-retract", str(ctx.exception))
+
+    def test_ignore_retract_keeps_accumulator(self):
+        options = CoreOptions(Options({"fields.f.ignore-retract": "true"}))
+        mf = AggregateMergeFunction(
+            key_arity=1, value_arity=1,
+            field_aggregators=[create_field_aggregator(
+                AtomicType("BIGINT"), "f", "max", options)],
+        )
+        mf.reset()
+        mf.add(_kv((1,), 100, RowKind.INSERT, (5,)))
+        mf.add(_kv((1,), 101, RowKind.UPDATE_BEFORE, (5,)))
+        mf.add(_kv((1,), 102, RowKind.INSERT, (3,)))
+        self.assertEqual(_result_value(mf.get_result()), (5,))
 
     def test_reset_between_keys_clears_state(self):
         mf = AggregateMergeFunction(

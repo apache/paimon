@@ -21,8 +21,8 @@ package org.apache.paimon.spark.sql
 import org.apache.paimon.spark.{PaimonInputPartition, PaimonScan, PaimonSparkTestBase, SparkTable}
 import org.apache.paimon.table.source.{DataSplit, Split}
 
-import org.apache.spark.sql.{Column, Row}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal}
+import org.apache.spark.sql.{Column, DataFrame, Row}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal, Substring}
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DYNAMIC_PRUNING_SUBQUERY, LIMIT, SORT}
 import org.apache.spark.sql.connector.read.{InputPartition, ScanBuilder, SupportsPushDownLimit, SupportsPushDownTopN}
@@ -353,6 +353,30 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
     }
   }
 
+  test("Paimon push down: skip SUBSTRING on a binary partition column") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, b BINARY) USING paimon PARTITIONED BY (b)")
+      sql("INSERT INTO t VALUES (1, X'616263'), (2, NULL)")
+      val result = spark.sql("SELECT id FROM t WHERE SUBSTRING(b, 1, 2) IS NOT NULL")
+      checkAnswer(result, Seq(Row(1)))
+      assertSubstringFilter(result)
+    }
+  }
+
+  test("Paimon push down: prune string partitions alongside binary SUBSTRING") {
+    withTable("t") {
+      sql("CREATE TABLE t (id INT, p STRING, b BINARY) USING paimon PARTITIONED BY (p, b)")
+      sql("INSERT INTO t VALUES (1, 'A', X'616263'), (2, 'A', NULL), (3, 'B', X'616263')")
+      val query = "SELECT id FROM t WHERE p = 'A' AND SUBSTRING(b, 1, 2) IS NOT NULL"
+      val result = spark.sql(query)
+      checkAnswer(result, Seq(Row(1)))
+      assertSubstringFilter(result)
+
+      val splits = getPaimonScan(query).inputSplits.map(_.asInstanceOf[DataSplit])
+      assert(splits.map(_.partition().getString(0).toString).toSet == Set("A"))
+    }
+  }
+
   test(s"Paimon push down: apply CAST") {
     if (gteqSpark3_4) {
       withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
@@ -374,6 +398,38 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
           checkAnswer(sql(q), Seq(Row(1, 100, "1")))
         }
       }
+    }
+  }
+
+  test("Paimon pushDown: prune files by min/max stats for YEAR") {
+    assume(gteqSpark3_4)
+    withTable("T") {
+      sql("CREATE TABLE T (id INT, dt DATE) USING paimon")
+      // one row per insert, so that every insert writes exactly one file
+      sql("INSERT INTO T VALUES (1, DATE '2023-06-01')")
+      sql("INSERT INTO T VALUES (2, DATE '2024-01-01')")
+      sql("INSERT INTO T VALUES (3, NULL)")
+
+      def scannedFiles(query: String, expected: Seq[Row]): Int = {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        collect(df.queryExecution.executedPlan) {
+          case scan: BatchScanExec =>
+            scan.scan
+              .asInstanceOf[PaimonScan]
+              .inputSplits
+              .map(_.asInstanceOf[DataSplit].dataFiles().size())
+              .sum
+        }.sum
+      }
+
+      assert(scannedFiles("SELECT id FROM T WHERE year(dt) = 2024", Seq(Row(2))) == 1)
+      assert(scannedFiles("SELECT id FROM T WHERE year(dt) < 2024", Seq(Row(1))) == 1)
+      assert(scannedFiles("SELECT id FROM T WHERE year(dt) > 2024", Nil) == 0)
+      assert(
+        scannedFiles("SELECT id FROM T WHERE year(dt) IN (2023, 2024)", Seq(Row(1), Row(2))) == 2)
+      // MONTH is not monotonic, so the file of June 2023 is still scanned
+      assert(scannedFiles("SELECT id FROM T WHERE month(dt) = 1", Seq(Row(2))) == 2)
     }
   }
 
@@ -1085,6 +1141,13 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
 
   private def getScanBuilder(tableName: String = "T"): ScanBuilder = {
     SparkTable(loadTable(tableName)).newScanBuilder(CaseInsensitiveStringMap.empty())
+  }
+
+  private def assertSubstringFilter(result: DataFrame): Unit = {
+    assert(result.queryExecution.optimizedPlan.find {
+      case Filter(condition, _) => condition.find(_.isInstanceOf[Substring]).isDefined
+      case _ => false
+    }.isDefined)
   }
 
   def checkFilterExists(sql: String): Boolean = {

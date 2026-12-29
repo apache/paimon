@@ -98,6 +98,37 @@ public class DateTimeUtilsTest {
     }
 
     @Test
+    public void testParseTimestampDataInYearZero() {
+        LocalDateTime lowest = LocalDateTime.of(0, 1, 1, 0, 0);
+        String formatted = DateTimeUtils.formatLocalDateTime(lowest, 3);
+        assertThat(formatted).isEqualTo("0000-01-01 00:00:00.000");
+        assertParsedTimestamp(formatted, lowest);
+        assertParsedTimestamp("0000-02-29", LocalDateTime.of(0, 2, 29, 0, 0));
+        assertThat(DateTimeUtils.toLocalDateTime("0000-02-29T12:34:56.123456789", 6))
+                .isEqualTo(LocalDateTime.of(0, 2, 29, 12, 34, 56, 123_456_000));
+    }
+
+    private static void assertParsedTimestamp(String text, LocalDateTime expected) {
+        Timestamp timestamp = Timestamp.fromLocalDateTime(expected);
+        assertThat(DateTimeUtils.parseTimestampData(text, 3)).isEqualTo(timestamp);
+        assertThat(DateTimeUtils.parseTimestampData(text, 3, DateTimeUtils.UTC_ZONE))
+                .isEqualTo(timestamp);
+        assertThat(DateTimeUtils.toLocalDateTime(text, 3)).isEqualTo(expected);
+    }
+
+    @Test
+    public void testParseTimestampDataYearBounds() {
+        assertParsedTimestamp("+00001-1-1", LocalDateTime.of(1, 1, 1, 0, 0));
+        assertParsedTimestamp("1969-12-31", LocalDateTime.of(1969, 12, 31, 0, 0));
+        assertParsedTimestamp("9999-12-31", LocalDateTime.of(9999, 12, 31, 0, 0));
+        assertParsedTimestamp("+10000-01-01", LocalDateTime.of(10000, 1, 1, 0, 0));
+        for (String text : new String[] {"-0001-01-01", "+00000-12-31 24:00:00", "0000-13-01"}) {
+            assertThatThrownBy(() -> DateTimeUtils.parseTimestampData(text, 3))
+                    .isInstanceOf(DateTimeParseException.class);
+        }
+    }
+
+    @Test
     public void testParseTimestampDataRejectsMissingSeparator() {
         assertThatThrownBy(() -> DateTimeUtils.parseTimestampData("2024-01-0112:30", 3))
                 .isInstanceOf(DateTimeParseException.class);

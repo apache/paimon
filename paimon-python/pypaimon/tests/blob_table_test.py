@@ -68,7 +68,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         cls.warehouse = os.path.join(cls.temp_dir, 'warehouse')
         # Create catalog for table operations
         cls.catalog = CatalogFactory.create({
-            'warehouse': cls.warehouse
+            'warehouse': cls.warehouse, 'native.enabled': False
         })
         cls.catalog.create_database('test_db', False)
 
@@ -180,8 +180,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         write_builder.new_commit().commit(commit_messages)
         writer.close()
 
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
         snapshot = table.snapshot_manager().get_latest_snapshot()
         manifests = ManifestListManager(table).read_all(snapshot)
         committed_files = ManifestFileManager(table).read_entries_parallel(
@@ -298,7 +298,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         self.catalog.create_table('test_db.blob_detection_test', schema, False)
         # This test inspects the Python writer's internal column routing.
         table = self.catalog.get_table('test_db.blob_detection_test').copy(
-            {'write.native.enabled': 'false'})
+            {})
 
         # Use proper table API to create writer
         write_builder = table.new_batch_write_builder()
@@ -325,7 +325,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         blob_writer.close()
 
-    @pytest.mark.python_write
+    @pytest.mark.python_only
     def test_dedicated_format_writer_no_blob_column(self):
         """Test that DedicatedFormatWriter raises error when no blob column is found."""
         from pypaimon import Schema
@@ -2494,7 +2494,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         expected[7] = b'updated-7'
         self.assertEqual(by_id, expected)
 
-    @pytest.mark.python_plan
+    @pytest.mark.python_only
     def test_blob_write_read_partition(self):
         """Test complete end-to-end blob functionality: write blob data and read it back to verify correctness."""
         from pypaimon import Schema
@@ -2748,7 +2748,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         self.assertEqual(result.column('pic1').to_pylist()[0], pic1_data)
         self.assertEqual(result.column('pic2').to_pylist()[0], pic2_data)
 
-    @pytest.mark.python_read
+    @pytest.mark.python_only
     def test_blob_view_fields_resolve_upstream_blob(self):
         from unittest import mock
 
@@ -2845,6 +2845,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             )
 
     def test_blob_view_default_read_uses_upstream_file_io(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         from pypaimon import Schema
         from pypaimon.table.row.blob import BlobViewStruct
 
@@ -3147,7 +3148,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         with self.assertRaises(ValueError) as overlap_context:
             self.catalog.create_table(
                 'test_db.blob_overlap_reject', overlap_schema, False)
-        self.assertIn("must not overlap", str(overlap_context.exception))
+        for term in ("picture", "blob-descriptor-field", "blob-view-field"):
+            self.assertIn(term, str(overlap_context.exception))
 
         unknown_options = dict(base_options)
         unknown_options.update({'blob-view-field': 'missing_picture'})
@@ -3155,7 +3157,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         with self.assertRaises(ValueError) as unknown_context:
             self.catalog.create_table(
                 'test_db.blob_unknown_reject', unknown_schema, False)
-        self.assertIn("must be blob fields", str(unknown_context.exception))
+        self.assertIn("missing_picture", str(unknown_context.exception))
+        self.assertIn("blob-view-field", str(unknown_context.exception))
 
     def test_blob_view_prescan_with_limit(self):
         """Test that limit is correctly pushed down to prescan reader.
@@ -3313,6 +3316,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             return original_preload(lookup_self, view_structs)
 
         limit = 3
+        # This test inspects the Python preloader's input, including its size.
         read_builder = target_table.new_read_builder()
         read_builder.with_limit(limit)
         with mock.patch.object(BlobViewLookup, 'preload', autospec=True,
@@ -5248,10 +5252,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                 [SchemaChange.rename_column('blob_col', 'blob_col_renamed')],
                 False
             )
-        self.assertIn(
-            'Cannot rename BLOB, ARRAY<BLOB> or MAP<X, BLOB> column',
-            str(ctx.exception),
-        )
+        self.assertIn('Cannot rename BLOB', str(ctx.exception))
+        self.assertIn('blob_col', str(ctx.exception))
 
     def test_nested_field_named_blob_not_treated_as_blob(self):
         """Regression: a ROW field with a nested column whose name contains
@@ -5602,6 +5604,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             target_writer.prepare_commit())
         target_writer.close()
 
+        # Exercise RawFileSplitRead and observe its Python split selection.
         raw_table = target_table.copy({'data-evolution.enabled': 'false'})
         self.assertFalse(raw_table.options.data_evolution_enabled())
 
@@ -5641,6 +5644,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                 result.column('picture').to_pylist(), [b'raw-payload-9'])
 
     def test_blob_view_as_descriptor_get_blob_uses_upstream_file_io(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         """blob-as-descriptor=true still must read source .blob with source FileIO.
 
         Stage 1 retains each BlobViewStruct so get_blob().to_data() can select
@@ -6068,8 +6072,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             pa_schema,
             primary_keys=['id'],
             options={
-                'bucket': '1',
-                'write.native.enabled': 'false',  # Force Python writer to test the guard
+                'bucket': '1',  # Force Python writer to test the guard
             },
         )
         self.catalog.create_table('test_db.pk_managed_blob_table', schema, False)
@@ -6111,7 +6114,6 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                     'bucket': '-2',
                     'postpone.batch-write-fixed-bucket': 'true',
                     'blob-descriptor-field': 'picture',
-                    'write.native.enabled': 'false',
                 },
             )
             self.catalog.create_table('test_db.pk_postpone_blob_descriptor', desc_schema, False)
@@ -6193,7 +6195,6 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                     'bucket': '-2',
                     'postpone.batch-write-fixed-bucket': 'true',
                     'blob-view-field': 'picture',
-                    'write.native.enabled': 'false',
                 },
             )
             self.catalog.create_table('test_db.pk_postpone_blob_view', view_schema, False)

@@ -24,17 +24,12 @@ from pypaimon.execution.native.table import _options_to_native
 
 
 def _native_reader_type():
-    from pypaimon.execution.native.runtime import native_runtime_available
-    if not native_runtime_available():
-        return None
     from pypaimon_rust.datafusion import VindexVectorGlobalIndexReader
     return VindexVectorGlobalIndexReader
 
 
 def create_native_vindex_reader(file_io, index_path, io_metas, options=None):
     reader_type = _native_reader_type()
-    if reader_type is None:
-        return None
     return NativeVindexVectorGlobalIndexReader(file_io, index_path, io_metas, options, reader_type)
 
 

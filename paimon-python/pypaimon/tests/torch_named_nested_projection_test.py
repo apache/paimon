@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Map-style named paths retain Arrow values and materialized indexing."""
+"""Map-style named paths preserve Arrow values and dataset indexing."""
 
 from unittest.mock import patch
 
@@ -26,14 +26,11 @@ pytest.importorskip('torch')
 
 from torch.utils.data import DataLoader
 
+from pypaimon.table.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.read.datasource.torch_dataset import TorchDataset
 from pypaimon.read.table_read import TableRead
 from pypaimon.tests import torch_named_projection_test
-
-
-read_backend = torch_named_projection_test.read_backend
 
 
 def _create_table(tmp_path, mode, file_format='parquet', single_child=False):
@@ -47,8 +44,6 @@ def _create_table(tmp_path, mode, file_format='parquet', single_child=False):
     ])
     options = {
         'bucket': '1' if mode == 'pk' else '-1', 'file.format': file_format,
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
         'read.parallelism': '1', 'read.batch-size': '2',
         'source.split.target-size': '1b',
     }
@@ -84,10 +79,10 @@ def _create_table(tmp_path, mode, file_format='parquet', single_child=False):
 
 
 @pytest.fixture(params=[('append', 'parquet'), ('append', 'orc'), ('pk', 'parquet')])
-def projected_table(tmp_path, request, read_backend):
+def projected_table(tmp_path, request):
     mode, file_format = request.param
     table = _create_table(tmp_path, mode, file_format)
-    with torch_named_projection_test._read_with_backend(table, read_backend) as table:
+    with torch_named_projection_test._check_reader(table) as table:
         yield table, mode
 
 
@@ -135,39 +130,51 @@ def test_named_paths_match_arrow(projected_table, projection, positions):
     assert sorted(actual, key=repr) == sorted(expected, key=repr)
 
 
+def _assert_row_id_indexing(read, splits):
+    expected = read.to_arrow(splits, parallelism=1).to_pylist()
+    with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('Eager table read')):
+        dataset = read.to_torch(splits, streaming=False)
+    assert dataset._data is None
+    assert len(dataset) == len(expected)
+    indices = [3, 1, 3, -1, 0]
+    assert dataset.__getitems__(indices) == [expected[i] for i in indices]
+    assert dataset[::-1] == expected[::-1]
+
+
 @pytest.mark.parametrize('projection,single_child', [
+    ({'_ROW_ID': 'id', 'city': 'profile.city', '__ROW_ID': 'id'}, True),
     ({'source': "attributes['source']", 'user_id': 'id'}, False),
     ({'city': 'profile.city', 'city_again': 'profile.city'}, True),
     ({'whole': 'profile', 'city': 'profile.city', 'user_id': 'id'}, False),
     ({'whole': 'attributes', 'source': "attributes['source']"}, False),
     ({'value': "attributes['a;b']", 'user_id': 'id'}, False),
 ])
-def test_data_evolution_named_paths_materialize(tmp_path, read_backend, projection, single_child):
+def test_data_evolution_named_paths_indexing(tmp_path, projection, single_child):
     table = _create_table(tmp_path, 'data_evolution', single_child=single_child)
-    with torch_named_projection_test._read_with_backend(table, read_backend) as table:
+    with torch_named_projection_test._check_reader(table) as table:
         builder = table.new_read_builder().with_projection(projection)
         read, splits = builder.new_read(), builder.new_scan().plan().splits()
-        _assert_materialized_indexing(read, splits)
-        # Exercise routing independently of the public entry point's validation.
-        dataset = TorchDataset(read, splits)
-        assert dataset._data is not None and dataset._row_ids is None
+        if isinstance(table, RustTable):
+            _assert_row_id_indexing(read, splits)
+        else:
+            _assert_materialized_indexing(read, splits)
 
 
-def test_data_evolution_partial_row_keeps_arrow_boundary(tmp_path, read_backend):
+def test_data_evolution_partial_row_keeps_arrow_boundary(tmp_path):
     table = _create_table(tmp_path, 'data_evolution')
-    with torch_named_projection_test._read_with_backend(table, read_backend) as table:
+    with torch_named_projection_test._check_reader(table) as table:
         builder = table.new_read_builder().with_projection({
             'user_id': 'id', 'city': 'profile.city', 'source': "attributes['source']",
         })
         read, splits = builder.new_read(), builder.new_scan().plan().splits()
-        if read_backend == 'python':
+        if not isinstance(table, RustTable):
             message = 'ROW nested-field projection on data-evolution tables is not yet supported'
             with pytest.raises(NotImplementedError, match=message):
                 read.to_arrow(splits)
             with pytest.raises(NotImplementedError, match=message):
                 read.to_torch(splits, streaming=False)
         else:
-            _assert_materialized_indexing(read, splits)
+            _assert_row_id_indexing(read, splits)
 
 
 @pytest.mark.parametrize('limit', [None, 0, 1, 3])
@@ -193,7 +200,7 @@ def test_named_paths_filter_and_limit(projected_table, limit, plan_before_limit)
         assert dataset.__getitems__([-1, 0, -1]) == [expected[-1], expected[0], expected[-1]]
 
 
-@pytest.mark.parametrize('read_backend', ['python'], indirect=True)
+@pytest.mark.python_only
 def test_named_map_keeps_authorization_boundary(projected_table):
     table, _ = projected_table
     auth = TableQueryAuthResult(filter=None, column_masking={'attributes': '{"name":"NULL"}'})

@@ -46,7 +46,6 @@ class _StreamingScan:
         self._pending_consumer_owner = None
         self._closed = False
         self._generation = 0
-        from pypaimon.read.read_dispatch import create_streaming_scan
         self._execution = create_streaming_scan(
             self, poll_interval_ms, prefetch_enabled, diff_threshold)
 
@@ -183,3 +182,7 @@ class StreamTableScan(_StreamingScan):
 
 
 __all__ = ['AsyncStreamingTableScan', 'StreamTableScan']
+
+
+def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True, diff_threshold=10):
+    return scan.table._read_builder_type.stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold)

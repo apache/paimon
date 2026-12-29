@@ -23,13 +23,19 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, List, Union
 
+from pypaimon.data.decimal import Decimal as PaimonDecimal
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.schema.data_types import AtomicType, DataField, DataType
+from pypaimon.schema.data_types import MAX_DECIMAL128_PRECISION, AtomicType, DataField, DataType
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.blob import BlobData
 from pypaimon.table.row.internal_row import InternalRow, RowKind
 
 _DECIMAL_CTX = decimal.Context(prec=100, rounding=decimal.ROUND_HALF_UP)
+
+
+def _non_compact_decimal_size(precision: int) -> int:
+    # Match the space reserved for in-place updates in Java binary rows.
+    return 16 if precision <= MAX_DECIMAL128_PRECISION else 32
 
 
 def _decimal_to_unscaled_with_check(d: Decimal, precision: int, scale: int):
@@ -528,12 +534,12 @@ class GenericRowSerializer:
                     (absolute_offset << 32) | length)
             elif is_var_len_type or is_high_precision_decimal:
                 if is_high_precision_decimal:
-                    # Big-endian signed bytes
-                    if unscaled_value == 0:
-                        value_bytes = b'\x00'
-                    else:
-                        byte_length = (unscaled_value.bit_length() + 8) // 8  # +8 for sign bit
-                        value_bytes = unscaled_value.to_bytes(byte_length, byteorder='big', signed=True)
+                    # Preserve the legacy 16-byte layout. Decimal256 uses Java's signed length.
+                    byte_length = (
+                        unscaled_value.bit_length() // 8 + 1 if precision <= MAX_DECIMAL128_PRECISION
+                        else PaimonDecimal._get_compact_byte_length(unscaled_value)
+                    )
+                    value_bytes = unscaled_value.to_bytes(byte_length, byteorder='big', signed=True)
                 elif any(type_name.startswith(p) for p in ['CHAR', 'VARCHAR', 'STRING']):
                     value_bytes = str(value).encode('utf-8')
                 elif type_name == 'BLOB':
@@ -551,9 +557,8 @@ class GenericRowSerializer:
                     header_byte = 0x80 | length
                     fixed_part[field_fixed_offset + 7] = header_byte
                 else:
-                    # Non-compact decimal: fixed 16 bytes; others: 8-byte aligned
                     if is_high_precision_decimal:
-                        var_length = 16
+                        var_length = _non_compact_decimal_size(precision)
                     else:
                         var_length = cls._round_number_of_bytes_to_nearest_word(len(value_bytes))
                     var_value_bytes = value_bytes + b'\x00' * (var_length - length)
@@ -579,8 +584,9 @@ class GenericRowSerializer:
         if isinstance(data_type, AtomicType):
             type_name = data_type.type.upper()
             if type_name.startswith(('DECIMAL', 'NUMERIC')):
-                if _parse_type_precision_scale(data_type)[0] > 18:
-                    reserved_size = 16
+                precision, _ = _parse_type_precision_scale(data_type)
+                if precision > 18:
+                    reserved_size = _non_compact_decimal_size(precision)
             elif type_name.startswith('TIMESTAMP'):
                 if _parse_type_precision_scale(data_type)[0] > 3:
                     reserved_size = 8

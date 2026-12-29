@@ -33,7 +33,7 @@ from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.read.push_down_utils import _get_all_fields
-from pypaimon.schema.data_types import DataField
+from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
 
 
@@ -185,8 +185,7 @@ class DataEvolutionGlobalIndexScanner:
                 return False
             return global_index_meta.index_field_id in filter_field_ids
 
-        if snapshot is None:
-            snapshot = _resolve_snapshot(table, None)
+        snapshot = _resolve_snapshot(table, snapshot)
         index_file_handler = IndexFileHandler(table=table)
         entries = index_file_handler.scan(snapshot, index_file_filter)
         scanned_index_files = [entry.index_file for entry in entries]
@@ -208,8 +207,10 @@ class DataEvolutionGlobalIndexScanner:
             partition_filter=partition_filter,
         )
 
-    def scan(self, predicate: Optional[Predicate]) -> Optional[GlobalIndexResult]:
+    def scan(self, predicate: Optional[Predicate], eligible_rows=None) -> Optional[GlobalIndexResult]:
         """Scan the global index with the given predicate."""
+        if eligible_rows is not None:
+            return self._evaluator.evaluate(predicate, eligible_rows)
         evaluation = self.scan_with_coverage(predicate)
         return evaluation.result if evaluation is not None else None
 
@@ -217,8 +218,39 @@ class DataEvolutionGlobalIndexScanner:
         self, predicate: Optional[Predicate]
     ) -> Optional[GlobalIndexEvaluation]:
         if not self._composite_groups or predicate is None:
-            return self._evaluator.evaluate_with_contributing_fields(predicate)
+            return self._evaluator.evaluate_with_contributing_fields(self._integer_interval(predicate))
         return self._evaluate(predicate)
+
+    def _integer_interval(self, predicate):
+        """Read one closed BTree/Bitmap interval for a half-open integer filter.
+
+        Only the scalar index sees the rewrite. Residual filters, coverage
+        checks and composite index planning retain the original predicate.
+        """
+        if (not isinstance(predicate, Predicate) or predicate.method != 'and'
+                or len(predicate.literals or ()) != 2):
+            return predicate
+        lower, upper = predicate.literals
+        if not isinstance(lower, Predicate) or not isinstance(upper, Predicate):
+            return predicate
+        if lower.method == 'lessThan':
+            lower, upper = upper, lower
+        if (lower.method != 'greaterOrEqual' or upper.method != 'lessThan'
+                or lower.field != upper.field or lower.index != upper.index
+                or lower.field_path or upper.field_path
+                or len(lower.literals or ()) != 1 or len(upper.literals or ()) != 1):
+            return predicate
+        field = next((f for f in self._fields if f.name == lower.field), None)
+        if field is None or not isinstance(field.type, AtomicType):
+            return predicate
+        bits = {'TINYINT': 8, 'SMALLINT': 16, 'INT': 32, 'BIGINT': 64}.get(field.type.type)
+        lo, hi = lower.literals[0], upper.literals[0]
+        if bits is None or type(lo) is not int or type(hi) is not int:
+            return predicate
+        limit = 1 << (bits - 1)
+        if not -limit <= lo < hi < limit:
+            return predicate
+        return Predicate('between', lower.index, lower.field, [lo, hi - 1])
 
     def _evaluate(self, predicate):
         from pypaimon.execution.python.globalindex.btree.composite_btree import (
@@ -475,29 +507,8 @@ class _IndexMetaFileGroup:
 def _resolve_snapshot(table, snapshot):
     if snapshot is not None:
         return snapshot
-    if hasattr(table, "_read_snapshot"):
-        return table._read_snapshot
-    snapshot_manager = table.snapshot_manager()
-    if snapshot_manager is None:
-        return None
-    try:
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
-        table_options = getattr(table.table_schema, "options", {})
-        scan_keys = getattr(TimeTravelUtil, "SCAN_KEYS", None)
-        if scan_keys is None:
-            from pypaimon.snapshot.time_travel_util import SCAN_KEYS as scan_keys
-        has_time_travel = any(key in table_options for key in scan_keys)
-        resolved = TimeTravelUtil.try_travel_to_snapshot(
-            Options(table.table_schema.options),
-            table.tag_manager(),
-            snapshot_manager,
-        )
-        if resolved is not None and (
-                has_time_travel or getattr(resolved, "next_row_id", None) is not None):
-            return resolved
-    except Exception:
-        pass
-    return snapshot_manager.get_latest_snapshot()
+    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    return TimeTravelUtil.resolve_snapshot(table)
 
 
 def is_supported_scalar_index(index_file):

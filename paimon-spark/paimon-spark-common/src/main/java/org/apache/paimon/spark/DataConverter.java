@@ -20,6 +20,7 @@ package org.apache.paimon.spark;
 
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.DataGetters;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
@@ -30,6 +31,8 @@ import org.apache.paimon.spark.data.SparkInternalRow;
 import org.apache.paimon.spark.util.shim.TypeUtils;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.GeographyType;
 import org.apache.paimon.types.GeometryType;
 import org.apache.paimon.types.IntType;
@@ -62,6 +65,9 @@ public class DataConverter {
             case VARCHAR:
                 return fromPaimon((BinaryString) o);
             case DECIMAL:
+                if (DataTypeChecks.isDecimal256(type)) {
+                    return UTF8String.fromString(o.toString());
+                }
                 return fromPaimon((org.apache.paimon.data.Decimal) o);
             case ARRAY:
                 return fromPaimon((InternalArray) o, (ArrayType) type);
@@ -87,6 +93,16 @@ public class DataConverter {
             default:
                 return o;
         }
+    }
+
+    public static UTF8String getUTF8String(DataGetters data, int ordinal, DataType type) {
+        if (DataTypeChecks.isDecimal256(type)) {
+            DecimalType decimal = (DecimalType) type;
+            return UTF8String.fromString(
+                    data.getDecimal(ordinal, decimal.getPrecision(), decimal.getScale())
+                            .toString());
+        }
+        return fromPaimon(data.getString(ordinal));
     }
 
     public static UTF8String fromPaimon(BinaryString string) {

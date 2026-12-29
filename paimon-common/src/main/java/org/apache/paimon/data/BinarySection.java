@@ -20,6 +20,7 @@ package org.apache.paimon.data;
 
 import org.apache.paimon.memory.MemorySegment;
 import org.apache.paimon.memory.MemorySegmentUtils;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.utils.IOUtils;
 import org.apache.paimon.utils.Preconditions;
 
@@ -99,6 +100,22 @@ public abstract class BinarySection implements Serializable {
 
     public byte[] toBytes() {
         return MemorySegmentUtils.getBytes(segments, offset, sizeInBytes);
+    }
+
+    /** Overwrites a non-compact decimal and clears unused bytes for byte-wise equality. */
+    final int writeDecimalBytes(int cursor, Decimal value, int precision) {
+        assert cursor > 0 : "invalid cursor " + cursor;
+        int size = DecimalType.storageSize(precision);
+        for (int i = 0; i < size; i += Long.BYTES) {
+            MemorySegmentUtils.setLong(segments, offset + cursor + i, 0L);
+        }
+        if (value == null) {
+            return 0;
+        }
+        byte[] bytes = value.toUnscaledBytes();
+        assert bytes.length <= size;
+        MemorySegmentUtils.copyFromBytes(segments, offset + cursor, bytes, 0, bytes.length);
+        return bytes.length;
     }
 
     private void writeObject(ObjectOutputStream out) throws IOException {

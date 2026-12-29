@@ -148,12 +148,9 @@ def test_python_writer_accepts_visible_non_null_children_without_native(tmp_path
     from pypaimon import CatalogFactory, Schema
 
     declared = pa.schema([('nested', pa.struct([pa.field('value', pa.int32(), nullable=False)]))])
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse')})
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'warehouse'), 'native.enabled': False})
     catalog.create_database('default', True)
-    catalog.create_table('default.nested', Schema.from_pyarrow_schema(declared, options={
-        'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false',
-        'write.native.enabled': 'false', 'commit.native.enabled': 'false',
-    }), False)
+    catalog.create_table('default.nested', Schema.from_pyarrow_schema(declared), False)
     table = catalog.get_table('default.nested')
     source = _source(pa.StructArray.from_arrays(
         [pa.array([None, 7], type=pa.int32())], names=['value'], mask=pa.array([True, False])))

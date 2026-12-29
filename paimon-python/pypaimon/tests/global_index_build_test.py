@@ -29,7 +29,10 @@ import tempfile
 from unittest.mock import Mock, patch
 
 import pyarrow as pa
+import pytest
 
+from pypaimon import CatalogFactory
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.globalindex.build_plan import (
     filter_non_indexable_splits as _filter_non_indexable_splits,
@@ -221,8 +224,14 @@ class _FakeSchemaManager:
         )
 
 
+# These tests inspect the Python index writers and their file layouts.
 class GlobalIndexBuildTest(
         BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
+    catalog_options = {'native.enabled': False}
+
+    @pytest.fixture
+    def index_catalog(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': True})
 
     table_options = {
         'row-tracking.enabled': 'true',
@@ -235,13 +244,13 @@ class GlobalIndexBuildTest(
     def test_centroid_sharding_requires_native_build(self):
         schema = pa.schema([('embedding', pa.list_(pa.float32()))])
         table = self._create_table(pa_schema=schema, options={
-            **self.table_options, 'fields.embedding.sharding': 'centroid', 'write.native.enabled': 'false',
+            **self.table_options, 'fields.embedding.sharding': 'centroid',
         })
         with self.assertRaisesRegex(NotImplementedError, "pypaimon-rust"):
             GlobalIndexBuilder(table, 'embedding', 'ivf-pq').build()
         self.assertEqual([], GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}).build())
         with self.assertRaisesRegex(ValueError, "extra_fields requires a centroid-sharded vector index"):
-            GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={})
+            GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={}).build()
 
     def test_centroid_bitmaps_share_the_primary_vector_index_definition(self):
         self._check_centroid_scalar_index_definition(b'B')
@@ -259,10 +268,6 @@ class GlobalIndexBuildTest(
         schema = pa.schema([('embedding', pa.list_(pa.float32())), ('status', pa.string())])
         table = self._create_table(pa_schema=schema, options={
             **self.table_options,
-            'write.native.enabled': 'false',
-            'commit.native.enabled': 'false',
-            'read.native.enabled': 'false',
-            'scan.native-plan.enabled': 'false',
         })
         vectors = [[1.0, 2.0], [1.0, 2.0]] if scalar_role else [None, None]
         self._write_arrow(table, pa.table({'embedding': vectors,
@@ -321,7 +326,8 @@ class GlobalIndexBuildTest(
         self.assertEqual(len(centroid_files), table.drop_global_index('embedding', 'ivf-flat'))
         self.assertEqual([], IndexFileHandler(table).scan(None))
 
-    def test_native_vector_build_preserves_field_option_formats(self):
+    @pytest.mark.usefixtures("index_catalog")
+    def test_vector_build_preserves_field_option_formats(self):
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         configurations = {
             'shared': {'fields.embedding.index-options':
@@ -336,7 +342,7 @@ class GlobalIndexBuildTest(
         for name, field_options in configurations.items():
             with self.subTest(configuration=name):
                 options = dict(self.table_options, **{
-                    'write.native.enabled': 'true', 'global-index.ivf-pq.index-columns': 'embedding',
+                    'global-index.ivf-pq.index-columns': 'embedding',
                     'ivf-pq.dimension': '128', 'ivf-pq.nlist': '32'})
                 if name == 'legacy':
                     options.update({'ivf-pq.dimension': '768', 'ivf-pq.nlist': '64'})
@@ -347,7 +353,8 @@ class GlobalIndexBuildTest(
                 for key, value in options.items():
                     self.assertEqual(value, actual[key])
 
-    def test_native_scalar_and_full_text_builds_preserve_field_options(self):
+    @pytest.mark.usefixtures("index_catalog")
+    def test_scalar_and_full_text_builds_preserve_field_options(self):
         schema = pa.schema([('id', pa.int32()), ('name', pa.string())])
         for kind, key, value in (('btree', 'btree-index.block-size', '4 kb'),
                                  ('bitmap', 'bitmap-index.dictionary-block-size', '8 kb'),
@@ -355,7 +362,6 @@ class GlobalIndexBuildTest(
             with self.subTest(index_type=kind):
                 short_key = key.split('.', 1)[1]
                 options = dict(self.table_options, **{
-                    'write.native.enabled': 'true',
                     'global-index.%s.index-columns' % kind: 'name',
                     'fields.name.index-options': '{"%s":"%s"}' % (short_key, value)})
                 table = self._create_table(pa_schema=schema, options=options)
@@ -363,12 +369,13 @@ class GlobalIndexBuildTest(
                 for name, configured in options.items():
                     self.assertEqual(configured, actual[name])
 
-    def test_native_build_keeps_table_and_user_options(self):
+    @pytest.mark.usefixtures("index_catalog")
+    def test_build_keeps_table_and_user_options(self):
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         for kind in ('ivf-pq', 'diskann'):
             with self.subTest(index_type=kind):
                 values = dict(self.table_options, **{
-                    'write.native.enabled': 'true', 'global-index.' + kind + '.index-columns': 'embedding',
+                    'global-index.' + kind + '.index-columns': 'embedding',
                     'fields.embedding.index-options': '{"dimension":2,"metric":"COSINE"}',
                     'opaque.table.option': 'table'})
                 table = self._create_table(pa_schema=schema, options=values)
@@ -377,14 +384,15 @@ class GlobalIndexBuildTest(
                 for key, value in dict(values, **user).items():
                     self.assertEqual(value, actual[key])
 
-    def test_native_build_preserves_captured_view_and_option_sources(self):
+    @pytest.mark.usefixtures("index_catalog")
+    def test_build_preserves_captured_view_and_option_sources(self):
         from pypaimon.execution.native.write import native_index_build
         from pypaimon.execution.native.table import _resolved_schema_json
         from unittest.mock import Mock
 
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         table = self._create_table(pa_schema=schema, options=dict(self.table_options, **{
-            'write.native.enabled': 'true', 'ivf-pq.metric': 'l2'}))._copy_with_snapshot(None)
+            'ivf-pq.metric': 'l2'}))._copy_with_snapshot(None)
         sdk = types.ModuleType('pypaimon_rust.datafusion')
         sdk.GlobalIndexBuildBuilder = types.SimpleNamespace(supports_index_type=lambda kind: True)
         for metric in ('cosine', None):
@@ -394,8 +402,6 @@ class GlobalIndexBuildTest(
                 native.build.return_value = []
                 proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
                 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                        patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                        patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
                         patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                         patch.object(native_index_build, 'from_native_commit_messages', return_value=[]):
                     self.assertEqual([], request.build())
@@ -408,40 +414,44 @@ class GlobalIndexBuildTest(
                     self.assertNotIn('ivf-pq.metric', schema['options'])
                     self.assertNotIn('ivf-pq.metric', actual)
                 else:
+                    self.assertIs(table, captured)
                     self.assertEqual('l2', schema['options']['ivf-pq.metric'])
                     self.assertEqual({'ivf-pq.metric': metric}, actual)
                 self.assertEqual('l2', table.table_schema.options['ivf-pq.metric'])
 
-    def test_native_build_preserves_dimension_override_source(self):
+    @pytest.mark.usefixtures("index_catalog")
+    def test_build_preserves_dimension_override_source(self):
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         table = self._create_table(pa_schema=schema, options=dict(self.table_options, **{
-            'write.native.enabled': 'true', 'ivf-flat.dimension': '4'}))
+            'ivf-flat.dimension': '4'}))
         self._native_build_options(GlobalIndexBuilder(
             table, 'embedding', 'ivf-flat', options={'ivf-flat.index.dimension': '2'}))
         self.assertEqual('4', self._captured_native_table.table_schema.options['ivf-flat.dimension'])
         self.assertNotIn('ivf-flat.index.dimension', self._captured_native_table.table_schema.options)
 
-    def test_native_build_preserves_typed_parallelism(self):
+    @pytest.mark.usefixtures("index_catalog")
+    def test_build_preserves_typed_parallelism(self):
         key = 'global-index.build.parallelism'
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         for source in ('table', 'build'):
             for value, expected in ((2.0, '2'), (True, '1'), (None, None)):
                 with self.subTest(source=source, value=value):
-                    values = dict(self.table_options, **{'write.native.enabled': 'true', key: '3'})
-                    if source == 'table':
-                        values[key] = value
+                    values = dict(self.table_options, **{key: '3'})
                     table = self._create_table(pa_schema=schema, options=values)
+                    if source == 'table':
+                        table = table.copy({key: value})
                     actual = self._native_build_options(GlobalIndexBuilder(
                         table, 'embedding', 'ivf-flat', options={key: value} if source == 'build' else {}))
                     self.assertEqual(expected, actual.get(key))
 
-    def test_native_build_parallelism_override_ignores_invalid_typed_default(self):
+    @pytest.mark.usefixtures("index_catalog")
+    def test_build_parallelism_override_ignores_invalid_typed_default(self):
         key = 'global-index.build.parallelism'
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         for value in (float('nan'), float('inf')):
             with self.subTest(value=value):
                 table = self._create_table(pa_schema=schema, options=dict(
-                    self.table_options, **{'write.native.enabled': 'true', key: value}))
+                    self.table_options, **{key: value}))
                 actual = self._native_build_options(GlobalIndexBuilder(
                     table, 'embedding', 'ivf-flat', options={key: '2'}))
                 self.assertEqual('2', actual[key])
@@ -456,8 +466,6 @@ class GlobalIndexBuildTest(
         sdk.GlobalIndexBuildBuilder = types.SimpleNamespace(supports_index_type=lambda kind: True)
         proxy = types.SimpleNamespace(new_global_index_build_builder=lambda: native)
         with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-                patch.object(native_index_build, 'native_runtime_available', return_value=True), \
-                patch.object(native_index_build, '_rest_catalog_supported', return_value=True), \
                 patch.object(native_index_build, '_native_table', return_value=proxy) as bridge, \
                 patch.object(native_index_build, 'from_native_commit_messages',
                              side_effect=lambda table, messages: messages):
@@ -508,8 +516,7 @@ class GlobalIndexBuildTest(
         schema = pa.schema([('id', pa.int32()), ('embedding', pa.list_(pa.float32()))])
         options = dict(self.table_options, **{
             'global-index.ivf-pq.index-columns': 'embedding', 'ivf-pq.dimension': '2',
-            'ivf-pq.distance.metric': 'l2', 'vector-index.search-mode': 'full',
-            'read.native.enabled': 'false', 'scan.native-plan.enabled': 'false'})
+            'ivf-pq.distance.metric': 'l2', 'vector-index.search-mode': 'full'})
         table = self._create_table(pa_schema=schema, options=options)
         self._write_arrow(table, pa.table({'id': [1, 2], 'embedding': [[1.0, 0.0], [0.0, 1.0]]}, schema=schema))
         single = (table.new_vector_search_builder().with_vector_column('embedding').with_limit(1)
@@ -525,7 +532,7 @@ class GlobalIndexBuildTest(
         for kind in (BTREE_IDENTIFIER, BITMAP_IDENTIFIER):
             with self.subTest(kind=kind):
                 options = dict(self.table_options)
-                options.update({'deletion-vectors.enabled': 'true', 'write.native.enabled': 'false'})
+                options.update({'deletion-vectors.enabled': 'true'})
                 table = self._create_table(options=options)
                 self._write_arrow(table, pa.table({
                     'id': [1, 2, 3], 'name': ['a', 'b', 'a'],
@@ -861,7 +868,6 @@ class GlobalIndexBuildTest(
         roots = ['file://%s' % os.path.join(self.tempdir, name) for name in ('index-a', 'index-b')]
         options = {
             **self.table_options,
-            'write.native.enabled': 'false',
             'global-index.external-paths': ','.join(roots),
         }
         table = self._create_table(options=options)
@@ -1041,6 +1047,7 @@ class GlobalIndexBuildTest(
             table.path_factory().global_index_path_factory().to_path(
                 entry.index_file.file_name)))
 
+    @pytest.mark.python_only
     def test_create_vindex_streaming_failure_cleans_resources(self):
 
         schema = pa.schema([('embedding', pa.list_(pa.float32()))])
@@ -1347,7 +1354,7 @@ class GlobalIndexBuildTest(
                 table.file_io.new_input_stream(file_path).read(),
             )
 
-    def test_native_fulltext_writer_accepts_jieba_tokenizer(self):
+    def test_fulltext_writer_accepts_jieba_tokenizer(self):
         table = self._create_table()
         index_path = (
             table.path_factory()
@@ -1378,7 +1385,7 @@ class GlobalIndexBuildTest(
         self.assertEqual({"tokenizer": "jieba"}, ftindex.writers[0].options)
         self.assertTrue(ftindex.writers[0].closed)
 
-    def test_native_fulltext_options_are_passed_through(self):
+    def test_fulltext_options_are_passed_through(self):
         ngram = NativeFullTextIndexOptions.from_options({
             'full-text.tokenizer': 'ngram',
             'full-text.ngram.min-gram': '2',
@@ -1433,7 +1440,6 @@ class GlobalIndexBuildTest(
         schema_file = table.schema_manager._to_schema_path(legacy_schema.id)
         table.file_io.overwrite_file_utf8(
             schema_file, JSON.to_json(legacy_schema, indent=2))
-        table.schema_manager.schema_cache.pop(legacy_schema.id, None)
 
         legacy_table = self.catalog.get_table(name)
         self.assertEqual(bucket, legacy_table.options.bucket())
@@ -1489,7 +1495,8 @@ class GlobalIndexBuildTest(
                 build_options = {'deletion-vectors.enabled': str(not enabled).lower()}
                 if enabled:
                     with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options)
+                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER,
+                                           options=build_options).build()
                 else:
                     self.assertEqual([], GlobalIndexBuilder(
                         table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options).build())
@@ -1833,8 +1840,8 @@ class GenericIndexStreamingTest(unittest.TestCase):
 
         # Retain the generator: cleanup must be explicit, not depend on GC.
         self.generator = generate()
-        reader = pa.RecordBatchReader.from_batches(self.schema, self.generator)
-        self.read._new_arrow_batch_reader.return_value = reader, self.generator
+        self.read._to_managed_arrow_batch_reader.return_value = _ClosableArrowBatchReader.from_batches(
+            self.schema, self.generator)
         module = 'pypaimon.execution.python.globalindex.create_global_index'
         with patch(module + '._split_by_global_index_shard', return_value=[
             (_FakeSplit([]), Range(10, 19)),

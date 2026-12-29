@@ -84,17 +84,6 @@ def _check_not_renamed(
             .format(rule, field, renamed.name))
 
 
-def reject_search_under_query_auth(table) -> None:
-    """Refuses a search on a query-auth table. Called from the methods that build a scan or a
-    read rather than from the builder constructors, which a deserialized builder skips."""
-    from pypaimon.table.file_store_table import FileStoreTable
-
-    if isinstance(table, FileStoreTable) and table.options.query_auth_enabled:
-        raise ValueError(
-            "Search is not supported on a query-auth table: the index ranks raw values, "
-            "which a column mask invalidates.")
-
-
 class TableQueryAuthResult:
 
     def __init__(self, filter: Optional[List[str]], column_masking: Optional[Dict[str, str]]):
@@ -136,7 +125,7 @@ class TableQueryAuthResult:
     def extract_row_filter(self) -> Optional[Callable[[pa.RecordBatch], pa.Array]]:
         if not self.filter:
             return None
-        from pypaimon.common.arrow_predicate import parse_predicate_to_batch_filter
+        from pypaimon.execution.python.read.arrow_predicate import parse_predicate_to_batch_filter
 
         if len(self.filter) == 1:
             return parse_predicate_to_batch_filter(self.filter[0])

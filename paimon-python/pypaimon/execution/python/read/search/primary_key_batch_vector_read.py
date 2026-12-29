@@ -75,7 +75,8 @@ class BatchPrimaryKeyVectorRead(PrimaryKeyVectorRead, BatchVectorSearchRead):
         indexed = self._search_indexed_candidates(plan, indexed_limit)
         if self._configured_refine_factor(index_type) > 0 and any(indexed):
             indexed = self._rerank_indexed_batch(plan, indexed, index_type)
-        exact = (self._search_exact_candidates(plan) if self._prepare_exact_search(plan)
+        exact_plan = self._prepare_exact_search(plan)
+        exact = (self._search_exact_candidates(exact_plan) if exact_plan is not None
                  else [[] for _ in self._query_vectors])
         sources = [split.data_split for split in plan.splits()]
         return [PrimaryKeyScoredResult(plan.snapshot_id, sources, _top_k(chain(ann, raw), self._limit))

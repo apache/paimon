@@ -234,6 +234,31 @@ class RawVideoRemuxTest(unittest.TestCase):
                             self.assertEqual(Fraction(1, 30), packet.duration * packet.time_base)
                 output.__exit__.assert_called_once()
 
+    def test_is_raw_annexb_prefix(self):
+        from pypaimon.multimodal.video import _is_raw_annexb_prefix
+
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x00\x01\x67\x42\x00\x1e"))
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x01\x40\x01\x0c"))
+        self.assertTrue(_is_raw_annexb_prefix(b"\x00\x00\x00\x00\x01\x67"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x18ftypisom"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x08moov\x00\x00"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x20mdat\x00\x00"))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x00\x08free"))
+        self.assertFalse(_is_raw_annexb_prefix(b""))
+        self.assertFalse(_is_raw_annexb_prefix(b"\x00\x00\x01"))
+        self.assertFalse(_is_raw_annexb_prefix(b"not-a-video"))
+
+    def test_should_probe_raw_video(self):
+        from pypaimon.multimodal.video import _should_probe_raw_video
+
+        self.assertFalse(_should_probe_raw_video("/data/video.mp4"))
+        self.assertFalse(_should_probe_raw_video("oss://bucket/episode.MP4"))
+        self.assertFalse(_should_probe_raw_video("https://example.com/a.mp4?token=1"))
+        self.assertFalse(_should_probe_raw_video("/data/video.mov"))
+        self.assertTrue(_should_probe_raw_video("/data/video.h264"))
+        self.assertTrue(_should_probe_raw_video("oss://bucket/video.h265"))
+        self.assertTrue(_should_probe_raw_video("/data/raw_stream"))
+
 
 class ImageVideoEncoderTest(unittest.TestCase):
 

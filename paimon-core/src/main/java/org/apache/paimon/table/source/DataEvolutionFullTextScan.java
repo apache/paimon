@@ -526,6 +526,9 @@ public class DataEvolutionFullTextScan implements FullTextScan {
         try {
             factory = GlobalIndexerFactoryUtils.load(indexType);
         } catch (RuntimeException e) {
+            if (TextMatch.INDEX_TYPE.equals(indexType)) {
+                throw e;
+            }
             return false;
         }
         return factory.supportsFullTextSearch();

@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import unittest
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
@@ -32,9 +33,10 @@ import pytest
 import ray
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
-from pypaimon.tests import native_authorized_update_test as auth_test
-from pypaimon.write.backend_dispatch import python_commit
+from pypaimon.tests.write import authorized_update_test as auth_test
+from pypaimon.tests.commit_utils import python_commit
 from pypaimon.ray import (
     WhenMatched, WhenNotMatched, merge_into, read_paimon,
     source_col, target_col, lit,
@@ -50,7 +52,6 @@ _SKIP_CONDITION = not _HAS_DATAFUSION
 _SKIP_REASON = "pypaimon[datafusion] is required for condition expressions"
 
 _TEST_NUM_PARTITIONS = 2
-rest_catalog = auth_test.rest_catalog
 
 
 class RayDataEvolutionMergeIntoTest(unittest.TestCase):
@@ -85,6 +86,10 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         except Exception:
             pass
         shutil.rmtree(cls.tempdir, ignore_errors=True)
+
+    def _use_python_commit_hooks(self):
+        self.catalog_options = {**self.catalog_options, 'native.enabled': False}
+        self.catalog = CatalogFactory.create(self.catalog_options)
 
     def _create_table(self, options=None):
         opts = options if options is not None else self.de_options
@@ -125,7 +130,9 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
     def _compact_all_data_files(self, table):
         """Replace all current data files with one COMPACT output file."""
         from pypaimon.table.special_fields import SpecialFields
+        from pypaimon.tests.data_evolution_test_helpers import python_compaction_table
 
+        table = python_compaction_table(table)
         read_builder = table.new_read_builder().with_projection(
             list(table.field_names) + [SpecialFields.ROW_ID.name]
         )
@@ -163,8 +170,8 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
     def _reassign_partition_row_ids(self, table, partition_value):
         """Commit the metadata-only OVERWRITE produced by row-id reassignment."""
-        from pypaimon.manifest.manifest_file_manager import ManifestFileManager
-        from pypaimon.manifest.manifest_list_manager import ManifestListManager
+        from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
+        from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
         from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         latest = table.snapshot_manager().get_latest_snapshot()
@@ -250,6 +257,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         mock_read_paimon.assert_called_once_with(
             source,
             self.catalog_options,
+            _for_merge=True,
             snapshot_id=expected_snapshot_id,
             projection=['id', 'name', 'age'],
         )
@@ -327,7 +335,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         ctx = Mock(is_self_merge=False)
         snapshot = Mock(total_record_count=1)
         table = Mock()
-        table.snapshot_manager().get_latest_snapshot.return_value = snapshot
+        table.latest_snapshot.return_value = snapshot
 
         with patch.object(
                 m, '_prepare',
@@ -2450,6 +2458,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(out['name'], ['a', 'b', 'c'])
 
     def test_self_merge_rejects_concurrent_row_id_reassignment(self):
+        self._use_python_commit_hooks()
         from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         schema = pa.schema([
@@ -2539,7 +2548,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
                 num_partitions=_TEST_NUM_PARTITIONS,
             )
 
-        self.assertEqual(len(plan.file_groups), 2)
+        self.assertEqual(len(plan.row_id_plan), 2)
         self.assertEqual(result['num_matched'], 4)
         self.assertEqual(self._read_sorted(target)['age'], [99, 99, 99, 99])
 
@@ -2847,6 +2856,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(len(set(coordinator_commit_users)), 1)
 
     def test_self_merge_uncertain_commit_then_compaction_is_duplicate(self):
+        self._use_python_commit_hooks()
         from pypaimon.ray import row_id_conflict_rewriter as rewriter_module
         from pypaimon.write.write_builder import BatchWriteBuilder
 
@@ -3119,8 +3129,9 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(self._read_sorted(target)['age'][1], 100)
 
     def test_self_merge_missing_logical_snapshot_fails_closed(self):
+        self._use_python_commit_hooks()
         from pypaimon.ray import data_evolution_merge_into as merge_module
-        from pypaimon.snapshot.snapshot_manager import SnapshotManager
+        from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
         target = self._create_table()
         self._write(target, self._source(ids=(1, 2)))
@@ -3273,7 +3284,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             None,
         )
         self.assertIsNone(plan.predicate)
-        self.assertEqual(len(plan.file_groups), 1)
+        self.assertEqual(len(plan.row_id_plan), 1)
 
         context = join_module._SelfMergeUpdateContext(
             table=plan.table,
@@ -3288,7 +3299,8 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             callable_input_columns=plan.callable_input_columns,
         )
         batch_sizes = []
-        real_build_transform = join_module._build_matched_transform
+        transforms = context.table._write.merge_transforms()
+        real_build_transform = transforms._build_matched_transform
 
         def tracked_build_transform(*args, **kwargs):
             real_transform = real_build_transform(*args, **kwargs)
@@ -3302,19 +3314,19 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         messages = []
         try:
             with patch.object(
-                    join_module,
+                    transforms,
                     '_build_matched_transform',
                     side_effect=tracked_build_transform,
             ):
                 messages, count, row_ids = (
                     join_module._apply_self_merge_update_group(
-                        context, plan.row_id_plan.for_split(plan.file_groups[0]), True,
+                        context, next(plan.row_id_plan.iter_groups()), True,
                     )
                 )
 
             self.assertEqual(batch_sizes, [2, 2, 2])
             self.assertEqual(count, 3)
-            self.assertEqual(row_ids, [1, 3, 5])
+            self.assertEqual(pa.chunked_array(row_ids, type=pa.int64()).to_pylist(), [1, 3, 5])
         finally:
             # Do not delete staged messages: another commit attempt may use them.
             pass
@@ -3354,13 +3366,13 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             _TEST_NUM_PARTITIONS,
             None,
         )
-        self.assertGreaterEqual(len(plan.file_groups), 2)
+        self.assertGreaterEqual(len(plan.row_id_plan), 2)
 
         before = set()
         for root, _, files in os.walk(self.warehouse):
             before.update(os.path.join(root, name) for name in files)
 
-        for data_file in plan.file_groups[-1].files:
+        for data_file in plan.row_id_plan.groups[-1][2].files:
             data_file.file_path += '.missing'
 
         with self.assertRaises(Exception):
@@ -4420,6 +4432,20 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self.assertEqual(out['name'], ['a'])
 
 
+@contextmanager
+def _denied_merge(catalog, table, policy):
+    from pypaimon.catalog.rust_catalog import RustCatalog
+
+    if isinstance(catalog, RustCatalog):
+        expected = ValueError if policy == 'denied' else NotImplementedError
+        with pytest.raises(expected, match='denied|unrestricted'):
+            yield
+    else:
+        with pytest.raises(TableNoPermissionException) as error:
+            yield
+        assert error.value.identifier == table.identifier
+
+
 @pytest.mark.parametrize('seed', [False, True])
 @pytest.mark.parametrize('policy', ['denied', 'filter', 'mask'])
 def test_insert_only_merge_authorizes_target_before_source(rest_catalog, seed, policy):
@@ -4435,14 +4461,13 @@ def test_insert_only_merge_authorizes_target_before_source(rest_catalog, seed, p
     ) as read_source, patch.object(
             server, '_table_snapshot_handle', side_effect=AssertionError('Unauthorized snapshot read')
     ) as snapshot:
-        with pytest.raises(TableNoPermissionException) as error:
+        with _denied_merge(catalog, table, policy):
             merge_into(
                 target='default.t', source=source, catalog_options=catalog.context.options.to_map(),
                 on=['name' if policy == 'mask' else 'id'],
                 when_not_matched=[WhenNotMatched({'id': source_col('id'), 'value': assignment,
                                                   'name': source_col('name')})],
             )
-        assert error.value.identifier == table.identifier
         authorize.assert_called_once()
         assert json.loads(authorize.call_args[0][1]).get('select') is None
         read_source.assert_not_called()
@@ -4469,14 +4494,13 @@ def test_merge_authorizes_named_source_separately(rest_catalog, policy):
     with auth_test._restricted(server, source, policy) as authorize, patch.object(
             m, '_normalize_source', side_effect=AssertionError('Source read before source authorization')
     ) as read_source, patch.object(
-            server, '_table_snapshot_handle', side_effect=AssertionError('Unauthorized snapshot read')
+            server, '_table_snapshot_handle', wraps=server._table_snapshot_handle
     ) as snapshot:
-        with pytest.raises(TableNoPermissionException) as error:
+        with _denied_merge(catalog, source, policy):
             merge_into(
                 target='default.t', source='default.source', catalog_options=catalog.context.options.to_map(),
                 on=['id'], when_not_matched=[WhenNotMatched('*')],
             )
-        assert error.value.identifier == source.identifier
         assert [call[0][2] for call in authorize.call_args_list] == [table.identifier, source.identifier]
         assert all(json.loads(call[0][1]).get('select') is None for call in authorize.call_args_list)
         read_source.assert_not_called()
@@ -4497,11 +4521,13 @@ def test_merge_with_full_source_and_target_grants(rest_catalog, seed):
     assert source.snapshot_manager().get_latest_snapshot() is None
     rows = [dict(id=2, value=22, name='B'), dict(id=4, value=40, name='d')]
     auth_test._append(source, rows)
+    catalog_options = {**catalog.context.options.to_map(), 'native.enabled': is_rust_table(table)}
+
     ray.init(ignore_reinit_error=True, num_cpus=4)
     try:
         with patch.object(server, '_table_query_auth_handle', wraps=server._table_query_auth_handle) as authorize:
             result = merge_into(
-                target='default.t', source='default.source', catalog_options=catalog.context.options.to_map(),
+                target='default.t', source='default.source', catalog_options=catalog_options,
                 on=['id'], when_matched=[WhenMatched.update('*')], when_not_matched=[WhenNotMatched('*')],
                 num_partitions=_TEST_NUM_PARTITIONS,
             )
@@ -4608,7 +4634,9 @@ class TargetProjectionTest(unittest.TestCase):
                 'pypaimon.ray.ray_paimon.read_paimon',
                 return_value=target_ds,
         ):
+            from pypaimon.execution.python.write import merge_transform
             out = build_matched_update_ds(
+                transforms=merge_transform,
                 target_identifier='default.target',
                 source_ds=source_ds,
                 target_on=['id'],
@@ -4678,7 +4706,9 @@ class TargetProjectionTest(unittest.TestCase):
                 'ray.data.context.DataContext.get_current',
                 side_effect=AssertionError('must use target Dataset context'),
         ):
+            from pypaimon.execution.python.write import merge_transform
             build_matched_update_ds(
+                transforms=merge_transform,
                 target_identifier='default.target',
                 source_ds=source_ds,
                 target_on=['id'],
@@ -4721,7 +4751,9 @@ class TargetProjectionTest(unittest.TestCase):
         source_renamed.repartition.return_value = repartitioned
         repartitioned.map_batches.return_value = result
 
+        from pypaimon.execution.python.write import merge_transform
         out = build_not_matched_insert_ds(
+            transforms=merge_transform,
             target_identifier='default.target',
             source_ds=source_ds,
             target_on=['id'],

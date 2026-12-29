@@ -19,6 +19,13 @@
 from pypaimon.read.split import Split
 
 
+def column_masking(split):
+    """Return the rules on a materialized split without expanding a native plan."""
+    if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
+        return split.auth_result.column_masking or {}
+    return {}
+
+
 class QueryAuthSplit(Split):
 
     def __init__(self, split: Split, auth_result):

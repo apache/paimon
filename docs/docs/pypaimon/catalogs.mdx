@@ -105,6 +105,24 @@ catalog_options = {
 
 </TabItem>
 
+<TabItem value="hive-catalog" label="Hive">
+
+Reading Hive tables requires Python 3.10+ and a Hive-enabled `pypaimon-rust` wheel.
+The catalog supports plain Thrift and does not support DDL.
+
+```python
+from pypaimon import CatalogFactory
+
+catalog = CatalogFactory.create({
+    'metastore': 'hive',
+    'warehouse': 'file:///path/to/warehouse',
+    'uri': 'thrift://metastore:9083',
+})
+table = catalog.get_table('db.table')
+```
+
+</TabItem>
+
 <TabItem value="jdbc-catalog" label="JDBC">
 
 PyPaimon keeps the catalog type `jdbc` for compatibility with Paimon catalog options,

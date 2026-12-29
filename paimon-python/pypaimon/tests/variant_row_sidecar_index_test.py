@@ -29,8 +29,7 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.utils.range import Range
 
-pytestmark = [pytest.mark.python_plan, pytest.mark.python_read,
-              pytest.mark.python_write, pytest.mark.python_commit]
+pytestmark = pytest.mark.python_only
 
 
 def _commit(builder, messages):
@@ -95,9 +94,7 @@ def test_global_index_reads_variant_sidecars_after_historical_rename(tmp_path, i
     catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
         'file.format': 'parquet', 'row-tracking.enabled': 'true',
         'data-evolution.enabled': 'true', 'data-evolution.row-sidecar.enabled': 'true',
-        'global-index.enabled': 'true', 'scan.native-plan.enabled': 'false',
-        'read.native.enabled': 'false', 'write.native.enabled': 'false',
-        'commit.native.enabled': 'false',
+        'global-index.enabled': 'true',
     }), False)
     table = catalog.get_table('default.t')
     # The second physical file starts at global row ID 20, so global index

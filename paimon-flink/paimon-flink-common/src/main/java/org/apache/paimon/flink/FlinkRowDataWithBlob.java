@@ -23,6 +23,7 @@ import org.apache.paimon.data.BlobView;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.types.RowType;
 
 import org.apache.flink.table.data.ArrayData;
 import org.apache.flink.table.data.GenericArrayData;
@@ -37,8 +38,8 @@ public class FlinkRowDataWithBlob extends FlinkRowData {
     private final boolean blobAsDescriptor;
 
     public FlinkRowDataWithBlob(
-            InternalRow row, Set<Integer> blobFields, boolean blobAsDescriptor) {
-        super(row);
+            InternalRow row, RowType rowType, Set<Integer> blobFields, boolean blobAsDescriptor) {
+        super(row, rowType);
         this.blobFields = blobFields;
         this.blobAsDescriptor = blobAsDescriptor;
     }
@@ -87,7 +88,7 @@ public class FlinkRowDataWithBlob extends FlinkRowData {
 
             @Override
             public ArrayData keyArray() {
-                return new FlinkArrayData(keys);
+                return new FlinkArrayData(keys, mapKeyType(fieldType(pos)));
             }
 
             @Override

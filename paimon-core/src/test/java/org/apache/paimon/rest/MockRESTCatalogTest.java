@@ -609,6 +609,30 @@ class MockRESTCatalogTest extends RESTCatalogTest {
     }
 
     @Test
+    void testTimeTravelOptionsAreDynamicOnly() throws Exception {
+        Identifier id = Identifier.create("db1", "time_travel");
+        restCatalog.createDatabase(id.getDatabaseName(), true);
+        Schema invalid =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option("scan.version", "1")
+                        .build();
+        assertThatThrownBy(() -> restCatalog.createTable(id, invalid, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("scan.version");
+        restCatalog.createTable(id, DEFAULT_TABLE_SCHEMA, false);
+        assertThatThrownBy(() -> restCatalog.replaceTable(id, invalid, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("scan.version");
+        assertThatThrownBy(
+                        () ->
+                                restCatalog.alterTable(
+                                        id, SchemaChange.setOption("scan.version", "1"), false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("scan.version");
+    }
+
+    @Test
     void testCreateTableDefaultOptions() throws Exception {
         String catalogConfigKey = "default-key";
         options.set(TABLE_DEFAULT_OPTION_PREFIX + catalogConfigKey, "default-value");

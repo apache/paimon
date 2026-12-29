@@ -26,7 +26,6 @@ import org.apache.paimon.flink.util.AbstractTestBase;
 import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
-import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.utils.BlockingIterator;
 import org.apache.paimon.utils.DateTimeUtils;
 
@@ -252,6 +251,9 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
 
         paimonTable("T").createTag("tag2", 2);
 
+        assertThat(batchSql("SELECT * FROM T /*+ OPTIONS('scan.version'='1') */"))
+                .containsExactlyInAnyOrder(Row.of(1, 11, 111), Row.of(2, 22, 222));
+
         assertThat(batchSql("SELECT * FROM T /*+ OPTIONS('scan.snapshot-id'='1') */"))
                 .containsExactlyInAnyOrder(Row.of(1, 11, 111), Row.of(2, 22, 222));
 
@@ -375,7 +377,7 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
                 .hasRootCauseInstanceOf(IllegalArgumentException.class)
                 .hasRootCauseMessage(
                         "Only one of the following parameters may be set : "
-                                + "[scan.snapshot-id, scan.tag-name, scan.watermark, scan.timestamp, scan.timestamp-millis]");
+                                + "[scan.snapshot-id, scan.tag-name, scan.watermark, scan.timestamp, scan.timestamp-millis, scan.version]");
 
         assertThatThrownBy(
                         () ->
@@ -1108,11 +1110,8 @@ public class BatchFileStoreITCase extends CatalogITCaseBase {
                         "'incremental-to-auto-tag'='2024-01-02'");
 
         for (String option : incrementalOptions) {
-            assertThatThrownBy(() -> sql("SELECT * FROM test /*+ OPTIONS (%s) */", option))
-                    .satisfies(
-                            anyCauseMatches(
-                                    TimeTravelUtil.InconsistentTagBucketException.class,
-                                    "The bucket number of two snapshots are different (1, 2), which is not supported in incremental diff query."));
+            assertThat(sql("SELECT * FROM test /*+ OPTIONS (%s) */", option))
+                    .containsExactly(Row.of(3, 33));
         }
     }
 
