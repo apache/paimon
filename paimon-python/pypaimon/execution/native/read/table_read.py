@@ -68,9 +68,9 @@ class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
     @staticmethod
-    def shuffle_batches(batches, buffer_size, seed):
+    def shuffle_batches(batches, buffer_size, seed, *, batch_size=None):
         from pypaimon_rust.data import shuffle_batches
-        return shuffle_batches(batches, buffer_size, seed)
+        return shuffle_batches(batches, buffer_size, seed, batch_size=batch_size)
 
     @staticmethod
     def shuffle_rows(rows, buffer_size, seed):

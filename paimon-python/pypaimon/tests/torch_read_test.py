@@ -2520,10 +2520,20 @@ class TorchReadTest(unittest.TestCase):
         splits = builder.new_scan().plan().splits()
         read = builder.new_read()
         expected = read.to_arrow(splits)['user_id'].to_pylist()
-        dataset = read.to_torch(splits, streaming=True, shuffle=True, batch_format='pyarrow',
-                                batch_size=4, buffer_size=3, max_buffer_input_splits=3)
-        actual = [row['user_id'] for batch in dataset for row in batch.to_pylist()]
+
+        def collect(size):
+            dataset = read.to_torch(splits, streaming=True, shuffle=True, batch_format='pyarrow',
+                                    batch_size=size, buffer_size=3, max_buffer_input_splits=3)
+            batches = list(dataset)
+            if size is not None:
+                self.assertEqual([b.num_rows for b in batches],
+                                 [min(size, 9 - start) for start in range(0, 9, size)])
+            return [row['user_id'] for batch in batches for row in batch.to_pylist()]
+
+        actual = collect(None)
         self.assertCountEqual(actual, expected)
+        for size in [1, 2, 3, 4, 16]:
+            self.assertEqual(collect(size), actual)
         for limit in [0, 9]:
             read.limit = limit
             empty = read.to_torch([], streaming=True, shuffle=True, batch_format='pyarrow', buffer_size=3)

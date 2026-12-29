@@ -97,6 +97,35 @@ def _drain_buffer(buffer, rng):
     return buffer.take(indices)
 
 
+def _shuffle_batches(batches, seed):
+    from pypaimon.read.datasource.torch_dataset import _concat_record_batches, _MAX_ARROW_OFFSET
+    from pypaimon.read.read_support import _batch_offset_usage
+
+    rng = random.Random(seed)
+    buffer = None
+    for batch in batches:
+        if buffer is None:
+            buffer = batch
+            continue
+        usage = _batch_offset_usage(buffer)
+        if any(usage.get(path, 0) + value > _MAX_ARROW_OFFSET
+               for path, value in _batch_offset_usage(batch).items()):
+            yield _drain_buffer(buffer, rng)
+            buffer = batch
+            continue
+        combined = _concat_record_batches([buffer, batch])
+        retained = list(range(buffer.num_rows))
+        selected = []
+        for row in range(batch.num_rows):
+            slot = rng.randrange(buffer.num_rows)
+            selected.append(retained[slot])
+            retained[slot] = buffer.num_rows + row
+        buffer = combined.take(retained)
+        yield combined.take(selected)
+    if buffer is not None:
+        yield _drain_buffer(buffer, rng)
+
+
 class PythonTableRead:
     """Read splits through Python readers with the facade's live configuration."""
 
@@ -142,34 +171,10 @@ class PythonTableRead:
         yield from buffer
 
     @staticmethod
-    def shuffle_batches(batches, buffer_size, seed):
-        from pypaimon.read.datasource.torch_dataset import (
-            _concat_record_batches, _sized_record_batches, _MAX_ARROW_OFFSET)
-        from pypaimon.read.read_support import _batch_offset_usage
-
-        rng = random.Random(seed)
-        buffer = None
-        for batch in _sized_record_batches(batches, buffer_size):
-            if buffer is None:
-                buffer = batch
-                continue
-            usage = _batch_offset_usage(buffer)
-            if any(usage.get(path, 0) + value > _MAX_ARROW_OFFSET
-                   for path, value in _batch_offset_usage(batch).items()):
-                yield _drain_buffer(buffer, rng)
-                buffer = batch
-                continue
-            combined = _concat_record_batches([buffer, batch])
-            retained = list(range(buffer.num_rows))
-            selected = []
-            for row in range(batch.num_rows):
-                slot = rng.randrange(buffer.num_rows)
-                selected.append(retained[slot])
-                retained[slot] = buffer.num_rows + row
-            buffer = combined.take(retained)
-            yield combined.take(selected)
-        if buffer is not None:
-            yield _drain_buffer(buffer, rng)
+    def shuffle_batches(batches, buffer_size, seed, *, batch_size=None):
+        from pypaimon.read.datasource.torch_dataset import _sized_record_batches
+        buffered = _sized_record_batches(batches, buffer_size)
+        return _sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
 
     @staticmethod
     def plan_input(plan):

@@ -847,7 +847,7 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
 
 
 class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
-    """Shuffle Arrow rows before sizing batches and converting to tensors."""
+    """Stream shuffled batches from the reader before converting to tensors."""
 
     def __init__(self, table_read, splits, seed=0, buffer_size=1000,
                  max_buffer_input_splits=10, **kwargs):
@@ -855,9 +855,9 @@ class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
         self._init_shuffle(seed, buffer_size, max_buffer_input_splits)
 
     def _prepare_batches(self, raw_batches, worker_id):
-        shuffled = self.table_read._reader_type.shuffle_batches(
-            self._limit_batches(raw_batches), self.buffer_size, self._shuffle_seed(worker_id))
-        return _sized_record_batches(shuffled, self.batch_size)
+        return self.table_read._reader_type.shuffle_batches(
+            self._limit_batches(raw_batches), self.buffer_size, self._shuffle_seed(worker_id),
+            batch_size=self.batch_size)
 
     def _arrow_batches_for_splits(self, splits):
         # Keep the selected prefix of a binding limit unchanged before shuffle.
