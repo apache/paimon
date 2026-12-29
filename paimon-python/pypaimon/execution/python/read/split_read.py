@@ -112,6 +112,10 @@ ROW_SIDECAR_FORMAT = CoreOptions.FILE_FORMAT_ROW
 _RangeItem = TypeVar("_RangeItem")
 
 
+class _RerankSplit(IndexedSplit):
+    """Single-file physical positions already checked for deletions by vector search."""
+
+
 class _PreloadedDeletionVectorSplit(DataSplit):
     """A temporary single-file split for in-process reads only.
 
@@ -1156,6 +1160,7 @@ class MergeFileSplitRead(SplitRead):
             outer_flat_read_type: Optional[List[DataField]] = None,
             limit: Optional[int] = None,
             _blob_view_prescan: bool = False):
+        self._rerank = isinstance(split, _RerankSplit)
         self.row_ranges = None
         if isinstance(split, IndexedSplit):
             self.row_ranges = split.row_ranges()
@@ -1186,9 +1191,15 @@ class MergeFileSplitRead(SplitRead):
         )
 
     def kv_reader_supplier(self, file: DataFileMeta, dv_factory: Optional[Callable] = None) -> RecordReader:
-        file_batch_reader = self.file_reader_supplier(file, True, self._get_final_read_data_fields(), False)
+        physical_ranges = None
+        if (self._rerank and self.row_ranges and dv_factory is None
+                and format_identifier(os.path.basename(file.physical_path())) == CoreOptions.FILE_FORMAT_PARQUET):
+            physical_ranges = self.row_ranges
+        file_batch_reader = self.file_reader_supplier(
+            file, True, self._get_final_read_data_fields(), False, physical_row_ranges=physical_ranges)
         selected_positions = None
-        if self.row_ranges is not None:
+        # A Parquet range read already returns just the selected rows, even without page indexes.
+        if self.row_ranges is not None and physical_ranges is None:
             selected_positions = [
                 position
                 for row_range in self.row_ranges
