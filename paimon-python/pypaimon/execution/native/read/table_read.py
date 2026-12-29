@@ -28,9 +28,13 @@ from pypaimon.read.split import Split
 
 
 def _table_reader(read, blob_parallelism=None):
+    from pypaimon_rust import TableType
+    # Object metadata has a fixed schema, including the required path and size.
+    objects = read.table.table_type is TableType.OBJECT_TABLE
     builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
-        read_type=read.read_type, include_row_kind=read.include_row_kind)
+        native_builder._native_read_builder(read.table), read.predicate, read.limit,
+        [field.name for field in read.read_type] if objects else None,
+        read_type=None if objects else read.read_type, include_row_kind=read.include_row_kind)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     return builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
@@ -64,6 +68,11 @@ class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
     @staticmethod
+    def batch_shuffle(seed):
+        from pypaimon_rust.data import BatchShuffle
+        return BatchShuffle(seed)
+
+    @staticmethod
     def plan_input(plan):
         from pypaimon.execution.native.read.plan import captured_plan
         captured = captured_plan(plan)
@@ -75,6 +84,7 @@ class NativeTableRead:
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
+        from pypaimon.read.plan import Plan
         from pypaimon.read.split import DataSplit
         from pypaimon.schema.data_types import is_blob_type
 
@@ -82,7 +92,7 @@ class NativeTableRead:
         projection = read.output_projection
         if projection and (projection.named or projection.columns != [(f.name, [f.name]) for f in read.read_type]):
             raise ValueError("cache_blob_descriptors requires a flat projection")
-        if any(not isinstance(split, DataSplit) for split in dataset.splits):
+        if not isinstance(dataset.splits, Plan) and any(not isinstance(s, DataSplit) for s in dataset.splits):
             raise ValueError("cache_blob_descriptors requires unrestricted splits")
         data = dataset._row_id_index.preload_blob_descriptors(_table_reader(read), max_bytes)
         name = next(field.name for field in read.read_type if is_blob_type(field.type))
@@ -116,19 +126,10 @@ class NativeTableRead:
         reader = self.read_batches(splits, parallelism=parallelism, blob_parallelism=blob_parallelism,
                                    ordered=ordered)
         schema = reader.schema
-        # The Python API calls the leading row-kind transport field _row_kind.
-        # Rename by position because output projections may repeat column names.
         if self._read.include_row_kind and schema.names[0] != self._read._row_kind_column:
-            schema = schema.set(0, schema.field(0).with_name(self._read._row_kind_column))
-
-            def renamed():
-                try:
-                    for batch in reader:
-                        yield batch.rename_columns(schema.names)
-                finally:
-                    reader.close()
-
-            return schema, renamed()
+            # Row kind is positional, even when a projection repeats field names.
+            reader.rename_columns([self._read._row_kind_column, *schema.names[1:]])
+            schema = reader.schema
         return schema, reader
 
     def read_batches(

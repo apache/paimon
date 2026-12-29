@@ -16,6 +16,7 @@
 # under the License.
 
 import logging
+import random
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -90,6 +91,25 @@ class _RemainingRows:
             return self._remaining <= 0
 
 
+class BatchShuffle:
+    def __init__(self, seed):
+        self._rng = random.Random(seed)
+
+    def exchange(self, buffered, incoming):
+        retained = list(range(buffered))
+        selected = []
+        for row in range(incoming):
+            slot = self._rng.randrange(buffered)
+            selected.append(retained[slot])
+            retained[slot] = buffered + row
+        return pyarrow.array(selected, type=pyarrow.int64()), pyarrow.array(retained, type=pyarrow.int64())
+
+    def permutation(self, rows):
+        order = list(range(rows))
+        self._rng.shuffle(order)
+        return pyarrow.array(order, type=pyarrow.int64())
+
+
 class PythonTableRead:
     """Read splits through Python readers with the facade's live configuration."""
 
@@ -119,6 +139,8 @@ class PythonTableRead:
             )
             if read.table.options.data_evolution_enabled() else set()
         )
+
+    batch_shuffle = BatchShuffle
 
     @staticmethod
     def plan_input(plan):
@@ -151,6 +173,8 @@ class PythonTableRead:
     @staticmethod
     def read_torch_rows(dataset, row_ids):
         from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
+        if isinstance(row_ids, pyarrow.Array):
+            row_ids = row_ids.to_pylist()
         splits = dataset._row_id_index.select(row_ids)
         if isinstance(dataset._row_ids, _RowIdRangeIndex):
             from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch

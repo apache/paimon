@@ -112,6 +112,11 @@ class PythonRowIdReadIndex:
         pos = bisect.bisect_right(self.index.starts, row_id) - 1
         return pos >= 0 and row_id <= self.index.max_ends[pos]
 
+    def validate_row_ids(self, row_ids):
+        for row_id in row_ids.to_pylist():
+            if row_id < 0 or row_id not in self:
+                raise KeyError("Row ID outside Dataset: %s" % row_id)
+
     def positions(self):
         ranges = [item for group in self.ranges for item in group]
         merged = Range.sort_and_merge_overlap(ranges, True)

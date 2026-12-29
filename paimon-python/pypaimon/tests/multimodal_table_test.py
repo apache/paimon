@@ -2924,6 +2924,37 @@ class MultimodalTableTest(unittest.TestCase):
             rows,
         )
 
+    def test_descriptor_fields_resolve_all_versions(self):
+        from pathlib import Path
+        from pypaimon.ray.ray_paimon import _map_blob_batch, _append_blob_affinity_keys
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = Path(self.temp_dir) / "external.bin"
+        path.write_bytes(b"0123456789")
+        current = BlobDescriptor(str(path), 2, 5).serialize()
+        refs = [bytes([version]) + current[9:] for version in (0, 1)] + [current]
+        table = self.conn.create_table(
+            "legacy", schema=_schema({"episode_index": pa.int32(), "frame_index": pa.int32(),
+                                      "payload": pa.large_binary()}),
+            data=[{"episode_index": 0, "frame_index": i, "payload": ref} for i, ref in enumerate(refs)],
+            options={"file.format": "parquet", "blob-descriptor-field": "payload",
+                     "row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+        expected = [b"23456"] * 3
+        self.assertEqual(expected, table.scan().read_blobs()[1]["payload"])
+        self.assertEqual(expected, [item for _, bodies in table.scan().stream_blobs()
+                                    for item in bodies["payload"]])
+        windows = table.scan().to_contiguous_window_dataset(columns=["payload"], window_size=3)
+        self.assertEqual(expected, list(windows[0]["payload"]))
+
+        batch = table.copy({"blob-as-descriptor": "true"}).scan().to_arrow()
+        source = table.raw_table.file_io
+        bodies = _map_blob_batch(batch, source, ["payload"], ["payload"], 2,
+                                 lambda scalar, blobs: blobs["payload"], {}, descriptor_cols=["payload"])
+        self.assertEqual(expected, list(bodies))
+        keys = _append_blob_affinity_keys(batch, ["payload"], "key", "offset",
+                                          getattr(source, "_blob_codec", None), descriptor_cols=["payload"])
+        self.assertEqual([2] * 3, keys["offset"].to_pylist())
+
     def test_scan_read_blobs(self):
         obs = self.conn.create_table(
             "obs",

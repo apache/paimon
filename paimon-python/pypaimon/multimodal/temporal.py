@@ -33,6 +33,7 @@ from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
 from pypaimon.common.transform_schema import effective_masked_schema as _effective_masked_schema
 from pypaimon.multimodal.query import ScanQuery
+from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, resolve_auth_result
 from pypaimon.read.read_support import _ClosableArrowBatchReader, read_row_ids
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -763,7 +764,8 @@ def _metadata_builders(query, on, by):
     }
     dependencies = _mask_dependencies(
         key_masking, key_columns, _table_schema(query))
-    splits = _with_active_masking(splits, key_columns)
+    if masking:
+        splits = _with_active_masking(splits, key_columns)
     read_projection = list(dict.fromkeys(
         output_columns + dependencies))
     read_builder = table.new_read_builder().with_projection(read_projection)
@@ -951,7 +953,9 @@ def _plan_with_internal_row_id(
             "Temporal input changed from snapshot %r to %r during planning."
             % (expected_snapshot_id, plan.snapshot_id)
         )
-    splits = plan.splits()
+    splits = plan._row_id_input(builder.table)
+    if isinstance(splits, Plan):
+        return splits, {}
     auth_results.extend(
         split.auth_result for split in splits
         if isinstance(split, QueryAuthSplit)

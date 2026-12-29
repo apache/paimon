@@ -20,11 +20,9 @@ from typing import List
 
 import pyarrow as pa
 
-from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import MergeEngine
 from pypaimon.table import sink
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.schema.arrow_schema import arrow_schemas_compatible
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.native.write.native_commit import (
@@ -135,43 +133,19 @@ class NativeTableWrite:
             raise
 
     def write_arrow(self, data, bucket=None, *, write_batch=None):
-        write_batch = write_batch or self.write_arrow_batch
-        # Preserve per-batch callbacks only for user overrides.
-        if (isinstance(data, pa.RecordBatch)
-                or getattr(write_batch, '__func__', None) is NativeTableWrite.write_arrow_batch):
-            return write_batch(data, bucket)
-        # Cast a complete format table before writing its first batch.
-        from pypaimon_rust import TableType
-        if self.table.table_type is TableType.FORMAT_TABLE or not data.num_rows:
-            data = self._prepare_native_arrow_data(data)
+        if write_batch is None or isinstance(data, pa.RecordBatch):
+            return (write_batch or self.write_arrow_batch)(data, bucket)
         for batch in data.to_batches():
             write_batch(batch, bucket)
 
     def write_arrow_batch(self, data, bucket=None):
-        self._native_writer.write_arrow(self._prepare_native_arrow_data(data), bucket)
-
-    def _prepare_native_arrow_data(self, data):
-        # Core resolves row kinds and filters ignored events before inspecting
-        # payload values. This facade checks only the logical Arrow schema.
-        compatible = dict(check_top_level_nullability=False, allow_binary_compatibility=True,
-                          check_nested_nullability=False)
-        names = data.schema.names
-        from pypaimon_rust import TableType
-        if self.table.table_type is TableType.FORMAT_TABLE:
-            if data.schema.equals(self._table_schema, check_metadata=True):
-                return data
-            self.table.validate_write_columns(names)
-            return cast_arrow(data.select(self._table_schema.names), self._table_schema)
-        if len(set(names)) == len(names) and all(name in self._table_schema.names for name in names):
-            expected = pa.schema([self._table_schema.field(name) for name in names])
-            if arrow_schemas_compatible(data.schema, expected, **compatible):
-                # Core validates the selected write type and routing columns.
-                # Python checks only the declared types of transported fields.
-                return data
-        raise ValueError(
-            "Input schema isn't consistent with table schema and write cols. "
-            f"Input schema is: {data.schema} Table schema is: {self._schema} "
-            f"Write cols is: {self._write_cols}")
+        try:
+            self._native_writer.write_arrow(data, bucket)
+        except ValueError as error:
+            if 'write batch schema' in str(error):
+                raise ValueError("Input schema isn't consistent with table schema and write cols. "
+                                 f"{error}") from error
+            raise
 
     def write_pandas(self, dataframe, *, write_batch=None):
         from pypaimon.write.input_adapter import _pandas_write_batch

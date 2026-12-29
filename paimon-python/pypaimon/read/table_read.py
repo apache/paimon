@@ -126,6 +126,9 @@ class TableRead(source.TableRead):
             parallelism: Optional[int] = None):
         schema, batches = self._reader_type(self).arrow_batches(
             self._arrow_input(splits), parallelism=parallelism, blob_parallelism=blob_parallelism)
+        reader = read_support._arrow_stream(batches)
+        if reader is not None:
+            return reader, batches
         iterator = iter(batches)
         return pyarrow.ipc.RecordBatchReader.from_batches(schema, iterator), iterator
 
@@ -282,7 +285,7 @@ class TableRead(source.TableRead):
 
     def to_torch(
         self,
-        splits: List[Split],
+        splits: Union[Plan, List[Split]],
         streaming: bool = False,
         prefetch_concurrency: int = 1,
         *,
@@ -334,6 +337,8 @@ class TableRead(source.TableRead):
             sharding_rank: Explicit rank in the intended DDP process group.
             sharding_world_size: Explicit size of that process group.
         """
+        if isinstance(splits, Plan):
+            splits = splits.splits() if streaming else splits._row_id_input(self.table)
         if streaming and (cache_blob_descriptors or descriptor_cache_max_bytes is not None):
             raise ValueError("BLOB descriptor caching requires streaming=False")
         if streaming and blob_parallelism is not None:

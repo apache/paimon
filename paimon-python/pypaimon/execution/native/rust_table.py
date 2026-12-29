@@ -36,6 +36,11 @@ class NativeReadBuilder(ReadBuilder):
         from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
         return NativeRowIdReadIndex(splits)
 
+    def plan_row_ids(self, row_ids):
+        from pypaimon.execution.native.read.plan import native_plan
+        return native_plan(self.table, self.new_scan()._scan_request(), all_files=True,
+                           row_ids=row_ids.combine_chunks())
+
     def plan_for_merge(self):
         from pypaimon.execution.native.read.plan import plan_for_merge
         return plan_for_merge(self)

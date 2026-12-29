@@ -32,6 +32,10 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
+    def plan_row_ids(self, row_ids):
+        from pypaimon.utils.range import Range
+        return self.new_scan().with_row_ranges(Range.to_ranges(row_ids.to_pylist())).plan_all()
+
     @staticmethod
     def row_id_index(splits):
         from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex

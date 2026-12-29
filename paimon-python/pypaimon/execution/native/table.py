@@ -92,24 +92,15 @@ def _native_write_options(table, options) -> dict:
 
 def _resolved_schema_file_io_options(table) -> Optional[dict]:
     """FileIO properties for tables whose metadata needs no catalog resolution."""
+    from pypaimon.catalog.catalog_environment import CatalogEnvironment
     environment = table.catalog_environment
-    loader = environment.catalog_loader
-    if loader is None:
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        if type(environment) is not CatalogEnvironment:
+    if type(environment) is not CatalogEnvironment or environment.catalog_loader is not None:
+        return None
+    if type(table.file_io) is not RustFileIO:
+        from pypaimon.common.native_support import supports_schema_file_io
+        if not supports_schema_file_io(table.file_io):
             return None
-        if type(table.file_io) is not RustFileIO:
-            from pypaimon.common.native_support import supports_schema_file_io
-            if not supports_schema_file_io(table.file_io):
-                return None
-        return _options_to_native(table.file_io.properties.to_map())
-    if _catalog_metastore(loader) != 'filesystem':
-        # REST tables must retain catalog snapshot loading and token refresh.
-        return None
-    context = loader.context()
-    if context.options is None:
-        return None
-    return _catalog_options(table)
+    return _options_to_native(table.file_io.properties.to_map())
 
 
 def _native_option_changes(overrides):
@@ -217,11 +208,11 @@ def _native_table(table, *, for_write=False):
             properties = _catalog_options(table)
             if for_write:
                 properties = _native_write_options(table, properties)
-            catalog = _table_catalog(table, properties)
+            catalog = loader.native_catalog(properties)
             base = table._native
         if base is not None and catalog is not None:
             base = base._with_catalog(catalog)
-        if base is None and _catalog_metastore(loader) in ('rest', 'hive'):
+        if base is None and loader is not None and loader.metastore in ('rest', 'hive'):
             # A manually constructed table can lack a native handle.
             base = catalog.get_table((identifier.get_database_name(), identifier.get_object_name()))
             if base.location() != table.table_path:
@@ -271,11 +262,6 @@ def _resolved_table_cache_binding(path, options):
     # options (including securityToken and library paths) are already in the key.
     return ((os.environ.get('JINDOSDK_LIBRARY_PATH'), os.environ.get('JINDOSDK_HOME'))
             if impl == 'jindo' else ())
-
-
-def _table_catalog(table, options):
-    loader = table.catalog_environment.catalog_loader
-    return loader.native_catalog(options) if loader is not None else None
 
 
 def _load_filesystem_table(table, catalog, options, schema):

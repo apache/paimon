@@ -148,6 +148,7 @@ def map_with_blobs(
     *,
     file_io=None,
     all_blob_columns=None,
+    descriptor_columns=None,
     map_blob_columns=None,
     array_blob_columns=None,
     parallelism: int = 64,
@@ -168,8 +169,9 @@ def map_with_blobs(
     ``pyarrow.Table`` instead of ``None``. Call this directly on
     ``scan().to_ray()`` output, or pass ``file_io`` and ``all_blob_columns``.
     Supply ``map_blob_columns`` and ``array_blob_columns`` when transforms
-    erase the source metadata and Arrow nested types. The table method
-    supplies this information automatically.
+    erase the source metadata and Arrow nested types. Use ``descriptor_columns``
+    for fields declared with ``blob-descriptor-field``, including legacy v0/v1
+    descriptors. The table method supplies this information automatically.
     Tune ``batch_size`` for BLOB size and worker memory. Set
     ``blob_uri_affinity=True`` to shuffle descriptors by URI and offset before
     reading. This lets each worker coalesce adjacent ranges across multiple
@@ -239,12 +241,16 @@ def map_with_blobs(
             or (map_blob_columns | array_blob_columns) - all_blob):
         raise ValueError("Nested BLOB columns must be disjoint subsets of all_blob_columns.")
 
+    if descriptor_columns is None:
+        descriptor_columns = getattr(dataset, "_paimon_descriptor_columns", ())
+    descriptor_cols = set(descriptor_columns).intersection(blob_cols)
+
     mapper = _map_blob_batch
     affinity_cols = []
     if blob_uri_affinity:
         if (map_blob_columns | array_blob_columns).intersection(blob_cols):
             raise ValueError("blob_uri_affinity supports scalar BLOB columns only")
-        dataset, affinity_cols = _cluster_by_blob_uri(dataset, blob_cols, resolved_file_io)
+        dataset, affinity_cols = _cluster_by_blob_uri(dataset, blob_cols, resolved_file_io, descriptor_cols)
         mapper = _map_blob_affinity_block
         # Batch descriptors separately from inference; Ray requires an explicit
         # outer batch size when GPU resources are requested.
@@ -254,6 +260,7 @@ def map_with_blobs(
         "file_io": resolved_file_io,
         "blob_cols": blob_cols,
         "all_blob_cols": list(all_blob_cols),
+        "descriptor_cols": descriptor_cols,
         "map_blob_cols": list(map_blob_columns),
         "array_blob_cols": list(array_blob_columns),
         "parallelism": parallelism,
@@ -270,7 +277,7 @@ def map_with_blobs(
         mapper, fn_kwargs=mapper_kwargs, **kwargs)
 
 
-def _cluster_by_blob_uri(dataset, blob_cols, file_io):
+def _cluster_by_blob_uri(dataset, blob_cols, file_io, descriptor_cols):
     from pypaimon.common.file_io import FileIO
 
     token = uuid.uuid4().hex
@@ -281,6 +288,7 @@ def _cluster_by_blob_uri(dataset, blob_cols, file_io):
         fn_kwargs={
             "blob_cols": blob_cols,
             "key_col": key_col,
+            "descriptor_cols": descriptor_cols,
             "offset_col": offset_col,
             # Send only the stateless factory. The sort stage does not need storage credentials.
             "codec_factory": file_io._blob_codec if isinstance(file_io, FileIO) else None,
@@ -291,7 +299,13 @@ def _cluster_by_blob_uri(dataset, blob_cols, file_io):
     return with_keys.sort([key_col, offset_col]), [key_col, offset_col]
 
 
-def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col, codec_factory=None):
+def _blob_locations(codec, column, name, descriptor_cols):
+    if name in descriptor_cols:
+        return codec.deserialize_blob_descriptors(column)
+    return codec.blob_locations(column)
+
+
+def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col, codec_factory=None, descriptor_cols=()):
     import pyarrow as pa
     import pyarrow.compute as pc
     from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec
@@ -302,7 +316,7 @@ def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col, codec_fact
         column = binary_array(as_array(batch.column(name)))
         if not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)):
             raise ValueError("blob_uri_affinity supports scalar BLOB columns only")
-        files, positions, _ = codec.blob_locations(column).flatten()
+        files, positions, _ = _blob_locations(codec, column, name, descriptor_cols).flatten()
         # Hash each distinct URI once, then take the first descriptor across columns.
         hashes = pa.array([hashlib.blake2b(uri.encode(), digest_size=16).digest()
                            for uri in files.dictionary.to_pylist()], type=pa.binary(16))
@@ -325,7 +339,7 @@ def _set_map_batches_remote_args(dataset, kwargs, ray_remote_args):
 
 def _map_blob_batch(
         batch, file_io, blob_cols, all_blob_cols, parallelism, fn, fn_kwargs,
-        map_blob_cols=(), array_blob_cols=()):
+        map_blob_cols=(), array_blob_cols=(), descriptor_cols=()):
     import pyarrow as pa
 
     from pypaimon.multimodal.blob_read import blob_codec, fetch_blob_bodies
@@ -339,14 +353,15 @@ def _map_blob_batch(
             or pa.types.is_large_list(batch.schema.field(name).type)
             or pa.types.is_fixed_size_list(batch.schema.field(name).type))
     }
-    bodies = fetch_blob_bodies(file_io, batch, blob_cols, parallelism, map_blob_cols, array_blob_cols)
+    bodies = fetch_blob_bodies(file_io, batch, blob_cols, parallelism, map_blob_cols, array_blob_cols,
+                               descriptor_cols=descriptor_cols)
     return _call_blob_fn(fn, batch.select(scalar_cols), bodies, fn_kwargs)
 
 
 def _map_blob_affinity_block(
         batch, file_io, blob_cols, all_blob_cols, parallelism, fn, fn_kwargs,
         fn_batch_size, prefetch_bytes, affinity_cols,
-        map_blob_cols=(), array_blob_cols=()):
+        map_blob_cols=(), array_blob_cols=(), descriptor_cols=()):
     from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec
 
     if batch.num_rows == 0:
@@ -355,7 +370,7 @@ def _map_blob_affinity_block(
     codec = blob_codec(file_io)
     scalar_cols = _blob_scalar_columns(batch, blob_cols, all_blob_cols, codec, affinity_cols)
     columns = {name: binary_array(as_array(batch.column(name))) for name in blob_cols}
-    locations = {name: codec.blob_locations(col) for name, col in columns.items()}
+    locations = {name: _blob_locations(codec, col, name, descriptor_cols) for name, col in columns.items()}
     for start, end in _blob_prefetch_windows(columns, locations, fn_batch_size, prefetch_bytes):
         window = batch.slice(start, end - start)
         bodies = _read_blob_window(file_io, columns, locations, start, end - start, parallelism)
@@ -373,30 +388,15 @@ def _map_blob_affinity_block(
 
 def _read_blob_window(file_io, columns, locations, start, size, parallelism):
     """Reuse the ranges already decoded for prefetch sizing."""
-    import pyarrow.compute as pc
+    from pypaimon.multimodal.blob_read import read_payloads
 
-    from pypaimon.multimodal.blob_read import contains_header, read_payloads
-    from pypaimon.table.row.blob import BlobViewStruct
-
-    inputs, inline = {}, {}
+    inputs = {}
     for name, column in columns.items():
         refs = locations[name].slice(start, size)
         values = column.slice(start, size)
-        if refs.null_count == size:
-            inputs[name] = values
-            continue
-        inputs[name] = refs
-        if refs.null_count > values.null_count:
-            positions = pc.indices_nonzero(pc.and_(refs.is_null(), values.is_valid()))
-            data = values.take(positions)
-            if contains_header(data, BlobViewStruct):
-                raise ValueError("read_blobs does not support unresolved blob-view columns")
-            inline[name] = zip(positions.to_pylist(), data.to_pylist())
-    bodies = read_payloads(file_io, inputs, parallelism)
-    for name, items in inline.items():
-        for index, value in items:
-            bodies[name][index] = value
-    return bodies
+        # A mixed window needs the original inline bytes. FileIO handles them in one batch.
+        inputs[name] = values if refs.null_count > values.null_count else refs
+    return read_payloads(file_io, inputs, parallelism)
 
 
 def _blob_scalar_columns(batch, blob_cols, all_blob_cols, codec, internal_cols=()):

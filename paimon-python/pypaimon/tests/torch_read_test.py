@@ -19,7 +19,6 @@ import json
 import multiprocessing
 import os
 import pickle
-import random
 import shutil
 import subprocess
 import sys
@@ -36,6 +35,7 @@ from torch.utils.data import DataLoader
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.execution.python.read.table_read import BatchShuffle, PythonTableRead
 from pypaimon.multimodal.table import MultimodalTable
 
 from pypaimon.read.datasource.torch_dataset import (
@@ -63,6 +63,7 @@ class _LabeledDataset(TorchDataset):
 
 
 class _EmptyTableRead:
+    _reader_type = PythonTableRead
     read_type = []
 
     def __init__(self, limit=None):
@@ -458,7 +459,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
         source = table.to_batches(max_chunksize=4)
         source.insert(1, source[0].slice(0, 0))
         actual = pa.Table.from_batches(list(_shuffle_record_batches(
-            iter(source), buffer_size, random.Random(17))))
+            iter(source), buffer_size, BatchShuffle(17))))
 
         legacy = TorchShuffledIterDataset(
             _EmptyTableRead(), [], seed=17, buffer_size=buffer_size)
@@ -474,7 +475,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
                 consumed.extend(range(start, start + 3))
                 yield pa.record_batch([pa.array(range(start, start + 3))], names=["id"])
 
-        batches = _shuffle_record_batches(source(), 5, random.Random(0))
+        batches = _shuffle_record_batches(source(), 5, BatchShuffle(0))
         self.assertEqual(next(batches).num_rows, 5)
         self.assertLessEqual(len(consumed), 12)
         batches.close()
@@ -483,7 +484,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
         table = pa.table({"text": [str(i).zfill(4) for i in range(12)]})
         with patch("pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET", 12):
             batches = list(_shuffle_record_batches(
-                iter(table.to_batches(max_chunksize=3)), 3, random.Random(3)))
+                iter(table.to_batches(max_chunksize=3)), 3, BatchShuffle(3)))
         self.assertEqual(sorted(row["text"] for b in batches for row in b.to_pylist()),
                          table["text"].to_pylist())
         self.assertTrue(all(sum(len(v) for v in b["text"].to_pylist()) <= 12 for b in batches))
@@ -532,7 +533,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
         self.assertEqual(maximum[0], 2)
 
     def test_empty_input(self):
-        self.assertEqual(list(_shuffle_record_batches(iter([]), 5, random.Random(0))), [])
+        self.assertEqual(list(_shuffle_record_batches(iter([]), 5, BatchShuffle(0))), [])
 
 
 class TorchReadTest(unittest.TestCase):
@@ -1043,6 +1044,8 @@ class TorchReadTest(unittest.TestCase):
         by_id = {row['id']: row for row in expected}
         self.assertEqual([by_id[i] for i in [7, 1, 7]], reversed_view.get_by_row_ids([7, 1, 7]))
         self.assertEqual([by_id[7], by_id[1]], reversed_view.get_by_row_ids(pa.array([7, 1])))
+        chunked = pa.chunked_array([[7], [1, 7]], type=pa.int32())
+        self.assertEqual([by_id[7], by_id[1], by_id[7]], reversed_view.get_by_row_ids(chunked))
         self.assertEqual([], reversed_view.get_by_row_ids([]))
         # The BLOB reader creates separate row dictionaries, but VARIANT values are mutable too.
         with_info = table.new_read_builder().with_projection(['image', 'info']).new_read()

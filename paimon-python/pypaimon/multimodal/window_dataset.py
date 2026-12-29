@@ -37,6 +37,7 @@ from pypaimon.read.read_support import read_row_ids
 from pypaimon.multimodal.blob_read import fetch_blob_bodies
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
+from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
 from pypaimon.schema.data_types import (
     is_array_blob_type, is_blob_file_type, is_map_blob_type,
@@ -188,7 +189,7 @@ class ContiguousWindowDataset(Dataset):
             query, self.group_key, self.order_key, self.columns)
         self.snapshot_id = plan.snapshot_id
         self._table = _pin_table(query._table, self.snapshot_id)
-        self._splits = plan.splits()
+        self._splits = plan._row_id_input(self._table)
         self._build_index(index, anchor_row_ids)
         self._reset_read_state()
 
@@ -352,7 +353,7 @@ class ContiguousWindowDataset(Dataset):
         if self._checkpoint_identity is None:
             snapshot = (self._table.resolve_snapshot()
                         if self.snapshot_id is not None else None)
-            masks = sorted(set(
+            masks = [] if isinstance(self._splits, Plan) else sorted(set(
                 tuple(sorted(column_masking(split).items()))
                 for split in self._splits if isinstance(split, QueryAuthSplit)))
             metadata = (
@@ -692,7 +693,8 @@ class _PinnedRowIdPlan:
             self._body_blob_columns,
             self._blob_parallelism,
             self._map_blob_columns,
-            self._array_blob_columns)
+            self._array_blob_columns,
+            descriptor_cols=self._read.table.options.blob_descriptor_fields())
         blob_column_set = set(self._body_blob_columns)
         rows = arrow.select([
             name for name in arrow.column_names if name not in blob_column_set
@@ -793,9 +795,10 @@ def _read_window_index(query, group_key, order_key, columns):
     index_query._include_row_id = True
     read_builder = index_query._configured_read_builder()
     plan = read_builder.new_scan().plan()
-    splits = plan.splits()
-    _reject_masked_row_ids(splits)
-    _reject_masked_index_keys(splits, group_key, order_key)
+    splits = plan._row_id_input(query._table)
+    if not isinstance(splits, Plan):
+        _reject_masked_row_ids(splits)
+        _reject_masked_index_keys(splits, group_key, order_key)
     index = read_builder.with_projection(index_columns).new_read().to_arrow(splits)
     if index.num_rows and plan.snapshot_id is None:
         raise RuntimeError("Cannot pin the snapshot used to build the window index.")

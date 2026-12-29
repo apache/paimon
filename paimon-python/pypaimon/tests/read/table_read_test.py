@@ -131,7 +131,18 @@ def _read_projected(read, split, batch, columns):
 
     builder = Mock()
     stream = builder.new_read.return_value.read_arrow.return_value
-    stream.project.return_value = _stream(batch)
+    if read.include_row_kind:
+        projected = stream.project.return_value
+        projected.schema = batch.schema
+
+        def rename(names):
+            renamed = batch.rename_columns(names)
+            projected.schema = renamed.schema
+            projected.__iter__ = Mock(return_value=iter([renamed]))
+
+        projected.rename_columns.side_effect = rename
+    else:
+        stream.project.return_value = _stream(batch)
     with patch.object(native.native_builder, '_native_read_builder', return_value=builder), \
             patch.object(native.native_builder, '_configure_native_read_builder', return_value=builder) as configure:
         result = read.to_arrow([split])

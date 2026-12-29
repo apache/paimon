@@ -144,10 +144,22 @@ def close_read_source(source, primary_error=None):
             raise
 
 
+def _arrow_stream(batches):
+    if isinstance(batches, pyarrow.RecordBatchReader):
+        return batches
+    if _RECORD_BATCH_READER_FROM_STREAM is not None and hasattr(type(batches), "__arrow_c_stream__"):
+        return _RECORD_BATCH_READER_FROM_STREAM(batches)
+    return None
+
+
 def _batches_to_arrow(batches, schema):
     """Both readers yield aligned batches. Retain the schema for empty streams."""
     failure = None
     try:
+        reader = _arrow_stream(batches)
+        if reader is not None:
+            with reader:
+                return reader.read_all()
         return pyarrow.Table.from_batches(batches, schema=schema)
     except BaseException as error:
         failure = error

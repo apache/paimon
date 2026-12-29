@@ -17,7 +17,7 @@
 ################################################################################
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import pyarrow as pa
 
@@ -217,6 +217,12 @@ def _self_merge_aliases(batch: pa.Table, row_id_name: str) -> pa.Table:
     return pa.table(columns, names=names)
 
 
+def _action_rows(column, collect):
+    """One Arrow list per worker result, including an empty list when IDs are unnecessary."""
+    values = column.combine_chunks() if collect else pa.array([], type=pa.int64())
+    return pa.LargeListArray.from_arrays(pa.array([0, len(values)], type=pa.int64()), values)
+
+
 def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
     """Read, transform, and stage one complete first-row-id file group."""
     from pypaimon.read.table_read import TableRead
@@ -255,10 +261,7 @@ def _apply_self_merge_update_group(context, group_plan, collect_row_ids):
         if len(update_parts) == 1 else pa.concat_tables(update_parts)
     )
 
-    row_ids = (
-        updates.column(context.row_id_name).to_pylist()
-        if collect_row_ids else []
-    )
+    row_ids = updates.column(context.row_id_name).chunks if collect_row_ids else []
 
     updater = context.table.new_batch_write_builder().new_update().new_update_by_row_id(
         _precomputed_files_info=group_plan)
@@ -277,7 +280,7 @@ def distributed_self_merge_update_apply(
     num_partitions: int,
     ray_remote_args: Optional[Dict[str, Any]] = None,
     collect_row_ids: bool = False,
-) -> Tuple[list, int, list]:
+) -> Tuple[list, int, Union[pa.ChunkedArray, list]]:
     """Stage self-merge updates in scan tasks without a routing shuffle."""
     import ray
 
@@ -345,7 +348,7 @@ def distributed_self_merge_update_apply(
         # Never delete files from CommitMessage on failure.
         # A commit can succeed even when its response raises an exception.
         raise first_error
-    return messages, num_updated, row_ids
+    return messages, num_updated, pa.chunked_array(row_ids, type=pa.int64()) if collect_row_ids else []
 
 
 def build_self_merge_delete_ds(
@@ -570,7 +573,7 @@ def distributed_update_apply(
     data_context=None,
     materialize_before_routing: bool = False,
     scan_plan=None,
-) -> Tuple[list, int, list]:
+) -> Tuple[list, int, Union[pa.ChunkedArray, list]]:
     import pickle
 
     import pyarrow.compute as pc
@@ -650,7 +653,7 @@ def distributed_update_apply(
             return pa.Table.from_pydict({
                 "msgs_blob": pa.array([], type=pa.binary()),
                 "n_updated": pa.array([], type=pa.int64()),
-                "row_ids_blob": pa.array([], type=pa.binary()),
+                "row_ids": pa.array([], type=pa.large_list(pa.int64())),
             })
 
         if (
@@ -665,10 +668,6 @@ def distributed_update_apply(
 
         for_update = group.drop_columns([frid_col])
         info = ray.get(precomputed_info_ref)
-        row_ids = (
-            for_update.column(row_id_name).to_pylist()
-            if collect_row_ids else []
-        )
         update = captured_table.new_batch_write_builder().new_update()
         worker = update.new_update_by_row_id(_precomputed_files_info=info)
         msgs = worker.update_columns(for_update, list(captured_cols))
@@ -677,9 +676,7 @@ def distributed_update_apply(
             "n_updated": pa.array(
                 [for_update.num_rows], type=pa.int64()
             ),
-            "row_ids_blob": pa.array(
-                [pickle.dumps(row_ids)], type=pa.binary()
-            ),
+            "row_ids": _action_rows(for_update.column(row_id_name), collect_row_ids),
         })
 
     # One group per target data file; bounded by file count and num_partitions.
@@ -699,9 +696,8 @@ def distributed_update_apply(
         for n in batch.column("n_updated").to_pylist():
             num_updated += n
         if collect_row_ids:
-            for blob in batch.column("row_ids_blob").to_pylist():
-                action_row_ids.extend(pickle.loads(blob))
-    return all_msgs, num_updated, action_row_ids
+            action_row_ids.extend(chunk.flatten() for chunk in batch.column("row_ids").chunks)
+    return all_msgs, num_updated, pa.chunked_array(action_row_ids, type=pa.int64()) if collect_row_ids else []
 
 
 def _read_output_schema(table, read_cols: Sequence[str]) -> "pa.Schema":
@@ -776,7 +772,7 @@ def distributed_read_by_row_id(
         read = captured_table.new_read_builder().with_projection(
             captured_read_cols
         ).new_read()
-        return read.to_arrow(selected.splits())
+        return read.to_arrow(selected)
 
     map_kwargs = _map_kwargs(ray_remote_args)
     with_frid = row_ids_ds.map_batches(_assign_frid, **map_kwargs)
@@ -795,7 +791,7 @@ def distributed_delete_apply(
     base_snapshot_id: Optional[int] = None,
     collect_row_ids: bool = False,
     materialize_before_routing: bool = False,
-) -> Tuple[list, int, list]:
+) -> Tuple[list, int, Union[pa.ChunkedArray, list]]:
     import pickle
 
     import pyarrow.compute as pc
@@ -837,7 +833,7 @@ def distributed_delete_apply(
             return pa.Table.from_pydict({
                 "msgs_blob": pa.array([], type=pa.binary()),
                 "n_deleted": pa.array([], type=pa.int64()),
-                "row_ids_blob": pa.array([], type=pa.binary()),
+                "row_ids": pa.array([], type=pa.large_list(pa.int64())),
             })
 
         if (
@@ -859,10 +855,7 @@ def distributed_delete_apply(
         return pa.Table.from_pydict({
             "msgs_blob": pa.array([pickle.dumps(msgs)], type=pa.binary()),
             "n_deleted": pa.array([len(row_ids)], type=pa.int64()),
-            "row_ids_blob": pa.array(
-                [pickle.dumps(row_ids.to_pylist() if collect_row_ids else [])],
-                type=pa.binary(),
-            ),
+            "row_ids": _action_rows(row_ids, collect_row_ids),
         })
 
     group_partitions = max(1, min(unique_group_count, num_partitions))
@@ -879,9 +872,8 @@ def distributed_delete_apply(
         for n in batch.column("n_deleted").to_pylist():
             num_deleted += n
         if collect_row_ids:
-            for blob in batch.column("row_ids_blob").to_pylist():
-                action_row_ids.extend(pickle.loads(blob))
-    return all_msgs, num_deleted, action_row_ids
+            action_row_ids.extend(chunk.flatten() for chunk in batch.column("row_ids").chunks)
+    return all_msgs, num_deleted, pa.chunked_array(action_row_ids, type=pa.int64()) if collect_row_ids else []
 
 
 def build_not_matched_insert_ds(
