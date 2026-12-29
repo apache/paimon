@@ -108,6 +108,12 @@ public class ChainKeyValueFileReaderFactory extends KeyValueFileReaderFactory {
     }
 
     @Override
+    @Nullable
+    protected String getFileBranch(DataFileMeta fileMeta) {
+        return chainReadContext.fileBranchMapping().get(fileMeta.fileName());
+    }
+
+    @Override
     protected BinaryRow getLogicalPartition() {
         return chainReadContext.logicalPartition();
     }

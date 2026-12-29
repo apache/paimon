@@ -55,7 +55,8 @@ public class ChainSplit implements Split {
     private static final long serialVersionUID = 1L;
 
     private static final int VERSION_1 = 1;
-    private static final int VERSION = 3;
+    private static final int VERSION_4 = 4;
+    private static final int VERSION = VERSION_4;
 
     private BinaryRow logicalPartition;
     private List<DataFileMeta> dataFiles;
@@ -65,17 +66,36 @@ public class ChainSplit implements Split {
     /** Deletion files corresponding to {@link #dataFiles}, in the same order. */
     @Nullable private List<DeletionFile> dataDeletionFiles;
 
+    private boolean rawConvertible;
+
     public ChainSplit(
             BinaryRow logicalPartition,
             List<DataFileMeta> dataFiles,
             Map<String, String> fileBranchMapping,
             Map<String, String> fileBucketPathMapping,
             @Nullable List<DeletionFile> dataDeletionFiles) {
+        this(
+                logicalPartition,
+                dataFiles,
+                fileBranchMapping,
+                fileBucketPathMapping,
+                dataDeletionFiles,
+                false);
+    }
+
+    public ChainSplit(
+            BinaryRow logicalPartition,
+            List<DataFileMeta> dataFiles,
+            Map<String, String> fileBranchMapping,
+            Map<String, String> fileBucketPathMapping,
+            @Nullable List<DeletionFile> dataDeletionFiles,
+            boolean rawConvertible) {
         this.logicalPartition = logicalPartition;
         this.dataFiles = dataFiles;
         this.fileBranchMapping = fileBranchMapping;
         this.fileBucketPathMapping = fileBucketPathMapping;
         this.dataDeletionFiles = dataDeletionFiles;
+        this.rawConvertible = rawConvertible;
     }
 
     public BinaryRow logicalPartition() {
@@ -106,6 +126,10 @@ public class ChainSplit implements Split {
         return fileBucketPathMapping;
     }
 
+    public boolean rawConvertible() {
+        return rawConvertible;
+    }
+
     /**
      * Creates a {@link ChainSplit} from a {@link DataSplit} where all data files belong to the same
      * branch.
@@ -122,7 +146,8 @@ public class ChainSplit implements Split {
                 dataSplit.dataFiles(),
                 fileBranchMapping,
                 fileBucketPathMapping,
-                dataSplit.deletionFiles().orElse(null));
+                dataSplit.deletionFiles().orElse(null),
+                !dataSplit.isStreaming() && dataSplit.rawConvertible());
     }
 
     @Override
@@ -157,13 +182,14 @@ public class ChainSplit implements Split {
             return false;
         }
         ChainSplit that = (ChainSplit) o;
-        return Objects.equals(logicalPartition, that.logicalPartition)
+        return rawConvertible == that.rawConvertible
+                && Objects.equals(logicalPartition, that.logicalPartition)
                 && Objects.equals(dataFiles, that.dataFiles);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(logicalPartition, dataFiles);
+        return Objects.hash(logicalPartition, dataFiles, rawConvertible);
     }
 
     @Override
@@ -177,6 +203,8 @@ public class ChainSplit implements Split {
                 + fileBranchMapping.size()
                 + ", bucketPaths="
                 + fileBucketPathMapping.size()
+                + ", rawConvertible="
+                + rawConvertible
                 + '}'
                 + "@"
                 + Integer.toHexString(hashCode());
@@ -196,6 +224,7 @@ public class ChainSplit implements Split {
         this.fileBranchMapping = other.fileBranchMapping;
         this.fileBucketPathMapping = other.fileBucketPathMapping;
         this.dataDeletionFiles = other.dataDeletionFiles;
+        this.rawConvertible = other.rawConvertible;
     }
 
     public void serialize(DataOutputView out) throws IOException {
@@ -225,6 +254,7 @@ public class ChainSplit implements Split {
 
         // Serialize deletionFiles
         DeletionFile.serializeList(out, dataDeletionFiles);
+        out.writeBoolean(rawConvertible);
     }
 
     public static ChainSplit deserialize(DataInputView in) throws IOException {
@@ -264,11 +294,14 @@ public class ChainSplit implements Split {
             deletionFiles = DeletionFile.deserializeList(in, DeletionFile::deserialize);
         }
 
+        boolean rawConvertible = version >= VERSION_4 && in.readBoolean();
+
         return new ChainSplit(
                 logicalPartition,
                 dataFiles,
                 fileBranchMapping,
                 fileBucketPathMapping,
-                deletionFiles);
+                deletionFiles,
+                rawConvertible);
     }
 }
