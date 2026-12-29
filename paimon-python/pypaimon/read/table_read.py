@@ -118,10 +118,6 @@ class TableRead(source.TableRead):
 
     _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
 
-    @staticmethod
-    def _try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast=False):
-        return read_support._try_to_pad_batch_by_schema(batch, target_schema, allow_type_cast)
-
     def to_arrow(
         self,
         splits: Union[Plan, List[Split]],

@@ -156,8 +156,7 @@ def test_routing_is_arrow_transport_and_never_replays_python(captured, operation
     core.snapshot_id.return_value = 7
     expected = (Plan([], 7) if operation == 'select' else pa.array([10, 20], type=pa.int64()))
     getattr(core, operation).return_value = expected
-    with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan', return_value=core):
-        execution = NativeRowIdPlan(None, captured.plan, groups=captured.groups)
+    execution = NativeRowIdPlan(None, captured.plan, native=core)
     captured = replace(captured, _execution=execution)
     source = pa.chunked_array([pa.array([12], type=pa.int32()), pa.array([20], type=pa.int32())])
     with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')), \

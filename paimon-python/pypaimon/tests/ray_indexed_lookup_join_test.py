@@ -226,7 +226,8 @@ def test_lookup_uses_only_rust_index_execution(lookup, kind):
     with patch("pypaimon.execution.python.globalindex.index_freshness.key_indexes_are_fresh",
                side_effect=AssertionError("Python index validation ran")), \
             patch.object(lookup_module, "LookupIndex", side_effect=AssertionError("Python index scan")):
-        with closing(worker(table)) as actor:
+        with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+                   side_effect=AssertionError("Expanded the lookup plan")), closing(worker(table)) as actor:
             assert records(actor(SOURCE)) == Counter({
                 (1, "x", "a"): 1, (1, "y", "a"): 1, (1, "x", "b"): 1, (1, "y", "b"): 1, (2, "z", "c"): 1})
             assert records(actor(SOURCE.slice(3))) == Counter()

@@ -37,6 +37,22 @@ class PythonReadBuilder(ReadBuilder):
         from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
         return PythonRowIdReadIndex(splits)
 
+    @staticmethod
+    def prepare_blob_read(query, names, parallelism):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        builder, scalar, blobs = query._blob_read_builder(names, as_descriptor=True)
+        maps, arrays = query._nested_blob_columns()
+        table = builder.table
+
+        def materialize(batch):
+            data = {name: batch.column(index) for name, index in blobs.items()}
+            bodies = fetch_blob_bodies(
+                table.file_io, data, names, parallelism, maps, arrays,
+                descriptor_cols=table.options.blob_descriptor_fields())
+            return batch.select(scalar), bodies
+
+        return builder, materialize, None
+
     def plan_for_merge(self):
         return self.new_scan().plan()
 

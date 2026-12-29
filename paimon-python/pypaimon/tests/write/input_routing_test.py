@@ -177,9 +177,18 @@ def test_postpone_planner_combines_worker_batches_in_core(tmp_path, partition):
     assert all(len(set(batch.column_names)) == batch.num_columns for batch in batches)
     with patch('pypaimon.execution.native.write.postpone_bucket._plan_dict',
                side_effect=AssertionError('Materialized a partition dictionary before routing')):
-        stats = planner.combine_statistics(batches)
-        assert isinstance(stats, pa.RecordBatch)
+        consumed = []
+
+        def worker_batches():
+            for i, batch in enumerate(batches):
+                consumed.append(i)
+                yield batch
+
+        stats = planner.combine_statistics(worker_batches())
+        assert isinstance(stats, pa.RecordBatchReader)
+        assert not consumed
         plan = pickle.loads(pickle.dumps(planner.plan(stats)))
+        assert consumed == [0, 1]
         assert plan.to_arrow(table).num_rows == 2
         assert len(create_input_router(table, plan).route(data)) == 4
     assert plan.as_dict() == {('west',): 2, ('east',): 1}

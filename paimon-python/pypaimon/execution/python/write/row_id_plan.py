@@ -182,5 +182,6 @@ class PythonRowIdPlan:
                 splits.append(IndexedSplit(split, ranges))
         return self.plan._with_splits(splits)
 
-    def for_plan(self, plan, groups):
-        return PythonRowIdPlan(plan, groups)
+    def for_group(self, index):
+        group = self.groups[index]
+        return PythonRowIdPlan(self.plan._with_splits([group[2]]), [group])

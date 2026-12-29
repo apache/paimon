@@ -815,13 +815,14 @@ def test_read_preserves_large_binary_blob_schema_for_batch_reader():
 
 
 def test_read_does_not_cast_legacy_binary_blob_schema():
+    from pypaimon.execution.python.read.batches import _try_to_pad_batch_by_schema
     batch = pa.record_batch(
         [pa.array([b'a'], type=pa.binary())], names=['payload'])
 
     with pytest.raises(
             TypeError,
             match="Batch field 'payload' has type binary, expected large_binary"):
-        TableRead._try_to_pad_batch_by_schema(
+        _try_to_pad_batch_by_schema(
             batch, pa.schema([('payload', pa.large_binary())]))
 
 

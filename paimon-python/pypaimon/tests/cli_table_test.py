@@ -1561,6 +1561,10 @@ class CliTableTest(unittest.TestCase):
     def test_cli_table_index_inspection_metadata_errors(self):
         snapshots = [self._snapshot(1), self._snapshot(2, index_manifest='missing-index-manifest')]
         identifier, table = self._create_snapshot_table(snapshots=snapshots)
+        # Base and delta can be read concurrently. Only the base should be missing.
+        manifests = ManifestListManager(table)
+        table.file_io.mkdirs(manifests.manifest_path)
+        manifests.write('delta-2', [])
         history = json.loads(self._run_table_command_success('list-indexes', identifier, '--snapshot-id', '1',
                                                              '-f', 'json'))
         self.assertEqual(dict(table=identifier, snapshot_id=1, indexes=[]), history)

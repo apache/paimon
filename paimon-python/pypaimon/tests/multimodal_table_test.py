@@ -3448,20 +3448,17 @@ class MultimodalTableTest(unittest.TestCase):
             stream.close()
             self.assertEqual([True], closed)
 
-            for method in ("fetch_blob_bodies", "_select_arrow_columns"):
-                with self.subTest(method=method):
-                    closed.clear()
-                    query = table.scan()
-                    with patch(f"pypaimon.multimodal.query.{method}", side_effect=ValueError("batch failed")):
-                        stream = query.stream_blobs("image")
-                        try:
-                            next(stream)
-                        except ValueError as error:
-                            self.assertEqual("batch failed", str(error))
-                            # Assert while the traceback still retains the reader's frame.
-                            self.assertEqual([True], closed)
-                        else:
-                            self.fail("Expected batch failure")
+            closed.clear()
+            with patch("pypaimon.multimodal.blob_read.fetch_blob_bodies", side_effect=ValueError("batch failed")):
+                stream = table.scan().stream_blobs("image")
+                try:
+                    next(stream)
+                except ValueError as error:
+                    self.assertEqual("batch failed", str(error))
+                    # The traceback still retains the reader's frame.
+                    self.assertEqual([True], closed)
+                else:
+                    self.fail("Expected batch failure")
 
     @unittest.skipIf(ray is None, "ray is not installed")
     def test_scan_to_ray_map_with_blobs(self):
