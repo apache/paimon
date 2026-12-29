@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Union
+from typing import List, Optional, Union
 
 import numpy as np
 import pyarrow as pa
@@ -29,6 +29,7 @@ from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.schema.default_value import convert_default_value
 from pypaimon.table.row.key_value import KeyValue
+from pypaimon.table.row.row_kind import RowKind
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.writer.data_writer import DataWriter
 from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer
@@ -135,15 +136,19 @@ class KeyValueDataWriter(DataWriter):
             self._buffer.reset()
             return
         sorted_data = self._sort_by_primary_key(pending)
-        folded = self._merge_pending_by_pk(sorted_data)
-        if folded.num_rows == 0:
+        stages = self._fold_pending_by_pk(sorted_data)
+        if not stages:
             self._buffer.reset()
             return
         # Park the folded rows in the buffer for ``_roll_write`` to drain. Both
         # the sort and the fold are idempotent on their own output -- PKs are
-        # unique once folded -- so a retry over what is left is still correct.
-        self._buffer.reset(folded)
-        self._roll_write(folded)
+        # unique within each stage and reset rows stay ordered before later
+        # rows -- so a retry over what is left is still correct.
+        self._buffer.reset(
+            stages[0] if len(stages) == 1 else pa.concat_tables(stages)
+        )
+        for idx, stage in enumerate(stages):
+            self._roll_write(stage, stages[idx + 1:])
 
     def _has_pending_input_changelog(self):
         return self._input_changelog_buffer is not None and self._input_changelog_buffer.num_rows > 0
@@ -169,7 +174,28 @@ class KeyValueDataWriter(DataWriter):
         if self._input_changelog_buffer is not None:
             self._input_changelog_buffer.reset()
 
-    def _roll_write(self, data: pa.Table) -> None:
+    def _reset_remaining_buffer(
+        self,
+        remaining: Optional[pa.Table],
+        trailing_stages: Optional[List[pa.Table]],
+    ) -> None:
+        parts = []
+        if remaining is not None and remaining.num_rows > 0:
+            parts.append(remaining)
+        if trailing_stages:
+            parts.extend(s for s in trailing_stages if s.num_rows > 0)
+        if not parts:
+            self._buffer.reset()
+        elif len(parts) == 1:
+            self._buffer.reset(parts[0])
+        else:
+            self._buffer.reset(pa.concat_tables(parts))
+
+    def _roll_write(
+        self,
+        data: pa.Table,
+        trailing_stages: Optional[List[pa.Table]] = None,
+    ) -> None:
         """Write ``data`` as one or more files, each <= target_file_size.
 
         ``data`` is required to be PK-unique (the fold guarantees
@@ -185,7 +211,7 @@ class KeyValueDataWriter(DataWriter):
         while data.num_rows > 0:
             if data.nbytes <= self.target_file_size:
                 self._write_data_to_file(data)
-                self._buffer.reset()
+                self._reset_remaining_buffer(None, trailing_stages)
                 return
             split_row = self._find_optimal_split_point(
                 data, self.target_file_size)
@@ -193,35 +219,43 @@ class KeyValueDataWriter(DataWriter):
                 # Single row already exceeds target_file_size; nothing
                 # to gain from further slicing, write it as-is.
                 self._write_data_to_file(data)
-                self._buffer.reset()
+                self._reset_remaining_buffer(None, trailing_stages)
                 return
             self._write_data_to_file(data.slice(0, split_row))
             data = data.slice(split_row)
-            self._buffer.reset(data)
+            self._reset_remaining_buffer(data, trailing_stages)
 
-    def _merge_pending_by_pk(self, data: pa.Table) -> pa.Table:
-        """Fold same-PK runs in ``data`` using ``self._merge_function``.
+    def _preserves_delete_reset(self) -> bool:
+        from pypaimon.execution.python.read.reader.aggregation_merge_function import (
+            AggregateMergeFunction,
+        )
+        from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import (
+            ReducerMergeFunctionWrapper,
+        )
 
-        ``data`` is required to already be sorted by
-        ``(primary_key, sequence.field, _SEQUENCE_NUMBER)``. ``_flush_all`` is the
-        only caller and runs ``_sort_by_primary_key`` immediately
-        before this method, so the precondition holds.
+        mf = self._merge_function
+        if isinstance(mf, ReducerMergeFunctionWrapper):
+            mf = mf.merge_function
+        return isinstance(mf, AggregateMergeFunction) and mf._remove_record_on_delete
 
-        NOTE(follow-up): the merge runs row-by-row over
-        ``data.to_pydict()`` / ``pa.Table.from_pydict``. Arrow types
-        with non-trivial Python representations (Decimal128 with
-        specific precision/scale, timestamps with timezone or
-        sub-millisecond units, durations, deeply nested structs) can
-        drift across this round-trip. A columnar merge implementation
-        would close the gap and is tracked as a follow-up; until
-        then, partial-update on those types should be avoided in
-        pypaimon.
-        """
+    def _fold_run(
+        self,
+        run: List[dict],
+        pooled_kv: KeyValue,
+        col_names: List[str],
+    ) -> Optional[KeyValue]:
+        self._merge_function.reset()
+        for r in run:
+            pooled_kv.replace(self._row_to_tuple(r, col_names))
+            self._merge_function.add(pooled_kv)
+        return self._merge_function.get_result()
+
+    def _fold_pending_by_pk(self, data: pa.Table) -> List[pa.Table]:
         n = data.num_rows
         if n < 2 and self._sparse_value_schema is None:
             # Single-row buffer cannot have duplicates; sidestep the
             # row-by-row pyarrow round-trip in the common streaming case.
-            return data
+            return [data] if n > 0 else []
 
         col_names = data.schema.names
         # ``to_pydict`` works on pyarrow >= 6 (Python 3.6 CI ships 6.0.1),
@@ -234,22 +268,13 @@ class KeyValueDataWriter(DataWriter):
         # _SEQUENCE_NUMBER and _VALUE_KIND columns added by
         # _add_system_fields). Everything to the right is the value side.
         value_arity = len(col_names) - key_arity - 2
+        kind_col = col_names[key_arity + 1]
 
-        # Pool one ``KeyValue`` for the whole fold. Safe because:
-        # - ``DeduplicateMergeFunction.add`` stores the kv reference; the
-        #   reused instance always carries the most recent ``replace``,
-        #   which is exactly the "latest wins" the engine wants.
-        # - ``PartialUpdateMergeFunction.add`` also stores a reference,
-        #   but ``get_result`` snapshots key + sequence into a fresh
-        #   tuple before returning, so the consumed result is decoupled
-        #   from any later ``replace`` on the pooled kv.
-        # - ``FirstRowMergeFunction.add`` ``copy()``s the first kv, so it
-        #   keeps the first row rather than tracking later ``replace``s on
-        #   the pooled kv (which would otherwise yield the last row).
-        # This drops per-row ``KeyValue``/``OffsetRow`` allocations and
-        # the resulting GC churn on large buffers.
+        # Pool one ``KeyValue`` for the whole fold.
         pooled_kv = KeyValue(key_arity, value_arity)
+        preserve_reset = self._preserves_delete_reset()
 
+        reset_rows: List[dict] = []
         merged_rows: List[dict] = []
         i = 0
         while i < n:
@@ -259,22 +284,58 @@ class KeyValueDataWriter(DataWriter):
                     self._key_tuple(rows[j], col_names, key_arity) == first_key:
                 j += 1
             run = rows[i:j]
-            self._merge_function.reset()
-            for r in run:
-                pooled_kv.replace(self._row_to_tuple(r, col_names))
-                self._merge_function.add(pooled_kv)
-            result_kv = self._merge_function.get_result()
-            if result_kv is not None:
-                merged_rows.append(
-                    self._kv_to_row(result_kv, col_names,
-                                    key_arity, value_arity))
+            split_idx = None
+            if preserve_reset and len(run) > 1:
+                for k in range(len(run) - 2, -1, -1):
+                    if run[k][kind_col] == RowKind.DELETE.value:
+                        split_idx = k
+                        break
+            if split_idx is not None:
+                # Preserve the latest DELETE before subsequent writes in an
+                # earlier L0 stage so older files still see the delete reset.
+                delete_kv = self._fold_run(
+                    run[:split_idx + 1], pooled_kv, col_names)
+                if delete_kv is not None:
+                    reset_rows.append(
+                        self._kv_to_row(delete_kv, col_names,
+                                        key_arity, value_arity))
+                tail_kv = self._fold_run(
+                    run[split_idx + 1:], pooled_kv, col_names)
+                if tail_kv is not None:
+                    merged_rows.append(
+                        self._kv_to_row(tail_kv, col_names,
+                                        key_arity, value_arity))
+            else:
+                result_kv = self._fold_run(run, pooled_kv, col_names)
+                if result_kv is not None:
+                    merged_rows.append(
+                        self._kv_to_row(result_kv, col_names,
+                                        key_arity, value_arity))
             i = j
 
-        if not merged_rows:
+        stages: List[pa.Table] = []
+        for stage_rows in (reset_rows, merged_rows):
+            if stage_rows:
+                result_dict = {name: [r[name] for r in stage_rows]
+                               for name in data.schema.names}
+                stages.append(
+                    pa.Table.from_pydict(result_dict, schema=data.schema))
+        return stages
+
+    def _merge_pending_by_pk(self, data: pa.Table) -> pa.Table:
+        """Fold same-PK runs in ``data`` using ``self._merge_function``.
+
+        ``data`` is required to already be sorted by
+        ``(primary_key, sequence.field, _SEQUENCE_NUMBER)``. ``_flush_all`` is the
+        only caller and runs ``_sort_by_primary_key`` immediately
+        before this method, so the precondition holds.
+        """
+        stages = self._fold_pending_by_pk(data)
+        if not stages:
             return data.slice(0, 0)
-        result_dict = {name: [r[name] for r in merged_rows]
-                       for name in data.schema.names}
-        return pa.Table.from_pydict(result_dict, schema=data.schema)
+        if len(stages) == 1:
+            return stages[0]
+        return pa.concat_tables(stages)
 
     @staticmethod
     def _key_tuple(row: dict, col_names: List[str], key_arity: int) -> tuple:

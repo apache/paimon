@@ -44,7 +44,10 @@ from pypaimon.execution.python.read.reader.aggregate.aggregators import (
     NAME_LAST_VALUE,
     NAME_PRIMARY_KEY,
 )
-from pypaimon.execution.python.read.reader.aggregate.field_aggregator import FieldAggregator
+from pypaimon.execution.python.read.reader.aggregate.field_aggregator import (
+    FieldAggregator,
+    FieldIgnoreRetractAgg,
+)
 from pypaimon.schema.data_types import DataField
 from pypaimon.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
@@ -153,6 +156,19 @@ class AggregateMergeFunction:
                 "value_field_names length {} does not match value_arity {}".format(
                     len(value_field_names), value_arity)
             )
+        if remove_record_on_delete:
+            for i, agg in enumerate(field_aggregators):
+                if isinstance(agg, FieldIgnoreRetractAgg):
+                    field_ref = (
+                        value_field_names[i]
+                        if value_field_names is not None
+                        else "<field>"
+                    )
+                    raise ValueError(
+                        "aggregation.remove-record-on-delete and fields.{}.ignore-retract "
+                        "have conflicting behavior so should not be enabled at the same time.".format(
+                            field_ref)
+                    )
         self._key_arity = key_arity
         self._value_arity = value_arity
         self._field_aggregators = field_aggregators

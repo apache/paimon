@@ -30,6 +30,9 @@ import unittest
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.read.reader.aggregate import (create_field_aggregator)
+from pypaimon.execution.python.read.reader.aggregate.field_aggregator import (
+    FieldIgnoreRetractAgg,
+)
 from pypaimon.execution.python.read.reader.aggregation_merge_function import (
     AggregateMergeFunction,
     build_field_aggregators,
@@ -379,6 +382,26 @@ class AggregateMergeFunctionTest(unittest.TestCase):
         result = mf.get_result()
         self.assertEqual(result.value_row_kind_byte, RowKind.INSERT.value)
         self.assertEqual(_result_value(result), (2, 5))
+
+    def test_remove_record_on_delete_conflicts_with_ignore_retract(self):
+        options = CoreOptions(Options({
+            "aggregation.remove-record-on-delete": "true",
+            "fields.v.ignore-retract": "true",
+        }))
+        with self.assertRaisesRegex(ValueError, "have conflicting behavior"):
+            create_field_aggregator(AtomicType("BIGINT"), "v", "sum", options=options)
+
+        with self.assertRaisesRegex(ValueError, "have conflicting behavior"):
+            AggregateMergeFunction(
+                key_arity=1,
+                value_arity=2,
+                field_aggregators=[
+                    _make_agg("primary_key", "BIGINT", "id"),
+                    FieldIgnoreRetractAgg(_make_agg("sum", "BIGINT", "v")),
+                ],
+                value_field_names=["id", "v"],
+                remove_record_on_delete=True,
+            )
 
 
 class ResolveAggFuncNameTest(unittest.TestCase):

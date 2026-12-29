@@ -34,8 +34,15 @@ import pyarrow as pa
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
+from pypaimon.execution.python.read.reader.aggregate import create_field_aggregator
+from pypaimon.execution.python.read.reader.aggregation_merge_function import AggregateMergeFunction
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import (DeduplicateMergeFunction)
 from pypaimon.execution.python.read.reader.partial_update_merge_function import (PartialUpdateMergeFunction)
+from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import (
+    ReducerMergeFunctionWrapper,
+)
+from pypaimon.schema.data_types import AtomicType
+from pypaimon.table.row.row_kind import RowKind
 from pypaimon.execution.python.write.writer.key_value_data_writer import KeyValueDataWriter
 from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer
 
@@ -421,6 +428,69 @@ class WriteMergeBufferTest(unittest.TestCase):
         flushed_ids = [r['id'] for c in writer.written_chunks
                        for r in c.to_pylist()]
         self.assertEqual(sorted(flushed_ids), [r['id'] for r in rows])
+
+    def test_aggregation_delete_then_reinsert_splits_reset_stage_and_retries(self):
+        schema = pa.schema([
+            pa.field('_KEY_id', pa.int64(), nullable=False),
+            pa.field('_SEQUENCE_NUMBER', pa.int64(), nullable=False),
+            pa.field('_VALUE_KIND', pa.int8(), nullable=False),
+            pa.field('id', pa.int64(), nullable=False),
+            pa.field('total', pa.int64()),
+        ])
+        options = CoreOptions(Options({'aggregation.remove-record-on-delete': 'true'}))
+        mf = ReducerMergeFunctionWrapper(AggregateMergeFunction(
+            key_arity=1,
+            value_arity=2,
+            field_aggregators=[
+                create_field_aggregator(AtomicType('BIGINT'), 'id', 'primary_key', options=options),
+                create_field_aggregator(AtomicType('BIGINT'), 'total', 'sum', options=options),
+            ],
+            remove_record_on_delete=True,
+        ))
+
+        class _FailOnSecondStage(_Harness):
+            failed = False
+
+            def _write_data_to_file(self, chunk):
+                if not self.failed and len(self.written_chunks) == 1:
+                    self.failed = True
+                    raise IOError('transient storage failure')
+                super()._write_data_to_file(chunk)
+
+        writer = _FailOnSecondStage(mf)
+        data = pa.Table.from_pylist([
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.DELETE.value,
+             'id': 1, 'total': 10},
+            {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 1, 'total': 3},
+            {'_KEY_id': 2, '_SEQUENCE_NUMBER': 3, '_VALUE_KIND': RowKind.INSERT.value,
+             'id': 2, 'total': 20},
+        ], schema=schema)
+        writer._buffer.append(data)
+
+        with self.assertRaises(IOError):
+            writer._flush_all()
+
+        self.assertEqual(len(writer.written_chunks), 1)
+        self.assertEqual(
+            writer.written_chunks[0].to_pylist(),
+            [{'_KEY_id': 1, '_SEQUENCE_NUMBER': 1, '_VALUE_KIND': RowKind.DELETE.value,
+              'id': 1, 'total': 10}],
+        )
+        self.assertEqual(writer._buffer.num_rows, 2)
+
+        writer._flush_all()
+        self.assertTrue(writer._buffer.is_empty)
+        self.assertEqual(len(writer.written_chunks), 2)
+        self.assertEqual(
+            writer.written_chunks[1].to_pylist(),
+            [
+                {'_KEY_id': 1, '_SEQUENCE_NUMBER': 2, '_VALUE_KIND': RowKind.INSERT.value,
+                 'id': 1, 'total': 3},
+                {'_KEY_id': 2, '_SEQUENCE_NUMBER': 3, '_VALUE_KIND': RowKind.INSERT.value,
+                 'id': 2, 'total': 20},
+            ],
+        )
 
 
 class KeyValueWriteBufferTest(unittest.TestCase):

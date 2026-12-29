@@ -292,6 +292,70 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
         )
 
     @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_reinsert_in_same_write_batch(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('max_score', pa.int64()),
+            ('op', pa.string()),
+        ])
+        for mode in ('single_write_arrow', 'two_write_arrows_single_commit'):
+            with self.subTest(mode=mode):
+                table = self._create_rowkind_table(f'agg_rrod_{mode}', pa_schema, {
+                    'fields.total.aggregate-function': 'sum',
+                    'fields.max_score.aggregate-function': 'max',
+                    'aggregation.remove-record-on-delete': 'true',
+                })
+                self._write_rows(table, pa_schema, [
+                    {'id': 1, 'total': 10, 'max_score': 100, 'op': '+I'},
+                    {'id': 2, 'total': 20, 'max_score': 50, 'op': '+I'},
+                ])
+                wb = table.new_batch_write_builder()
+                w, c = wb.new_write(), wb.new_commit()
+                try:
+                    if mode == 'single_write_arrow':
+                        w.write_arrow(pa.Table.from_pylist([
+                            {'id': 1, 'total': 10, 'max_score': 100, 'op': '-D'},
+                            {'id': 1, 'total': 3, 'max_score': 7, 'op': '+I'},
+                            {'id': 2, 'total': 5, 'max_score': 60, 'op': '+I'},
+                        ], schema=pa_schema))
+                    else:
+                        w.write_arrow(pa.Table.from_pylist([
+                            {'id': 1, 'total': 10, 'max_score': 100, 'op': '-D'},
+                        ], schema=pa_schema))
+                        w.write_arrow(pa.Table.from_pylist([
+                            {'id': 1, 'total': 3, 'max_score': 7, 'op': '+I'},
+                            {'id': 2, 'total': 5, 'max_score': 60, 'op': '+I'},
+                        ], schema=pa_schema))
+                    c.commit(w.prepare_commit())
+                finally:
+                    w.close()
+                    c.close()
+
+                self.assertEqual(
+                    self._read_without_op(table, ['id', 'total', 'max_score']),
+                    [
+                        {'id': 1, 'total': 3, 'max_score': 7},
+                        {'id': 2, 'total': 25, 'max_score': 60},
+                    ],
+                )
+
+                # Separate-commit delete + reinsert against a previously committed key.
+                self._write_rows(table, pa_schema, [
+                    {'id': 1, 'total': 3, 'max_score': 7, 'op': '-D'},
+                ])
+                self._write_rows(table, pa_schema, [
+                    {'id': 1, 'total': 4, 'max_score': 9, 'op': '+I'},
+                ])
+                self.assertEqual(
+                    self._read_without_op(table, ['id', 'total', 'max_score']),
+                    [
+                        {'id': 1, 'total': 4, 'max_score': 9},
+                        {'id': 2, 'total': 25, 'max_score': 60},
+                    ],
+                )
+
+    @pytest.mark.usefixtures("python_catalog")
     def test_remove_record_on_delete_update_before_still_retracts(self):
         pa_schema = pa.schema([
             pa.field('id', pa.int64(), nullable=False),
@@ -335,6 +399,20 @@ class AggregationMergeEngineE2ETest(unittest.TestCase):
             self._read_without_op(table, ['id', 'total']),
             [{'id': 2, 'total': 7}],
         )
+
+    @pytest.mark.usefixtures("python_catalog")
+    def test_remove_record_on_delete_rejects_ignore_retract(self):
+        pa_schema = pa.schema([
+            pa.field('id', pa.int64(), nullable=False),
+            ('total', pa.int64()),
+            ('op', pa.string()),
+        ])
+        with self.assertRaisesRegex(ValueError, 'have conflicting behavior'):
+            self._create_rowkind_table('agg_rrod_ignore_retract_conflict', pa_schema, {
+                'fields.total.aggregate-function': 'sum',
+                'fields.total.ignore-retract': 'true',
+                'aggregation.remove-record-on-delete': 'true',
+            })
 
     @pytest.mark.usefixtures("python_catalog")
     def test_unsupported_stream_write_rejected_at_construction(self):

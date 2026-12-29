@@ -26,6 +26,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.schema.schema_change import SchemaChange
 
 
 class FileStoreTableTest(unittest.TestCase):
@@ -133,6 +134,32 @@ class FileStoreTableTest(unittest.TestCase):
                 for value in unchanged:
                     with self.subTest(table=table.identifier, value=value, copy=copy.__name__):
                         copy({key: value})
+
+        row = pa.table({
+            'user_id': [1],
+            'item_id': [10],
+            'behavior': ['click'],
+            'dt': ['2026-01-01'],
+        }, schema=self.pa_schema)
+        for table in (disabled, enabled):
+            wb = table.new_batch_write_builder()
+            w, c = wb.new_write(), wb.new_commit()
+            try:
+                w.write_arrow(row)
+                c.commit(w.prepare_commit())
+            finally:
+                w.close()
+                c.close()
+
+        expected_alter_msg = f"Change '{key}' is not supported yet."
+        for table, new_values in [(disabled, ["true", "false"]), (enabled, ["false", "TRUE"])]:
+            for new_value in new_values:
+                with self.subTest(table=table.identifier, change="SetOption", value=new_value):
+                    with self.assertRaisesRegex(RuntimeError, expected_alter_msg):
+                        self.catalog.alter_table(table.identifier, [SchemaChange.set_option(key, new_value)])
+            with self.subTest(table=table.identifier, change="RemoveOption"):
+                with self.assertRaisesRegex(RuntimeError, expected_alter_msg):
+                    self.catalog.alter_table(table.identifier, [SchemaChange.remove_option(key)])
 
     def test_copy_without_time_travel_preserves_resolved_schema(self):
         current_schema = self.table.table_schema
