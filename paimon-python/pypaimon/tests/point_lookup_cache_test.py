@@ -28,6 +28,8 @@ import pyarrow as pa
 from pypaimon.execution.python.read.reader import format_pyarrow_reader
 from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPyArrowReader
 from pypaimon.execution.python.read.table_read import PythonTableRead
+from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.row.blob import BlobDescriptor
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolutionTestBase
 
@@ -84,6 +86,61 @@ class PointLookupCacheTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestC
             self.assertEqual([{'sample_id': 11, '_ROW_ID': 0}], scan([11]))
             self.assertEqual([{'sample_id': 44, '_ROW_ID': 3}], scan([44]))
             self.assertEqual([('sample_id',)] * 3, loads)
+
+    def test_unindexed_media_lookups_reuse_only_integer_inputs(self):
+        table = self._table().copy({'scan.snapshot-id': '1'})
+
+        def query(view, keys, column='payload'):
+            builder = view.new_read_builder().with_projection(['sample_id', column])
+            pb = builder.new_predicate_builder()
+            if not keys:
+                builder.with_filter(pb.greater_than('sample_id', 0))
+            elif len(keys) == 1:
+                builder.with_filter(pb.equal('sample_id', keys[0]))
+            else:
+                builder.with_filter(pb.is_in('sample_id', keys))
+            splits = builder.new_scan().plan().splits()
+            self.assertFalse(any(isinstance(split, IndexedSplit) for split in splits))
+            return builder.new_read().to_arrow(splits, parallelism=1).to_pydict()
+
+        cache = format_pyarrow_reader._PointLookupCache
+        original = cache.get_all
+        hits = []
+
+        def get_all(instance, keys):
+            groups = original(instance, keys)
+            hits.append(groups is not None)
+            return groups
+
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(table.file_io)), \
+                patch.object(cache, 'get_all', get_all):
+            self.assertEqual([0], query(table, [11], '_ROW_ID')['_ROW_ID'])
+            self.assertEqual([b'b', b'd'], query(table, [44, 22])['payload'])
+            self.assertEqual([], query(table, [33])['payload'])
+            self.assertEqual([False, True, True], hits)
+            self.assertEqual([11, 22, 44], query(table, [])['sample_id'])
+            self.assertEqual([False, True, True], hits)
+
+            # Each pinned table instance owns its cache, including descriptor mode.
+            descriptors = table.copy({'blob-as-descriptor': 'true'})
+            for key in (22, 44):
+                result = query(descriptors, [key])
+                self.assertEqual([key], result['sample_id'])
+                self.assertEqual(1, BlobDescriptor.deserialize(result['payload'][0]).length)
+            self.assertEqual([False, True, True, False, True], hits)
+
+    def test_only_standalone_blob_fields_can_bypass_the_integer_check(self):
+        from pypaimon.schema.data_types import ArrayType, DataField
+
+        table = self._table().copy({'scan.snapshot-id': '1'})
+        reader = self._reader(table)
+        reader.read_fields = table.fields
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(table.file_io)):
+            for option in ('blob_descriptor_fields', 'blob_view_fields', 'video_frame_fields'):
+                with patch.object(table.options, option, return_value={'payload'}):
+                    self.assertIsNone(PythonTableRead._lookup_cache(reader), option)
+            reader.read_fields = [table.fields[0], DataField(1, 'payload', ArrayType(True, table.fields[1].type))]
+            self.assertIsNone(PythonTableRead._lookup_cache(reader))
 
     @staticmethod
     def _reader(table):

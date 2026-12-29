@@ -590,14 +590,25 @@ class PythonTableRead:
                 or reader._post_merge_filter is not None):
             return None
 
-        from pypaimon.schema.data_types import AtomicType
+        from pypaimon.schema.data_types import AtomicType, is_blob_type
         from pypaimon.table.special_fields import SpecialFields
+        table = reader.table
         fields = reader.read_fields
-        if (SpecialFields.ROW_ID not in fields or len(fields) < 2
-                or any(not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT') for f in fields)):
+        if len(fields) < 2:
+            return None
+        if any(is_blob_type(f.type) for f in fields):
+            # Only separately stored BLOBs bypass Parquet. Inline descriptors
+            # and views must still pass the integer-only check below.
+            inline = (table.options.blob_descriptor_fields() | table.options.blob_view_fields()
+                      | table.options.video_frame_fields())
+            fields = [f for f in fields if f.name in inline or not is_blob_type(f.type)]
+            if not fields or fields == [SpecialFields.ROW_ID]:
+                return None
+        elif SpecialFields.ROW_ID not in fields:
+            return None
+        if any(not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT') for f in fields):
             return None
 
-        table = reader.table
         split = reader.split
         snapshot_id = table.options.get(CoreOptions.SCAN_SNAPSHOT_ID)
         if (snapshot_id is None or split.snapshot_id != snapshot_id or table.options.query_auth_enabled
