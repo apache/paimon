@@ -257,45 +257,15 @@ class FileStoreTableTest(unittest.TestCase):
         self.assertIn("pure numeric", str(context.exception))
 
     def test_branch_manager_with_catalog_loader(self):
-        """Test that branch_manager returns CatalogBranchManager when catalog loader is available."""
-        from unittest.mock import MagicMock
         from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.catalog.catalog_loader import CatalogLoader
+        from pypaimon.table.file_store_table import FileStoreTable
 
-        # Create mock catalog
-        mock_catalog = MagicMock()
-        mock_catalog.list_branches.return_value = []
-
-        # Create mock catalog loader that implements CatalogLoader interface
-        class MockCatalogLoader(CatalogLoader):
-            def load(self):
-                return mock_catalog
-
-        # Create a new table with catalog environment
-        catalog_environment = CatalogEnvironment(
-            identifier=self.table.identifier,
-            uuid=None,
-            catalog_loader=MockCatalogLoader(),
-            supports_version_management=True
-        )
-
-        # Save original catalog environment
-        original_env = self.table.catalog_environment
-
-        try:
-            # Replace catalog environment
-            self.table.catalog_environment = catalog_environment
-
-            # Get branch manager
-            branch_manager = self.table.branch_manager()
-
-            # Verify it returns CatalogBranchManager
-            self.assertIsInstance(branch_manager, CatalogBranchManager)
-
-        finally:
-            # Restore original catalog environment
-            self.table.catalog_environment = original_env
+        env = CatalogEnvironment(identifier=self.table.identifier, catalog_loader=mock.Mock(),
+                                 supports_version_management=True)
+        table = FileStoreTable(self.table.file_io, self.table.identifier, self.table.table_path,
+                               self.table.table_schema, env)
+        self.assertIsInstance(table.branch_manager(), CatalogBranchManager)
 
     def test_changelog_manager(self):
         """Test that FileStoreTable has changelog_manager method."""

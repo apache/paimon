@@ -42,7 +42,6 @@ def _table_read(limit=None):
     read._reader_type = NativeTableRead
     read.table = Mock()
     read.table.is_primary_key_table = False
-    read.table.catalog_environment.table_query_auth.return_value = None
     read.table.options.read_batch_size.return_value = 1024
     read.table.options.sequence_field.return_value = []
     read.table.options.file_format.return_value = 'parquet'
@@ -902,8 +901,7 @@ def test_read_pruning_blob_limit_allows_predicate(layout):
     batch = pa.record_batch(
         [pa.array([b'selected'], type=pa.large_binary())], names=['payload'])
 
-    with patch('pypaimon.execution.native.table._catalog_metastore', return_value='rest'), \
-            patch('pypaimon.execution.native.read.table_read.native_read', return_value=_stream(batch)) as native:
+    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=_stream(batch)) as native:
         actual = list(NativeTableRead(read).read_batches(
             [split]))
 
@@ -911,64 +909,6 @@ def test_read_pruning_blob_limit_allows_predicate(layout):
     native.assert_called_once()
     assert native.call_args.args[0].predicate is read.predicate
     assert native.call_args.args[0].limit == 1
-
-
-@pytest.mark.parametrize('limit', [None, 1])
-def test_read_blob_view_rejects_filesystem(limit):
-    read = _blob_table_read(limit=limit)
-    read.table.options.data_evolution_enabled.return_value = True
-    read.table.options.blob_view_fields.return_value = {'payload'}
-    read.predicate = Mock()
-    split = _Split('payload.parquet')
-    split._native_split = object()
-    split.merged_row_count = Mock(return_value=2)
-
-    with patch('pypaimon.execution.native.table._catalog_metastore', return_value='filesystem'), \
-            patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            NativeTableRead(read).read_batches(
-                [split])
-
-    native.assert_not_called()
-
-
-def test_blob_view_support_keeps_catalogless_tables_native():
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.execution.native.table import validate_native_blob_view
-    options = Mock()
-    options.blob_view_fields.return_value = {'payload'}
-    options.blob_view_resolve_enabled.return_value = True
-    table = Mock(
-        options=options,
-        catalog_environment=CatalogEnvironment.empty())
-    validate_native_blob_view(table, ['payload'])
-
-
-def test_read_blob_view_rejects_missing_rest_loader():
-    from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
-    from pypaimon.common.identifier import Identifier
-    from pypaimon.common.options import Options
-    read = _blob_table_read()
-    read.table.catalog_environment = CatalogEnvironment(
-        identifier=Identifier.create('default', 'view'),
-        catalog_context=CatalogContext.create_from_options(Options({
-            'metastore': 'rest',
-        })),
-        rest_table_response='{}')
-    read.table.options.blob_view_fields.return_value = {'payload'}
-    read.table.options.blob_view_resolve_enabled.return_value = True
-    split = _Split('payload.parquet')
-    split._native_split = object()
-    split.merged_row_count = Mock(return_value=2)
-
-    with patch(
-            'pypaimon.execution.native.read.table_read.native_read') as native:
-        with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            NativeTableRead(read).read_batches(
-                [split])
-
-    native.assert_not_called()
 
 
 def test_read_pruning_descriptor_limit_allows_non_blob_predicate():

@@ -26,7 +26,6 @@ from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
 from pypaimon.management.permission_management import PermissionManagement
 from pypaimon.management.policy_management import PolicyManagement
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_loader import CatalogLoader
 from pypaimon.catalog.catalog_utils import (
     check_function_name, check_not_branch, check_not_system_database, check_not_system_table,
@@ -209,20 +208,12 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         schema = TableSchema.from_json(native.schema_json())
         kind = native.table_type()
         path = native.location()
-        if self._rest:
-            external = native.is_external()
-            standalone = external and kind not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)
-            environment = CatalogEnvironment(
-                identifier, native.uuid(), None if standalone else self._loader,
-                supports_version_management=True, catalog_context=self.context)
-        else:
-            # Retain the warehouse URI for local paths, including the file: scheme.
-            if (self._filesystem and not relative_local_path(native_filesystem_path(self.warehouse))
-                    and kind not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)):
-                path = self.get_table_path(identifier)
-            environment = CatalogEnvironment(identifier=identifier, catalog_loader=self._loader)
-        return RustTable(RustFileIO(native, self.catalog_options), identifier, path, schema, environment,
-                         table_type=kind, native=native)
+        # Retain the warehouse URI for local paths, including the file: scheme.
+        if (self._filesystem and not relative_local_path(native_filesystem_path(self.warehouse))
+                and kind not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)):
+            path = self.get_table_path(identifier)
+        return RustTable(RustFileIO(native, self.catalog_options), identifier, path, schema,
+                         catalog_loader=self._loader, table_type=kind, native=native)
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
         return TableSchema.from_json(self._native.get_table(native_identifier(identifier)).schema_json())
@@ -530,23 +521,6 @@ def native_filesystem_path(path):
 
 def relative_local_path(path):
     return not os.path.isabs(path) and not urlsplit(path).scheme
-
-
-def native_file_io_supported(file_io, *, rest=False):
-    # Respect Python FileIO extensions and per-instance hooks, including
-    # overrides on the cache itself as well as its delegate.
-    hooks = ('exists', 'list_status', 'rename', 'delete', 'delete_quietly', 'read_file_utf8',
-             'overwrite_file_utf8', 'new_input_stream', 'new_output_stream', 'try_to_write_atomic', 'mkdirs')
-    if type(file_io) is not RustFileIO:
-        from pypaimon.common.native_support import python_file_io
-        binding = python_file_io(file_io)
-        delegate = binding.delegate
-        if type(delegate) is not RustFileIO and not binding.supports_catalog(rest=rest):
-            return False
-        if delegate is not file_io and any(name in vars(file_io) for name in hooks):
-            return False
-        file_io = delegate
-    return not any(name in vars(file_io) for name in hooks)
 
 
 def schema_json(schema):

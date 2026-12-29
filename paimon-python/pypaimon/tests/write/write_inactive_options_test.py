@@ -55,7 +55,7 @@ def test_inactive_changelog_format_qualifies_for_native_write(
     table = _table(rest_client, primary_key, producer)
     native_table = Mock()
     with patch(
-            'pypaimon.execution.native.write.native_write.create_native_write_table',
+            'pypaimon.execution.native.write.native_write._native_table',
             return_value=native_table) as create:
         writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
     from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
@@ -74,7 +74,7 @@ def test_inactive_changelog_format_qualifies_for_native_write(
 def test_active_avro_input_changelog_uses_native_writer(
         rest_client, stream, partition):
     table = _table(rest_client, True, 'input')
-    with patch('pypaimon.execution.native.write.native_write.create_native_write_table') as create:
+    with patch('pypaimon.execution.native.write.native_write._native_table') as create:
         writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
         assert writer is not None
     create.assert_called_once_with(table)

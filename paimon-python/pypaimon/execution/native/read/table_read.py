@@ -23,7 +23,6 @@ import pyarrow as pa
 
 from pypaimon.read.read_support import close_read_source, read_row_ids
 from pypaimon.execution.native import runtime
-from pypaimon.execution.native.table import validate_native_blob_view
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
 
@@ -152,11 +151,6 @@ class NativeTableRead:
         read = self._read
         read._resolve_blob_parallelism(blob_parallelism)
         parallelism = read._resolve_parallelism(parallelism)
-        from pypaimon.read.push_down_utils import predicate_field_names
-        names = {field.name for field in read.read_type}
-        if read.predicate is not None:
-            names.update(predicate_field_names(read.predicate))
-        validate_native_blob_view(read.table, names)
         from pypaimon_rust import Plan
         if not isinstance(splits, Plan):
             from pypaimon.execution.native.read.split_adapter import read_split
