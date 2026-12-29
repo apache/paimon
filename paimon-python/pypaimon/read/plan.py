@@ -36,6 +36,13 @@ class Plan:
             return NotImplemented
         return self.snapshot_id == other.snapshot_id and self.splits() == other.splits()
 
+    def _row_id_input(self, table):
+        # A captured plan is usable until the mutable list escapes. Restricted
+        # reads need the per-split grants to validate the requested index keys.
+        if callable(self._splits) and not table.options.query_auth_enabled:
+            return self
+        return self.splits()
+
     def splits(self) -> List[Split]:
         if callable(self._splits):
             self._splits = self._splits()

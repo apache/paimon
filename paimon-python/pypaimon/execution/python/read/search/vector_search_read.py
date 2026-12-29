@@ -56,7 +56,6 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from pypaimon.execution.python.read.search.vector_scoring import Vector
-    from pypaimon.read.read_support import _ClosableArrowBatchReader
     from pypaimon.read.split import Split
     from pypaimon.read.table_read import TableRead
 
@@ -389,7 +388,7 @@ class AbstractVectorSearchReadImpl:
         metric = self._search_metric(index_type)
         workers = min(len(splits), table_read._resolve_parallelism(None, len(splits)))
         if workers <= 1:
-            source = _open_raw_batch_reader(table_read, splits)
+            source = table_read._to_managed_arrow_batch_reader(splits)
         else:
             source = closing(_parallel_raw_batches(table_read, splits, workers))
 
@@ -633,11 +632,8 @@ class AbstractVectorSearchReadImpl:
         return [_scored_result(heap) for heap in heaps]
 
     def _score_refine_splits(self, table_read, splits, queries_by_row, query_vectors):
-        from pypaimon.read.read_support import _ClosableArrowBatchReader
-
         heaps = [[] for _ in query_vectors]
-        reader, batches = table_read._new_arrow_batch_reader(splits)
-        with _ClosableArrowBatchReader(reader, batches) as batch_reader:
+        with table_read._to_managed_arrow_batch_reader(splits) as batch_reader:
             for batch in batch_reader:
                 row_ids = batch.column(SpecialFields.ROW_ID.name).to_pylist()
                 vectors = batch.column(self._vector_column.name)
@@ -835,11 +831,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return [_scored_result(heap) for heap in heaps]
 
     def _score_raw_splits(self, table_read, splits, queries):
-        from pypaimon.read.read_support import _ClosableArrowBatchReader
-
-        reader, batches = table_read._new_arrow_batch_reader(splits)
-        # Close the underlying iterator as well if scoring fails mid-batch.
-        with _ClosableArrowBatchReader(reader, batches) as batch_reader:
+        with table_read._to_managed_arrow_batch_reader(splits) as batch_reader:
             return self._score_raw_batch_queries(batch_reader, queries)
 
     def _score_raw_batch_queries(self, batches, queries):
@@ -857,13 +849,6 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
                         _offer_score(heap, self._limit, row_id, score)
             del batch, row_ids, vectors
         return [_scored_result(heap) for heap in heaps]
-
-
-def _open_raw_batch_reader(table_read: "TableRead", splits: "List[Split]") -> "_ClosableArrowBatchReader":
-    from pypaimon.read.read_support import _ClosableArrowBatchReader
-
-    reader, source = table_read._new_arrow_batch_reader(splits)
-    return _ClosableArrowBatchReader(reader, source)
 
 
 def _parallel_raw_batches(
@@ -902,7 +887,7 @@ def _open_prefetched_batches(
 ) -> "_BatchStream":
     """Open on the caller thread and register cleanup before submitting the first read."""
     reader_scope = streams.enter_context(ExitStack())
-    reader = reader_scope.enter_context(_open_raw_batch_reader(table_read, splits))
+    reader = reader_scope.enter_context(table_read._to_managed_arrow_batch_reader(splits))
     batches = _read_one_batch_ahead(reader, reader_scope.close)
     return streams.enter_context(closing(batches))
 

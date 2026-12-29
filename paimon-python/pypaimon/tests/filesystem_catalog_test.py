@@ -156,7 +156,7 @@ class FileSystemCatalogTest(unittest.TestCase):
         self.assertEqual(["target"], other.list_tables("db"))
 
     def test_s3_filesystem_catalog_with_paimon_options(self):
-        with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
+        with patch("pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({
                 "native.enabled": False,
                 "warehouse": "s3://bucket/warehouse",
@@ -179,7 +179,7 @@ class FileSystemCatalogTest(unittest.TestCase):
             self.assertFalse(kwargs["force_virtual_addressing"])
 
     def test_s3_filesystem_catalog_with_legacy_options(self):
-        with patch("pypaimon.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
+        with patch("pypaimon.execution.python.filesystem.pyarrow_file_io.pafs.S3FileSystem") as s3_file_system:
             CatalogFactory.create({
                 "native.enabled": False,
                 "warehouse": "s3://bucket/warehouse",

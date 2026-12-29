@@ -123,6 +123,13 @@ class PackagingTest(unittest.TestCase):
         execution_files = (
             "pypaimon/common/transform_schema.py",
             "pypaimon/filesystem/vortex_utils.py",
+            "pypaimon/filesystem/pvfs.py",
+            "pypaimon/common/uri_utils.py",
+            "pypaimon/execution/python/filesystem/factory.py",
+            "pypaimon/execution/python/filesystem/local_file_io.py",
+            "pypaimon/execution/python/filesystem/pyarrow_file_io.py",
+            "pypaimon/execution/python/filesystem/source_file_io.py",
+            "pypaimon/execution/python/filesystem/vortex_utils.py",
             "pypaimon/execution/python/write/format_file_writer.py",
             "pypaimon/table/source/search_execution.py",
             "pypaimon/ray/search_execution.py",

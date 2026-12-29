@@ -25,7 +25,6 @@ from pypaimon.common.options import Options
 from pypaimon.multimodal.rosbag.loader import _load_rosbag_manifests
 from pypaimon.multimodal.rosbag.source import _discover_rosbag_sources
 from pypaimon.multimodal.source_utils import (
-    _SourceFileIO,
     _validated_source_options,
     _validate_source_kerberos,
 )
@@ -97,7 +96,8 @@ def load_from_rosbag(
     path_values = _path_values(paths)
     options = _validated_source_options(source_options)
     _validate_source_kerberos(path_values, options, source_name="ROSBag")
-    source_file_io = _SourceFileIO(Options(options))
+    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
+    source_file_io = SourceFileIO(Options(options))
     try:
         manifests = _discover_rosbag_sources(
             path_values,

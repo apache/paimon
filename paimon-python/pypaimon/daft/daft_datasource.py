@@ -323,6 +323,7 @@ class _PaimonPKSplitTask(DataSourceTask):
                     blob_io_config_bytes,
                     self._array_blob_column_names,
                     self._map_blob_column_names,
+                    file_io=table.file_io,
                 )
             rb = RecordBatch.from_arrow_record_batches([batch], batch.schema)
             if has_blob_columns:
@@ -365,6 +366,8 @@ def _convert_blob_columns(
     io_config_bytes: bytes | None = None,
     array_blob_column_names: set[str] | None = None,
     map_blob_column_names: set[str] | None = None,
+    *,
+    file_io=None,
 ) -> pa.RecordBatch:
     """Replace serialized BlobDescriptor columns with the File physical struct layout."""
     from pypaimon.daft.daft_blob import (
@@ -382,16 +385,16 @@ def _convert_blob_columns(
     for i, field in enumerate(batch.schema):
         col = batch.column(i)
         if field.name in blob_column_names and (pa.types.is_large_binary(field.type) or pa.types.is_binary(field.type)):
-            arrays.append(blob_column_to_file_array(col, io_config_bytes))
+            arrays.append(blob_column_to_file_array(col, io_config_bytes, file_io=file_io))
             fields.append(pa.field(field.name, FILE_PHYSICAL_TYPE, nullable=field.nullable))
         elif field.name in array_blob_column_names and (
             pa.types.is_list(field.type) or pa.types.is_large_list(field.type)
         ):
-            converted = blob_array_column_to_file_array(col, io_config_bytes)
+            converted = blob_array_column_to_file_array(col, io_config_bytes, file_io=file_io)
             arrays.append(converted)
             fields.append(pa.field(field.name, converted.type, nullable=field.nullable))
         elif field.name in map_blob_column_names and pa.types.is_map(field.type):
-            converted = blob_map_column_to_file_array(col, io_config_bytes)
+            converted = blob_map_column_to_file_array(col, io_config_bytes, file_io=file_io)
             arrays.append(converted)
             # Daft task schemas expose Map fields as nullable. PyPaimon can
             # return a non-nullable field even when its MapArray contains null

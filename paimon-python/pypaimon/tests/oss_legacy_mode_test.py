@@ -55,7 +55,7 @@ class OssLegacyModeTest(unittest.TestCase):
                 if explicit is not None:
                     options.set(OssOptions.OSS_PYTHON_IMPL, explicit)
                 expected = 'legacy' if explicit == 'legacy' else backend
-                with mock.patch('pypaimon.filesystem.pyarrow_file_io.JINDO_AVAILABLE', available), \
+                with mock.patch('pypaimon.execution.python.filesystem.pyarrow_file_io.JINDO_AVAILABLE', available), \
                         mock.patch.object(OssFileIO, '_initialize_oss_fs') as legacy, \
                         mock.patch.object(OssFileIO, '_initialize_jindo_fs') as jindo:
                     file_io = OssFileIO(TABLE_PATH, options)

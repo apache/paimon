@@ -155,7 +155,7 @@ class MultimodalTable:
             from pypaimon.multimodal.blob_read import open_blob
             from pypaimon.table.row.blob import BlobDescriptor
             from pypaimon.common.file_io import _is_local_path
-            from pypaimon.filesystem.local_file_io import LocalFileIO
+            from pypaimon.common.uri_utils import local_path
             from pypaimon.multimodal.video import (
                 _inspect_video_frames, _require_video_av, _raw_video_time_base, _remux_raw_hevc,
             )
@@ -192,12 +192,12 @@ class MultimodalTable:
             if not isinstance(video, BlobDescriptor):
                 raise ValueError("Automatic video import requires a path, URI, or BlobDescriptor.")
             _require_video_av()
-            local_path = LocalFileIO._to_file(video.uri) if _is_local_path(video.uri) else None
+            source_path = local_path(video.uri) if _is_local_path(video.uri) else None
 
             def source_state():
-                if local_path is None:
+                if source_path is None:
                     return None
-                info = os.stat(local_path)
+                info = os.stat(source_path)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Automatic video import requires a regular local file.")
                 return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -648,6 +648,7 @@ class MultimodalTable:
             fn,
             file_io=self.raw_table.file_io,
             all_blob_columns=_blob_columns(self.raw_table),
+            descriptor_columns=self.raw_table.options.blob_descriptor_fields(),
             map_blob_columns=[field.name for field in self.raw_table.fields
                               if is_map_blob_type(field.type)],
             array_blob_columns=[field.name for field in self.raw_table.fields

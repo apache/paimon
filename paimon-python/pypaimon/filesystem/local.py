@@ -15,35 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import threading
-import pyarrow.fs as pafs
-from pathlib import Path
-from pyarrow._fs import LocalFileSystem
+from pypaimon.filesystem import _legacy_import
 
-
-class PaimonLocalFileSystem(LocalFileSystem):
-    
-    rename_lock = threading.Lock()
-
-    def rename(self, src, dst):
-        try:
-            with PaimonLocalFileSystem.rename_lock:
-                dst_file_info = self.get_file_info([dst])[0]
-                if dst_file_info.type != pafs.FileType.NotFound:
-                    if dst_file_info.type == pafs.FileType.File:
-                        return False
-                    # Make it compatible with HadoopFileIO: if dst is an existing directory,
-                    # dst=dst/srcFileName
-                    src_name = Path(src).name
-                    dst = str(Path(dst) / src_name)
-                    final_dst_info = self.get_file_info([dst])[0]
-                    if final_dst_info.type != pafs.FileType.NotFound:
-                        return False
-                
-                # Perform atomic move
-                super(PaimonLocalFileSystem, self).move(src, dst)
-                return True
-        except FileNotFoundError:
-            return False
-        except (PermissionError, OSError):
-            return False
+__getattr__ = _legacy_import(__name__, "pypaimon.execution.python.filesystem.local")

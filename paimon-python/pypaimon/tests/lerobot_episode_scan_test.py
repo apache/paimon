@@ -289,7 +289,8 @@ def test_local_episode_scan(group, monkeypatch):
         scan.select("missing").to_arrow()
 
 
-def test_stream_close_releases_metadata_reader(group, monkeypatch):
+@pytest.mark.parametrize("legacy_arrow", [False, True])
+def test_stream_close_releases_metadata_reader(group, monkeypatch, legacy_arrow):
     from contextlib import contextmanager
     from pypaimon.read.table_read import TableRead
 
@@ -308,7 +309,13 @@ def test_stream_close_releases_metadata_reader(group, monkeypatch):
 
     monkeypatch.setattr(TableRead, "_to_managed_arrow_batch_reader", observe)
     scan = connect(options=opts).scan_lerobot_episodes("robot", dataset_id=dataset_id)
+    if legacy_arrow:
+        from types import SimpleNamespace
+        from pypaimon.utils import arrow_utils
+        monkeypatch.setattr(arrow_utils, "pa", SimpleNamespace(RecordBatchReader=object))
     with scan.to_arrow_batch_reader(batch_size=1) as reader:
+        if not legacy_arrow:
+            assert isinstance(reader, pa.RecordBatchReader)
         assert len(reader.read_next_batch()) == 1
         assert not closed
     assert closed == [True]

@@ -153,6 +153,7 @@ class SplitRead(ABC):
         self.nested_name_paths = nested_name_paths
         self.limit = limit
         self._blob_parallelism = 1
+        self._validate_blob_descriptors = None
         self._parquet_row_group_cache = None
         # Snapshot the raw value-side schema before _create_key_value_fields
         # wraps it, so MergeFileSplitRead can hand per-value-field nullable
@@ -197,6 +198,7 @@ class SplitRead(ABC):
             reader,
             self.table,
             prescan_reader_factory=lambda names: self._create_blob_view_prescan_reader(names),
+            validate_descriptors=self._validate_blob_descriptors,
             blob_parallelism=self._blob_parallelism,
         )
 
@@ -1365,7 +1367,7 @@ class MergeFileSplitRead(SplitRead):
             reader = LimitedRecordReader(reader, self.limit)
         if self._needs_blob_inline_convert() and not self._blob_view_prescan:
             reader = wrap_record_reader_with_blob_inline_convert(
-                reader, self, value_fields)
+                reader, self, value_fields, validate_descriptors=self._validate_blob_descriptors)
         if self.outer_extract_name_paths:
             from pypaimon.execution.python.read.reader.outer_projection_record_reader import \
                 OuterProjectionRecordReader

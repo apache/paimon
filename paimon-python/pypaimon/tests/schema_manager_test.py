@@ -1542,7 +1542,7 @@ class TestOssSchemaLookup(unittest.TestCase):
         io = Mock(spec=FileIO)
         io.exists.return_value = False
         local = SchemaManager(io, "file:///tmp/table")
-        with patch.dict("sys.modules", {"pypaimon.filesystem.oss_file_io": None}):
+        with patch.dict("sys.modules", {"pypaimon.execution.python.filesystem.oss_file_io": None}):
             self.assertIsNone(local.latest())
         io.exists.assert_called_once_with('file:///tmp/table/schema')
         io.list_status.assert_not_called()

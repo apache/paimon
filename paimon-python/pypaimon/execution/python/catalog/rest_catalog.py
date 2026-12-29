@@ -58,7 +58,7 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.function import Function, FunctionChange
 from pypaimon.management.permission_management import PermissionManagement
 from pypaimon.management.policy_management import PolicyManagement
@@ -92,7 +92,7 @@ class RESTCatalog(Catalog):
         self.fuse_enabled = self.context.options.get(FuseOptions.FUSE_ENABLED, False)
         self._fuse_resolver = None
         if self.fuse_enabled:
-            from pypaimon.filesystem.fuse_support import FusePathResolver
+            from pypaimon.execution.python.filesystem.fuse_support import FusePathResolver
             self._fuse_resolver = FusePathResolver(self.context.options, self.rest_api)
 
     def catalog_loader(self):

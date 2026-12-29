@@ -27,6 +27,31 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 
 
+def _range_session(dataset):
+    import os
+    # Older pickles lack the field, and a fork can inherit the parent
+    # session without its threads. Only synchronize the first read.
+    session = getattr(dataset, '_io_session', None)
+    pid = os.getpid()
+    if session is not None and session.pid == pid:
+        return session
+
+    from pypaimon.common import range_read_session
+    with range_read_session.SESSION_INIT_LOCK:
+        session = getattr(dataset, '_io_session', None)
+        if session is None or session.pid != pid:
+            from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+            read = getattr(dataset, 'table_read', None)
+            auto_oss = (read is not None and dataset._blob_parallelism is None
+                        and isinstance(read.table.file_io, OssFileIO))
+            session = range_read_session.RangeReadSession(
+                TableRead._MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
+            # Publish the session only after discarding any inherited cache and in-flight loads.
+            dataset._scalar_cache = None
+            dataset._io_session = session
+        return session
+
+
 def _aligned_files(read, splits, name):
     # A single aligned file at the current schema version needs no column
     # reconciliation. Leave masks, deletions, overlays and renames to the planner.
@@ -97,7 +122,8 @@ def _payloads(read, files, name, parallelism, session):
 
 
 def _scalar_rows(dataset, read, splits, files, key):
-    from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
+    from pypaimon.execution.python.read.reader.format_pyarrow_reader import (
+        _DecodedRowGroupCache, _FileFormatDatasetCache)
 
     if len(read.read_type) > 8 or any(f.type.type not in ('INT', 'BIGINT') for f in read.read_type):
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
@@ -106,7 +132,6 @@ def _scalar_rows(dataset, read, splits, files, key):
     # Concurrent first requests must share a single cache and byte budget.
     if dataset._scalar_cache is None:
         from pypaimon.common import range_read_session
-        from pypaimon.execution.python.read.reader.format_pyarrow_reader import _FileFormatDatasetCache
 
         size = 8 * 1024 * 1024
         # Never widen a restricted split to read an entire file.
@@ -115,10 +140,10 @@ def _scalar_rows(dataset, read, splits, files, key):
         with range_read_session.SESSION_INIT_LOCK:
             if dataset._scalar_cache is None:
                 dataset._scalar_cache = (_FileFormatDatasetCache(size) if whole_files
-                                         else _ParquetRowGroupCacheRequest(size))
+                                         else _DecodedRowGroupCache(size))
 
     cache = dataset._scalar_cache
-    if isinstance(cache, _ParquetRowGroupCacheRequest):
+    if isinstance(cache, _DecodedRowGroupCache):
         read._parquet_row_group_cache = cache
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
@@ -175,7 +200,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
     id_read = TableRead(read.table, None, scalar)
     # Keep the Python scalar reader responsible for partition values, types
     # and physical row IDs. Neither side needs the other's result to start.
-    session = dataset._range_session()
+    session = _range_session(dataset)
     with ThreadPoolExecutor(max_workers=1) as executor:
         pending = executor.submit(_scalar_rows, dataset, id_read, splits, files, key)
         payloads = _payloads(read, files, name, parallelism or 1, session)
@@ -185,8 +210,16 @@ def try_read_blob_batch(dataset, splits, row_ids):
     missing = {i for i in row_ids if i not in by_id or i not in payloads}
     if missing:
         raise RuntimeError("Paimon rows disappeared while reading TorchDataset: %s" % sorted(missing))
-    return [{f.name: payloads[i] if f.name == name else by_id[i][f.name] for f in fields}
-            for i in row_ids]
+    from copy import deepcopy
+    # Cached Python objects may be mutable. Arrow-based reads already build
+    # independent Python values for every occurrence after taking rows.
+    seen = set()
+    rows = []
+    for i in row_ids:
+        row = {f.name: payloads[i] if f.name == name else by_id[i][f.name] for f in fields}
+        rows.append(deepcopy(row) if i in seen else row)
+        seen.add(i)
+    return rows
 
 
 def preload_torch_descriptors(dataset, max_bytes):

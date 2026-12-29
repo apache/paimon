@@ -67,6 +67,40 @@ def _read(table):
         return sorted(builder.new_read().to_arrow(splits)['id'].to_pylist())
 
 
+def test_hive_requires_native_unless_overridden():
+    options = {'metastore': 'hive', 'native.enabled': 'false'}
+    with patch.dict(CatalogFactory.CATALOG_REGISTRY, {'hive': lambda opts: opts}):
+        assert CatalogFactory.create(options).to_map() == options
+    with pytest.raises(NotImplementedError, match='native.enabled'):
+        CatalogFactory.create(options)
+
+
+def test_hive_uses_native_table_location_and_loader(tmp_path):
+    pytest.importorskip('pypaimon_rust.datafusion')
+    fs = CatalogFactory.create({'warehouse': str(tmp_path)})
+    fs.create_database('default', True)
+    _create(fs)
+    _write(fs.get_table('default.t'), [{'id': 7}, {'id': 7}])
+
+    # Stand in for HMS with a real native table outside the configured warehouse.
+    options = {'metastore': 'hive', 'uri': 'thrift://localhost:9083', 'warehouse': str(tmp_path / 'other')}
+    with patch('pypaimon_rust.datafusion.PaimonCatalog', return_value=fs._native) as create:
+        hive = CatalogFactory.create(options)
+        create.assert_called_once_with(options, config_required=False)
+        table = hive.get_table('default.t')
+        assert table.table_path == fs.get_table('default.t').table_path
+        assert _read(table.copy({'scan.snapshot-id': '1'})) == [7, 7]
+        for key in ('scan.primary-branch', 'scan.fallback-branch'):
+            with pytest.raises(ValueError, match=key):
+                table.copy({key: 'other'})
+            with pytest.raises(ValueError, match=key):
+                CatalogFactory.create({**options, key: 'other'}).get_table('default.t')
+
+        fs.alter_table('default.t', [SchemaChange.set_option('scan.fallback-branch', 'other')])
+        with pytest.raises(ValueError, match='scan.fallback-branch'):
+            hive.get_table('default.t')
+
+
 def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalog):  # noqa: F811
     from pypaimon.schema.data_types import AtomicType
 

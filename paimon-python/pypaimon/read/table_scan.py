@@ -121,6 +121,7 @@ class TableScan(source.TableScan):
         return self._configure(self._scan_configuration.with_global_index_result(result))
 
     def with_row_ranges(self, row_ranges) -> 'TableScan':
+        """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
         request = self._scan_configuration.with_row_ranges(row_ranges)
         if self._file_scanner is not None:
             self._file_scanner._set_row_ranges(request.row_ranges)

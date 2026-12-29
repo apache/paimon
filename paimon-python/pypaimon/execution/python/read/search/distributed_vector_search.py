@@ -246,12 +246,9 @@ def _index_tasks(operation, context, splits, predicate, scalar_operation=None):
 
 
 def _search_raw_split(context, split):
-    from pypaimon.read.read_support import _ClosableArrowBatchReader
-
     table_read, column, query, limit, metric = context
     scorer = DataEvolutionVectorRead(table_read.table, limit, column, query)
-    reader, batches = table_read._new_arrow_batch_reader([split])
-    with _ClosableArrowBatchReader(reader, batches) as batch_reader:
+    with table_read._to_managed_arrow_batch_reader([split]) as batch_reader:
         return _scores(scorer._score_raw_batches(batch_reader, query, metric, reject_nan=True))
 
 
@@ -292,13 +289,10 @@ def _search_batch_index_split(context, split, scalar_filter=None):
 
 
 def _search_batch_raw_split(context, split):
-    from pypaimon.read.read_support import _ClosableArrowBatchReader
-
     table_read, column, queries, limit, metric = context
     scorer = BatchVectorSearchReadImpl(table_read.table, limit, column, queries)
     prepared = [scorer._scoring_query(q, metric) for q in queries]
-    reader, batches = table_read._new_arrow_batch_reader([split])
-    with _ClosableArrowBatchReader(reader, batches) as batch_reader:
+    with table_read._to_managed_arrow_batch_reader([split]) as batch_reader:
         return [_batch_scores(result) for result in scorer._score_raw_batch_queries(batch_reader, prepared)]
 
 

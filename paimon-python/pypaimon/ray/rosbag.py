@@ -65,8 +65,8 @@ def load_from_rosbag(
         _validate_staging_config,
     )
     from pypaimon.multimodal.rosbag.source import _discover_rosbag_sources
+    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
     from pypaimon.multimodal.source_utils import (
-        _SourceFileIO,
         _validated_source_options,
         _validate_source_kerberos,
     )
@@ -81,7 +81,7 @@ def load_from_rosbag(
     options = _validated_source_options(source_options)
     path_values = _path_values(paths)
     _validate_source_kerberos(path_values, options, source_name="ROSBag")
-    source_file_io = _SourceFileIO(Options(options))
+    source_file_io = SourceFileIO(Options(options))
     try:
         manifests = _discover_rosbag_sources(
             path_values,
@@ -122,7 +122,7 @@ def load_from_rosbag(
     )
     validated = transformed.materialize()
     from pypaimon.multimodal.rosbag.staging import _verify_manifest_members
-    source_file_io = _SourceFileIO(Options(options))
+    source_file_io = SourceFileIO(Options(options))
     try:
         for manifest in manifests:
             _verify_manifest_members(manifest, source_file_io)
@@ -182,7 +182,7 @@ class _TransformRosbagSource:
         from pypaimon.multimodal.rosbag.loader import (
             _transform_rosbag_manifest,
         )
-        from pypaimon.multimodal.source_utils import _SourceFileIO
+        from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
         try:
             from rosbags.highlevel import AnyReader
         except ImportError as error:
@@ -191,7 +191,7 @@ class _TransformRosbagSource:
                 "install 'pypaimon[ray,rosbag]'.") from error
 
         manifest = pickle.loads(batch["manifest"][0].as_py())
-        source_file_io = _SourceFileIO(Options(self.source_options))
+        source_file_io = SourceFileIO(Options(self.source_options))
         try:
             with TemporaryDirectory(
                     prefix="pypaimon_ray_rosbag_",
