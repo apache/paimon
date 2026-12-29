@@ -122,7 +122,6 @@ def _captured_split(split):
         # Format, object and raw SDK splits have no Python DataSplit view.
         return native
     if (split._source is native
-            and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files'))
             and split.snapshot_id == native.snapshot_id()
             and split.bucket_path == native.bucket_path()
             and split.total_buckets == native.total_buckets()
@@ -134,9 +133,11 @@ def _captured_split(split):
 
 def plan_split(split, prepare=None):
     """Reuse an intact native split. Respect Python edits and outer selectors."""
-    native = _captured_split(split)
-    if native is not None:
-        return native
+    # Search and mutation plans can replace the physical file and deletion lists.
+    if isinstance(split, _DataSplit) and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files')):
+        native = _captured_split(split)
+        if native is not None:
+            return native
     from pypaimon_rust.datafusion import Split
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
@@ -197,6 +198,8 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
 
 
 def read_split(split, ranges_use_row_ids):
+    # Inspecting files does not change a read selection. Re-encoding a native
+    # diff as a Java DataSplit would discard the before-image of the bucket.
     native = _captured_split(split)
     if native is not None:
         return native

@@ -846,12 +846,20 @@ def test_incremental_to_auto_tag_uses_previous_period(catalog, kind):
         options.update({'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
     table = _table(catalog, 'tag_diff', primary_key=primary, options=options)
     for idx, value in enumerate(['before', 'after', 'latest'], 1):
-        _write(table, 1000 * idx, [{'k': 1 if primary else idx, 'v': value}])
+        rows = [{'k': 1 if primary else idx, 'v': value}]
+        if primary and idx == 1:
+            rows.append({'k': 2, 'v': 'unchanged'})
+        _write(table, 1000 * idx, rows)
     table.create_tag('2026-10-23', 1)
     table.create_tag('2026-10-27', 2)
     for tag in ['2026-10-23', '2026-10-26']:
         _, rows = _read_incremental_options(table, {'incremental-to-auto-tag': tag})
         assert rows == []
-    plan, rows = _read_incremental_options(table, {'incremental-to-auto-tag': '2026-10-27'})
+    builder = table.copy({'incremental-to-auto-tag': '2026-10-27'}).new_read_builder()
+    plan = builder.new_scan().plan()
+    reader = builder.new_read()
     assert plan.snapshot_id == 2
-    assert [row['v'] for row in rows] == ['after']
+    assert reader.to_arrow(plan)['v'].to_pylist() == ['after']
+    # Inspecting metadata must preserve the before-image used to suppress unchanged keys.
+    assert plan.splits()[0].files
+    assert reader.to_arrow(plan.splits())['v'].to_pylist() == ['after']
