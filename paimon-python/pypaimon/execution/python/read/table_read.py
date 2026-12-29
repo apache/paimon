@@ -16,6 +16,7 @@
 # under the License.
 
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Iterator, List, Optional
@@ -509,7 +510,48 @@ class PythonTableRead:
         )
         sr._blob_parallelism = blob_parallelism
         sr._parquet_row_group_cache = self._resolve_row_group_cache(read._parquet_row_group_cache)
+        if sr._parquet_row_group_cache is None and isinstance(sr, DataEvolutionSplitRead):
+            sr._parquet_row_group_cache = self._lookup_cache(sr)
         return sr
+
+    @staticmethod
+    def _lookup_cache(reader):
+        """Reuse decoded integers, never matching row IDs, across lookups on a single snapshot."""
+        predicate = reader.predicate_for_reader
+        if (predicate is None or predicate.method not in ('in', 'equal')
+                or reader.row_ranges is not None or reader.limit is not None
+                or reader._post_merge_filter is not None):
+            return None
+
+        from pypaimon.schema.data_types import AtomicType
+        from pypaimon.table.special_fields import SpecialFields
+        fields = reader.read_fields
+        if (SpecialFields.ROW_ID not in fields or len(fields) < 2
+                or any(not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT') for f in fields)):
+            return None
+
+        table = reader.table
+        split = reader.split
+        snapshot_id = table.options.scan_snapshot_id()
+        if (snapshot_id is None or split.snapshot_id != snapshot_id or table.options.query_auth_enabled
+                or table.catalog_environment.rest_table_response is not None
+                or split.is_streaming or any(split.data_deletion_files or ())):
+            return None
+
+        from pypaimon.filesystem.oss_file_io import OssFileIO
+        # Limit a candidate file to at most 512 KiB of integer values.
+        if (type(table.file_io) is not OssFileIO
+                or any(f.external_path is not None or f.row_count * len(fields) > 65536 for f in split.files)):
+            return None
+
+        from pypaimon.execution.python.read.reader.format_pyarrow_reader import _PointLookupCache
+        cache = getattr(table, '_lookup_row_groups', None)
+        if cache is None:
+            cache = vars(table).setdefault('_lookup_row_groups', _PointLookupCache())
+        elif cache.pid != os.getpid():
+            # Never acquire a lock inherited from a parent thread after fork.
+            table._lookup_row_groups = cache = _PointLookupCache()
+        return cache
 
     def _build_split_read(self, split: Split, read_type=None,
                           limit: Optional[int] = None,

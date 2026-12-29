@@ -205,6 +205,28 @@ class _DecodedRowGroupCache:
             self._cache.put(key, batches, size)
 
 
+class _PointLookupCache(_DecodedRowGroupCache):
+    """Only fixed-snapshot point lookups can skip opening a fully cached file."""
+
+    def __init__(self):
+        super().__init__(8 * 1024 * 1024)
+        self.pid = os.getpid()
+
+    def __reduce__(self):
+        # Spawned workers start with an empty cache and fresh locks.
+        return type(self), ()
+
+    def get_all(self, keys):
+        """Keep complete hits alive even if another reader evicts them."""
+        groups = []
+        for key in keys:
+            batches = self._cache.get(key)
+            if batches is None or batches is self._OVERSIZED:
+                return None
+            groups.append(batches)
+        return groups
+
+
 _FILE_FORMAT_DATASET_CACHE = None
 _FILE_FORMAT_DATASET_CACHE_LOCK = threading.Lock()
 _FILE_FORMAT_DATASET_CACHE_PID = os.getpid()
@@ -587,6 +609,16 @@ class FormatPyArrowReader(RecordBatchReader):
         self._page_index_reader = None
         self._orc_file = None
         self._orc_source = None
+        if isinstance(row_group_cache, _PointLookupCache) and self._selected_parquet_row_groups:
+            columns = self._row_group_read_columns()
+            groups = row_group_cache.get_all(
+                self._row_group_cache_key(group, columns) for group in self._selected_parquet_row_groups)
+            if groups is not None:
+                # Row selections exclude scanner predicates. Keep the normal
+                # range slicer and logical projection without reopening the file.
+                select = self._select_nested_fields if self._has_nested_path else self._select_existing_fields
+                self._raw_batches = (select(batch) for group in groups for batch in group)
+                return
         if (self._bounded_variant_read
                 or has_fixed_size_lists
                 or self._selected_parquet_row_groups is not None
