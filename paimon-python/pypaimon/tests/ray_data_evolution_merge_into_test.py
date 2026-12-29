@@ -3372,14 +3372,17 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         for root, _, files in os.walk(self.warehouse):
             before.update(os.path.join(root, name) for name in files)
 
-        for data_file in plan.row_id_plan.groups[-1][2].files:
-            data_file.file_path += '.missing'
-
-        with self.assertRaises(Exception):
-            distributed_self_merge_update_apply(
-                plan,
-                num_partitions=_TEST_NUM_PARTITIONS,
-            )
+        # The worker plan captures its paths before the public groups are materialized.
+        path = plan.row_id_plan.groups[-1][2].files[0].file_path
+        os.rename(path, path + '.missing')
+        try:
+            with self.assertRaises(Exception):
+                distributed_self_merge_update_apply(
+                    plan,
+                    num_partitions=_TEST_NUM_PARTITIONS,
+                )
+        finally:
+            os.rename(path + '.missing', path)
 
         after = set()
         for root, _, files in os.walk(self.warehouse):

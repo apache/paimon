@@ -201,7 +201,8 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert index.take([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):
-        assert reader.to_arrow(index.select(index.take([0])))["id"].to_pylist() == [20]
+        indexed_read = builder.with_projection(["id", "_ROW_ID"]).new_read()
+        assert index.read(indexed_read, index.take([0])).to_pylist() == [{"id": 20, "_ROW_ID": 1}]
 
 
 def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):

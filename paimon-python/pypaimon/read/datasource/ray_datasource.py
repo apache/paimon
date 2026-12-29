@@ -29,7 +29,8 @@ from ray.data.datasource import Datasource
 
 from pypaimon.read.read_support import close_read_source
 from pypaimon.read.datasource.split_provider import (
-    SplitProvider, _chunk_metadata, _estimated_size, _split_by_size, estimate_split_size,
+    CatalogSplitProvider, PreResolvedSplitProvider, SplitProvider,
+    _chunk_metadata, _estimated_size, _split_by_size, estimate_split_size,
 )
 from pypaimon.read.split import Split
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
@@ -77,8 +78,16 @@ class RayDatasource(Datasource):
     def get_name(self) -> str:
         return f"PaimonTable({self._split_provider.display_name()})"
 
+    def _read_input(self):
+        provider = self._split_provider
+        # Custom providers and grouping hooks own the public list of Split objects.
+        if (type(provider) in (CatalogSplitProvider, PreResolvedSplitProvider)
+                and self._distribute_splits_into_equal_chunks is _split_by_size):
+            return provider.read_input()
+        return provider.splits()
+
     def estimate_inmemory_data_size(self) -> Optional[int]:
-        splits = self._split_provider.read_input()
+        splits = self._read_input()
         if not splits:
             return 0
         return _estimated_size(splits) or None
@@ -101,7 +110,7 @@ class RayDatasource(Datasource):
         # provider-method dispatch over all chunks.
         table = self._split_provider.table()
         predicate = self._split_provider.predicate()
-        splits = self._split_provider.read_input()
+        splits = self._read_input()
         limit = self._split_provider.limit()
         if per_task_row_limit is not None:
             limit = per_task_row_limit if limit is None else min(limit, per_task_row_limit)

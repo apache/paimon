@@ -36,6 +36,7 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.plan import Plan
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.table.table import Table
+from pypaimon.utils.path import to_file_io_path
 
 
 def estimate_split_size(split: Split) -> int:
@@ -60,7 +61,8 @@ def _estimated_size(splits):
 
 def _chunk_metadata(splits):
     if hasattr(splits, "estimated_size"):
-        return splits.merged_row_count(), splits.estimated_size(), splits.file_paths()
+        paths = [to_file_io_path(path) for path in splits.file_paths()]
+        return splits.merged_row_count(), splits.estimated_size(), paths
 
     # Compatibility for callers supplying their own split list.
     total_rows = 0
@@ -123,9 +125,6 @@ class SplitProvider(ABC):
     @abstractmethod
     def splits(self) -> List[Split]:
         """Return the planned splits."""
-
-    def read_input(self):
-        return self.splits()
 
     @abstractmethod
     def read_type(self):

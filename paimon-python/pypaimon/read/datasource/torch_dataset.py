@@ -442,9 +442,11 @@ class _BaseTorchIterDataset(IterableDataset):
             rows = self.splits.merged_row_count()
             if rows is not None:
                 return rows <= limit
-            # PK merging can only reduce the known number of physical rows.
-            # Other plans (e.g. format tables) may lack physical counts entirely.
-            if not self.table_read.table.is_primary_key_table:
+            # Merging and query authorization can only reduce the physical row
+            # count. Format and object splits may lack a physical count entirely.
+            from pypaimon.table.format.format_table import FormatTable
+            from pypaimon.table.object.object_table import ObjectTable
+            if self.table_read.table._table_type_name in (FormatTable._table_type_name, ObjectTable._table_type_name):
                 return False
         total_rows = 0
         for split in self.splits:

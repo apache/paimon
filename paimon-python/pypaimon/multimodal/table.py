@@ -729,9 +729,15 @@ class MultimodalTable:
             columns = list(columns)
 
         row_id_name = SpecialFields.ROW_ID.name
-        read_columns = list(dict.fromkeys(columns + [row_id_name]))
+        # Reserve _ROW_ID before a nested selector such as _ROW.ID can take its name.
+        read_columns = list(dict.fromkeys([row_id_name, *columns]))
         builder = table.new_read_builder().with_projection(read_columns)
-        plan = builder.new_scan().with_row_ranges(requested).plan()
+        if table.options.data_evolution_enabled():
+            plan = builder.new_scan().with_row_ranges(requested).plan()
+        else:
+            # A row-tracked append table supports _ROW_ID predicates but not range scans.
+            predicate = builder.new_predicate_builder().is_in(row_id_name, requested.to_pylist())
+            plan = builder.with_filter(predicate).new_scan().plan()
         batch = builder.new_read().to_arrow(plan)
 
         # Scans flatten nested paths and may omit unknown selectors. Restore
