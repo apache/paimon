@@ -597,6 +597,69 @@ class CachingCatalogTest extends CatalogTestBase {
         assertThat(catalog.listPartitions(identifier)).containsExactly(created);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"create", "createWithStatistics", "alter", "drop"})
+    public void testPartitionChangeDuringLoad(String operation) throws Exception {
+        Catalog wrapped = Mockito.mock(Catalog.class);
+        TestableCachingCatalog catalog =
+                new TestableCachingCatalog(wrapped, EXPIRATION_TTL, ticker);
+        Identifier table = new Identifier("db", "orders");
+        Map<String, String> spec = singletonMap("dt", "20260717");
+        Partition partition = new Partition(spec, 3, 300, 1, 1000, -1, false);
+        List<Partition> before =
+                operation.startsWith("create")
+                        ? emptyList()
+                        : singletonList(new Partition(spec, 1, 100, 1, 500, -1, false));
+        List<Partition> after = "drop".equals(operation) ? emptyList() : singletonList(partition);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(wrapped.listPartitions(table))
+                .thenAnswer(
+                        invocation -> {
+                            started.countDown();
+                            assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
+                            return before;
+                        })
+                .thenReturn(after);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<List<Partition>> pending = executor.submit(() -> catalog.listPartitions(table));
+            assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+            switch (operation) {
+                case "create":
+                    catalog.createPartitions(table, singletonList(spec));
+                    break;
+                case "createWithStatistics":
+                    catalog.createPartitions(
+                            table,
+                            singletonList(spec),
+                            true,
+                            singletonList(partition),
+                            false,
+                            null);
+                    break;
+                case "alter":
+                    catalog.alterPartitions(table, singletonList(partition));
+                    break;
+                case "drop":
+                    catalog.dropPartitions(table, singletonList(spec));
+                    break;
+                default:
+                    throw new AssertionError(operation);
+            }
+            // Cache the new listing before the earlier request returns.
+            assertThat(catalog.listPartitions(table)).isEqualTo(after);
+            release.countDown();
+            assertThat(pending.get(10, TimeUnit.SECONDS)).isEqualTo(before);
+            assertThat(catalog.listPartitions(table)).isEqualTo(after);
+            Mockito.verify(wrapped, Mockito.times(2)).listPartitions(table);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
     @Test
     public void testDeadlock() throws Exception {
         Catalog underlyCatalog = this.catalog;
