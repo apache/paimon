@@ -24,6 +24,9 @@ import org.apache.paimon.options.Options;
 
 import org.apache.paimon.shade.guava30.com.google.common.base.Joiner;
 
+import java.nio.charset.StandardCharsets;
+import java.util.regex.Pattern;
+
 import static org.apache.paimon.rest.RESTUtil.encodeString;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -47,6 +50,8 @@ public class ResourcePaths {
     protected static final String REGISTER = "register";
     protected static final String FUNCTIONS = "functions";
     protected static final String MODELS = "models";
+    protected static final String RESOURCES = "resources";
+    protected static final String VERSIONS = "versions";
     protected static final String FUNCTION_DETAILS = "function-details";
     protected static final String PERMISSIONS = "permissions";
     protected static final String POLICIES = "policies";
@@ -54,6 +59,11 @@ public class ResourcePaths {
     protected static final String ID = "id";
 
     private static final Joiner SLASH = Joiner.on("/").skipNulls();
+
+    // Keep this set in sync with ResourcePathSegment. Regex whitespace differs across runtimes.
+    private static final Pattern BLANK_RESOURCE_NAME =
+            Pattern.compile(
+                    "[\\u0009-\\u000D\\u001C-\\u0020\\u1680\\u2000-\\u2006\\u2008-\\u200A\\u2028\\u2029\\u205F\\u3000]*");
 
     public static String config() {
         return String.format("%s/config", V1);
@@ -64,9 +74,13 @@ public class ResourcePaths {
     }
 
     private final String prefix;
+    private final boolean validResourcePrefix;
 
     public ResourcePaths(String prefix) {
         this.prefix = encodeString(prefix);
+        // URLEncoder replaces unpaired surrogates with '?', so check the original prefix.
+        this.validResourcePrefix =
+                !prefix.isEmpty() && StandardCharsets.UTF_8.newEncoder().canEncode(prefix);
     }
 
     /** Label listing; the entity is named in the query, never in the path. */
@@ -164,6 +178,53 @@ public class ResourcePaths {
         checkArgument(value != null && !value.trim().isEmpty(), "%s must not be blank", name);
         checkArgument(
                 !".".equals(value) && !"..".equals(value), "%s must not be a dot segment", name);
+    }
+
+    @Experimental
+    public String resources(String databaseName) {
+        checkArgument(
+                validResourcePrefix, "Resource prefix must be non-empty and encodable as UTF-8.");
+        checkArgument(
+                !".".equals(prefix) && !"..".equals(prefix),
+                "Resource prefix must not be '.' or '..'.");
+        checkResourcePathSegment(databaseName);
+        return SLASH.join(database(databaseName), RESOURCES);
+    }
+
+    @Experimental
+    public String resource(String databaseName, String resourceName) {
+        checkResourcePathSegment(resourceName);
+        return SLASH.join(resources(databaseName), encodeString(resourceName));
+    }
+
+    @Experimental
+    public String resourceVersions(String databaseName, String resourceName) {
+        return SLASH.join(resource(databaseName, resourceName), VERSIONS);
+    }
+
+    @Experimental
+    public String latestResourceVersion(String databaseName, String resourceName) {
+        return SLASH.join(resourceVersions(databaseName, resourceName), "latest");
+    }
+
+    @Experimental
+    public String resourceVersion(String databaseName, String resourceName, int version) {
+        checkArgument(version >= 0, "Resource version must be non-negative.");
+        return SLASH.join(resourceVersions(databaseName, resourceName), version);
+    }
+
+    /** The same name restrictions apply to path segments and names in resource metadata. */
+    @Experimental
+    public static void checkResourcePathSegment(String value) {
+        checkArgument(
+                value != null && !BLANK_RESOURCE_NAME.matcher(value).matches(),
+                "Resource path segment must not be blank.");
+        checkArgument(
+                StandardCharsets.UTF_8.newEncoder().canEncode(value),
+                "Resource path segment must be encodable as UTF-8.");
+        checkArgument(
+                !".".equals(value) && !"..".equals(value),
+                "Resource path segment must not be '.' or '..'.");
     }
 
     public String tables(String databaseName) {
