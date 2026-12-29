@@ -3326,7 +3326,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
             self.assertEqual(batch_sizes, [2, 2, 2])
             self.assertEqual(count, 3)
-            self.assertEqual(row_ids, [1, 3, 5])
+            self.assertEqual(pa.chunked_array(row_ids, type=pa.int64()).to_pylist(), [1, 3, 5])
         finally:
             # Do not delete staged messages: another commit attempt may use them.
             pass
