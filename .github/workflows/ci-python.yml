@@ -50,9 +50,12 @@ jobs:
         run: |
           commits=(
             4a7fb95f451eb0b90042dda1bc25fa80275e8f47  # paimon-rust #1946
+            17d2c5f9959528f579b7f569ab36d2b7122184f3  # paimon-rust #1946
             91862c9764441d44158f7291fbd2a6c1e2c164a3  # paimon-rust #1947
             d428fe5ec7542216d9452c16396079829e547965  # paimon-rust #1947
+            ffd93372bdf60568b71ea9bdb982cf5052a7436d  # paimon-rust #1947
             26f2fb14b512527d2134c8e1f07c5aa2b0bbbf97  # paimon-rust #1949
+            ec41f864c943ea239be0054bc6f2bf4c91a843d1  # paimon-rust #1949
           )
           git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
           git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"

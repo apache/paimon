@@ -42,15 +42,6 @@ def map_entries(column):
     return column.view(pa.list_(column.values.type))
 
 
-def payload_locations(codec, column):
-    """Decode only tagged values in a column that can also contain inline data."""
-    mask = codec.is_blob_descriptor(column)
-    if column.null_count < len(column) and pc.sum(mask).as_py() != len(column) - column.null_count:
-        # A scalar null in if_else can corrupt sliced binary values on Arrow 16 and 22.
-        column = pc.if_else(mask, column, pa.nulls(len(column), type=column.type))
-    return codec.blob_locations(column)
-
-
 def contains_header(column, descriptor):
     header = struct.pack("<BQ", descriptor.CURRENT_VERSION, descriptor.MAGIC)
     return pc.any(pc.starts_with(column, pattern=header)).as_py()
@@ -79,7 +70,7 @@ def fetch_blob_bodies(
         columns[name] = binary_array(column)
     codec = blob_codec(source)
     # A known descriptor field also supports legacy values without a magic header.
-    locations = {name: codec.blob_locations(col) if name in descriptor_cols else payload_locations(codec, col)
+    locations = {name: codec.blob_locations(col, allow_blob_data=name not in descriptor_cols)
                  for name, col in columns.items()}
     bodies = read_payloads(source, columns, locations, parallelism)
     for name, sizes in lengths.items():

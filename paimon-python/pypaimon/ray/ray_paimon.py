@@ -294,7 +294,7 @@ def _cluster_by_blob_uri(dataset, blob_cols, file_io):
 def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col, codec_factory=None):
     import pyarrow as pa
     import pyarrow.compute as pc
-    from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec, payload_locations
+    from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec
 
     codec = codec_factory() if codec_factory else blob_codec(None)
     keys, offsets = [], []
@@ -302,7 +302,7 @@ def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col, codec_fact
         column = binary_array(as_array(batch.column(name)))
         if not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)):
             raise ValueError("blob_uri_affinity supports scalar BLOB columns only")
-        files, positions, _ = payload_locations(codec, column).flatten()
+        files, positions, _ = codec.blob_locations(column, allow_blob_data=True).flatten()
         # Hash each distinct URI once, then take the first descriptor across columns.
         hashes = pa.array([hashlib.blake2b(uri.encode(), digest_size=16).digest()
                            for uri in files.dictionary.to_pylist()], type=pa.binary(16))
@@ -347,7 +347,7 @@ def _map_blob_affinity_block(
         batch, file_io, blob_cols, all_blob_cols, parallelism, fn, fn_kwargs,
         fn_batch_size, prefetch_bytes, affinity_cols,
         map_blob_cols=(), array_blob_cols=()):
-    from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec, payload_locations, read_payloads
+    from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec, read_payloads
 
     if batch.num_rows == 0:
         return
@@ -355,7 +355,7 @@ def _map_blob_affinity_block(
     codec = blob_codec(file_io)
     scalar_cols = _blob_scalar_columns(batch, blob_cols, all_blob_cols, codec, affinity_cols)
     columns = {name: binary_array(as_array(batch.column(name))) for name in blob_cols}
-    locations = {name: payload_locations(codec, col) for name, col in columns.items()}
+    locations = {name: codec.blob_locations(col, allow_blob_data=True) for name, col in columns.items()}
     for start, end in _blob_prefetch_windows(columns, locations, fn_batch_size, prefetch_bytes):
         window = batch.slice(start, end - start)
         bodies = read_payloads(
@@ -429,7 +429,6 @@ def _blob_prefetch_windows(columns, locations, fn_batch_size, max_bytes):
 
 def _looks_like_blob_descriptor(column, codec, nested=False):
     import pyarrow as pa
-    import pyarrow.compute as pc
     from pypaimon.multimodal.blob_read import map_entries
 
     if isinstance(column, pa.ChunkedArray):
@@ -445,7 +444,7 @@ def _looks_like_blob_descriptor(column, codec, nested=False):
     if nested and (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
         column = column.cast(pa.large_binary())
     if pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type):
-        return pc.any(codec.is_blob_descriptor(column)).as_py()
+        return codec.contains_blob_descriptor(column)
     return False
 
 

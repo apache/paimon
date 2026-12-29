@@ -65,10 +65,10 @@ class _CountingFileIO:
 
 
 def _windows(batch, blob_cols, fn_batch_size, max_bytes):
-    from pypaimon.multimodal.blob_read import blob_codec, payload_locations
+    from pypaimon.multimodal.blob_read import blob_codec
 
     columns = {name: batch.column(name).combine_chunks() for name in blob_cols}
-    locations = {name: payload_locations(blob_codec(None), col) for name, col in columns.items()}
+    locations = {name: blob_codec(None).blob_locations(col, allow_blob_data=True) for name, col in columns.items()}
     return _blob_prefetch_windows(columns, locations, fn_batch_size, max_bytes)
 
 

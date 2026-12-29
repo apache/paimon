@@ -24,21 +24,25 @@ import pyarrow as pa
 from pypaimon.table.row.blob import BlobDescriptorSerde
 
 
-def is_blob_descriptor(column):
-    return pa.array([v is not None and BlobDescriptorSerde.is_descriptor(v) for v in column.to_pylist()],
-                    type=pa.bool_())
+def contains_blob_descriptor(column):
+    return any(v.is_valid and BlobDescriptorSerde.is_descriptor(v.as_py()) for v in column)
 
 
-def blob_locations(column):
+def blob_locations(column, *, allow_blob_data=False):
     try:
-        values = [BlobDescriptorSerde.deserialize(v) if v is not None else None for v in column.to_pylist()]
+        values = [
+            BlobDescriptorSerde.deserialize(v)
+            if v is not None and (not allow_blob_data or BlobDescriptorSerde.is_descriptor(v)) else None
+            for v in column.to_pylist()
+        ]
     except (struct.error, UnicodeDecodeError) as e:
         raise ValueError("Invalid BlobDescriptor data") from e
+    files = pa.array([v.uri if v else None for v in values], type=pa.string()).dictionary_encode()
     return pa.StructArray.from_arrays([
-        pa.array([v.uri if v else None for v in values], type=pa.string()).dictionary_encode(),
+        files,
         pa.array([v.offset if v else None for v in values], type=pa.int64()),
         pa.array([v.length if v else None for v in values], type=pa.int64()),
-    ], names=["file", "offset", "length"], mask=column.is_null())
+    ], names=["file", "offset", "length"], mask=files.is_null())
 
 
 def read_descriptors(file_io, locations, parallelism):
