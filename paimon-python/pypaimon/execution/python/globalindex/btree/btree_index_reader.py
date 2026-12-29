@@ -29,6 +29,7 @@ from typing import List, Optional
 
 from pypaimon.common.file_io import FileIO, supports_pread, pread
 from pypaimon.execution.python.globalindex.btree.btree_index_meta import BTreeIndexMeta
+from pypaimon.filesystem.caching_file_io import _open_input_stream_with_known_size
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.globalindex.key_serializer import KeySerializer
@@ -72,7 +73,7 @@ class BTreeIndexReader:
         file_path = (io_meta.external_path
                      if io_meta.external_path
                      else index_path + "/" + io_meta.file_name)
-        self.input_stream = file_io.new_input_stream(file_path)
+        self.input_stream = _open_input_stream_with_known_size(file_io, file_path, io_meta.file_size)
         try:
             self._supports_pread = supports_pread(self.input_stream)
             self._io_lock = threading.Lock()
