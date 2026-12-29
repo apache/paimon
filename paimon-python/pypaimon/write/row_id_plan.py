@@ -22,7 +22,7 @@ Ray transports Python metadata; file grouping belongs to the selected backend.
 Workers reuse complete logical groups and the original snapshot.
 """
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 import pyarrow as pa
 
@@ -90,25 +90,6 @@ def _row_id_array(row_ids):
     from pypaimon.write.row_input import normalize_row_ids
     row_ids = normalize_row_ids(row_ids)
     return row_ids.combine_chunks() if isinstance(row_ids, pa.ChunkedArray) else row_ids
-
-
-def _mutation_routing_split(split):
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.query_auth_split import QueryAuthSplit
-
-    if isinstance(split, QueryAuthSplit):
-        complete = _mutation_routing_split(split.split)
-        return split if complete is split.split else QueryAuthSplit(complete, split.auth_result)
-    if isinstance(split, IndexedSplit):
-        # A trusted scan's index selection limits reads, not the physical file
-        # group rewritten by an update. Keep every file and deletion vector;
-        # the caller's read predicate still selects the rows to mutate.
-        return _mutation_routing_split(split.data_split())
-    return split
-
-
-def _mutation_plan(plan):
-    return replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
 
 
 def capture_row_id_plan(table, plan=None):

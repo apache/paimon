@@ -72,14 +72,9 @@ class NativeRowIdPlan:
     """Transport Arrow row IDs to Core without reading or replanning files."""
 
     def __init__(self, table, plan, groups=None):
-        from dataclasses import replace
-        from pypaimon.execution.native.read.plan import _NativeSplits, captured_plan
-        from pypaimon.write.row_id_plan import _mutation_plan
         self.table = table
-        original = captured_plan(plan)
-        self.plan = (replace(plan, _splits=_NativeSplits(table, original.without_row_selection()))
-                     if original is not None else _mutation_plan(plan))
-        self._native = create_native_row_id_plan(table, self.plan)
+        self._native = create_native_row_id_plan(table, plan)
+        self._stats = plan.stats()
         if groups is not None:
             self.groups = groups
 
@@ -106,8 +101,7 @@ class NativeRowIdPlan:
         return Plan(_NativeSplits(self.table, self._native.plan()), self.snapshot_id, self._stats)
 
     def __getstate__(self):
-        stats = self.plan.stats() if 'plan' in vars(self) else self._stats
-        return dict(table=self.table, _native=self._native, _stats=stats)
+        return dict(table=self.table, _native=self._native, _stats=self._stats)
 
     def route(self, row_ids):
         return self._native.route(row_ids)
@@ -119,7 +113,7 @@ class NativeRowIdPlan:
         from pypaimon.execution.native.read.plan import _NativeSplits
         from pypaimon.read.plan import Plan
         # Workers can select groups without restoring the driver's full scan.
-        original = self.plan if 'plan' in vars(self) else Plan([], self.snapshot_id, self._stats)
+        original = Plan([], self.snapshot_id, self._stats)
         return original._with_splits(_NativeSplits(self.table, self._native.select(row_ids)))
 
     def for_plan(self, plan, groups):

@@ -245,7 +245,7 @@ def test_captured_split_requires_the_complete_group(table):
 
 
 @pytest.mark.execution_defaults
-def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
+def test_capture_routes_complete_file_groups_for_index_selection(table):
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.plan import Plan
     from pypaimon.utils.range import Range
@@ -254,22 +254,13 @@ def test_capture_normalizes_index_selection_before_core_mutation_routing(table):
     plan = table.new_read_builder().new_scan().plan_all()
     original = plan.splits()[0]
     indexed = Plan([IndexedSplit(original, [Range(1, 1)])], plan.snapshot_id)
-    native = object()
-    table = table.copy_without_time_travel({})
-
-    def prepare(table, routing):
-        assert routing.snapshot_id == plan.snapshot_id
-        assert routing.splits() == [original], 'Core mutation routing requires the complete physical group'
-        return native
-
-    with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan', side_effect=prepare), \
-            patch('pypaimon.execution.native.write.row_id_plan.python_groups',
-                  return_value=[(0, 1, original)]) as core_groups:
-        captured = capture_row_id_plan(table, indexed)
-        core_groups.assert_not_called()
-        assert captured.groups == [(0, 1, original)]
-        core_groups.assert_called_once_with(captured.table, native)
-    assert captured.plan.splits() == [original]
+    captured = capture_row_id_plan(table.copy_without_time_travel({}), indexed)
+    assert captured.snapshot_id == plan.snapshot_id
+    assert captured.groups[0][:2] == (0, 1)
+    assert captured.route(pa.array([0, 1])).to_pylist() == [0, 0]
+    complete, = captured.plan.splits()
+    assert complete.row_count == original.row_count == 2
+    assert [f.file_name for f in complete.files] == [f.file_name for f in original.files]
     # Normalization does not mutate the read plan used to refine the predicate.
     assert indexed.splits()[0].row_ranges() == [Range(1, 1)]
 
@@ -287,28 +278,17 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     grant = TableQueryAuthResult(['restricted-row-filter'], {})
     indexed = Plan([QueryAuthSplit(IndexedSplit(original, [Range(1, 1)]), grant)], plan.snapshot_id)
     table = table.copy_without_time_travel({})
-    with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
-               return_value=object() if isinstance(table, RustTable) else None) as prepare, \
-            patch('pypaimon.execution.native.write.row_id_plan.python_groups',
-                  return_value=[(0, 1, QueryAuthSplit(original, grant))]) as native_groups:
-        captured = capture_row_id_plan(table, indexed)
-        group = captured.groups[0][2]
-    assert prepare.call_count == int(isinstance(table, RustTable))
-    routed = (prepare.call_args[0][1] if isinstance(table, RustTable) else captured.plan).splits()[0]
-    assert isinstance(routed, QueryAuthSplit)
-    assert routed.auth_result is grant
-    assert routed.split is original
-    assert native_groups.call_count == int(isinstance(table, RustTable))
-    complete = captured.plan.splits()[0]
-    assert isinstance(complete, QueryAuthSplit)
-    assert complete.auth_result is grant
-    assert complete.split is original
-    assert isinstance(group, QueryAuthSplit)
-    assert group.auth_result is grant
-    # A same-name caller split cannot replace the captured grant or snapshot.
+    captured = capture_row_id_plan(table, indexed)
+    # A caller requesting a group by its unwrapped split cannot discard its grant.
+    group = captured.groups[0][2]
     retained = captured.for_split(original).plan.splits()[0]
-    assert retained is group
-    assert retained.auth_result is grant
+    for routed in (captured.plan.splits()[0], group, retained):
+        assert isinstance(routed, QueryAuthSplit)
+        assert routed.auth_result.filter == grant.filter
+        assert routed.auth_result.column_masking == grant.column_masking
+        assert routed.split.snapshot_id == original.snapshot_id
+        assert routed.split.row_count == original.row_count
+        assert not isinstance(routed.split, IndexedSplit)
 
 
 @pytest.mark.parametrize('layout', ['external', 'dedicated'])
