@@ -37,6 +37,9 @@ class PythonTagManager(TagManager):
     Tags are essentially named snapshots that can be used for time travel queries.
     """
 
+    def copy_with_branch(self, branch_name: str) -> 'PythonTagManager':
+        return PythonTagManager(self.file_io, self.table_path, branch_name)
+
     def tag_exists(self, tag_name: str) -> bool:
         """Check if a tag exists."""
         path = self.tag_path(tag_name)

@@ -276,13 +276,7 @@ class SnapshotManagerBranchAwarenessTest(unittest.TestCase):
 
 
 class FileSystemBranchManagerEndToEndTest(unittest.TestCase):
-    """Catalog-driven end-to-end tests that exercise ``_copy_with_branch``.
-
-    These regress the from-tag and fast-forward paths that previously
-    raised ``SameFileError``: the SnapshotManager produced by
-    ``_copy_with_branch`` still pointed at the main-branch snapshot dir,
-    so ``copy_file(src, dst)`` collapsed to ``src == dst``.
-    """
+    """Check that branch copies use separate snapshot, schema and tag directories."""
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp(prefix="unittest_fs_branch_e2e_")

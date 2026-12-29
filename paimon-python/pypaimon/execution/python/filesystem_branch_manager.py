@@ -25,10 +25,9 @@ from pypaimon.branch.branch_manager import BranchManager, BRANCH_PREFIX
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
 from pypaimon.filesystem.caching_file_io import CachingFileIO
-from pypaimon.execution.python.tag_manager import PythonTagManager
-from pypaimon.tag.tag_manager import TagManager
 
 if TYPE_CHECKING:
+    from pypaimon.execution.python.tag_manager import PythonTagManager
     from pypaimon.execution.python.schema_manager import SchemaManager
     from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
@@ -43,7 +42,7 @@ class FileSystemBranchManager(BranchManager):
         file_io: FileIO,
         table_path: str,
         snapshot_manager: 'SnapshotManager',
-        tag_manager: TagManager,
+        tag_manager: 'PythonTagManager',
         schema_manager: 'SchemaManager',
         current_branch: str = "main"
     ):
@@ -80,21 +79,6 @@ class FileSystemBranchManager(BranchManager):
             The path to the branch
         """
         return BranchManager.branch_path(self.table_path, branch_name)
-
-    def _copy_with_branch(self, manager, branch: str):
-        """
-        Return a new manager whose path accessors land under
-        ``{table_path}/branch/branch-{name}``.
-
-        Equivalent to the per-manager rebranch calls inlined in Java
-        ``FileSystemBranchManager.createBranch(name, tagName)`` (e.g.
-        ``snapshotManager.copyWithBranch(branchName)``). ``TagManager``
-        is rebuilt directly because the Python ``TagManager`` has no
-        ``copy_with_branch`` factory yet.
-        """
-        if isinstance(manager, TagManager):
-            return PythonTagManager(self.file_io, self.table_path, branch)
-        return manager.copy_with_branch(branch)
 
     def _file_exists(self, path: str) -> bool:
         """
@@ -148,10 +132,8 @@ class FileSystemBranchManager(BranchManager):
             snapshot = tag.trim_to_snapshot()
 
             try:
-                branch_tag_manager = PythonTagManager(self.file_io, self.table_path, branch_name)
-                branch_snapshot_manager = self._copy_with_branch(
-                    self.snapshot_manager, branch_name
-                )
+                branch_tag_manager = self.tag_manager.copy_with_branch(branch_name)
+                branch_snapshot_manager = self.snapshot_manager.copy_with_branch(branch_name)
 
                 # Copy the corresponding tag, snapshot and schema files into the branch directory
                 self.file_io.copy_file(
@@ -272,9 +254,7 @@ class FileSystemBranchManager(BranchManager):
             raise ValueError(f"Branch name '{branch_name}' doesn't exist.")
 
         try:
-            branch_snapshot_manager = self._copy_with_branch(
-                self.snapshot_manager, branch_name
-            )
+            branch_snapshot_manager = self.snapshot_manager.copy_with_branch(branch_name)
 
             earliest_snapshot = branch_snapshot_manager.try_get_earliest_snapshot()
             if earliest_snapshot is None:
@@ -284,7 +264,7 @@ class FileSystemBranchManager(BranchManager):
                 )
 
             branch_schema_manager = self.schema_manager.copy_with_branch(branch_name)
-            branch_tag_manager = self._copy_with_branch(self.tag_manager, branch_name)
+            branch_tag_manager = self.tag_manager.copy_with_branch(branch_name)
             branch_snapshots = self._snapshot_paths(branch_snapshot_manager)
             main_snapshots = self._snapshot_paths(self.snapshot_manager)
             branch_schema_ids = set(branch_schema_manager._list_versioned_files())
