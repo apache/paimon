@@ -57,6 +57,17 @@ def _collect_spawned_worker_splits(dataset, output):
     output.put(dataset._worker_splits(None))
 
 
+def _check_shared_metadata(rows):
+    dataset = torch.utils.data.get_worker_info().dataset
+    storage = dataset._shared_metadata
+    # Check both keys and descriptors. A shared Tensor alone does not rule out Arrow copies.
+    start = storage.data_ptr()
+    buffers = [buf for column in dataset._data.columns for chunk in column.chunks
+               for buf in chunk.buffers() if buf is not None and buf.size]
+    end = start + storage.numel()
+    return rows, storage.is_shared(), all(start <= buf.address <= end - buf.size for buf in buffers)
+
+
 class _LabeledDataset(TorchDataset):
     __slots__ = ('label',)
 
@@ -871,6 +882,39 @@ class TorchReadTest(unittest.TestCase):
         self.addCleanup(bounded.close)
         self.assertEqual([{'image': None}, {'image': b''}, {'image': b'\x03'}, {'image': None}],
                          bounded.__getitems__([2, 8, 3, 2]))
+
+    def test_share_descriptor_cache_with_spawned_worker(self):
+        table, _, _ = self._map_blob_source('default.test_share_descriptor_cache')
+        builder = table.new_read_builder().with_projection(['image', 'id'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()
+        with self.assertRaisesRegex(ValueError, 'cache_blob_descriptors'):
+            read.to_torch(splits).share_memory_()
+        dataset = _LabeledDataset(read, splits, cache_blob_descriptors=True)
+        dataset.label = 'preserved'
+        self.addCleanup(dataset.close)
+        self.assertIs(dataset, dataset.share_memory_())
+        shared = dataset._shared_metadata
+        self.assertIs(shared, dataset.share_memory_()._shared_metadata)
+        positions = [8, 2, 0, 8, 7]
+        expected = read.to_arrow(splits).take(positions).to_pylist()
+        self.assertEqual(expected, dataset.__getitems__(positions))
+        restored = pickle.loads(pickle.dumps(dataset))
+        self.addCleanup(restored.close)
+        self.assertEqual('preserved', restored.label)
+        self.assertIsNone(restored._io_session)
+        self.assertIsNone(restored._scalar_cache)
+        self.assertEqual(expected, restored.__getitems__(positions))
+        self.assertIs(restored, restored.share_memory_())
+        loader = DataLoader(restored, batch_sampler=[positions, positions[::-1]],
+                            collate_fn=_check_shared_metadata, num_workers=2,
+                            multiprocessing_context='spawn')
+        batches = list(loader)
+        self.assertEqual(2, len(batches))
+        for (rows, shared, zero_copy), wanted in zip(batches, [expected, expected[::-1]]):
+            self.assertEqual(wanted, rows)
+            self.assertTrue(shared)
+            self.assertTrue(zero_copy)
 
     def test_map_descriptor_cache_restrictions(self):
         from pypaimon.globalindex.indexed_split import IndexedSplit
