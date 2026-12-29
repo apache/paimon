@@ -27,7 +27,7 @@ def python_table(table):
     if isinstance(table, RustTable):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
         loader = table.catalog_loader
-        rest = loader is not None and loader.metastore == 'rest'
+        rest = loader is not None and loader.native_catalog().supports_version_management()
         environment = CatalogEnvironment(
             table.identifier, table.uuid() if rest else None,
             None if rest and table._native_table().is_external() else loader,

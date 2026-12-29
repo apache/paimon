@@ -52,7 +52,7 @@ def _rest_loader(context):
     from pypaimon.catalog.rust_catalog import RustCatalogLoader
 
     context.options.data['metastore'] = 'rest'
-    return RustCatalogLoader(context, config_required=False)
+    return RustCatalogLoader(context)
 
 
 def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table):
@@ -82,11 +82,12 @@ def test_mount_cache_is_keyed_by_catalog_fuse_options():
 
     loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': 'true'}))
     first, second = Mock(), Mock()
-    with patch('pypaimon_rust.datafusion.PaimonCatalog', side_effect=[first, second]) as create:
+    with patch('pypaimon_rust.datafusion.PaimonCatalog') as native:
+        native.from_resolved_options.side_effect = [first, second]
         for mount, expected in [('/mnt/one', first), ('/mnt/one', first), ('/mnt/two', second)]:
             loader.context().options.data['fuse.root'] = mount
             assert loader.native_catalog() is expected
-    assert create.call_count == 2
+    assert native.from_resolved_options.call_count == 2
 
 
 @pytest.mark.parametrize('enabled,expected', [
@@ -94,9 +95,8 @@ def test_mount_cache_is_keyed_by_catalog_fuse_options():
     (False, 'false'), ('off', 'false'), (0, 'false'),
 ])
 def test_fuse_enabled_preserves_python_typed_boolean_options(enabled, expected):
-    from pypaimon.catalog.catalog_context import CatalogContext
-    loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': enabled}))
-    assert loader._translate_options()['fuse.enabled'] == expected
+    from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
+    assert _options_to_native({'fuse.enabled': enabled})['fuse.enabled'] == expected
 
 
 @completion_api

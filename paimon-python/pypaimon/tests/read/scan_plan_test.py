@@ -27,7 +27,7 @@ from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader, _options_to_native
 from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
@@ -57,13 +57,9 @@ def _variant_read_type_json(read_type, options):
         read_type, options)).to_dict())
 
 
-def _rust_loader(context):
-    return RustCatalogLoader(context, config_required=False)
-
-
 def _rust_plan_table():
     from pypaimon.table.rust_table import RustTable
-    loader = _rust_loader(CatalogContext.create_from_options(Options({})))
+    loader = RustCatalogLoader(CatalogContext.create_from_options(Options({})))
     table = RustTable(Mock(), Mock(), '/native/table', TableSchema(0, []), catalog_loader=loader)
     table.current_branch = Mock(return_value='main')
     return table
@@ -88,7 +84,7 @@ def _scan(planner, file_scanner):
     scan.table.table_schema.id = 1
     scan.table.schema_manager.latest.return_value.id = 1   # loaded schema is latest
     scan.table.identifier.get_database_name.return_value = 'default'
-    scan.table.catalog_loader = _rust_loader(
+    scan.table.catalog_loader = RustCatalogLoader(
         CatalogContext.create_from_options(Options({})))           # filesystem catalog
     file_scanner.idx_of_this_subtask = None       # no shard
     file_scanner.start_pos_of_this_subtask = None  # no slice
@@ -589,43 +585,20 @@ class PlanTest(unittest.TestCase):
         fs.scan.assert_not_called()
 
     def test_catalog_options_are_normalized_for_rust(self):
-        loader = _rust_loader(
-            CatalogContext.create_from_options(Options({
-                'warehouse': '/tmp/warehouse',
-                'data-token.enabled': True,
-                'retry-count': 3,
-                'unset': None,
-            })))
-
-        self.assertEqual(loader._translate_options(), {
-            'warehouse': '/tmp/warehouse',
-            # Lowercase so Rust's case-sensitive bool parser accepts it.
-            'data-token.enabled': 'true',
-            'retry-count': '3',
-            'metastore': 'filesystem',
-        })
-
-    def test_catalog_options_use_actual_rest_loader_type(self):
-        loader = _rust_loader(
-            CatalogContext.create_from_options(Options({
-                'metastore': 'rest', 'uri': 'http://localhost:8181',
-            })))
-
-        self.assertEqual(loader._translate_options(), {
-            'uri': 'http://localhost:8181',
-            'metastore': 'rest',
-        })
+        self.assertEqual(_options_to_native({
+            'warehouse': '/tmp/warehouse', 'data-token.enabled': True, 'retry-count': 3, 'unset': None,
+        }), {'warehouse': '/tmp/warehouse', 'data-token.enabled': 'true', 'retry-count': '3'})
 
     def test_native_oss_uses_only_explicit_sdk_options(self):
         for impl in (None, 'legacy', 'jindo', 'cpp'):
             options = {'warehouse': 'oss://bucket/warehouse'}
             if impl is not None:
                 options['fs.oss.impl'] = impl
-            loader = _rust_loader(CatalogContext.create_from_options(Options(options)))
+            loader = RustCatalogLoader(CatalogContext.create_from_options(Options(options)))
             with patch('pypaimon.common.jindo.JINDO_AVAILABLE', True), \
                     patch('pypaimon_rust.datafusion.PaimonCatalog') as create:
                 loader.native_catalog()
-            create.assert_called_once_with(dict(options, metastore='filesystem'), config_required=False)
+            create.from_resolved_options.assert_called_once_with(options)
 
     def test_cpp_options_survive_python_backend_selection(self):
         from pypaimon.filesystem.oss_file_io import OssFileIO
@@ -636,12 +609,12 @@ class PlanTest(unittest.TestCase):
         for metastore in ('filesystem', 'rest'):
             options.data['metastore'] = metastore
             table = Mock(table_path='oss://bucket/table')
-            table.catalog_loader = _rust_loader(
+            table.catalog_loader = RustCatalogLoader(
                 CatalogContext.create_from_options(options))
             with patch.object(OssFileIO, '_initialize_oss_fs'), patch(
                     'pypaimon.common.jindo.JINDO_AVAILABLE', True):
                 table.file_io = OssFileIO(table.table_path, options)
-                native_options = table.catalog_loader._translate_options()
+                native_options = _options_to_native(table.catalog_loader.context().options.to_map())
             for key, value in options.to_map().items():
                 self.assertEqual(native_options[key], value)
 
@@ -753,7 +726,7 @@ class PlanTest(unittest.TestCase):
         loader = RustCatalogLoader(CatalogContext.create_from_options(Options({
             'metastore': 'rest', 'uri': 'http://localhost:1', 'warehouse': 'test', 'data-token.enabled': 'true',
             'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
-            'fs.oss.cpp.library.path': '/test/libbridge.so'})), config_required=False)
+            'fs.oss.cpp.library.path': '/test/libbridge.so'})))
         from pypaimon.table.rust_table import RustTable
 
         identifier = Identifier('db', 't', branch='dev')
@@ -845,7 +818,7 @@ class PlanTest(unittest.TestCase):
                 table.table_path = '/native/resolved-table'
                 table.table_schema = TableSchema(0, [], options={'read.batch-size': 32})
                 table.options = CoreOptions(Options(table.table_schema.options))
-                table.catalog_loader = _rust_loader(
+                table.catalog_loader = RustCatalogLoader(
                     CatalogContext.create_from_options(Options({'metastore': metastore})))
                 incomplete_table = SimpleNamespace(
                     location=lambda: table.table_path, new_read_builder=Mock())

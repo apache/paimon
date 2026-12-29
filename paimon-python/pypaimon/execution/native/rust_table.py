@@ -125,11 +125,6 @@ class RustTable(Table):
         from pypaimon_rust import TableType
 
         self.catalog_loader = catalog_loader
-        if catalog_loader is not None and catalog_loader.metastore == 'hive':
-            for key in ('scan.primary-branch', 'scan.fallback-branch'):
-                if table_schema.options.get(key) or catalog_loader.context().options.to_map().get(key):
-                    raise ValueError(f"Unsupported Hive scan option: {key}")
-
         self.table_type = table_type or TableType(table_schema.options.get('type', TableType.TABLE))
         if native is not None and table_schema.options.get('query-auth.enabled', 'false') not in ('true', 'false'):
             # Keep the original Python spelling while enforcing the same policy in Rust.
@@ -264,22 +259,17 @@ class RustTable(Table):
 
     @classmethod
     def from_path(cls, table_path, file_io_options=None):
-        import os
         from pypaimon_rust.datafusion import Table
-        from pypaimon.execution.native.catalog.rust_catalog import (
-            _options_to_native, native_filesystem_path, relative_local_path)
+        from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
         from pypaimon.execution.native.file_io import RustFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.options import Options
 
-        path = native_filesystem_path(str(table_path).rstrip('/'))
-        if relative_local_path(path):
-            path = os.path.abspath(path)
         properties = Options(file_io_options or {})
-        native = Table.from_path(path, options=_options_to_native(properties.to_map()))
+        native = Table.from_path(str(table_path).rstrip('/'), options=_options_to_native(properties.to_map()))
         file_io = RustFileIO(native, properties)
         identifier = Identifier(*native.identifier_parts(), branch=native.branch())
-        return cls(file_io, identifier, path, TableSchema.from_json(native.schema_json()),
+        return cls(file_io, identifier, native.location(), TableSchema.from_json(native.schema_json()),
                    table_type=native.table_type(), native=native)
 
     @property
@@ -402,8 +392,7 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        if (self.catalog_loader is not None and self.catalog_loader.metastore == 'rest'
-                and not self._native_table().is_external()):
+        if self.catalog_loader is not None and self._native_table().uses_catalog_branches():
             from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
             return CatalogBranchManager(self.catalog_loader, self.identifier)
         return _RustFileSystemBranchManager(self)

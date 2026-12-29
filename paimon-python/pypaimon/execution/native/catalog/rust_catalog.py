@@ -18,9 +18,7 @@
 """Rust catalogs selected once by CatalogFactory and shared by table loaders."""
 
 import json
-import os
 from typing import Dict, List, Optional, Union
-from urllib.parse import urlsplit
 
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
@@ -54,42 +52,30 @@ def _identifier(value):
     return value if isinstance(value, Identifier) else Identifier.from_string(value)
 
 
+def _main_table(value, operation):
+    identifier = _identifier(value)
+    check_not_branch(identifier, operation)
+    check_not_system_table(identifier, operation)
+    return native_identifier(identifier)
+
+
 class RustCatalogLoader(CatalogLoader):
-    """The Rust catalog restores its own clients when unpickled on a worker."""
+    """Share the native catalog and reopen only when the resolved context changes."""
 
-    def __init__(self, context, config_required):
-        self.metastore = context.options.get(CatalogOptions.METASTORE)
+    def __init__(self, context, catalog=None):
         self._context = context
-        self._catalog = None
-        if self.metastore == 'rest' and config_required:
-            from pypaimon_rust.datafusion import PaimonCatalog
-            catalog = PaimonCatalog(self._translate_options(), config_required=True)
-            self._context = context.with_options(Options(catalog.rest_options()))
-            self._bind(catalog)
-
-    def _bind(self, catalog):
-        self._properties = self._context.options.to_map().copy()
         self._catalog = catalog
+        self._properties = context.options.to_map().copy()
 
     def context(self):
         return self._context
 
-    def _translate_options(self):
-        properties = self._context.options
-        options = _options_to_native(properties.to_map())
-        for flag in (FuseOptions.FUSE_ENABLED, CatalogOptions.DATA_TOKEN_ENABLED):
-            if flag.key() in options:
-                options[flag.key()] = _option_value_to_string(properties.get(flag))
-        options['metastore'] = self.metastore
-        return options
-
     def native_catalog(self):
-        if self._catalog is None or self._properties != self._context.options.to_map():
+        properties = self._context.options.to_map()
+        if self._catalog is None or self._properties != properties:
             from pypaimon_rust.datafusion import PaimonCatalog
-            effective = self._translate_options()
-            if self.metastore == 'filesystem':
-                effective['warehouse'] = native_filesystem_path(effective['warehouse'])
-            self._bind(PaimonCatalog(effective, config_required=False))
+            self._catalog = PaimonCatalog.from_resolved_options(_options_to_native(properties))
+            self._properties = properties.copy()
         return self._catalog
 
     def load(self):
@@ -101,35 +87,24 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     def __init__(self, loader):
         self._loader = loader
-        self.context = loader.context()
-        loader.native_catalog()
-        self._filesystem = loader.metastore == 'filesystem'
-        self._rest = loader.metastore == 'rest'
+        self.context = self.catalog_context = loader.context()
         self.catalog_options = self.context.options
         self.warehouse = self.catalog_options.get(CatalogOptions.WAREHOUSE)
-        if self._filesystem:
-            self.catalog_context = self.context
-            self.file_io = RustFileIO(self._native, self.catalog_options)
+        self.file_io = RustFileIO(self._native, self.catalog_options)
 
     @property
     def _native(self):
         return self._loader.native_catalog()
 
     @staticmethod
-    def create(context, config_required=True):
-        from pypaimon.common.native_support import unsupported_native
-        from pypaimon.execution.native.runtime import native_runtime_available
-        if context.options.get(CatalogOptions.METASTORE) == 'filesystem':
-            warehouse = context.options.get(CatalogOptions.WAREHOUSE)
-            if not warehouse:
-                raise ValueError("Filesystem catalog requires a warehouse")
-            if not native_filesystem_supported(warehouse):
-                unsupported_native('filesystem scheme for warehouse')
-        if not native_runtime_available():
-            if context.options.get(CatalogOptions.METASTORE) == 'hive':
-                raise ImportError("Hive catalog requires a Hive-enabled pypaimon-rust wheel.")
-            unsupported_native('pypaimon-rust is unavailable')
-        return RustCatalogLoader(context, config_required).load()
+    def create(context):
+        from pypaimon_rust.datafusion import PaimonCatalog
+        options = _options_to_native(context.options.to_map())
+        native = PaimonCatalog(options)
+        effective = native.options()
+        if effective != options:
+            context = context.with_options(Options(effective))
+        return RustCatalogLoader(context, native).load()
 
     def catalog_loader(self):
         return self._loader
@@ -138,7 +113,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         return self._loader.load, ()
 
     def supports_version_management(self):
-        return self._rest
+        return self._native.supports_version_management()
 
     def list_databases(self):
         return self._native.list_databases()
@@ -160,8 +135,6 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     def alter_database(self, name, changes):
         check_not_system_database(name)
-        if not self._rest:
-            return super().alter_database(name, changes)
         updates, removals = PropertyChange.get_set_properties_to_remove_keys(changes)
         self._native.alter_database(name, list(removals), updates)
 
@@ -174,46 +147,27 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
             database_name, max_results, page_token, table_name_pattern, table_type))
 
     def get_database_path(self, name) -> str:
-        if self._loader.metastore == 'hive':
-            location = self.get_database(name).location
-            if location:
-                return location
-        warehouse = self.warehouse.rstrip('/')
-        return f"{warehouse}/{name}{Catalog.DB_SUFFIX}"
+        return self._native.get_database_path(name)
 
     def get_table_path(self, identifier: Identifier) -> str:
-        if self._loader.metastore == 'hive':
-            return self._native.get_table(native_identifier(identifier)).location()
-        db_path = self.get_database_path(identifier.get_database_name())
-        return f"{db_path}/{identifier.get_table_name()}"
+        return self._native.get_table_path(native_identifier(identifier))
 
     def get_table(self, identifier):
         return load_table(identifier, self._load_data_table)
 
     def get_table_by_id(self, table_id):
-        if not self._rest:
-            return super().get_table_by_id(table_id)
         return self._wrap_table(self._native.get_table_by_id(table_id))
 
     def _load_data_table(self, identifier):
-        if self._filesystem and self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
         return self._wrap_table(self._native.get_table(native_identifier(identifier)), identifier)
 
     def _wrap_table(self, native, identifier=None):
-        from pypaimon_rust import TableType
         from pypaimon.execution.native.rust_table import RustTable
 
         identifier = identifier or Identifier.create(*native.identifier_parts())
-        schema = TableSchema.from_json(native.schema_json())
-        kind = native.table_type()
-        path = native.location()
-        # Retain the warehouse URI for local paths, including the file: scheme.
-        if (self._filesystem and not relative_local_path(native_filesystem_path(self.warehouse))
-                and kind not in (TableType.FORMAT_TABLE, TableType.OBJECT_TABLE)):
-            path = self.get_table_path(identifier)
-        return RustTable(RustFileIO(native, self.catalog_options), identifier, path, schema,
-                         catalog_loader=self._loader, table_type=kind, native=native)
+        return RustTable(RustFileIO(native, self.catalog_options), identifier, native.location(),
+                         TableSchema.from_json(native.schema_json()), catalog_loader=self._loader,
+                         table_type=native.table_type(), native=native)
 
     def get_table_schema(self, identifier: Identifier) -> TableSchema:
         return TableSchema.from_json(self._native.get_table(native_identifier(identifier)).schema_json())
@@ -225,13 +179,7 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
     def create_table(self, identifier: Union[str, Identifier], schema: Schema, ignore_if_exists: bool) -> None:
         if schema is None:
             raise ValueError("Schema cannot be None")
-        auto_create = schema.options.get(CoreOptions.AUTO_CREATE.key()) if schema.options else None
-        if self._filesystem and auto_create is not None and OptionsUtils.convert_to_boolean(auto_create):
-            raise ValueError(f"The value of {CoreOptions.AUTO_CREATE.key()} property should be False.")
-        identifier = _identifier(identifier)
-        check_not_branch(identifier, "create_table")
-        check_not_system_table(identifier, "create_table")
-        return self._native.create_table(native_identifier(identifier), schema_json(schema), ignore_if_exists)
+        return self._native.create_table(_main_table(identifier, "create_table"), schema_json(schema), ignore_if_exists)
 
     def alter_table(self, identifier: Union[str, Identifier], changes: List[SchemaChange],
                     ignore_if_not_exists: bool = False) -> None:
@@ -241,21 +189,11 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     def rename_table(self, source_identifier: Union[str, Identifier],
                      target_identifier: Union[str, Identifier]) -> None:
-        source_identifier = _identifier(source_identifier)
-        target_identifier = _identifier(target_identifier)
-        check_not_branch(source_identifier, "rename_table")
-        check_not_branch(target_identifier, "rename_table")
-        check_not_system_table(source_identifier, "rename_table")
-        check_not_system_table(target_identifier, "rename_table")
-        if self._filesystem:
-            self.get_database(target_identifier.get_database_name())
-        return self._native.rename_table(native_identifier(source_identifier), native_identifier(target_identifier))
+        return self._native.rename_table(
+            _main_table(source_identifier, "rename_table"), _main_table(target_identifier, "rename_table"))
 
     def drop_table(self, identifier: Union[str, Identifier], ignore_if_not_exists: bool = False) -> None:
-        identifier = _identifier(identifier)
-        check_not_branch(identifier, "drop_table")
-        check_not_system_table(identifier, "drop_table")
-        return self._native.drop_table(native_identifier(identifier), ignore_if_not_exists)
+        return self._native.drop_table(_main_table(identifier, "drop_table"), ignore_if_not_exists)
 
     def create_partitions(self, identifier, partitions, ignore_if_exists=True):
         self._native.create_partitions(native_identifier(identifier), partitions, ignore_if_exists)
@@ -266,11 +204,6 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         self._native.drop_partitions(native_identifier(identifier), partitions)
 
     def list_partitions_paged(self, identifier, max_results=None, page_token=None, partition_name_pattern=None):
-        identifier = _identifier(identifier)
-        if self._filesystem:
-            if partition_name_pattern is not None:
-                raise NotImplementedError("Filesystem catalog does not support partition name patterns.")
-            max_results = page_token = None
         rows, token = self._native.list_partitions_paged(
             native_identifier(identifier), max_results, page_token, partition_name_pattern)
         return PagedList([
@@ -279,14 +212,10 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
             for p in rows], token)
 
     def load_snapshot(self, identifier):
-        if not self._rest:
-            raise NotImplementedError("Filesystem catalog does not support load_snapshot")
         result = self._native.load_snapshot(native_identifier(identifier))
         return JSON.from_json(result.to_json(), TableSnapshot) if result is not None else None
 
     def commit_snapshot(self, identifier, table_uuid, base_snapshot_uuid, snapshot, statistics):
-        if not self._rest:
-            raise NotImplementedError("This catalog does not support commit catalog")
         if snapshot is None or statistics is None:
             raise ValueError("Snapshot and statistics cannot be None")
         return self._native.commit_snapshot(
@@ -320,39 +249,24 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
             native_identifier(identifier), max_results, page_token, tag_name_prefix))
 
     def rename_tag(self, identifier, tag_name, target_tag_name):
-        if not self._filesystem:
-            raise NotImplementedError("Only the filesystem catalog supports rename_tag.")
-        table = self._native.get_table(native_identifier(identifier))
-        return table.rename_tag(tag_name, target_tag_name)
+        return self._native.rename_tag(native_identifier(identifier), tag_name, target_tag_name)
 
     def replace_tag(self, identifier, tag_name, snapshot_id=None, time_retained=None):
-        if not self._filesystem:
-            raise NotImplementedError("Only the filesystem catalog supports replace_tag.")
         validate_tag_retention(time_retained)
-        table = self._native.get_table(native_identifier(identifier))
-        return table.replace_tag(tag_name, snapshot_id, time_retained)
+        return self._native.replace_tag(native_identifier(identifier), tag_name, snapshot_id, time_retained)
 
     def create_branch(self, identifier, branch_name, tag_name=None):
-        identifier = _identifier(identifier)
-        if self._filesystem and identifier.get_branch_name() is not None:
-            source = self._native.get_table(native_identifier(identifier))
-            return source.create_branch(branch_name, tag_name)
         return self._native.create_branch(native_identifier(identifier), branch_name, tag_name)
 
     def drop_branch(self, identifier, branch_name):
         return self._native.drop_branch(native_identifier(identifier), branch_name)
 
     def rename_branch(self, identifier, from_branch, to_branch):
-        if not self._filesystem:
-            raise NotImplementedError("Only the filesystem catalog supports rename_branch.")
-        table = self._native.get_table(native_identifier(identifier))
-        return table.rename_branch(from_branch, to_branch)
+        return self._native.rename_branch(native_identifier(identifier), from_branch, to_branch)
 
     def fast_forward(self, identifier, branch_name):
         identifier = _identifier(identifier)
         check_not_system_table(identifier, "fast_forward")
-        if self.catalog_options.contains(CoreOptions.SCAN_FALLBACK_BRANCH):
-            raise ValueError(f"Unsupported CoreOption {CoreOptions.SCAN_FALLBACK_BRANCH}")
         return self._native.fast_forward(native_identifier(identifier), branch_name)
 
     def list_branches(self, identifier):
@@ -472,6 +386,11 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
                                  principal, column, ignore_if_not_exists)
 
 
+_BOOLEAN_OPTIONS = {
+    FuseOptions.FUSE_ENABLED.key(), CatalogOptions.DATA_TOKEN_ENABLED.key(), CoreOptions.AUTO_CREATE.key(),
+}
+
+
 def _option_value_to_string(value, key='') -> str:
     """Stringify an option value for the Rust catalog.
 
@@ -485,6 +404,8 @@ def _option_value_to_string(value, key='') -> str:
         except (ValueError, OverflowError):
             # Rust validates the effective value after applying build overrides.
             pass
+    if key in _BOOLEAN_OPTIONS:
+        value = OptionsUtils.convert_to_boolean(value)
     if isinstance(value, bool):
         return 'true' if value else 'false'
     if isinstance(value, list) and key.startswith('full-text.'):
@@ -503,24 +424,6 @@ def _options_to_native(options, *, overrides=False) -> dict:
         from pypaimon.schema.schema_manager import _option_bool
         result['query-auth.enabled'] = _option_value_to_string(_option_bool(options['query-auth.enabled']))
     return result
-
-
-def native_filesystem_supported(path):
-    return os.path.isabs(path) or urlsplit(path).scheme in (
-        '', 'file', 'oss', 's3', 's3a', 'gs', 'az', 'abfs', 'abfss')
-
-
-def native_filesystem_path(path):
-    # Python accepts encoded file URIs as warehouse/table roots. Rust FileIO
-    # treats '%' literally to preserve partition values such as pt=a%2Fb.
-    if path.startswith('file:') and ('%' in path or not path.startswith('file:/')):
-        from pypaimon.common.uri_utils import local_path
-        return str(local_path(path))
-    return path
-
-
-def relative_local_path(path):
-    return not os.path.isabs(path) and not urlsplit(path).scheme
 
 
 def schema_json(schema):

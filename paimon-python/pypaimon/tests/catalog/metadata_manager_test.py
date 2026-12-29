@@ -242,7 +242,8 @@ def test_catalog_translates_options_only_on_change(tmp_path):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     loader = catalog.catalog_loader()
     current = loader.native_catalog()
-    with patch.object(loader, '_translate_options', wraps=loader._translate_options) as translate:
+    from pypaimon.execution.native.catalog import rust_catalog
+    with patch.object(rust_catalog, '_options_to_native', wraps=rust_catalog._options_to_native) as translate:
         for _ in range(3):
             catalog.list_databases()
         translate.assert_not_called()

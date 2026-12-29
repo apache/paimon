@@ -82,23 +82,32 @@ def test_hive_uses_native_table_location_and_loader(tmp_path):
     _create(fs)
     _write(fs.get_table('default.t'), [{'id': 7}, {'id': 7}])
 
-    # Stand in for HMS with a real native table outside the configured warehouse.
-    options = {'metastore': 'hive', 'uri': 'thrift://localhost:9083', 'warehouse': str(tmp_path / 'other')}
-    with patch('pypaimon_rust.datafusion.PaimonCatalog', return_value=fs._native) as create:
-        hive = CatalogFactory.create(options)
-        create.assert_called_once_with(options, config_required=False)
-        table = hive.get_table('default.t')
-        assert table.table_path == fs.get_table('default.t').table_path
-        assert _read(table.copy({'scan.snapshot-id': '1'})) == [7, 7]
-        for key in ('scan.primary-branch', 'scan.fallback-branch'):
-            with pytest.raises(ValueError, match=key):
-                table.copy({key: 'other'})
-            with pytest.raises(ValueError, match=key):
-                CatalogFactory.create({**options, key: 'other'}).get_table('default.t')
+    # Use a captured table outside the warehouse without contacting HMS.
+    options = {'metastore': 'hive', 'uri': 'thrift://127.0.0.1:1', 'warehouse': str(tmp_path / 'other')}
+    hive = CatalogFactory.create(options)
+    source = fs.get_table('default.t')
+    table = hive._wrap_table(source._native._with_catalog(hive._native))
+    assert table.table_path == source.table_path
+    assert table.catalog_loader is hive.catalog_loader()
+    assert _read(table.copy({'scan.snapshot-id': '1'})) == [7, 7]
+    for key in ('scan.primary-branch', 'scan.fallback-branch'):
+        with pytest.raises(ValueError, match=key):
+            table.copy({key: 'other'})
+        with pytest.raises(ValueError, match=key):
+            CatalogFactory.create({**options, key: 'other'}).get_table('default.t')
 
-        fs.alter_table('default.t', [SchemaChange.set_option('scan.fallback-branch', 'other')])
-        with pytest.raises(ValueError, match='scan.fallback-branch'):
-            hive.get_table('default.t')
+
+def test_resolved_catalog_reuses_server_configuration(transport_server):  # noqa: F811
+    catalog = transport_catalog(transport_server, **{'native.enabled': 'true'})
+    assert catalog.context.options.to_map()['prefix'] == 'test'
+    assert catalog.supports_version_management()
+    restored = pickle.loads(pickle.dumps(catalog))
+    resolved = CatalogFactory.create_from_context(catalog.context, config_required=False)
+    for view in (catalog, restored, resolved):
+        assert view.list_branches('db.t') == ['dev']
+    paths = [path for _, path, _ in transport_server.requests]
+    assert paths[0].startswith('/v1/config')
+    assert paths[1:] == ['/v1/test/databases/db/tables/t/branches'] * 3
 
 
 def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalog):  # noqa: F811
@@ -160,7 +169,7 @@ def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     assert isinstance(catalog, RustCatalog)
     assert isinstance(table, RustTable)
     assert isinstance(loader, RustCatalogLoader)
-    if loader.metastore == 'rest':
+    if catalog.supports_version_management():
         from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
         assert isinstance(table.branch_manager(), CatalogBranchManager)
     assert loader.load()._native is catalog._native
@@ -408,6 +417,19 @@ def test_relative_warehouse_retains_native_location(tmp_path, monkeypatch, wareh
     serialized = pickle.dumps(table)
     monkeypatch.chdir(tmp_path.parent)
     assert _read(pickle.loads(serialized)) == [1]
+
+
+def test_file_warehouse_decodes_root_once_and_keeps_partition_escapes(tmp_path):
+    root = tmp_path / 'warehouse %20'
+    catalog = CatalogFactory.create({'warehouse': root.as_uri()})
+    catalog.create_database('db', False)
+    schema = pa.schema([('id', pa.int64()), ('pt', pa.string())])
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, partition_keys=['pt']), False)
+    table = catalog.get_table('db.t')
+    assert table.location() == catalog.get_table_path(table.identifier) == (root / 'db.db' / 't').as_uri()
+    _write(table, [{'id': 1, 'pt': 'a/b'}])
+    assert (root / 'db.db' / 't' / 'pt=a%2Fb').is_dir()
+    assert _read(pickle.loads(pickle.dumps(table))) == [1]
 
 
 def test_serialized_table_keeps_its_schema_and_rebuilds_local_resources(catalog):

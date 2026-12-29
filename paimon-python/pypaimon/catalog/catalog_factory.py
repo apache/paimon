@@ -107,8 +107,13 @@ class CatalogFactory:
         # registrations always use their own constructors.
         if (identifier in _NATIVE_CATALOGS and registry.is_builtin(identifier)
                 and options.get(CatalogOptions.NATIVE_ENABLED)):
-            from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
-            return RustCatalog.create(context or CatalogContext.create_from_options(options), config_required)
+            from pypaimon.common.native_support import unsupported_native
+            from pypaimon.execution.native.catalog.rust_catalog import RustCatalog, RustCatalogLoader
+            from pypaimon.execution.native.runtime import native_runtime_available
+            if not native_runtime_available():
+                unsupported_native('pypaimon-rust is unavailable')
+            context = context or CatalogContext.create_from_options(options)
+            return RustCatalog.create(context) if config_required else RustCatalogLoader(context).load()
 
         if identifier == "hive" and registry.is_builtin(identifier):
             raise NotImplementedError("Hive catalog requires native.enabled=true.")
