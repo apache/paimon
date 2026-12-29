@@ -40,7 +40,6 @@ from pypaimon.execution.python.read.search.global_index_live_row_filter import t
 from pypaimon.execution.python.read.search.vector_search_scan import VectorSearchScan
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
-from pypaimon.utils.roaring_bitmap import RoaringBitmap
 
 
 class PrimaryKeyVectorScan(VectorSearchScan):
@@ -294,6 +293,16 @@ def _residual_matches(predicate, fields, data):
             for batch in data.to_batches() for row in batch.to_pylist())
 
 
+def _live_positions(vector, selected):
+    """Return the positions in the selected ranges that the deletion vector keeps."""
+    deleted = vector.bit_map()
+    # The deletion vector may use a 32-bit or a 64-bit bitmap.
+    candidates = type(deleted)()
+    for r in selected:
+        candidates.add_range(r.from_, r.to)
+    return type(deleted).remove_all(candidates, deleted)
+
+
 def _residual_row_ranges(table, predicate, split, candidate_ranges):
     """Evaluate the residual predicate on physical rows before ANN search."""
     from pypaimon.execution.python.read.split_read import _PreloadedDeletionVectorSplit
@@ -326,10 +335,7 @@ def _residual_row_ranges(table, predicate, split, candidate_ranges):
             # Use the same deletion vector for the predicate reader and the
             # physical positions of the rows it returns, in file order.
             vector = DeletionVector.read(table.file_io, deletion_file)
-            candidates = RoaringBitmap()
-            for r in selected:
-                candidates.add_range(r.from_, r.to)
-            live = RoaringBitmap.remove_all(candidates, vector.bit_map())
+            live = _live_positions(vector, selected)
             if live.is_empty():
                 continue
             positions = iter(live)
