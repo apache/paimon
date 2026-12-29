@@ -87,13 +87,20 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
 
     map_blobs = [field.name for field in fields if is_map_blob_type(field.type)]
     array_blobs = [field.name for field in fields if is_array_blob_type(field.type)]
-    # Read payloads directly when that is the query's mode. An explicit descriptor
-    # projection must keep its predicate and mask semantics until after the scan.
     read_payloads = not query._table.options.blob_as_descriptor()
     splits = builder.new_scan().plan().splits()
     blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
         query._table, fields, splits, read_payloads)
-    reader = builder.new_read()._to_managed_arrow_batch_reader(
+    read = builder.new_read()
+    if read_payloads and descriptor_columns:
+        # Python can also resolve legacy video descriptors in ordinary BLOB fields.
+        # Check before materialization, without changing the predicate or mask inputs.
+        def validate_descriptors(name, values):
+            if name in descriptor_columns:
+                _check_descriptor_column(name, values)
+
+        read._validate_blob_descriptors = validate_descriptors
+    reader = read._to_managed_arrow_batch_reader(
         splits, blob_parallelism=blob_parallelism if read_payloads else None)
     batches = None
     failure = None
@@ -124,6 +131,11 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
             close_read_source(batches, failure)
         finally:
             close_read_source(reader, failure)
+
+
+def _check_descriptor_column(name, values):
+    if contains_header(values, VideoFrameDescriptor):
+        raise ValueError("export_lance does not support video-frame column %r; project it out." % name)
 
 
 def _blob_reference_columns(table, fields, splits, materialized):
@@ -165,10 +177,11 @@ def _blob_reference_columns(table, fields, splits, materialized):
                 raise ValueError("export_lance does not support video-frame column %r; project it out." % source.name)
             blobs.append(field.name)
             if source.name in descriptor_fields:
-                descriptors.append(field.name)
+                # Before resolution the reader sees physical names, after projection it sees aliases.
+                descriptors.append(source.name if materialized else field.name)
             if source.name in unresolved_views:
                 views.append(field.name)
-        current = ([], [], views) if materialized else (blobs, descriptors, views)
+        current = ([] if materialized else blobs, descriptors, views)
         if result is not None and result != current:
             raise ValueError("export_lance requires consistent BLOB masking provenance across splits.")
         result = current
@@ -185,8 +198,7 @@ def _export_batches(reader, names, schema, read_table, blob_columns, map_blobs,
         bodies = {}
         if blob_columns:
             for column in descriptor_columns:
-                if contains_header(batch.column(column), VideoFrameDescriptor):
-                    raise ValueError("export_lance does not support video-frame column %r; project it out." % column)
+                _check_descriptor_column(column, batch.column(column))
             bodies = fetch_blob_bodies(
                 read_table.file_io, batch, blob_columns, parallelism, map_blobs, array_blobs,
                 descriptor_cols=descriptor_columns)

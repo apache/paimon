@@ -99,6 +99,7 @@ class PythonTableRead:
         file_projection.configure(read)
         validate_read(read)
         read._parquet_row_group_cache = None
+        read._validate_blob_descriptors = None
         # Output positions in ``read_type``, not ``_scan_read_type``. Predicate
         # extras are appended for the inner scan and projected away before
         # ``_serialize_blob_view_row_tuple``; prepending them would make these
@@ -528,6 +529,7 @@ class PythonTableRead:
             defer_blob_resolution,
         )
         sr._blob_parallelism = blob_parallelism
+        sr._validate_blob_descriptors = read._validate_blob_descriptors
         sr._parquet_row_group_cache = read._parquet_row_group_cache
         if sr._parquet_row_group_cache is None and isinstance(sr, DataEvolutionSplitRead):
             sr._parquet_row_group_cache = self._lookup_cache(sr)
