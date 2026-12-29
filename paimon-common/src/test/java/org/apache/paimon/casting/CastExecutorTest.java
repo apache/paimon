@@ -1103,6 +1103,48 @@ public class CastExecutorTest {
     }
 
     @Test
+    public void testArrayToBoundedCharacterString() {
+        ArrayType type = DataTypes.ARRAY(DataTypes.STRING());
+        GenericArray array = new GenericArray(new Object[] {BinaryString.fromString("北京"), null});
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.VARCHAR(3)),
+                array,
+                BinaryString.fromString("[北京"));
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.CHAR(12)),
+                array,
+                BinaryString.fromString("[北京, null]  "));
+    }
+
+    @Test
+    public void testMapToBoundedCharacterString() {
+        MapType type = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+        GenericMap map = new GenericMap(Collections.singletonMap(1, 2));
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.VARCHAR(2)),
+                map,
+                BinaryString.fromString("{1"));
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.CHAR(10)),
+                map,
+                BinaryString.fromString("{1 -> 2}  "));
+    }
+
+    @Test
+    public void testRowToBoundedCharacterString() {
+        RowType type = RowType.of(DataTypes.INT(), DataTypes.INT());
+        GenericRow row = GenericRow.of(1, null);
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.VARCHAR(2)),
+                row,
+                BinaryString.fromString("{1"));
+        compareCastResult(
+                CastExecutors.resolve(type, DataTypes.CHAR(11)),
+                row,
+                BinaryString.fromString("{1, null}  "));
+    }
+
+    @Test
     public void testStringToArrayQuotingAndEscaping() {
         ArrayType arrayType = new ArrayType(DataTypes.STRING());
         CastExecutor<BinaryString, InternalArray> cast =
