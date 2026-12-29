@@ -24,17 +24,25 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.ChainSplit;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.StreamTableScan;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataTypes;
 
@@ -45,8 +53,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -187,6 +198,113 @@ public class DeletionVectorsMergeOnReadTest {
             result.addAll(query(table.newReadBuilder().withShard(shard, 3)));
         }
         assertThat(result).containsExactly(GenericRow.of(1, 8, 8));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testStreamingShardUnaffectedByMergeOnRead(boolean mergeOnReadFirst)
+            throws Exception {
+        FileStoreTable table =
+                createTable(false).copy(Collections.singletonMap("changelog-producer", "input"));
+        int numKeys = 12;
+        for (int i = 0; i < numKeys; i++) {
+            writeCommit(table, GenericRow.of(i, i));
+        }
+
+        // only shard 0 has consumed the changes before all shards restart with the option changed
+        List<Integer> keys = new ArrayList<>();
+        Long[] checkpoints = new Long[] {1L, 1L, 1L};
+        checkpoints[0] = readStream(withMergeOnRead(table, mergeOnReadFirst), 0, 1L, keys);
+        for (int shard = 0; shard < 3; shard++) {
+            readStream(withMergeOnRead(table, !mergeOnReadFirst), shard, checkpoints[shard], keys);
+        }
+        assertThat(keys)
+                .containsExactlyInAnyOrderElementsOf(
+                        IntStream.range(0, numKeys).boxed().collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testChainTableStreamingShardStartsAtDifferentSnapshots() throws Exception {
+        Schema.Builder schemaBuilder = Schema.newBuilder();
+        schemaBuilder.column("dt", DataTypes.STRING());
+        schemaBuilder.column("k", DataTypes.INT());
+        schemaBuilder.column("v", DataTypes.INT());
+        schemaBuilder.partitionKeys("dt");
+        schemaBuilder.primaryKey("dt", "k");
+        schemaBuilder.option("bucket", "1");
+        schemaBuilder.option("sequence.field", "v");
+        schemaBuilder.option("deletion-vectors.enabled", "true");
+        schemaBuilder.option("deletion-vectors.merge-on-read", "true");
+        schemaBuilder.option("write-only", "true");
+        catalog.createTable(identifier, schemaBuilder.build(), true);
+        FileStoreTable main = (FileStoreTable) catalog.getTable(identifier);
+        main.createBranch("snapshot");
+        main.createBranch("delta");
+        List<SchemaChange> chainOptions =
+                Arrays.asList(
+                        SchemaChange.setOption("chain-table.enabled", "true"),
+                        SchemaChange.setOption("scan.fallback-snapshot-branch", "snapshot"),
+                        SchemaChange.setOption("scan.fallback-delta-branch", "delta"),
+                        SchemaChange.setOption("partition.timestamp-pattern", "$dt"),
+                        SchemaChange.setOption("partition.timestamp-formatter", "yyyyMMdd"));
+        for (String branch : new String[] {"snapshot", "delta"}) {
+            new FileSystemSchemaManager(main.fileIO(), main.location(), branch)
+                    .commitChanges(chainOptions);
+        }
+        catalog.alterTable(identifier, chainOptions, false);
+        FileStoreTable table = (FileStoreTable) catalog.getTable(identifier);
+        FileStoreTable delta =
+                (FileStoreTable) catalog.getTable(new Identifier("my_db", "T", "delta"));
+
+        // shards 1 and 2 start before the files are written, shard 0 starts after that
+        List<StreamTableScan> scans = new ArrayList<>();
+        for (int shard = 0; shard < 3; shard++) {
+            scans.add(table.newReadBuilder().withShard(shard, 3).newStreamScan());
+        }
+        assertThat(scans.get(1).plan().splits()).isEmpty();
+        assertThat(scans.get(2).plan().splits()).isEmpty();
+        int numFiles = 12;
+        for (int i = 0; i < numFiles; i++) {
+            writeCommit(delta, GenericRow.of(BinaryString.fromString("20250808"), i, i));
+        }
+
+        List<String> files = new ArrayList<>();
+        for (StreamTableScan scan : scans) {
+            // the starting plan and one plan for each commit
+            for (int i = 0; i <= numFiles; i++) {
+                for (Split split : scan.plan().splits()) {
+                    List<DataFileMeta> dataFiles =
+                            split instanceof ChainSplit
+                                    ? ((ChainSplit) split).dataFiles()
+                                    : ((DataSplit) split).dataFiles();
+                    dataFiles.forEach(file -> files.add(file.fileName()));
+                }
+            }
+        }
+        assertThat(files).hasSize(numFiles).doesNotHaveDuplicates();
+    }
+
+    private FileStoreTable withMergeOnRead(FileStoreTable table, boolean mergeOnRead) {
+        return table.copy(
+                Collections.singletonMap(
+                        "deletion-vectors.merge-on-read", String.valueOf(mergeOnRead)));
+    }
+
+    /** Reads all available changes of a shard, and returns its checkpoint. */
+    private Long readStream(FileStoreTable table, int shard, Long checkpoint, List<Integer> keys)
+            throws Exception {
+        ReadBuilder readBuilder = table.newReadBuilder().withShard(shard, 3);
+        StreamTableScan scan = readBuilder.newStreamScan();
+        scan.restore(checkpoint);
+        TableScan.Plan plan = scan.plan();
+        while (!plan.splits().isEmpty()) {
+            readBuilder
+                    .newRead()
+                    .createReader(plan)
+                    .forEachRemaining(row -> keys.add(row.getInt(0)));
+            plan = scan.plan();
+        }
+        return scan.checkpoint();
     }
 
     private FileStoreTable createMergeEngineTable(String mergeEngine) throws Exception {

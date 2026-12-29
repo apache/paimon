@@ -644,7 +644,7 @@ public class ChainTableStreamScan implements StreamDataTableScan {
             scan.withFilter(p);
         }
         if (shardIndex >= 0) {
-            scan.withShard(shardIndex, shardCount);
+            scan.withStreamingShard(shardIndex, shardCount);
         }
         if (bucketFilter != null) {
             scan.withBucketFilter(bucketFilter);

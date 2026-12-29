@@ -330,6 +330,20 @@ public abstract class AbstractBatchTableScan extends AbstractDataTableScan {
 
     @Override
     public DataTableScan withShard(int indexOfThisSubtask, int numberOfParallelSubtasks) {
+        if (!schema.primaryKeys().isEmpty()
+                && options().deletionVectorsEnabled()
+                && options().deletionVectorsMergeOnRead()) {
+            // Level 0 files are read too and have to be merged, so keep each bucket together.
+            snapshotReader.withBucketFilter(
+                    bucket ->
+                            Math.floorMod(bucket, numberOfParallelSubtasks) == indexOfThisSubtask);
+            return this;
+        }
+        return withStreamingShard(indexOfThisSubtask, numberOfParallelSubtasks);
+    }
+
+    @Override
+    public DataTableScan withStreamingShard(int indexOfThisSubtask, int numberOfParallelSubtasks) {
         snapshotReader.withShard(indexOfThisSubtask, numberOfParallelSubtasks);
         return this;
     }
