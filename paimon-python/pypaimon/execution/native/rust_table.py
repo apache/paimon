@@ -336,9 +336,11 @@ class RustTable(Table):
 
     def copy_with_snapshot(self, snapshot):
         self._require_file_store("snapshot pinning")
+        from pypaimon.execution.native.read.builder import _native_read_builder
         view = copy(self)
         view._read_snapshot = snapshot
         view._read_full_scan = False
+        _native_read_builder(view)  # Validate the original scan options before distribution.
         return view
 
     def _copy_read_state(self, view):

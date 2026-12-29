@@ -133,8 +133,13 @@ class NativeTableWrite:
             raise
 
     def write_arrow(self, data, bucket=None, *, write_batch=None):
-        if write_batch is None or isinstance(data, pa.RecordBatch):
-            return (write_batch or self.write_arrow_batch)(data, bucket)
+        if write_batch is None:
+            callback = self.write_arrow_batch
+            if getattr(callback, '__func__', None) is NativeTableWrite.write_arrow_batch:
+                return self.write_arrow_batch(data, bucket)
+            write_batch = callback
+        if isinstance(data, pa.RecordBatch):
+            return write_batch(data, bucket)
         for batch in data.to_batches():
             write_batch(batch, bucket)
 
