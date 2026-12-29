@@ -26,6 +26,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from ray.data._internal.execution.interfaces import TaskContext
+from ray.data.datasource import datasink as ray_datasink
 from ray.data.extensions import ArrowTensorArray
 
 from pypaimon import CatalogFactory, Schema
@@ -36,6 +37,12 @@ from pypaimon.write.ray_datasink import (
 )
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_write import TableWrite
+
+
+def _write_result(write_returns):
+    if not hasattr(ray_datasink, 'WriteResult'):
+        return write_returns
+    return ray_datasink.WriteResult(num_rows=0, size_bytes=0, write_returns=write_returns)
 
 
 class RaySinkTest(unittest.TestCase):
@@ -528,27 +535,17 @@ class RaySinkTest(unittest.TestCase):
         self.assertIsNone(table.snapshot_manager().get_latest_snapshot())
 
     def test_on_write_complete(self):
-        from ray.data.datasource.datasink import WriteResult
-
         # Test empty messages
         datasink = PaimonDatasink(self.table, overwrite=False)
         datasink.on_write_start()
-        write_result = WriteResult(
-            num_rows=0,
-            size_bytes=0,
-            write_returns=[[], []]
-        )
+        write_result = _write_result([[], []])
         datasink.on_write_complete(write_result)
 
         # Empty overwrite must still reach TableCommit so overwrite semantics
         # can delete the target range.
         datasink = PaimonDatasink(self.table, overwrite=True)
         datasink.on_write_start()
-        write_result = WriteResult(
-            num_rows=0,
-            size_bytes=0,
-            write_returns=[[], []]
-        )
+        write_result = _write_result([[], []])
         mock_commit = Mock()
         datasink._writer_builder.new_commit = Mock(return_value=mock_commit)
         datasink.on_write_complete(write_result)
@@ -558,11 +555,7 @@ class RaySinkTest(unittest.TestCase):
 
         datasink = PaimonDatasink(self.table, static_partition={'dt': '2024-01-01'})
         datasink.on_write_start()
-        write_result = WriteResult(
-            num_rows=0,
-            size_bytes=0,
-            write_returns=[[], []]
-        )
+        write_result = _write_result([[], []])
         mock_commit = Mock()
         datasink._writer_builder.new_commit = Mock(return_value=mock_commit)
         datasink.on_write_complete(write_result)
@@ -580,11 +573,7 @@ class RaySinkTest(unittest.TestCase):
         empty_msg = Mock(spec=CommitMessage)
         empty_msg.is_empty.return_value = True
 
-        write_result = WriteResult(
-            num_rows=0,
-            size_bytes=0,
-            write_returns=[[commit_msg1], [commit_msg2], [empty_msg]]
-        )
+        write_result = _write_result([[commit_msg1], [commit_msg2], [empty_msg]])
 
         mock_commit = Mock()
         datasink._writer_builder.new_commit = Mock(return_value=mock_commit)
@@ -603,11 +592,7 @@ class RaySinkTest(unittest.TestCase):
         commit_msg2 = Mock(spec=CommitMessage)
         commit_msg2.is_empty.return_value = False
 
-        write_result = WriteResult(
-            num_rows=0,
-            size_bytes=0,
-            write_returns=[[commit_msg1], [commit_msg2]]
-        )
+        write_result = _write_result([[commit_msg1], [commit_msg2]])
 
         mock_commit = Mock()
         mock_commit.commit.side_effect = Exception("Commit failed")
@@ -625,11 +610,7 @@ class RaySinkTest(unittest.TestCase):
         commit_msg1 = Mock(spec=CommitMessage)
         commit_msg1.is_empty.return_value = False
 
-        write_result = WriteResult(
-            num_rows=0,
-            size_bytes=0,
-            write_returns=[[commit_msg1]]
-        )
+        write_result = _write_result([[commit_msg1]])
 
         mock_new_commit = Mock(side_effect=Exception("Failed to create table_commit"))
         datasink._writer_builder.new_commit = mock_new_commit
@@ -637,13 +618,7 @@ class RaySinkTest(unittest.TestCase):
             datasink.on_write_complete(write_result)
 
     def test_on_write_complete_without_on_write_start(self):
-        from ray.data.datasource.datasink import WriteResult
-
-        write_result = WriteResult(
-            num_rows=0,
-            size_bytes=0,
-            write_returns=[],
-        )
+        write_result = _write_result([])
 
         for overwrite, static_partition in [
             (True, None),

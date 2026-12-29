@@ -687,12 +687,15 @@ jobs:
 
       # python:3.8-slim has no C or C++ compiler, so a dependency that has only an
       # sdist for 3.8 fails here instead of being built with build-essential.
-      - name: Verify core installation on Python 3.8 without a compiler
+      - name: Verify core installation and minimum Ray sink on Python 3.8
         run: |
           docker run --rm -v "$PWD/paimon-python:/src:ro" python:3.8-slim sh -ec '
             cp -r /src /tmp/paimon-python
             python -m pip install --upgrade pip
             python -m pip install /tmp/paimon-python
+            cd /tmp/paimon-python
+            python -m pip install "ray[data]==2.10.0" "pyarrow==16.0.0" "numpy<2" "pytest>=7,<8"
+            python -m pytest -q pypaimon/tests/ray_sink_test.py
           '
           echo "✓ Core package OK on Python 3.8"
 
