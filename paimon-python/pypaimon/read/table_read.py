@@ -344,10 +344,10 @@ class TableRead(source.TableRead):
                 limit raises MemoryError during Dataset construction.
             batch_format: ``"row"``, ``"pyarrow"``, or ``"torch"``. Batch
                 formats require streaming. Map-style row format supports named
-                columns, nested paths and float32 VARIANT extractions. Named
-                nested paths and VARIANT extractions materialize through Arrow
-                with its existing read restrictions. VARIANT extractions require
-                native reading in both map-style and streaming row formats.
+                columns, nested paths and float32 VARIANT extractions. Native
+                reads on row-tracked Data Evolution tables can load these
+                projections on demand. VARIANT extraction requires native
+                reading in both map-style and streaming row formats.
             batch_size: Rows per batch; ``None`` preserves reader batches when
                 unshuffled, or emits shuffle blocks of at most buffer_size rows.
             to_tensor_fn: Optional RecordBatch converter for Torch batches.
