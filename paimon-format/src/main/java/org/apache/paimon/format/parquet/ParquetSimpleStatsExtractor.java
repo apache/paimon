@@ -115,7 +115,7 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
         SimpleColStatsCollector[] collectors = SimpleColStatsCollector.create(statsCollectors);
         SimpleColStats[] result = new SimpleColStats[collectors.length];
         LazyField<List<String[]>> columnPaths =
-                new LazyField<>(metadata.getFileMetaData().getSchema()::getPaths);
+                new LazyField<>(() -> metadata.getFileMetaData().getSchema().getPaths());
         for (int i = 0; i < result.length; i++) {
             DataField field = rowType.getFields().get(i);
             SimpleColStatsCollector collector = collectors[i];
