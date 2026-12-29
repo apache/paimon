@@ -37,7 +37,6 @@ from pypaimon.execution.native.catalog.records import native_identifier
 from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions, FuseOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options_utils import OptionsUtils
@@ -60,22 +59,16 @@ def _main_table(value, operation):
 
 
 class RustCatalogLoader(CatalogLoader):
-    """Share the native catalog and reopen only when the resolved context changes."""
+    """Share one PaimonCatalog across the catalog facade and its tables."""
 
-    def __init__(self, context, catalog=None):
+    def __init__(self, context, catalog):
         self._context = context
         self._catalog = catalog
-        self._properties = context.options.to_map().copy()
 
     def context(self):
         return self._context
 
     def native_catalog(self):
-        properties = self._context.options.to_map()
-        if self._catalog is None or self._properties != properties:
-            from pypaimon_rust.datafusion import PaimonCatalog
-            self._catalog = PaimonCatalog.from_resolved_options(_options_to_native(properties))
-            self._properties = properties.copy()
         return self._catalog
 
     def load(self):
@@ -87,24 +80,17 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
 
     def __init__(self, loader):
         self._loader = loader
+        self._native = loader.native_catalog()
         self.context = self.catalog_context = loader.context()
         self.catalog_options = self.context.options
         self.warehouse = self.catalog_options.get(CatalogOptions.WAREHOUSE)
         self.file_io = RustFileIO(self._native, self.catalog_options)
 
-    @property
-    def _native(self):
-        return self._loader.native_catalog()
-
     @staticmethod
-    def create(context):
+    def create(context, config_required=True):
         from pypaimon_rust.datafusion import PaimonCatalog
-        options = _options_to_native(context.options.to_map())
-        native = PaimonCatalog(options)
-        effective = native.options()
-        if effective != options:
-            context = context.with_options(Options(effective))
-        return RustCatalogLoader(context, native).load()
+        native = PaimonCatalog(_options_to_native(context.options.to_map()), config_required=config_required)
+        return RustCatalogLoader(context.with_options(native.options()), native).load()
 
     def catalog_loader(self):
         return self._loader

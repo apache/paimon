@@ -48,13 +48,6 @@ completion_api = pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')
 
 
-def _rest_loader(context):
-    from pypaimon.catalog.rust_catalog import RustCatalogLoader
-
-    context.options.data['metastore'] = 'rest'
-    return RustCatalogLoader(context)
-
-
 def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table):
     import pickle
     from pypaimon.execution.native.read.builder import _with_snapshot
@@ -75,19 +68,6 @@ def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table
     assert restored is not captured
     assert restored.id() == captured.id()
     assert head(fixed._copy_with_snapshot(None)) is None
-
-
-def test_mount_cache_is_keyed_by_catalog_fuse_options():
-    from pypaimon.catalog.catalog_context import CatalogContext
-
-    loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': 'true'}))
-    first, second = Mock(), Mock()
-    with patch('pypaimon_rust.datafusion.PaimonCatalog') as native:
-        native.from_resolved_options.side_effect = [first, second]
-        for mount, expected in [('/mnt/one', first), ('/mnt/one', first), ('/mnt/two', second)]:
-            loader.context().options.data['fuse.root'] = mount
-            assert loader.native_catalog() is expected
-    assert native.from_resolved_options.call_count == 2
 
 
 @pytest.mark.parametrize('enabled,expected', [
@@ -240,7 +220,7 @@ def test_fuse_reader_uses_mount_without_cloud_credentials(guarded_table, tmp_pat
     for file in source.rglob('*.parquet'):
         file.unlink()
     from pypaimon import CatalogFactory
-    options = table.catalog_loader.context().options.to_map()
+    options = table.catalog_loader.context().options.to_map().copy()
     options.update({'fuse.enabled': enabled, 'fuse.root': str(mounted),
                     'fuse.mode': mode, 'fuse.validation-mode': 'none', 'data-token.enabled': 'true'})
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(

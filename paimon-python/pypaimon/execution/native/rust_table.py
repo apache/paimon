@@ -392,9 +392,11 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        if self.catalog_loader is not None and self._native_table().uses_catalog_branches():
+        loader = self.catalog_loader
+        if (loader is not None and loader.native_catalog().supports_version_management()
+                and not self._native_table().is_external()):
             from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
-            return CatalogBranchManager(self.catalog_loader, self.identifier)
+            return CatalogBranchManager(loader, self.identifier)
         return _RustFileSystemBranchManager(self)
 
     def rollback_to(self, target):

@@ -238,15 +238,13 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
     read.assert_called_once_with([descriptor.serialize()], 2)
 
 
-def test_catalog_translates_options_only_on_change(tmp_path):
+def test_loader_keeps_the_original_catalog_when_options_change(tmp_path):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     loader = catalog.catalog_loader()
-    current = loader.native_catalog()
-    from pypaimon.execution.native.catalog import rust_catalog
-    with patch.object(rust_catalog, '_options_to_native', wraps=rust_catalog._options_to_native) as translate:
-        for _ in range(3):
-            catalog.list_databases()
-        translate.assert_not_called()
-        loader.context().options.to_map()["warehouse"] = str(tmp_path / 'other')
-        assert loader.native_catalog() is not current
-        translate.assert_called_once()
+    other = tmp_path / "other"
+    loader.context().options.to_map()["warehouse"] = str(other)
+    loaded = loader.load()
+    assert loaded._native is catalog._native is catalog.file_io._owner
+    loaded.create_database("db", False)
+    assert "db" in catalog.list_databases()
+    assert not other.exists()
