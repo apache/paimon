@@ -26,7 +26,7 @@ from pypaimon.execution.native.catalog.rust_catalog import (
     _option_value_to_string, _options_to_native, native_filesystem_path,
 )
 from pypaimon.execution.native.file_io import RustFileIO
-from pypaimon.common.options.config import FuseOptions, OssOptions
+from pypaimon.common.options.config import OssOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 
 
@@ -99,10 +99,8 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
         if type(environment) is not CatalogEnvironment:
             return None
         if type(table.file_io) is not RustFileIO:
-            from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
-            from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
-            from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
-            if type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO):
+            from pypaimon.common.native_support import supports_schema_file_io
+            if not supports_schema_file_io(table.file_io):
                 return None
         return _options_to_native(table.file_io.properties.to_map())
     if _catalog_metastore(loader) != 'filesystem':
@@ -170,36 +168,13 @@ def _validate_native_fuse_binding(table):
     if type(table.file_io) is RustFileIO:
         return
 
-    from pypaimon.execution.python.filesystem.fuse_support import FusePathResolver
-    from pypaimon.common.identifier import Identifier
-    from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO
-
-    file_io = table.file_io
-    if type(file_io) is CachingFileIO:
-        file_io = file_io._delegate
-    if not isinstance(file_io, FuseLocalFileIO):
-        return
-    loader = table.catalog_environment.catalog_loader
-    if type(file_io) is not FuseLocalFileIO or _catalog_metastore(loader) != 'rest':
-        raise RuntimeError('Native reads cannot reconstruct custom FUSE FileIO')
-    options = loader.context().options
-    if not options.get(FuseOptions.FUSE_ENABLED):
-        raise RuntimeError('Native catalog would disable the bound FUSE mount')
-    if file_io.path.rstrip('/') != table.table_path.rstrip('/'):
-        raise RuntimeError('The bound FUSE FileIO belongs to a different table path')
-    candidates = [table.identifier, table._file_io_identifier]
-    # A manually resolved view can omit the original registration. Its usual
-    # main-table binding can still be reconstructed by the same catalog.
-    candidates.append(Identifier.create(table.identifier.get_database_name(), table.identifier.get_table_name()))
-    resolver = FusePathResolver(options, None)
-    local = LocalFileIO()
-    mounted = local._to_file(file_io.fuse_path).absolute()
-    for identifier in candidates:
-        expected = resolver.resolve_local_path(table.table_path, identifier)
-        if mounted == local._to_file(expected).absolute():
-            return identifier
-    raise RuntimeError('Native catalog cannot reconstruct the bound FUSE FileIO')
+    from pypaimon.common.native_support import fuse_file_io
+    file_io = fuse_file_io(table.file_io)
+    if file_io is not None:
+        loader = table.catalog_environment.catalog_loader
+        if _catalog_metastore(loader) != 'rest':
+            raise RuntimeError('Native reads cannot reconstruct custom FUSE FileIO')
+        return file_io._catalog_identifier(table, loader.context().options)
 
 
 def _native_table(table, *, for_write=False):
