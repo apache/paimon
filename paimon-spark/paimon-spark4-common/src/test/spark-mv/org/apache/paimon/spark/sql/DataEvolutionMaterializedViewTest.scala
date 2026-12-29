@@ -1034,7 +1034,6 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     val permitted = Map(
       "scan.mode" -> "latest",
       "log.scan" -> "latest-delta",
-      "scan.bucket" -> "0",
       "stream-scan-mode" -> "file-monitor",
       "COMMENT" -> "case-sensitive",
       "materialized-tablex.note" -> "business",
@@ -1092,6 +1091,8 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
     reject("per-user query policies", "query-auth.enabled" -> "true")
     reject("cannot skip lost or corrupt", "scan.ignore-lost-files" -> "true")
     reject("cannot skip lost or corrupt", "scan.ignore-corrupt-files" -> "true")
+    reject("target cannot use 'scan.bucket'", "scan.bucket" -> "1")
+    reject("target cannot use 'scan.bucket'", "scan.bucket" -> "0")
   }
 
   test("create and refresh a materialized view with comments and table properties") {
@@ -1111,6 +1112,7 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
         "'scan.snapshot-id'='1'" -> "can only be used as a dynamic option",
         "'bucket'='2'" -> "requires 'bucket' to be -1",
         "'scan.mode'='latest-delta'" -> "current branch head",
+        "'scan.bucket'='1'" -> "target cannot use 'scan.bucket'",
         "'snapshot.num-retained.min'='0'" -> "should be at least 1"
       ).foreach {
         case (property, message) =>
@@ -1147,11 +1149,11 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
       assert(shown.contains(Row("biz.team", "search")))
       assert(!shown.exists(_.getString(0) == "comment"))
 
-      sql(s"""CREATE MATERIALIZED VIEW no_comment_mv TBLPROPERTIES ('scan.bucket'='0')
+      sql(s"""CREATE MATERIALIZED VIEW no_comment_mv TBLPROPERTIES ('snapshot.num-retained.min'='5')
              |AS $definition""".stripMargin)
       assert(!loaded(optionsCatalog, dbName0, "no_comment_mv").properties().containsKey("comment"))
       val noComment = table("no_comment_mv")
-      assert(noComment.schema().options().get("scan.bucket") == "0")
+      assert(noComment.schema().options().get("snapshot.num-retained.min") == "5")
       checkFormat(noComment, "row")
       sql(s"CREATE MATERIALIZED VIEW empty_comment_mv COMMENT '' AS $definition")
       assert(loaded(optionsCatalog, dbName0, "empty_comment_mv").properties().get("comment") == "")
@@ -1172,6 +1174,12 @@ class DataEvolutionMaterializedViewTest extends PaimonSparkTestBase {
 
       val first = head(mv).id()
       sql("INSERT INTO metric_events VALUES (1, 30)")
+      withSparkSQLConf(s"spark.paimon.$catalogName.$dbName0.metric_events.scan.bucket" -> "0") {
+        failWith("source cannot use 'scan.bucket'") {
+          sql("REFRESH MATERIALIZED VIEW metric_mv")
+        }
+      }
+      assert(head(table("metric_mv")).id() == first)
       sql("REFRESH MATERIALIZED VIEW metric_mv")
       val refreshed = table("metric_mv")
       assert(head(refreshed).id() > first)

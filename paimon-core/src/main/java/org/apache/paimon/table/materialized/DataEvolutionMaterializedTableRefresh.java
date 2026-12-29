@@ -751,6 +751,10 @@ public final class DataEvolutionMaterializedTableRefresh {
                 !options.scanIgnoreLostFile() && !options.scanIgnoreCorruptFile(),
                 "The materialized table %s cannot skip lost or corrupt data files.",
                 role);
+        checkArgument(
+                options.scanBucket() == null,
+                "The materialized table %s cannot use 'scan.bucket'.",
+                role);
     }
 
     static void checkCurrentSchema(FileStoreTable table, String role) {
