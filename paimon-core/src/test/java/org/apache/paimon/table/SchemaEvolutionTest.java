@@ -1494,6 +1494,152 @@ public class SchemaEvolutionTest {
     }
 
     @Test
+    public void testRenameSequenceGroupMemberThroughTemporaryName() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("s", DataTypes.INT())
+                        .column("quote", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .column("USD", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.s.sequence-group", "quote")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("quote", "price,USD"),
+                        SchemaChange.renameColumn("price", "quote"),
+                        SchemaChange.renameColumn("price,USD", "amount"));
+
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), tablePath);
+        try (StreamTableWrite write = table.newWrite(commitUser);
+                TableCommitImpl commit = table.newCommit(commitUser)) {
+            write.write(GenericRow.of(1, 20, 100, 101, 102));
+            write.write(GenericRow.of(1, 10, 200, 201, 202));
+            commit.commit(0, write.prepareCommit(true, 0));
+        }
+        assertThat(readRecords(table, null)).containsExactly("1, 20, 100, 201, 202");
+        assertThat(renamed.options()).containsEntry("fields.s.sequence-group", "amount");
+
+        assertThatThrownBy(
+                        () ->
+                                schemaManager.commitChanges(
+                                        SchemaChange.renameColumn("amount", "quote,USD")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.s.sequence-group");
+        assertThat(schemaManager.latest().get().id()).isEqualTo(renamed.id());
+    }
+
+    @Test
+    public void testTemporaryNameMatchingCompositeSequenceGroup() throws Exception {
+        String deleteGroup = CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key();
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("s", DataTypes.INT())
+                        .column("t", DataTypes.INT())
+                        .column("u", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.s,t.sequence-group", "a")
+                        .option("fields.u.sequence-group", "b")
+                        .option("fields.u.sequence-group.sort-order", "descending")
+                        .option(deleteGroup, "u")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("u", "s,t"),
+                        SchemaChange.renameColumn("s", "seq"),
+                        SchemaChange.renameColumn("s,t", "rank"));
+        assertThat(renamed.options())
+                .containsEntry("fields.seq,t.sequence-group", "a")
+                .containsEntry("fields.rank.sequence-group", "b")
+                .containsEntry("fields.rank.sequence-group.sort-order", "descending")
+                .containsEntry(deleteGroup, "rank");
+    }
+
+    @Test
+    public void testOverrideSequenceGroupDuringRename() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("s", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option("fields.s.sequence-group", "a")
+                        .option("fields.s.sequence-group.sort-order", "descending")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("a", "tmp,field"),
+                        SchemaChange.renameColumn("s", "seq"),
+                        SchemaChange.setOption("fields.seq.sequence-group", "b"),
+                        SchemaChange.removeOption("fields.seq.sequence-group.sort-order"),
+                        SchemaChange.renameColumn("b", "value"),
+                        SchemaChange.renameColumn("tmp,field", "amount"));
+        assertThat(renamed.options())
+                .containsEntry("fields.seq.sequence-group", "value")
+                .doesNotContainKeys(
+                        "fields.s.sequence-group",
+                        "fields.s.sequence-group.sort-order",
+                        "fields.seq.sequence-group.sort-order");
+    }
+
+    @Test
+    public void testResetSequenceGroupAfterUnrelatedRename() throws Exception {
+        String group = "fields.s,.sequence-group";
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("s", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "partial-update")
+                        .option(group, "amount")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("v", "note"), SchemaChange.removeOption(group));
+        assertThat(renamed.options()).doesNotContainKeys(group, "fields.s.sequence-group");
+    }
+
+    @Test
+    public void testRenameWithTrailingFieldSeparator() throws Exception {
+        schemaManager.createTable(
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("bucket", "2")
+                        .option("bucket-key", "id,")
+                        .option("sequence.field", "ts,")
+                        .build());
+
+        TableSchema renamed =
+                schemaManager.commitChanges(
+                        SchemaChange.renameColumn("id", "account"),
+                        SchemaChange.renameColumn("ts", "event_time"));
+        assertThat(renamed.bucketKeys()).containsExactly("account");
+        assertThat(renamed.options())
+                .containsEntry("bucket-key", "account")
+                .containsEntry("sequence.field", "event_time");
+    }
+
+    @Test
     public void testSwapSequenceGroupsKeepsDeleteGroup() throws Exception {
         String deleteGroup = CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP.key();
         schemaManager.createTable(
