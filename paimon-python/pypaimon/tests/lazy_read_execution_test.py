@@ -86,8 +86,6 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, me
     with ExitStack() as stack:
         stack.enter_context(patch.object(
             table, 'snapshot_manager', side_effect=AssertionError('Python resolved Native snapshots')))
-        stack.enter_context(patch.object(
-            table.catalog_environment, 'table_query_auth', return_value=object()))
         stack.enter_context(patch(
             'pypaimon.execution.python.read.table_scan.authorize',
             side_effect=AssertionError('Python authorization ran')))

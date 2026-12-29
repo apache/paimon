@@ -45,6 +45,7 @@ from pypaimon.execution.python.read.reader.filter_record_batch_reader import Fil
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import adapter_output_paths
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+from pypaimon.execution.python.read import batches as batch_utils
 from pypaimon.read.read_support import close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
@@ -99,22 +100,19 @@ def _drain_buffer(buffer, rng):
 
 
 def _shuffle_batches(batches, seed):
-    from pypaimon.read.datasource.torch_dataset import _concat_record_batches, _MAX_ARROW_OFFSET
-    from pypaimon.read.read_support import _batch_offset_usage
-
     rng = random.Random(seed)
     buffer = None
     for batch in batches:
         if buffer is None:
             buffer = batch
             continue
-        usage = _batch_offset_usage(buffer)
-        if any(usage.get(path, 0) + value > _MAX_ARROW_OFFSET
-               for path, value in _batch_offset_usage(batch).items()):
+        usage = batch_utils._batch_offset_usage(buffer)
+        if any(usage.get(path, 0) + value > batch_utils._MAX_ARROW_OFFSET
+               for path, value in batch_utils._batch_offset_usage(batch).items()):
             yield _drain_buffer(buffer, rng)
             buffer = batch
             continue
-        combined = _concat_record_batches([buffer, batch])
+        combined = batch_utils._concat_record_batches([buffer, batch])
         retained = list(range(buffer.num_rows))
         selected = []
         for row in range(batch.num_rows):
@@ -171,11 +169,12 @@ class PythonTableRead:
         rng.shuffle(buffer)
         yield from buffer
 
+    rebatch = staticmethod(batch_utils._sized_record_batches)
+
     @staticmethod
     def shuffle_batches(batches, buffer_size, seed, *, batch_size=None):
-        from pypaimon.read.datasource.torch_dataset import _sized_record_batches
-        buffered = _sized_record_batches(batches, buffer_size)
-        return _sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
+        buffered = batch_utils._sized_record_batches(batches, buffer_size)
+        return batch_utils._sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
 
     @staticmethod
     def plan_input(plan):
@@ -336,7 +335,7 @@ class PythonTableRead:
                                 batch = _add_row_kind_column_to_batch(read, batch)
                         # Auth masks may change types. Align Python results
                         # before Arrow exposes them through its fixed schema.
-                        yield read._try_to_pad_batch_by_schema(
+                        yield batch_utils._try_to_pad_batch_by_schema(
                             batch, schema, allow_type_cast=True)
                         if remaining is not None:
                             remaining -= batch.num_rows
@@ -428,7 +427,7 @@ class PythonTableRead:
             for batch in split_batches:
                 if batch.num_rows == 0:
                     continue
-                table_list.append(read._try_to_pad_batch_by_schema(
+                table_list.append(batch_utils._try_to_pad_batch_by_schema(
                     batch, schema, allow_type_cast=True))
 
         if not table_list:
@@ -526,7 +525,7 @@ class PythonTableRead:
             physical_schema = read._add_row_kind_to_schema(physical_schema)
         for batch in self._convert_rows_to_arrow_batches_with_row_kind(
                 row_tuples, row_kinds, physical_schema):
-            yield read._try_to_pad_batch_by_schema(
+            yield batch_utils._try_to_pad_batch_by_schema(
                 file_projection.project_batch_to_output(read, batch), schema, allow_type_cast=True)
 
     def _convert_rows_to_arrow_batches_with_row_kind(

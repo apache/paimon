@@ -31,7 +31,7 @@ from pypaimon.execution.python.rest.rest_permission_management import RESTPermis
 from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (
     ColumnAlreadyExistException, ColumnNotExistException,
     TableNotExistException, DatabaseAlreadyExistException,

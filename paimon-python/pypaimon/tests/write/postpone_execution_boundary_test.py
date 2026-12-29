@@ -91,9 +91,9 @@ def test_ray_planning_uses_native_metadata_and_input_routing(
     dataset = Mock()
     expected = {('existing',): 1 if overwrite else 3, ('new',): 8, ('pending',): 1}
     native_table = _native_table(table)
-    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
+    with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                return_value=native_table), \
-            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+            patch('pypaimon.execution.native.write.input_routing._native_table',
                   return_value=native_table), \
             patch('pypaimon.execution.native.write.postpone_bucket.NativePostponeBucketPlanner.plan',
                   return_value=PostponeBucketPlan(expected)), \
@@ -124,9 +124,9 @@ def test_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python_execut
     writer = NativePostponeFixedBucketTableWrite(table, 'user', None, explicit, Mock())
     dataset = Mock()
     native_table = _native_table(table)
-    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
+    with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                return_value=native_table), \
-            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+            patch('pypaimon.execution.native.write.input_routing._native_table',
                   return_value=_native_table(table)), \
             patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.write.ray_datasink._write_primary_key_groups') as write:
@@ -142,7 +142,7 @@ def test_metadata_preparation_failure_propagates_before_input(tmp_path):
     from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner
 
     table = _table(tmp_path)
-    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
+    with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                side_effect=RuntimeError('native metadata unavailable')), \
             patch.object(PythonPostponeBucketPlanner, '_load_bucket_metadata',
                          return_value={('existing',): 3}) as load, \
@@ -161,9 +161,9 @@ def test_ray_execution_failure_does_not_replay_python_planning(tmp_path, forbid_
     writer = NativePostponeFixedBucketTableWrite(table, 'user', None, None, Mock())
     dataset = Mock()
     failure = TimeoutError('Ray task may have written files')
-    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
+    with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                return_value=_native_table(table)), \
-            patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+            patch('pypaimon.execution.native.write.input_routing._native_table',
                   return_value=_native_table(table)), \
             patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.write.ray_datasink._write_primary_key_groups', side_effect=failure) as write:
@@ -194,7 +194,7 @@ def test_bucket_metadata_reports_core_conflicts(tmp_path, forbid_python_executio
     native = _native_table(table)
     failure = ValueError('Existing postpone files contain conflicting total bucket counts')
     native.new_postpone_fixed_bucket_write_builder.return_value.resolve_bucket_plan.side_effect = failure
-    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table', return_value=native):
+    with patch('pypaimon.execution.native.write.postpone_bucket._native_table', return_value=native):
         with pytest.raises(ValueError, match='conflicting total bucket counts') as raised:
             NativePostponeBucketPlanner(table)
     assert raised.value is failure
@@ -208,5 +208,5 @@ def test_bucket_plan_keeps_a_partition_named_total_buckets(tmp_path):
     native.new_postpone_fixed_bucket_write_builder.return_value.resolve_bucket_plan.return_value = pa.record_batch([
         pa.array(['west', 'east']), pa.array([3, 7], type=pa.int32())],
         names=['total_buckets', 'total_buckets'])
-    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table', return_value=native):
+    with patch('pypaimon.execution.native.write.postpone_bucket._native_table', return_value=native):
         assert NativePostponeBucketPlanner._load_bucket_metadata(table).as_dict() == {('west',): 3, ('east',): 7}

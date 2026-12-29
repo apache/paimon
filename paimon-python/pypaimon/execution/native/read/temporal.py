@@ -63,23 +63,16 @@ def _gather(source, fetcher, positions):
 def asof(source, keys, fetcher):
     first, _ = native_matches(source, keys, source.direction)
     gather, values = _gather(source, fetcher, [first])
-    indices = gather.take_indices()
-    return [pc.take(values[field.name].combine_chunks(), indices) for field in source.payload_schema]
+    return gather.take(values).columns
 
 
 def interpolate(source, keys, fetcher):
-    from pypaimon_rust import temporal_interpolate
     gather, values = _gather(source, fetcher, native_matches(source, keys, "interpolate"))
-    before, after = (pc.take(source._time_keys, gather.source_positions(index)) for index in range(2))
-    left, right = gather.take_indices(), gather.take_indices(1)
-    columns = (values[field.name].combine_chunks() for field in source.payload_schema)
-    return [temporal_interpolate(before, after, keys[0], pc.take(column, left), pc.take(column, right))
-            for column in columns]
+    return gather.interpolate(values, source._time_keys, keys[0]).columns
 
 
 def window(source, keys, fetcher):
     from pypaimon_rust import TemporalWindows
     windows = TemporalWindows(*native_matches(source, keys, "window"), len(source._row_ids))
     values = fetcher.fetch(pc.take(source._row_ids, windows.indices()))
-    columns = {field.name: values[field.name].combine_chunks() for field in source.payload_schema}
-    return [windows.aggregate(columns[name], op) for _, name, op in source.aggregations]
+    return windows.aggregate_batch(values, source.aggregations).columns

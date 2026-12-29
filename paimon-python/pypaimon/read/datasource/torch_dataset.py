@@ -21,6 +21,7 @@ Module to read a Paimon table into PyTorch Dataset.
 import operator
 import os
 import queue
+import random
 import sys
 import threading
 import warnings
@@ -36,8 +37,7 @@ from torch.utils.data import Dataset, IterableDataset
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
-from pypaimon.read.read_support import (
-    _MAX_ARROW_OFFSET, _batch_offset_usage, close_read_source)
+from pypaimon.read.read_support import close_read_source
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
@@ -225,7 +225,8 @@ class TorchDataset(Dataset):
             return False
         if not self.table_read.table.options.data_evolution_enabled():
             return False
-        if not self.table_read._reader_type.supports_row_id_projection(self.table_read):
+        reader_type = getattr(self.table_read, "_reader_type", None)
+        if reader_type is None or not reader_type.supports_row_id_projection(self.table_read):
             return False
         return isinstance(self.splits, Plan) or all(
             self._supports_indexed_split(split) for split in self.splits)
@@ -618,62 +619,6 @@ class TorchIterDataset(_BaseTorchIterDataset):
                 t.join(timeout=self._PREFETCH_JOIN_TIMEOUT_SEC)
 
 
-def _concat_record_batches(batches: List[pa.RecordBatch]) -> pa.RecordBatch:
-    if len(batches) == 1:
-        return batches[0]
-    return pa.RecordBatch.from_arrays(
-        [
-            pa.concat_arrays([batch.column(i) for batch in batches])
-            for i in range(batches[0].num_columns)
-        ],
-        schema=batches[0].schema,
-    )
-
-
-def _sized_record_batches(
-    batches: Iterator[pa.RecordBatch],
-    batch_size: Optional[int],
-) -> Iterator[pa.RecordBatch]:
-    if batch_size is None:
-        yield from batches
-        return
-
-    pending: List[pa.RecordBatch] = []
-    pending_rows = 0
-    offset_usage = {}
-    for batch in batches:
-        offset = 0
-        while offset < batch.num_rows:
-            take = min(batch_size - pending_rows, batch.num_rows - offset)
-            piece = batch.slice(offset, take)
-            piece_usage = _batch_offset_usage(piece)
-            if pending and any(
-                offset_usage.get(path, 0) + value > _MAX_ARROW_OFFSET
-                for path, value in piece_usage.items()
-            ):
-                yield _concat_record_batches(pending)
-                pending = []
-                pending_rows = 0
-                offset_usage = {}
-                continue
-
-            pending.append(piece)
-            pending_rows += take
-            offset += take
-            for path, value in piece_usage.items():
-                offset_usage[path] = offset_usage.get(path, 0) + value
-            if pending_rows == batch_size or any(
-                value >= _MAX_ARROW_OFFSET for value in offset_usage.values()
-            ):
-                yield _concat_record_batches(pending)
-                pending = []
-                pending_rows = 0
-                offset_usage = {}
-
-    if pending:
-        yield _concat_record_batches(pending)
-
-
 def _default_to_tensor(batch: pa.RecordBatch) -> dict:
     tensors = {}
     for name, array in zip(batch.schema.names, batch.columns):
@@ -816,8 +761,10 @@ class TorchBatchIterDataset(_BaseTorchIterDataset):
             raw_batches.close()
 
     def _prepare_batches(self, raw_batches, worker_id):
-        return _sized_record_batches(
-            self._limit_batches(raw_batches), self.batch_size)
+        batches = self._limit_batches(raw_batches)
+        if self.batch_size is None:
+            return batches
+        return self.table_read._reader_type.rebatch(batches, self.batch_size)
 
     def _arrow_batches_for_splits(
         self, splits: List[Split]
@@ -855,9 +802,15 @@ class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
         self._init_shuffle(seed, buffer_size, max_buffer_input_splits)
 
     def _prepare_batches(self, raw_batches, worker_id):
-        return self.table_read._reader_type.shuffle_batches(
-            self._limit_batches(raw_batches), self.buffer_size, self._shuffle_seed(worker_id),
-            batch_size=self.batch_size)
+        reader_type = getattr(self.table_read, "_reader_type", None)
+        if reader_type is not None:
+            return reader_type.shuffle_batches(
+                self._limit_batches(raw_batches), self.buffer_size, self._shuffle_seed(worker_id),
+                batch_size=self.batch_size)
+        shuffled = _shuffle_record_batches(
+            self._limit_batches(raw_batches), self.buffer_size,
+            random.Random(self._shuffle_seed(worker_id)))
+        return _sized_record_batches(shuffled, self.batch_size)
 
     def _arrow_batches_for_splits(self, splits):
         # Keep the selected prefix of a binding limit unchanged before shuffle.
@@ -888,6 +841,38 @@ class TorchShuffledBatchIterDataset(_TorchShuffleMixin, TorchBatchIterDataset):
         finally:
             for batches in active:
                 batches.close()
+
+
+def _shuffle_record_batches(batches, buffer_size, rng):
+    buffer = None
+    for batch in _sized_record_batches(batches, buffer_size):
+        if buffer is None:
+            buffer = batch
+            continue
+        usage = _batch_offset_usage(buffer)
+        if any(usage.get(path, 0) + value > _MAX_ARROW_OFFSET
+               for path, value in _batch_offset_usage(batch).items()):
+            yield _shuffled_record_batch(buffer, rng)
+            buffer = batch
+            continue
+        combined = _concat_record_batches([buffer, batch])
+        retained = list(range(buffer.num_rows))
+        selected = []
+        for row in range(batch.num_rows):
+            slot = rng.randrange(buffer.num_rows)
+            selected.append(retained[slot])
+            retained[slot] = buffer.num_rows + row
+        output = combined.take(pa.array(selected, type=pa.int64()))
+        buffer = combined.take(pa.array(retained, type=pa.int64()))
+        yield output
+    if buffer is not None:
+        yield _shuffled_record_batch(buffer, rng)
+
+
+def _shuffled_record_batch(batch, rng):
+    order = list(range(batch.num_rows))
+    rng.shuffle(order)
+    return batch.take(pa.array(order, type=pa.int64()))
 
 
 class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
@@ -989,7 +974,21 @@ class TorchShuffledIterDataset(_TorchShuffleMixin, _BaseTorchIterDataset):
         worker_id: int,
     ) -> Iterator[dict]:
         try:
-            yield from self.table_read._reader_type.shuffle_rows(
-                rows, self.buffer_size, self._shuffle_seed(worker_id))
+            reader_type = getattr(self.table_read, "_reader_type", None)
+            if reader_type is not None:
+                yield from reader_type.shuffle_rows(
+                    rows, self.buffer_size, self._shuffle_seed(worker_id))
+                return
+            rng = random.Random(self._shuffle_seed(worker_id))
+            buffer = []
+            for row in rows:
+                if len(buffer) < self.buffer_size:
+                    buffer.append(row)
+                    continue
+                idx = rng.randint(0, self.buffer_size - 1)
+                yield buffer[idx]
+                buffer[idx] = row
+            rng.shuffle(buffer)
+            yield from buffer
         finally:
             close_read_source(rows, sys.exc_info()[1])

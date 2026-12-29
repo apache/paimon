@@ -350,9 +350,9 @@ class RESTCatalogTest(RESTBaseTest):
         table_write.close()
         table_commit.close()
 
-        table_id = table.catalog_environment.uuid
+        table_id = table.uuid()
         table_by_id = self.rest_catalog.get_table_by_id(table_id)
-        self.assertEqual(table_by_id.catalog_environment.uuid, table_id)
+        self.assertEqual(table_by_id.uuid(), table_id)
         self.assertEqual(table_by_id.identifier.get_database_name(), "test.table_db")
         self.assertEqual(table_by_id.identifier.get_table_name(), "get_table_by_id")
         self.assertEqual(table_by_id.table_path, table.table_path)

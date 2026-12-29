@@ -191,7 +191,7 @@ def test_rest_dotted_database_and_table_keep_identity(rest_catalog, branch, by_i
     table = catalog.get_table(identifier)
     _write(table, [{'id': 1, 'value': 'old'}])
     if by_id:
-        table = catalog.get_table_by_id(table.catalog_environment.uuid)
+        table = catalog.get_table_by_id(table.uuid())
     if branch:
         catalog.create_tag(identifier, 'first', 1)
         catalog.create_branch(identifier, branch, tag_name='first')

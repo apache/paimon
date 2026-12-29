@@ -30,7 +30,7 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
     options = _options_to_native(builder._user_options)
     table_overrides = {key: None for key, value in builder._user_options.items() if value is None}
     native_table = table.copy_without_time_travel(table_overrides) if table_overrides else table
-    native = _native_table(native_table, for_write=True).new_global_index_build_builder()
+    native = _native_table(native_table).new_global_index_build_builder()
     native.with_index_columns(builder._index_columns).with_index_type(builder._index_type)
     native.with_options(options)
     if partition_filter is not None:
@@ -48,5 +48,5 @@ def build_native_global_index(builder, partition_filter, *, execution="local", c
 
 def build_native_index_shard(table, shard):
     """Execute captured metadata in Core; workers never replan or publish."""
-    native = _native_table(table, for_write=True).new_global_index_build_builder()
+    native = _native_table(table).new_global_index_build_builder()
     return from_native_commit_messages(table, native.build_shard(shard))

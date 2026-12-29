@@ -654,6 +654,18 @@ class MultimodalTemporalTest(unittest.TestCase):
             {row["event_time"]: row["value"] for row in rows},
         )
 
+    def test_temporal_source_with_only_keys_preserves_anchor_rows(self):
+        fields = {"episode_id": pa.int32(), "event_time": pa.int64()}
+        anchors = self._table("anchors_keys_only", fields)
+        states = self._table("states_keys_only", fields)
+        rows = [{"episode_id": 1, "event_time": 5}, {"episode_id": 2, "event_time": 5}]
+        anchors.add(rows)
+        states.add([{"episode_id": 1, "event_time": 0}, {"episode_id": 1, "event_time": 10}])
+        for align in (pmm.join_asof, pmm.interpolate):
+            with self.subTest(operation=align.__name__):
+                result = align(anchors.scan(), states.scan(), on="event_time", by="episode_id", tolerance=5)
+                self.assertEqual(sorted(result.to_list(), key=lambda row: row["episode_id"]), rows)
+
     def test_linear_interpolation_stays_in_group_without_extrapolation(self):
         anchors = self._table("linear_anchors", {
             "episode_id": pa.int32(),
@@ -762,14 +774,14 @@ class MultimodalTemporalTest(unittest.TestCase):
         source._preceding_key = 5
         source._following_key = 0
         source.closed = "both"
-        specifications = (
-            ("average", "value", "mean"),
-            ("first_label", "label", "first"),
-            ("minimum", "value", "min"),
-            ("last_label", "label", "last"),
-            ("maximum", "value", "max"),
-            ("valid_count", "label", "count"),
-        )
+        specifications = {
+            "average": ("value", "mean"),
+            "first_label": ("label", "first"),
+            "minimum": ("value", "min"),
+            "last_label": ("label", "last"),
+            "maximum": ("value", "max"),
+            "valid_count": ("label", "count"),
+        }
         values = pa.table({
             "value": pa.array([1, None, 5, None], type=pa.int32()),
             "label": pa.array(["a", None, "c", None], type=pa.string()),
@@ -786,8 +798,9 @@ class MultimodalTemporalTest(unittest.TestCase):
             "last": pa.array(["a", "c", None, None], type=pa.string()),
             "count": pa.array([1, 1, 0, 0], type=pa.int64()),
         }
-        for aggregations in (specifications[:1], specifications[::2],
-                             specifications):
+        names = list(specifications)
+        for selected in (names[:1], names[::2], names):
+            aggregations = {name: specifications[name] for name in selected}
             with self.subTest(aggregations=aggregations):
                 source.aggregations = aggregations
                 fetcher = mock.Mock(schema=values.schema)
@@ -798,7 +811,7 @@ class MultimodalTemporalTest(unittest.TestCase):
 
                 fetcher.fetch.assert_called_once_with([11, 12, 13, 14])
                 self.assertEqual(len(aggregations), len(arrays))
-                for (_, _, operation), array in zip(aggregations, arrays):
+                for (_, operation), array in zip(aggregations.values(), arrays):
                     self.assertEqual(expected[operation].type, array.type)
                     self.assertEqual(expected[operation], array)
                 take.assert_not_called()
@@ -852,7 +865,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         source._preceding_key = size - 1
         source._following_key = 0
         source.closed = "both"
-        source.aggregations = (("count", "value", "count"),)
+        source.aggregations = {"count": ("value", "count")}
         values = pa.table({"value": pa.array(range(size), type=pa.int64())})
         fetcher = mock.Mock(schema=values.schema)
         fetcher.fetch.return_value = values

@@ -281,7 +281,7 @@ def test_python_materialization_closes_a_retained_batch_source(outcome, close_er
                 read.to_arrow([], parallelism=1)
             assert caught.value is cleanup
         else:
-            from pypaimon.read import read_support
+            from pypaimon.execution.python.read import batches as read_support
             with patch.object(read_support, '_try_to_pad_batch_by_schema',
                               wraps=read_support._try_to_pad_batch_by_schema) as align:
                 assert read.to_arrow([], parallelism=1).to_pydict() == {'id': [1]}
@@ -316,7 +316,6 @@ def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails():
 def _python_read_source(primary=None, cleanup=None):
     import pyarrow as pa
     from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-    from pypaimon.read.read_support import _try_to_pad_batch_by_schema
     from pypaimon.schema.data_types import AtomicType, DataField
     from pypaimon.table.row.offset_row import OffsetRow
 
@@ -355,7 +354,6 @@ def _python_read_source(primary=None, cleanup=None):
         _blob_as_descriptor=False,
         _blob_view_output_indices=(),
         _predicate_extra_fields=[],
-        _try_to_pad_batch_by_schema=_try_to_pad_batch_by_schema,
         output_projection=None,
         _adapter_read_type=[DataField(0, 'id', AtomicType('INT'))],
         include_row_kind=False,

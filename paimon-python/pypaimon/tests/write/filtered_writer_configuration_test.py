@@ -66,7 +66,7 @@ def test_blob_setters_preserve_python_state_errors_without_replaying(tmp_path, s
     method = 'with_blob_' + ('consumer' if setter == 'consumer' else 'uri_reader_factory')
     message = (method + ' must be called before any write operation' if state_error
                else method + ' requires a Paimon table')
-    error = ValueError('Paimon data invalid for ' + message + ': None')
+    error = ValueError(message)
     try:
         getattr(writer, method)(previous)
         getattr(core, method).reset_mock()

@@ -52,7 +52,7 @@ def source(rest_catalog, golden_catalog):
         shutil.copytree(str(Path(golden.table_path) / directory), str(destination / directory))
     table = catalog.get_table('default.pk_text')
     assert table.table_path == destination.as_uri()
-    assert table.catalog_environment.catalog_loader is not None
+    assert table.catalog_loader is not None
     return table, server
 
 

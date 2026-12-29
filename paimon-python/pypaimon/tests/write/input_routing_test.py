@@ -57,7 +57,7 @@ def sdk(monkeypatch):
 
 def test_bucket_router_selection_finishes_before_input(tmp_path):
     table = _table(tmp_path)
-    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+    with patch('pypaimon.execution.native.write.input_routing._native_table',
                side_effect=RuntimeError('unsupported table environment')) as prepare:
         if isinstance(table, RustTable):
             with pytest.raises(RuntimeError, match='unsupported table environment'):
@@ -93,7 +93,7 @@ def test_router_passes_arrow_without_python_row_hashing(tmp_path, sdk):
     buckets = pa.array([2, 1], type=pa.int32())
     sdk.BucketRouter.return_value.route.return_value = buckets
     native_table = Mock()
-    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table',
+    with patch('pypaimon.execution.native.write.input_routing._native_table',
                return_value=native_table), \
             patch.object(FixedBucketInputRouter, '_binary_row_hash_code',
                          side_effect=AssertionError('Python input hashing')):
@@ -160,7 +160,7 @@ def test_router_pickle_discards_sdk_and_restores_bucket_plan(tmp_path, sdk):
     native = sdk.BucketRouter.return_value
     native.with_bucket_plan.return_value = native
     native.route.return_value = pa.array([1], type=pa.int32())
-    with patch('pypaimon.execution.native.write.input_routing.create_native_write_table', return_value=Mock()):
+    with patch('pypaimon.execution.native.write.input_routing._native_table', return_value=Mock()):
         assert restored.route(pa.record_batch([[7], ['west']], names=['id', 'p'])).to_pylist() == [1]
     assert native.with_bucket_plan.call_args[0][0].equals(plan.to_arrow(table))
 
@@ -177,9 +177,18 @@ def test_postpone_planner_combines_worker_batches_in_core(tmp_path, partition):
     assert all(len(set(batch.column_names)) == batch.num_columns for batch in batches)
     with patch('pypaimon.execution.native.write.postpone_bucket._plan_dict',
                side_effect=AssertionError('Materialized a partition dictionary before routing')):
-        stats = planner.combine_statistics(batches)
-        assert isinstance(stats, pa.RecordBatch)
+        consumed = []
+
+        def worker_batches():
+            for i, batch in enumerate(batches):
+                consumed.append(i)
+                yield batch
+
+        stats = planner.combine_statistics(worker_batches())
+        assert isinstance(stats, pa.RecordBatchReader)
+        assert not consumed
         plan = pickle.loads(pickle.dumps(planner.plan(stats)))
+        assert consumed == [0, 1]
         assert plan.to_arrow(table).num_rows == 2
         assert len(create_input_router(table, plan).route(data)) == 4
     assert plan.as_dict() == {('west',): 2, ('east',): 1}
@@ -195,7 +204,7 @@ def test_planner_transports_group_statistics_positionally(tmp_path, sdk):
         names=['row_count', 'row_count', 'data_size'])
     expected = PostponeBucketPlan({('west',): 2})
     core.plan.return_value = expected.to_arrow(table)
-    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table',
+    with patch('pypaimon.execution.native.write.postpone_bucket._native_table',
                return_value=native_table), \
             patch.object(PythonPostponeBucketPlanner, 'input_partition_stats',
                          side_effect=AssertionError('Python input statistics')), \
@@ -242,7 +251,7 @@ def test_planner_pickle_keeps_resolved_counts_and_worker_failures(tmp_path, sdk)
     sdk.PostponeBucketPlanner.reset_mock()
     failure = RuntimeError('worker statistics failed')
     core.input_statistics.side_effect = failure
-    with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table', return_value=Mock()), \
+    with patch('pypaimon.execution.native.write.postpone_bucket._native_table', return_value=Mock()), \
             patch.object(PythonPostponeBucketPlanner, 'input_partition_stats', side_effect=AssertionError):
         with pytest.raises(RuntimeError) as raised:
             restored.input_partition_stats(pa.table({'id': [1], 'p': ['west'], 'value': ['x']}))

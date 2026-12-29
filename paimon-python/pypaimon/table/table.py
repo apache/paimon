@@ -72,12 +72,10 @@ class Table(ABC):
     # Canonical catalog name, usable without importing the optional Rust SDK.
     _table_type_name = "table"
 
-    def _init_from_schema(self, file_io, identifier, table_path, table_schema, catalog_environment):
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    def _init_from_schema(self, file_io, identifier, table_path, table_schema):
         self.file_io = file_io
         self.identifier = identifier
         self.table_path = table_path
-        self.catalog_environment = catalog_environment or CatalogEnvironment.empty()
 
         self._set_schema(table_schema)
 

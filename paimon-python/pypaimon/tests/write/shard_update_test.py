@@ -347,9 +347,9 @@ def test_shard_read_type_preserves_nested_map_and_alias_outputs(
 
 
 def test_shard_rejects_malformed_read_type_before_starting(rest_client):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
+    from pypaimon.execution.native.table import _native_table
     table, _ = _table(rest_client, [dict(p='a', id=1, value=10)])
-    native = create_native_write_table(table)
+    native = _native_table(table)
     update = native.new_batch_write_builder().new_update().with_update_type(['value'])
     for read_type in ('{', '{"type": "INT"}'):
         with pytest.raises(ValueError, match='invalid Paimon read type'):

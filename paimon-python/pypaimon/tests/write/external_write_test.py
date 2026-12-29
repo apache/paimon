@@ -177,7 +177,7 @@ def test_external_updates_upserts_deletes_history_and_abort(tmp_path, strategy):
 def test_external_blob_writer_and_readers(tmp_path, strategy):
     from pypaimon.schema.data_types import AtomicType, DataField
     table = _table(tmp_path, 'evolution', strategy, partitioned=False)
-    catalog = table.catalog_environment.catalog_loader.load()
+    catalog = table.catalog_loader.load()
     catalog.drop_table('db.t')
     fields = [DataField(0, 'id', AtomicType('INT')),
               DataField(1, 'first', AtomicType('BLOB')), DataField(2, 'second', AtomicType('BLOB'))]

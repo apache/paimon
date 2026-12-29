@@ -25,16 +25,15 @@ from pypaimon.table import sink
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.write.commit_identifier import validate_commit_identifier
-from pypaimon.execution.native.write.native_commit import (
-    create_native_write_table, from_native_commit_messages,
-)
+from pypaimon.execution.native.table import _native_table
+from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.row_utils import row_to_named_values, validate_write_columns
 
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
                         *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None):
     """Wrap the selected Rust writer once, keeping the public batch and stream signatures."""
-    native_table = create_native_write_table(table)
+    native_table = _native_table(table)
     if fixed_bucket:
         builder = native_table.new_postpone_fixed_bucket_write_builder().with_commit_user(commit_user)
         if bucket_plan is not None:
@@ -133,8 +132,13 @@ class NativeTableWrite:
             raise
 
     def write_arrow(self, data, bucket=None, *, write_batch=None):
-        if write_batch is None or isinstance(data, pa.RecordBatch):
-            return (write_batch or self.write_arrow_batch)(data, bucket)
+        if write_batch is None:
+            callback = self.write_arrow_batch
+            if getattr(callback, '__func__', None) is NativeTableWrite.write_arrow_batch:
+                return self.write_arrow_batch(data, bucket)
+            write_batch = callback
+        if isinstance(data, pa.RecordBatch):
+            return write_batch(data, bucket)
         for batch in data.to_batches():
             write_batch(batch, bucket)
 

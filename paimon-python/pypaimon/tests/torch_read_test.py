@@ -481,7 +481,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
 
     def test_shuffle_drains_before_arrow_offset_overflow(self):
         table = pa.table({"text": [str(i).zfill(4) for i in range(12)]})
-        with patch("pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET", 12):
+        with patch("pypaimon.execution.python.read.batches._MAX_ARROW_OFFSET", 12):
             batches = list(PythonTableRead.shuffle_batches(
                 iter(table.to_batches(max_chunksize=3)), 3, 3))
         self.assertEqual(sorted(row["text"] for b in batches for row in b.to_pylist()),
@@ -1523,6 +1523,26 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(batch_sizes(stream, 0, drop_last=True), [8])
         self.assertEqual(batch_sizes(map_style, 2, drop_last=True), [8])
 
+    def test_streaming_empty_projection_keeps_rows_across_batches(self):
+        schema = Schema.from_pyarrow_schema(pa.schema([("id", pa.int32())]))
+        self.catalog.create_table("default.torch_empty_projection", schema, False)
+        table = self.catalog.get_table("default.torch_empty_projection")
+        for start in (0, 3):
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.table({"id": pa.array(range(start, start + 3), type=pa.int32())}))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+        read = table.new_read_builder().with_projection([])
+        for shuffle in (False, True):
+            dataset = read.new_read().to_torch(
+                read.new_scan().plan(), streaming=True, batch_format="pyarrow",
+                batch_size=4, shuffle=shuffle, buffer_size=3)
+            self.assertEqual([(0, 4), (0, 2)], [(b.num_columns, b.num_rows) for b in dataset])
+
     def test_torch_streaming_pyarrow_batches(self):
         schema = Schema.from_pyarrow_schema(
             self.pa_schema, partition_keys=['user_id']
@@ -1725,15 +1745,14 @@ class TorchReadTest(unittest.TestCase):
         )
 
     def test_torch_batch_sizing_respects_arrow_offset_limit(self):
-        from pypaimon.read.datasource.torch_dataset import (
-            _sized_record_batches)
+        from pypaimon.execution.python.read.batches import _sized_record_batches
 
         batches = iter([
             pa.record_batch([pa.array(['aaaa'])], names=['value']),
             pa.record_batch([pa.array(['bbbb'])], names=['value']),
         ])
         with patch(
-            'pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET', 4
+            'pypaimon.execution.python.read.batches._MAX_ARROW_OFFSET', 4
         ):
             actual = list(_sized_record_batches(batches, batch_size=2))
 

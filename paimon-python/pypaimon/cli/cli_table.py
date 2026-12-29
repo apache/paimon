@@ -156,28 +156,26 @@ def cmd_table_read(args):
     
     # Scan and read
     try:
-        scan = read_builder.new_scan()
-        plan = scan.plan()
-        splits = plan.splits()
-    
-        read = read_builder.new_read()
-
-        # Read splits incrementally, stopping early when limit is reached
+        from pypaimon.read.read_support import close_read_source
+        plan = read_builder.new_scan().plan()
+        if limit and where_clause:
+            # Restrict the reader after planning all candidates for the filter.
+            read_builder.with_limit(limit)
+        reader = read_builder.new_read().to_arrow_batch_reader(plan)
         rows = []
-        for split in splits:
-            if limit and len(rows) >= limit:
-                break
-            partial = read.to_arrow([split])
-            if limit:
-                partial = partial.slice(0, limit - len(rows))
-
-            # Drop extra columns that were added only for where-clause filtering
-            if extra_where_columns:
-                partial = partial.drop([col for col in extra_where_columns if col in partial.column_names])
-
-            # Table.to_pylist is unavailable in PyArrow 6.
-            columns = partial.to_pydict()
-            rows.extend(dict(zip(columns, row)) for row in zip(*columns.values()))
+        try:
+            for batch in reader:
+                if limit:
+                    batch = batch.slice(0, limit - len(rows))
+                # RecordBatch.to_pylist is unavailable in PyArrow 6.
+                columns = batch.to_pydict()
+                for name in extra_where_columns:
+                    columns.pop(name, None)
+                rows.extend(dict(zip(columns, row)) for row in zip(*columns.values()))
+                if limit and len(rows) >= limit:
+                    break
+        finally:
+            close_read_source(reader, sys.exc_info()[1])
 
         output_format = getattr(args, 'format', 'table')
         if output_format == 'json':

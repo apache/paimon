@@ -189,7 +189,7 @@ def test_native_map_after_take(tmp_path, map_after_take):
 def test_read_map_after_take(map_after_take):
     from pypaimon.execution.python.casting.schema_evolution import cast_array_for_schema_evolution
     from pypaimon.execution.python.read.format_table_read import _align_file_columns
-    from pypaimon.read.read_support import _try_to_pad_batch_by_schema
+    from pypaimon.execution.python.read.batches import _try_to_pad_batch_by_schema
 
     data, schema = map_after_take
     batch = data.to_batches()[0]
