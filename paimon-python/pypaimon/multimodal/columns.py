@@ -281,7 +281,7 @@ def update_columns_by_row_id(owner, data, *, columns):
         table = raw.copy_with_snapshot(operation.snapshot)
         read = table.new_read_builder().with_projection([row_id])
         # Read only the requested row IDs, retaining deletion-vector filtering.
-        plan = read.plan_row_ids(row_ids)
+        plan = read.new_scan().with_row_ranges(row_ids).plan_all()
         visible = read.new_read().to_arrow(plan)[row_id]
         missing = pc.is_null(pc.index_in(row_ids, value_set=visible))
         if pc.any(missing).as_py():

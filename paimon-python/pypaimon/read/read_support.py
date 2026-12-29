@@ -29,10 +29,10 @@ from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 _RECORD_BATCH_READER_FROM_STREAM = getattr(pyarrow.ipc.RecordBatchReader, 'from_stream', None)
 
 
-def read_row_ids(read, index, row_ids, id_column, *, blob_parallelism=None):
+def read_row_ids(read, index, row_ids, id_column, *, blob_parallelism=None, exact=False):
     """Read the selected rows once and map their positions back to the request."""
     requested = pyarrow.array(row_ids, type=pyarrow.int64())
-    data = read.to_arrow(index.select(requested), blob_parallelism=blob_parallelism)
+    data = read.to_arrow(index.select(requested, exact=exact), blob_parallelism=blob_parallelism)
     return data, index.take_indices(data.column(id_column), requested)
 
 

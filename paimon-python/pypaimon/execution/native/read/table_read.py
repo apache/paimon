@@ -68,9 +68,14 @@ class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
     @staticmethod
-    def batch_shuffle(seed):
-        from pypaimon_rust.data import BatchShuffle
-        return BatchShuffle(seed)
+    def shuffle_batches(batches, buffer_size, seed):
+        from pypaimon_rust.data import shuffle_batches
+        return shuffle_batches(batches, buffer_size, seed)
+
+    @staticmethod
+    def shuffle_rows(rows, buffer_size, seed):
+        from pypaimon_rust.data import shuffle_rows
+        return shuffle_rows(rows, buffer_size, seed)
 
     @staticmethod
     def plan_input(plan):
@@ -106,7 +111,7 @@ class NativeTableRead:
     @staticmethod
     def read_torch_rows(dataset, row_ids):
         batch, take = read_row_ids(dataset._row_id_read, dataset._row_id_index, row_ids, -1,
-                                   blob_parallelism=dataset._blob_parallelism)
+                                   blob_parallelism=dataset._blob_parallelism, exact=True)
         return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
 
     @staticmethod

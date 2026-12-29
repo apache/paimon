@@ -229,9 +229,6 @@ class NativeRowIdReadIndex:
     def __contains__(self, row_id):
         return row_id in self._index
 
-    def validate_row_ids(self, row_ids):
-        self._index.validate_row_ids(row_ids)
-
     def positions(self):
         return self if self._count is not None else None
 
@@ -247,5 +244,5 @@ class NativeRowIdReadIndex:
     def take_indices(self, found, requested):
         return self._index.take_indices(as_array(found), requested)
 
-    def select(self, row_ids):
-        return self._index.select(row_ids)
+    def select(self, row_ids, *, exact=False):
+        return self._index.select(row_ids, exact=exact)

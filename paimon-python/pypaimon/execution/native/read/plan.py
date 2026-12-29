@@ -30,7 +30,7 @@ def _with_partition_filter(builder, selection):
     return builder.with_partition_filter(native_builder._predicate_to_native(selection))
 
 
-def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False, row_ids=None) -> Plan:
+def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False) -> Plan:
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -41,8 +41,6 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False,
         builder = _with_partition_filter(builder, request.partition_key_predicate)
     if request.row_ranges is not None:
         builder = builder.with_row_ranges(request.row_ranges)
-    if row_ids is not None:
-        builder = builder.with_row_ids(row_ids)
     scan = builder.new_scan()
     if request.file_filters is not None:
         scan = scan.with_file_filters(*request.file_filters)

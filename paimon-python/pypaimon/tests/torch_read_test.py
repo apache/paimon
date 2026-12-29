@@ -35,7 +35,7 @@ from torch.utils.data import DataLoader
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.execution.python.read.table_read import BatchShuffle, PythonTableRead
+from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal.table import MultimodalTable
 
 from pypaimon.read.datasource.torch_dataset import (
@@ -46,7 +46,6 @@ from pypaimon.read.datasource.torch_dataset import (
     TorchShuffledIterDataset,
     _resolve_distributed_context,
 )
-from pypaimon.read.datasource.torch_dataset import _shuffle_record_batches
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.file_store_table import FileStoreTable
 from pypaimon.utils.range import Range
@@ -458,8 +457,8 @@ class TorchBatchShuffleTest(unittest.TestCase):
         table = pa.Table.from_pylist(rows)
         source = table.to_batches(max_chunksize=4)
         source.insert(1, source[0].slice(0, 0))
-        actual = pa.Table.from_batches(list(_shuffle_record_batches(
-            iter(source), buffer_size, BatchShuffle(17))))
+        actual = pa.Table.from_batches(list(PythonTableRead.shuffle_batches(
+            iter(source), buffer_size, 17)))
 
         legacy = TorchShuffledIterDataset(
             _EmptyTableRead(), [], seed=17, buffer_size=buffer_size)
@@ -475,7 +474,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
                 consumed.extend(range(start, start + 3))
                 yield pa.record_batch([pa.array(range(start, start + 3))], names=["id"])
 
-        batches = _shuffle_record_batches(source(), 5, BatchShuffle(0))
+        batches = PythonTableRead.shuffle_batches(source(), 5, 0)
         self.assertEqual(next(batches).num_rows, 5)
         self.assertLessEqual(len(consumed), 12)
         batches.close()
@@ -483,8 +482,8 @@ class TorchBatchShuffleTest(unittest.TestCase):
     def test_shuffle_drains_before_arrow_offset_overflow(self):
         table = pa.table({"text": [str(i).zfill(4) for i in range(12)]})
         with patch("pypaimon.read.datasource.torch_dataset._MAX_ARROW_OFFSET", 12):
-            batches = list(_shuffle_record_batches(
-                iter(table.to_batches(max_chunksize=3)), 3, BatchShuffle(3)))
+            batches = list(PythonTableRead.shuffle_batches(
+                iter(table.to_batches(max_chunksize=3)), 3, 3))
         self.assertEqual(sorted(row["text"] for b in batches for row in b.to_pylist()),
                          table["text"].to_pylist())
         self.assertTrue(all(sum(len(v) for v in b["text"].to_pylist()) <= 12 for b in batches))
@@ -533,7 +532,7 @@ class TorchBatchShuffleTest(unittest.TestCase):
         self.assertEqual(maximum[0], 2)
 
     def test_empty_input(self):
-        self.assertEqual(list(_shuffle_record_batches(iter([]), 5, BatchShuffle(0))), [])
+        self.assertEqual(list(PythonTableRead.shuffle_batches(iter([]), 5, 0)), [])
 
 
 class TorchReadTest(unittest.TestCase):
@@ -1052,7 +1051,7 @@ class TorchReadTest(unittest.TestCase):
         repeated = with_info.to_torch(splits).get_by_row_ids([7, 1, 7])
         repeated[0]['info'].clear()
         self.assertEqual(info, repeated[2]['info'])
-        with patch.object(reversed_view._row_id_index, 'select', side_effect=AssertionError('unexpected read')):
+        with patch.object(reversed_view._row_id_read, 'to_arrow', side_effect=AssertionError('unexpected read')):
             for ids in ([0, 10], [-1]):
                 with self.assertRaises(KeyError):
                     reversed_view.get_by_row_ids(ids)
