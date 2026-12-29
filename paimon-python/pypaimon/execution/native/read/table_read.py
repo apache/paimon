@@ -28,9 +28,13 @@ from pypaimon.read.split import Split
 
 
 def _table_reader(read, blob_parallelism=None):
+    from pypaimon_rust import TableType
+    # Object metadata has a fixed schema, including the required path and size.
+    objects = read.table.table_type is TableType.OBJECT_TABLE
     builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
-        read_type=read.read_type, include_row_kind=read.include_row_kind)
+        native_builder._native_read_builder(read.table), read.predicate, read.limit,
+        [field.name for field in read.read_type] if objects else None,
+        read_type=None if objects else read.read_type, include_row_kind=read.include_row_kind)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     return builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()

@@ -105,12 +105,12 @@ def _read(table, descriptors=False, predicate=None):
 
 @native_required
 def test_cached_reads_reuse_handles_and_keep_split_files_lazy(source):
-    from pypaimon.execution.native import table as native_table
     from pypaimon.execution.native.metadata import _native_snapshot
     from pypaimon.execution.native.read.split_adapter import plan_split
 
+    loader = source.catalog_environment.catalog_loader
     first = source._native_table()
-    with patch.object(native_table, '_catalog_options', side_effect=AssertionError('Rebuilt catalog options')):
+    with patch.object(loader, 'native_catalog', side_effect=AssertionError('Rebound the Rust table')):
         assert source._native_table() is first
         snapshot = source.resolve_snapshot()
         split = source.new_read_builder().new_scan().plan().splits()[0]
@@ -255,10 +255,10 @@ def test_implicit_or_unbound_storage_is_not_cached(path, options):
 @pytest.mark.parametrize('path', [r'C:\warehouse\table', 'C:/warehouse/table'])
 def test_windows_absolute_paths_are_cacheable(path):
     import ntpath
-    from pypaimon.execution.native.table import _resolved_table_cache_binding
+    from pypaimon.execution.python.filesystem.binding import PythonFileIOBinding
 
-    with patch('pypaimon.execution.native.table.os.path.isabs', side_effect=ntpath.isabs):
-        assert _resolved_table_cache_binding(path, {}) == ()
+    with patch('pypaimon.execution.python.filesystem.binding.os.path.isabs', side_effect=ntpath.isabs):
+        assert PythonFileIOBinding.storage_cache_key(path, {}) == ()
 
 
 def test_jindo_environment_binding_is_not_reused_after_change(monkeypatch):

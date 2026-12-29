@@ -225,7 +225,7 @@ def test_mount_cache_is_keyed_by_catalog_fuse_options():
 def test_fuse_enabled_preserves_python_typed_boolean_options(enabled, expected):
     from pypaimon.catalog.catalog_context import CatalogContext
     loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': enabled}))
-    assert loader.native_options()['fuse.enabled'] == expected
+    assert loader._translate_options()['fuse.enabled'] == expected
 
 
 @completion_api

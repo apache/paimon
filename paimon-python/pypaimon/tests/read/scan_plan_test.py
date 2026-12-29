@@ -44,7 +44,7 @@ from pypaimon.execution.native.read.builder import (
 )
 from pypaimon.execution.native.read.plan import native_plan
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.execution.native.table import _catalog_options, _resolved_schema_json
+from pypaimon.execution.native.table import _native_table, _resolved_schema_json
 from pypaimon.read.plan import Plan
 from pypaimon.read.table_scan import TableScan
 from pypaimon.read.variant_read_type import with_variant_extractions
@@ -313,11 +313,9 @@ class PlanTest(unittest.TestCase):
                             'key': 'STRING NOT NULL', 'value': 'INT'}}}]}}}],
         })
 
-    def test_resolved_schema_keeps_custom_io_and_rest_on_catalog_path(self):
+    def test_resolved_schema_rejects_custom_io_and_environment(self):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
         from pypaimon.filesystem.local_file_io import LocalFileIO
-        from pypaimon.execution.native.table import _resolved_schema_file_io_options
 
         class CustomIO(LocalFileIO):
             pass
@@ -325,30 +323,15 @@ class PlanTest(unittest.TestCase):
         class CustomEnvironment(CatalogEnvironment):
             pass
 
-        class CustomLoader(FileSystemCatalogLoader):
-            pass
-
-        class CustomJdbcLoader(JdbcCatalogLoader):
-            pass
-
-        table = Mock(file_io=LocalFileIO(), catalog_environment=CatalogEnvironment.empty())
-        self.assertEqual(_resolved_schema_file_io_options(table), {})
+        table = _rust_plan_table()
         table.file_io = CustomIO()
-        self.assertIsNone(_resolved_schema_file_io_options(table))
+        table.catalog_environment = CatalogEnvironment.empty()
+        with self.assertRaisesRegex(NotImplementedError, 'catalog or FileIO'):
+            _native_table(table)
         table.file_io = LocalFileIO()
         table.catalog_environment = CustomEnvironment()
-        self.assertIsNone(_resolved_schema_file_io_options(table))
-        table.catalog_environment = CatalogEnvironment.empty()
-        for loader_type in (FileSystemCatalogLoader, RESTCatalogLoader, JdbcCatalogLoader, CustomLoader,
-                            CustomJdbcLoader):
-            table.catalog_environment.catalog_loader = loader_type(
-                CatalogContext.create_from_options(Options({})))
-            self.assertIsNone(_resolved_schema_file_io_options(table))
-        for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
-            context = CatalogContext.create_from_options(Options({}))
-            setattr(context, attr, object())
-            table.catalog_environment.catalog_loader = _rust_loader(context)
-            self.assertEqual(_resolved_schema_file_io_options(table), {'metastore': 'filesystem'})
+        with self.assertRaisesRegex(NotImplementedError, 'custom Python catalog environment'):
+            _native_table(table)
 
     @pytest.mark.execution_defaults
     def test_switch_defaults_on_and_can_be_disabled(self):
@@ -360,15 +343,18 @@ class PlanTest(unittest.TestCase):
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
         from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
         from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-        from pypaimon.execution.native.table import _resolved_schema_file_io_options
 
         properties = Options({'s3.path-style-access': True, 's3.endpoint': 'http://localhost:9000'})
         # No storage connection is needed to check the resolved context transfer.
         arrow = PyArrowFileIO.__new__(PyArrowFileIO)
         arrow.properties = properties
         for file_io in (arrow, ResolvingFileIO(properties)):
-            table = Mock(file_io=file_io, catalog_environment=CatalogEnvironment.empty())
-            self.assertEqual(_resolved_schema_file_io_options(table), {
+            table = _rust_plan_table()
+            table.catalog_environment = CatalogEnvironment.empty()
+            table.file_io = file_io
+            with patch('pypaimon_rust.datafusion.Table', create=True) as sdk:
+                _native_table(table)
+            self.assertEqual(sdk.from_resolved_schema.call_args[1]['options'], {
                 's3.path-style-access': 'true', 's3.endpoint': 'http://localhost:9000'})
 
     def test_plan_uses_file_scanner_when_switch_off(self):
@@ -650,14 +636,11 @@ class PlanTest(unittest.TestCase):
 
         for loader_class in (RoutedFileSystemLoader, RoutedRESTLoader):
             with self.subTest(loader_class=loader_class.__name__):
-                fs = Mock(partition_key_predicate=None)
-                scan = _scan(NativeTableScan, file_scanner=fs)
-                scan.table.catalog_environment.catalog_loader = loader_class(
+                table = _rust_plan_table()
+                table.catalog_environment.catalog_loader = loader_class(
                     CatalogContext.create_from_options(Options({})))
-
-                with self.assertRaisesRegex(ValueError, 'built-in catalog loader'):
-                    _catalog_options(scan.table)
-                fs.scan.assert_not_called()
+                with self.assertRaisesRegex(NotImplementedError, 'catalog or FileIO'):
+                    _native_table(table)
 
     def test_scan_with_stats_preserves_native_empty_snapshot(self):
         from pypaimon.read.scan_stats import ScanStats
@@ -675,8 +658,7 @@ class PlanTest(unittest.TestCase):
         fs.scan.assert_not_called()
 
     def test_catalog_options_are_normalized_for_rust(self):
-        table = Mock()
-        table.catalog_environment.catalog_loader = _rust_loader(
+        loader = _rust_loader(
             CatalogContext.create_from_options(Options({
                 'warehouse': '/tmp/warehouse',
                 'data-token.enabled': True,
@@ -684,7 +666,7 @@ class PlanTest(unittest.TestCase):
                 'unset': None,
             })))
 
-        self.assertEqual(_catalog_options(table), {
+        self.assertEqual(loader._translate_options(), {
             'warehouse': '/tmp/warehouse',
             # Lowercase so Rust's case-sensitive bool parser accepts it.
             'data-token.enabled': 'true',
@@ -693,57 +675,29 @@ class PlanTest(unittest.TestCase):
         })
 
     def test_catalog_options_use_actual_rest_loader_type(self):
-        table = Mock()
-        table.catalog_environment.catalog_loader = _rust_loader(
+        loader = _rust_loader(
             CatalogContext.create_from_options(Options({
                 'metastore': 'rest', 'uri': 'http://localhost:8181',
             })))
 
-        self.assertEqual(_catalog_options(table), {
+        self.assertEqual(loader._translate_options(), {
             'uri': 'http://localhost:8181',
             'metastore': 'rest',
         })
 
-    @patch(
-        'pypaimon.common.jindo.JINDO_AVAILABLE', True)
-    def test_plan_prefers_installed_jindo_for_oss(self):
-        table = Mock(table_path='oss://bucket/table')
-        table.catalog_environment.catalog_loader = _rust_loader(
-            CatalogContext.create_from_options(Options({})))
-
-        self.assertEqual(_catalog_options(table), {
-            'metastore': 'filesystem',
-            'fs.oss.impl': 'jindo',
-        })
-
-    @patch(
-        'pypaimon.common.jindo.JINDO_AVAILABLE', False)
-    def test_plan_uses_opendal_without_jindo(self):
-        table = Mock(table_path='oss://bucket/table')
-        table.catalog_environment.catalog_loader = _rust_loader(
-            CatalogContext.create_from_options(Options({})))
-
-        self.assertEqual(_catalog_options(table), {
-            'metastore': 'filesystem',
-        })
-
-    @patch(
-        'pypaimon.common.jindo.JINDO_AVAILABLE', True)
-    def test_plan_respects_explicit_legacy_oss(self):
-        table = Mock(table_path='oss://bucket/table')
-        table.catalog_environment.catalog_loader = _rust_loader(
-            CatalogContext.create_from_options(Options({
-                'fs.oss.impl': 'legacy',
-            })))
-
-        self.assertEqual(_catalog_options(table), {
-            'fs.oss.impl': 'legacy',
-            'metastore': 'filesystem',
-        })
+    def test_native_oss_uses_only_explicit_sdk_options(self):
+        for impl in (None, 'legacy', 'jindo', 'cpp'):
+            options = {'warehouse': 'oss://bucket/warehouse'}
+            if impl is not None:
+                options['fs.oss.impl'] = impl
+            loader = _rust_loader(CatalogContext.create_from_options(Options(options)))
+            with patch('pypaimon.common.jindo.JINDO_AVAILABLE', True), \
+                    patch('pypaimon_rust.datafusion.PaimonCatalog') as create:
+                loader.native_catalog()
+            create.assert_called_once_with(dict(options, metastore='filesystem'), config_required=False)
 
     def test_cpp_options_survive_python_backend_selection(self):
         from pypaimon.filesystem.oss_file_io import OssFileIO
-        from pypaimon.execution.native.table import _resolved_schema_file_io_options
 
         options = Options({'fs.oss.impl': 'cpp', 'fs.oss.python.impl': 'legacy',
                            'fs.oss.cpp.library.path': '/test/libbridge.so',
@@ -756,22 +710,9 @@ class PlanTest(unittest.TestCase):
             with patch.object(OssFileIO, '_initialize_oss_fs'), patch(
                     'pypaimon.common.jindo.JINDO_AVAILABLE', True):
                 table.file_io = OssFileIO(table.table_path, options)
-                native_options = _catalog_options(table)
+                native_options = table.catalog_environment.catalog_loader._translate_options()
             for key, value in options.to_map().items():
                 self.assertEqual(native_options[key], value)
-            if metastore == 'filesystem':
-                self.assertEqual(_resolved_schema_file_io_options(table), options.to_map())
-
-    def test_catalog_options_reject_loader_subclass(self):
-        class RoutedFileSystemLoader(FileSystemCatalogLoader):
-            pass
-
-        table = Mock()
-        table.catalog_environment.catalog_loader = RoutedFileSystemLoader(
-            CatalogContext.create_from_options(Options({})))
-
-        with self.assertRaisesRegex(ValueError, 'exact built-in catalog loader'):
-            _catalog_options(table)
 
     def test_blob_as_descriptor_is_forwarded_to_rust(self):
         for value in ('true', 'false', True, False):
@@ -904,7 +845,7 @@ class PlanTest(unittest.TestCase):
         fake_module.datafusion = fake_df
         self._modules.setitem(sys.modules, 'pypaimon_rust', fake_module)
         self._modules.setitem(sys.modules, 'pypaimon_rust.datafusion', fake_df)
-        with patch('pypaimon.execution.native.table._resolved_schema', return_value=json.loads(resolved)):
+        with patch('pypaimon.execution.native.table._resolved_schema_json', return_value=resolved):
             for _ in range(3):
                 self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
             builder = native_table.new_read_builder.return_value
@@ -915,7 +856,7 @@ class PlanTest(unittest.TestCase):
             del table._read_snapshot
             self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
         fake_df.PaimonCatalog.assert_called_once_with(
-            dict(_catalog_options(table), metastore='rest'), config_required=False)
+            loader._translate_options(), config_required=False)
         self.assertEqual(fake_df.PaimonCatalog.call_args[0][0]['fs.oss.impl'], 'cpp')
         catalog.get_table.assert_not_called()
         native_table._with_catalog.assert_called_once_with(catalog)
@@ -1082,8 +1023,7 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(plan.snapshot_id, snapshot_id)
                 self.assertEqual(plan.splits(), [])
 
-    @patch('pypaimon.execution.native.table._table_catalog', return_value=None)
-    def test_plan_branch_resolution(self, _catalog):
+    def test_plan_branch_resolution(self):
         table = _rust_plan_table()
         table.table_path = '/native/branch-table'
         table.table_schema = TableSchema(0, [])
@@ -1095,8 +1035,8 @@ class PlanTest(unittest.TestCase):
         rt = Mock()
         rt.branch.return_value = 'b1'
         rt.new_read_builder.return_value.new_scan.return_value = scan
-        with patch('pypaimon_rust.datafusion.Table', create=True) as native_table:
-            native_table.from_resolved_schema.return_value = rt
+        with patch.object(table.catalog_environment.catalog_loader, 'native_catalog') as catalog:
+            catalog.return_value.table_from_resolved_schema.return_value = rt
             plan = native_plan(table)
             self.assertEqual(plan.snapshot_id, 7)
             scan.plan.assert_called_once_with()
@@ -1105,8 +1045,7 @@ class PlanTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'requested branch'):
                 native_plan(table)
 
-    @patch('pypaimon.execution.native.table._table_catalog', return_value=None)
-    def test_read_builder_requires_resolved_schema(self, _catalog):
+    def test_read_builder_requires_resolved_schema(self):
         for metastore in ('filesystem', 'rest'):
             with self.subTest(metastore=metastore):
                 table = _rust_plan_table()
@@ -1117,10 +1056,8 @@ class PlanTest(unittest.TestCase):
                     CatalogContext.create_from_options(Options({'metastore': metastore})))
                 incomplete_table = SimpleNamespace(
                     location=lambda: table.table_path, new_read_builder=Mock())
-                with patch('pypaimon_rust.datafusion.Table', type('Table', (), {}), create=True), \
-                        patch('pypaimon_rust.datafusion.PaimonCatalog') as catalog:
-                    _catalog.return_value = catalog.return_value if metastore == 'rest' else None
-                    catalog.return_value.get_table.return_value = incomplete_table
+                catalog = SimpleNamespace(get_table=lambda _: incomplete_table)
+                with patch.object(table.catalog_environment.catalog_loader, 'native_catalog', return_value=catalog):
                     with self.assertRaises(AttributeError):
                         _native_read_builder(table)
                 incomplete_table.new_read_builder.assert_not_called()

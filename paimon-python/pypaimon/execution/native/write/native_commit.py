@@ -53,20 +53,6 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
 
 
-def _rest_source_uuid(table):
-    """Identity of the catalog table used to reconstruct a copied FUSE view."""
-    if table.catalog_environment.uuid is not None:
-        return table.catalog_environment.uuid
-    from pypaimon.execution.native.table import _validate_native_fuse_binding
-    try:
-        original = _validate_native_fuse_binding(table)
-        if table._native is None or original != table._file_io_identifier or original == table.identifier:
-            return None
-        return table._native.uuid()
-    except (ValueError, RuntimeError):
-        return None
-
-
 def create_native_write_table(table):
     """Bind the writer and publisher to the same resolved table."""
     from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
@@ -77,15 +63,19 @@ def create_native_write_table(table):
     loader = environment.catalog_loader
     if not (loader and environment.supports_version_management
             and table.table_type in (TableType.TABLE, TableType.MATERIALIZED_TABLE)):
-        return _native_table(table, for_write=True)
+        return _native_table(table)
 
     # A REST commit must publish with the UUID captured when the table was loaded.
     if _catalog_metastore(loader) != 'rest' or not native_file_io_supported(table.file_io, rest=True):
         unsupported_native("this REST catalog or FileIO")
-    source_uuid = _rest_source_uuid(table)
+    from pypaimon.execution.native.file_io import RustFileIO
+    source_uuid = environment.uuid
+    if source_uuid is None and type(table.file_io) is not RustFileIO:
+        from pypaimon.common.native_support import python_file_io
+        source_uuid = python_file_io(table.file_io).copied_fuse_uuid(table)
     if source_uuid is None:
         unsupported_native("the current REST table identity")
-    native = _native_table(table, for_write=True)
+    native = _native_table(table)
     if (native.location() != table.table_path or native.uuid() != source_uuid
             or native.branch() != table.current_branch()):
         unsupported_native("the current REST table identity")

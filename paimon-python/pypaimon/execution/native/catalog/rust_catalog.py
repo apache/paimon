@@ -58,7 +58,7 @@ def _identifier(value):
 
 
 class _ProcessLocalHandles:
-    """Keep clients for one binding and its storage variants within a process."""
+    """Keep one handle for the current binding in this process."""
 
     def __init__(self):
         self._states = {}
@@ -69,23 +69,21 @@ class _ProcessLocalHandles:
     def __setstate__(self, state):
         self.__init__()
 
-    def get_or_create(self, key, create, *, variant=None, options=()):
+    def get_or_create(self, key, create, *, options=()):
         # Do not acquire an inherited lock or serialize native clients to workers.
         pid = os.getpid()
         states = self._states
         state = states.get(pid)
         if state is None:
-            state = states.setdefault(pid, SimpleNamespace(lock=Lock(), key=None, options=(), handles={}))
+            state = states.setdefault(pid, SimpleNamespace(lock=Lock(), key=None, options=(), handle=None))
             self._states = {pid: state}
         with state.lock:
-            if state.key != key or state.options != options:
-                state.handles.clear()
+            if state.handle is None or state.key != key or state.options != options:
+                captured = tuple(values.copy() for values in options)
+                state.handle = create()
                 state.key = key
-                # Capture mutable maps only when the binding changes.
-                state.options = tuple(values.copy() for values in options)
-            if variant not in state.handles:
-                state.handles[variant] = create()
-            return state.handles[variant]
+                state.options = captured
+            return state.handle
 
 
 class RustCatalogLoader(CatalogLoader):
@@ -97,7 +95,7 @@ class RustCatalogLoader(CatalogLoader):
         self._handles = _ProcessLocalHandles()
         if self.metastore == 'rest' and config_required:
             from pypaimon_rust.datafusion import PaimonCatalog
-            catalog = PaimonCatalog(self.native_options(), config_required=True)
+            catalog = PaimonCatalog(self._translate_options(), config_required=True)
             self._context = context.with_options(Options(catalog.rest_options()))
             self._bind(catalog)
 
@@ -116,11 +114,6 @@ class RustCatalogLoader(CatalogLoader):
     def context(self):
         return self._context
 
-    def native_options(self):
-        # Table-specific storage overrides must never mutate the shared catalog options.
-        return self._handles.get_or_create(
-            None, self._translate_options, variant='options', options=(self._context.options.to_map(),)).copy()
-
     def _translate_options(self):
         properties = self._context.options
         options = _options_to_native(properties.to_map())
@@ -130,21 +123,15 @@ class RustCatalogLoader(CatalogLoader):
         options['metastore'] = self.metastore
         return options
 
-    def native_catalog(self, options=None):
-        properties = self._context.options.to_map()
-        # Different OSS clients are needed only for explicit table overrides.
-        variant = None
-        if options is not None and options != self.native_options():
-            variant = tuple(sorted(options.items()))
-
+    def native_catalog(self):
         def create():
             from pypaimon_rust.datafusion import PaimonCatalog
-            effective = self._translate_options() if options is None else dict(options, metastore=self.metastore)
+            effective = self._translate_options()
             if self.metastore == 'filesystem':
                 effective['warehouse'] = native_filesystem_path(effective['warehouse'])
             return PaimonCatalog(effective, config_required=False)
 
-        return self._handles.get_or_create(None, create, variant=variant, options=(properties,))
+        return self._handles.get_or_create(None, create, options=(self._context.options.to_map(),))
 
     def load(self):
         return RustCatalog(self)
@@ -587,9 +574,10 @@ def native_file_io_supported(file_io, *, rest=False):
     hooks = ('exists', 'list_status', 'rename', 'delete', 'delete_quietly', 'read_file_utf8',
              'overwrite_file_utf8', 'new_input_stream', 'new_output_stream', 'try_to_write_atomic', 'mkdirs')
     if type(file_io) is not RustFileIO:
-        from pypaimon.common.native_support import supports_catalog_file_io, uncached_file_io
-        delegate = uncached_file_io(file_io)
-        if type(delegate) is not RustFileIO and not supports_catalog_file_io(delegate, rest=rest):
+        from pypaimon.common.native_support import python_file_io
+        binding = python_file_io(file_io)
+        delegate = binding.delegate
+        if type(delegate) is not RustFileIO and not binding.supports_catalog(rest=rest):
             return False
         if delegate is not file_io and any(name in vars(file_io) for name in hooks):
             return False

@@ -242,7 +242,7 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
     _write(current, [{'id': 2, 'extra': 'new'}])
     _native_table(current)
     with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
-            patch.object(native, '_resolved_schema', side_effect=AssertionError('rebuilt from Python schema')):
+            patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt from Python schema')):
         _, previous = current.metadata_reader().snapshot_view(1)
         selected = current.copy({'scan.snapshot-id': '1'})
         for historical in (previous, selected):
@@ -487,7 +487,8 @@ def test_rest_table_uses_one_metadata_response(rest_catalog, by_id):  # noqa: F8
         assert table.options()['owner'] == 'owner'
         assert table.options()['updatedAt'] == '1'
         assert table.options()['path'] == table.table_path
-        with patch('pypaimon.execution.native.table._resolved_schema', side_effect=AssertionError('rebuilt schema')):
+        with patch('pypaimon.execution.native.table._resolved_schema_json',
+                   side_effect=AssertionError('rebuilt schema')):
             handle = _native_table(table)
             assert handle.uuid() == table.catalog_environment.uuid
             assert create_native_write_table(table) is handle
