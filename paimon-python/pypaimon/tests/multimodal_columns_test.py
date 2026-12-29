@@ -740,6 +740,14 @@ def test_add_columns_keeps_published_schema_if_schema_response_is_lost(frames):
     assert "feature" in frames.catalog.get_table(frames.identifier).field_names
 
 
+def test_plan_row_ids_accepts_flat_and_chunked_selections(frames):
+    read = frames.raw_table.new_read_builder().with_projection(["_ROW_ID"])
+    ids = pa.array([4, 0, 4], type=pa.int64())
+    for selection in (ids, pa.chunked_array([ids]), pa.chunked_array([ids[:1], ids[1:]])):
+        plan = read.plan_row_ids(selection)
+        assert sorted(read.new_read().to_arrow(plan)["_ROW_ID"].to_pylist()) == [0, 4]
+
+
 def test_schema_only_projection_retains_live_rows_and_row_id_filters(frames):
     frames.delete("id = 1")
     frames.add_columns(pa.schema([("feature", pa.int64())]))

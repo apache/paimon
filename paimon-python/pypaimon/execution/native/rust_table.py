@@ -28,6 +28,7 @@ from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.table import Table
 from pypaimon.tag.tag import Tag
+from pypaimon.utils.arrow_utils import as_array
 
 
 class NativeReadBuilder(ReadBuilder):
@@ -39,7 +40,7 @@ class NativeReadBuilder(ReadBuilder):
     def plan_row_ids(self, row_ids):
         from pypaimon.execution.native.read.plan import native_plan
         return native_plan(self.table, self.new_scan()._scan_request(), all_files=True,
-                           row_ids=row_ids.combine_chunks())
+                           row_ids=as_array(row_ids))
 
     def plan_for_merge(self):
         from pypaimon.execution.native.read.plan import plan_for_merge

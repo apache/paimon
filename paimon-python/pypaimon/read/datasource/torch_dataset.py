@@ -42,6 +42,7 @@ from pypaimon.read.read_support import (
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
+from pypaimon.utils.arrow_utils import as_array
 
 
 def _row_id(value):
@@ -193,8 +194,7 @@ class TorchDataset(Dataset):
                     limit=table_read.limit,
                 )
                 row_id_table = row_id_read.to_arrow(splits)
-                self._row_ids = row_id_table.column(
-                    SpecialFields.ROW_ID.name).combine_chunks()
+                self._row_ids = as_array(row_id_table.column(SpecialFields.ROW_ID.name))
                 if pc.count_distinct(self._row_ids).as_py() != len(
                         self._row_ids):
                     self._materialize()
@@ -347,11 +347,9 @@ class TorchDataset(Dataset):
             if not pa.types.is_integer(row_ids.type) or row_ids.null_count:
                 raise TypeError("Expected non-null integer row IDs")
             try:
-                requested = row_ids.cast(pa.int64())
+                requested = as_array(row_ids.cast(pa.int64()))
             except pa.ArrowInvalid as error:
                 raise KeyError("Row ID outside Dataset") from error
-            if isinstance(requested, pa.ChunkedArray):
-                requested = requested.combine_chunks()
         else:
             requested = pa.array((_row_id(value) for value in row_ids), type=pa.int64())
         self._row_id_index.validate_row_ids(requested)

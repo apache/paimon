@@ -32,6 +32,7 @@ from pypaimon.ray.partitioning import (
     _resolve_num_partitions,
     _resolve_row_id_num_partitions,
 )
+from pypaimon.utils.arrow_utils import as_array
 
 
 def _map_kwargs(
@@ -219,7 +220,7 @@ def _self_merge_aliases(batch: pa.Table, row_id_name: str) -> pa.Table:
 
 def _action_rows(column, collect):
     """One Arrow list per worker result, including an empty list when IDs are unnecessary."""
-    values = column.combine_chunks() if collect else pa.array([], type=pa.int64())
+    values = as_array(column) if collect else pa.array([], type=pa.int64())
     return pa.LargeListArray.from_arrays(pa.array([0, len(values)], type=pa.int64()), values)
 
 

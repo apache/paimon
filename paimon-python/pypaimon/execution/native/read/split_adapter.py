@@ -23,6 +23,7 @@ from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
+from pypaimon.utils.arrow_utils import as_array
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -244,8 +245,7 @@ class NativeRowIdReadIndex:
         return read.preload_blob_descriptors(self._index, max_bytes)
 
     def take_indices(self, found, requested):
-        ids = found.chunk(0) if found.num_chunks == 1 else found.combine_chunks()
-        return self._index.take_indices(ids, requested)
+        return self._index.take_indices(as_array(found), requested)
 
     def select(self, row_ids):
         return self._index.select(row_ids)

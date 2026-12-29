@@ -308,7 +308,8 @@ def _blob_locations(codec, column, name, descriptor_cols):
 def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col, codec_factory=None, descriptor_cols=()):
     import pyarrow as pa
     import pyarrow.compute as pc
-    from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec
+    from pypaimon.multimodal.blob_read import binary_array, blob_codec
+    from pypaimon.utils.arrow_utils import as_array
 
     codec = codec_factory() if codec_factory else blob_codec(None)
     keys, offsets = [], []
@@ -362,7 +363,8 @@ def _map_blob_affinity_block(
         batch, file_io, blob_cols, all_blob_cols, parallelism, fn, fn_kwargs,
         fn_batch_size, prefetch_bytes, affinity_cols,
         map_blob_cols=(), array_blob_cols=(), descriptor_cols=()):
-    from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec
+    from pypaimon.multimodal.blob_read import binary_array, blob_codec
+    from pypaimon.utils.arrow_utils import as_array
 
     if batch.num_rows == 0:
         return
