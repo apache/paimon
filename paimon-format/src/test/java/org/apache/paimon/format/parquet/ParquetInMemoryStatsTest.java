@@ -44,11 +44,23 @@ import org.apache.paimon.types.SmallIntType;
 import org.apache.paimon.types.TinyIntType;
 import org.apache.paimon.types.VarCharType;
 
+import org.apache.parquet.bytes.BytesUtils;
+import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -59,6 +71,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * file may not be immediately visible after close.
  */
 public class ParquetInMemoryStatsTest {
+
+    private static final int ROW_GROUP_SIZE = 10;
+    private static final PrimitiveType INT_TYPE =
+            Types.optional(PrimitiveTypeName.INT32).named("f0");
 
     @TempDir java.nio.file.Path tempDir;
 
@@ -209,5 +225,67 @@ public class ParquetInMemoryStatsTest {
                 };
 
         assertThat(mockWriter.writerMetadata()).isNull();
+    }
+
+    @Test
+    public void testMergeRowGroupStats() throws Exception {
+        Statistics<?> low = stats(1, 3, 0);
+        Statistics<?> high = stats(7, 9, 1);
+        Statistics<?> onlyNulls = stats(null, null, ROW_GROUP_SIZE);
+        Statistics<?> noMinMax = stats(null, null, 2);
+        Statistics<?> noNullCount = stats(4, 5, -1);
+        Statistics<?> none = stats(null, null, -1);
+
+        assertThat(merge(low, high)).isEqualTo(new SimpleColStats(1, 9, 1L));
+        // a row group with only nulls does not make min and max incomplete
+        assertThat(merge(low, onlyNulls)).isEqualTo(new SimpleColStats(1, 3, 10L));
+        assertThat(merge(onlyNulls, low)).isEqualTo(new SimpleColStats(1, 3, 10L));
+        assertThat(merge(onlyNulls, onlyNulls)).isEqualTo(new SimpleColStats(null, null, 20L));
+
+        assertThat(merge(low, noMinMax)).isEqualTo(new SimpleColStats(null, null, 2L));
+        assertThat(merge(noMinMax, low, high)).isEqualTo(new SimpleColStats(null, null, 3L));
+        assertThat(merge(high, noNullCount)).isEqualTo(new SimpleColStats(4, 9, null));
+        assertThat(merge(noNullCount, high)).isEqualTo(new SimpleColStats(4, 9, null));
+        assertThat(merge(low, none)).isEqualTo(SimpleColStats.NONE);
+        assertThat(merge(none, low, high)).isEqualTo(SimpleColStats.NONE);
+        assertThat(merge(none)).isEqualTo(SimpleColStats.NONE);
+    }
+
+    private SimpleColStats merge(Statistics<?>... rowGroups) throws Exception {
+        List<BlockMetaData> blocks = new ArrayList<>();
+        for (Statistics<?> stats : rowGroups) {
+            BlockMetaData block = new BlockMetaData();
+            block.setRowCount(ROW_GROUP_SIZE);
+            block.addColumn(
+                    ColumnChunkMetaData.get(
+                            ColumnPath.get("f0"),
+                            INT_TYPE,
+                            CompressionCodecName.UNCOMPRESSED,
+                            null,
+                            Collections.emptySet(),
+                            stats.copy(),
+                            4,
+                            0,
+                            ROW_GROUP_SIZE,
+                            0,
+                            0));
+            blocks.add(block);
+        }
+        SimpleStatsExtractor extractor =
+                FileFormat.fromIdentifier("parquet", new Options())
+                        .createStatsExtractor(
+                                RowType.of(new IntType()),
+                                SimpleColStatsCollector.createFullStatsFactories(1))
+                        .get();
+        return extractor.extract(fileIO, null, 0, new ParquetMetadata(null, blocks))[0];
+    }
+
+    private static Statistics<?> stats(Integer min, Integer max, long nullCount) {
+        Statistics.Builder builder =
+                Statistics.getBuilderForReading(INT_TYPE).withNumNulls(nullCount);
+        if (min != null) {
+            builder.withMin(BytesUtils.intToBytes(min)).withMax(BytesUtils.intToBytes(max));
+        }
+        return builder.build();
     }
 }
