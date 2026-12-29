@@ -31,22 +31,40 @@ pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason="Requires the Rust backend")]
 
 
-@pytest.fixture
-def table(tmp_path):
+def _write_table(tmp_path, data, **schema_options):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     catalog.create_database("db", True)
-    schema = pa.schema([("id", pa.int64())])
-    catalog.create_table("db.t", Schema.from_pyarrow_schema(schema), False)
+    catalog.create_table("db.t", Schema.from_pyarrow_schema(data.schema, **schema_options), False)
     table = catalog.get_table("db.t")
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        writer.write_arrow(pa.table({"id": [1]}, schema=schema))
+        writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
         commit.close()
     return table
+
+
+@pytest.fixture
+def table(tmp_path):
+    return _write_table(tmp_path, pa.table({"id": [1]}))
+
+
+def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
+    data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
+    table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
+    snapshot = table.latest_snapshot()
+    manifest = table.manifest_list_reader().read_all(snapshot)[0]
+    reader = table.manifest_file_reader()
+    for read, source in ((reader.read, manifest.file_name), (reader.read_snapshot, snapshot)):
+        for drop_stats in (True, False):
+            stats = read(source, drop_stats=drop_stats)[0].file.key_stats
+            assert [field.name for field in stats.min_values.fields] == ["id"]
+            assert stats.min_values.get_field(0) == 10
+            assert stats.max_values.get_field(0) == 20
+            assert stats.null_counts == [0]
 
 
 def test_manifest_stats_are_optional_on_both_entry_paths(table):
