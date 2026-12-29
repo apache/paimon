@@ -3908,6 +3908,22 @@ class MultimodalTableTest(unittest.TestCase):
             "assets": [[("cover", b"234"), ("missing", None)]],
         }, bodies)
 
+    def test_fetch_bodies_only_decodes_legacy_bytes_in_descriptor_fields(self):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = os.path.join(self.temp_dir, "legacy.bin")
+        with open(path, "wb") as stream:
+            stream.write(b"abcd")
+        current = BlobDescriptor(path, 1, 2).serialize()
+        legacy = [bytes([version]) + current[9:] for version in (0, 1)]
+        cells = {"mixed": pa.array([*legacy, current, None], type=pa.binary()),
+                 "known": pa.array([*legacy, current, None], type=pa.large_binary())}
+        bodies = fetch_blob_bodies(self.conn.catalog.file_io, cells, list(cells), 2, descriptor_cols=["known"])
+        self.assertEqual({"mixed": [*legacy, b"bc", None], "known": [b"bc", b"bc", b"bc", None]}, bodies)
+        with self.assertRaisesRegex(ValueError, "BlobDescriptor"):
+            fetch_blob_bodies(self.conn.catalog.file_io, {"broken": [current[:-1]]}, ["broken"], 2)
+
     def test_fetch_bodies_keeps_inline_batch_without_gathering(self):
         from pypaimon.multimodal.blob_read import fetch_blob_bodies
 
@@ -3921,7 +3937,7 @@ class MultimodalTableTest(unittest.TestCase):
         from pypaimon.table.row.blob import BlobViewStruct
         view_bytes = BlobViewStruct("db.tbl", 1, 2).serialize()
         with self.assertRaisesRegex(ValueError, "blob-view"):
-            fetch_blob_bodies(None, {"image": [view_bytes]}, ["image"], 4)
+            fetch_blob_bodies(self.conn.catalog.file_io, {"image": [view_bytes]}, ["image"], 4)
 
     def test_scan_does_not_expose_pre_filter(self):
         users = self.conn.create_table(

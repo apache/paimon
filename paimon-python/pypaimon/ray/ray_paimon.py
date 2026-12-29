@@ -302,7 +302,7 @@ def _append_blob_affinity_keys(batch, blob_cols, key_col, offset_col, codec_fact
         column = binary_array(as_array(batch.column(name)))
         if not (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type)):
             raise ValueError("blob_uri_affinity supports scalar BLOB columns only")
-        files, positions, _ = codec.blob_locations(column, allow_blob_data=True).flatten()
+        files, positions, _ = codec.blob_locations(column).flatten()
         # Hash each distinct URI once, then take the first descriptor across columns.
         hashes = pa.array([hashlib.blake2b(uri.encode(), digest_size=16).digest()
                            for uri in files.dictionary.to_pylist()], type=pa.binary(16))
@@ -347,7 +347,7 @@ def _map_blob_affinity_block(
         batch, file_io, blob_cols, all_blob_cols, parallelism, fn, fn_kwargs,
         fn_batch_size, prefetch_bytes, affinity_cols,
         map_blob_cols=(), array_blob_cols=()):
-    from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec, read_payloads
+    from pypaimon.multimodal.blob_read import as_array, binary_array, blob_codec
 
     if batch.num_rows == 0:
         return
@@ -355,12 +355,10 @@ def _map_blob_affinity_block(
     codec = blob_codec(file_io)
     scalar_cols = _blob_scalar_columns(batch, blob_cols, all_blob_cols, codec, affinity_cols)
     columns = {name: binary_array(as_array(batch.column(name))) for name in blob_cols}
-    locations = {name: codec.blob_locations(col, allow_blob_data=True) for name, col in columns.items()}
+    locations = {name: codec.blob_locations(col) for name, col in columns.items()}
     for start, end in _blob_prefetch_windows(columns, locations, fn_batch_size, prefetch_bytes):
         window = batch.slice(start, end - start)
-        bodies = read_payloads(
-            file_io, {k: v.slice(start, end - start) for k, v in columns.items()},
-            {k: v.slice(start, end - start) for k, v in locations.items()}, parallelism)
+        bodies = _read_blob_window(file_io, columns, locations, start, end - start, parallelism)
         scalar = window.select(scalar_cols)
         for batch_start in range(0, window.num_rows, fn_batch_size):
             size = min(fn_batch_size, window.num_rows - batch_start)
@@ -371,6 +369,34 @@ def _map_blob_affinity_block(
             yield _call_blob_fn(
                 fn, scalar.slice(batch_start, size), fn_bodies, fn_kwargs)
         del fn_bodies, bodies
+
+
+def _read_blob_window(file_io, columns, locations, start, size, parallelism):
+    """Reuse the ranges already decoded for prefetch sizing."""
+    import pyarrow.compute as pc
+
+    from pypaimon.multimodal.blob_read import contains_header, read_payloads
+    from pypaimon.table.row.blob import BlobViewStruct
+
+    inputs, inline = {}, {}
+    for name, column in columns.items():
+        refs = locations[name].slice(start, size)
+        values = column.slice(start, size)
+        if refs.null_count == size:
+            inputs[name] = values
+            continue
+        inputs[name] = refs
+        if refs.null_count > values.null_count:
+            positions = pc.indices_nonzero(pc.and_(refs.is_null(), values.is_valid()))
+            data = values.take(positions)
+            if contains_header(data, BlobViewStruct):
+                raise ValueError("read_blobs does not support unresolved blob-view columns")
+            inline[name] = zip(positions.to_pylist(), data.to_pylist())
+    bodies = read_payloads(file_io, inputs, parallelism)
+    for name, items in inline.items():
+        for index, value in items:
+            bodies[name][index] = value
+    return bodies
 
 
 def _blob_scalar_columns(batch, blob_cols, all_blob_cols, codec, internal_cols=()):

@@ -286,9 +286,9 @@ class FileIO(ABC):
         from pypaimon.execution.python.read import blob_batch
         return blob_batch
 
-    def _read_blob_descriptors(self, descriptors, parallelism):
-        from pypaimon.execution.python.read.blob_batch import read_descriptors
-        return read_descriptors(self, descriptors, parallelism)
+    def _read_blob_batch(self, arrays, parallelism):
+        from pypaimon.execution.python.read.blob_batch import read_batch
+        return read_batch(self, arrays, parallelism)
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         from pypaimon.execution.python.file_io import read_blobs_concurrent

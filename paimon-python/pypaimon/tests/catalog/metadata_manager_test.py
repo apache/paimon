@@ -232,7 +232,7 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
         assert io.read_blobs_concurrent(blobs, 2) == [b'234', None, b'inline', b'01']
 
     descriptor = BlobDescriptor("https://example.invalid/test", 2, 3)
-    with patch.object(io, '_read_blob_descriptors', return_value=[b'234']) as read:
+    with patch.object(io, '_read_blob_batch', return_value=[b'234']) as read:
         assert io.read_blobs_concurrent([BlobRef(UriReader.from_http(), descriptor)], 2) == [b'234']
     read.assert_called_once_with([descriptor.serialize()], 2)
 

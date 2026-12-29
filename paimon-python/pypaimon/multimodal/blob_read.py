@@ -67,12 +67,12 @@ def fetch_blob_bodies(
                 column = pa.array(column, type=pa.list_(pa.large_binary()))
             lengths[name] = pc.list_value_length(column).to_pylist()
             column = column.flatten()
-        columns[name] = binary_array(column)
-    codec = blob_codec(source)
-    # A known descriptor field also supports legacy values without a magic header.
-    locations = {name: codec.blob_locations(col, allow_blob_data=name not in descriptor_cols)
-                 for name, col in columns.items()}
-    bodies = read_payloads(source, columns, locations, parallelism)
+        column = binary_array(column)
+        # Only declared descriptor fields can interpret headerless v0/v1 values.
+        if name in descriptor_cols:
+            column = blob_codec(source).deserialize_blob_descriptors(column)
+        columns[name] = column
+    bodies = read_payloads(source, columns, parallelism)
     for name, sizes in lengths.items():
         values = bodies[name]
         if name in keys:
@@ -119,36 +119,13 @@ def binary_array(column):
     return column
 
 
-def _inline_values(column):
-    from pypaimon.table.row.blob import BlobViewStruct
-
-    if contains_header(column, BlobViewStruct):
-        raise ValueError(
-            "read_blobs does not support unresolved blob-view columns; "
-            "read such a column on its own, or enable blob-view resolution.")
-    return column.to_pylist()
-
-
-def read_payloads(source, columns, locations, parallelism):
-    """Coalesce across columns without deserializing addresses in Python."""
-    batches = list(locations.values())
-    if not any(len(refs) > refs.null_count for refs in batches):
-        return {name: _inline_values(column) for name, column in columns.items()}
-
-    inline = {}
-    for name, column in columns.items():
-        refs = locations[name]
-        if refs.null_count > column.null_count:
-            positions = pc.indices_nonzero(pc.and_(refs.is_null(), column.is_valid()))
-            inline[name] = zip(positions.to_pylist(), _inline_values(column.take(positions)))
-
-    refs = batches[0] if len(batches) == 1 else pa.concat_arrays(batches)
-    values = (source._read_blob_descriptors(refs, parallelism) if isinstance(source, FileIO)
-              else FileIO._read_blob_descriptors(source, refs, parallelism))
+def read_payloads(source, columns, parallelism):
+    """Read all leaf arrays together, then restore the column boundaries."""
+    arrays = list(columns.values())
+    values = (source._read_blob_batch(arrays, parallelism) if isinstance(source, FileIO)
+              else FileIO._read_blob_batch(source, arrays, parallelism))
     bodies, start = {}, 0
     for name, column in columns.items():
         bodies[name] = values[start:start + len(column)]
-        for index, value in inline.get(name, ()):
-            bodies[name][index] = value
         start += len(column)
     return bodies

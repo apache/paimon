@@ -21,22 +21,30 @@ import struct
 
 import pyarrow as pa
 
-from pypaimon.table.row.blob import BlobDescriptorSerde
+from pypaimon.table.row.blob import BlobDescriptorSerde, BlobViewStruct
 
 
 def contains_blob_descriptor(column):
     return any(v.is_valid and BlobDescriptorSerde.is_descriptor(v.as_py()) for v in column)
 
 
-def blob_locations(column, *, allow_blob_data=False):
+def _deserialize(value):
     try:
-        values = [
-            BlobDescriptorSerde.deserialize(v)
-            if v is not None and (not allow_blob_data or BlobDescriptorSerde.is_descriptor(v)) else None
-            for v in column.to_pylist()
-        ]
+        return BlobDescriptorSerde.deserialize(value)
     except (struct.error, UnicodeDecodeError) as e:
         raise ValueError("Invalid BlobDescriptor data") from e
+
+
+def deserialize_blob_descriptors(column):
+    return _locations([_deserialize(v) if v is not None else None for v in column.to_pylist()])
+
+
+def blob_locations(column):
+    return _locations([_deserialize(v) if v is not None and BlobDescriptorSerde.is_descriptor(v) else None
+                       for v in column.to_pylist()])
+
+
+def _locations(values):
     files = pa.array([v.uri if v else None for v in values], type=pa.string()).dictionary_encode()
     return pa.StructArray.from_arrays([
         files,
@@ -45,7 +53,28 @@ def blob_locations(column, *, allow_blob_data=False):
     ], names=["file", "offset", "length"], mask=files.is_null())
 
 
-def read_descriptors(file_io, locations, parallelism):
-    ranges = [(d["file"], d["offset"], d["length"]) for d in locations.drop_null().to_pylist()]
-    values = iter(file_io.read_ranges_coalesced(ranges, parallelism))
-    return [next(values) if valid else None for valid in locations.is_valid().to_pylist()]
+def read_batch(file_io, arrays, parallelism):
+    values, ranges, positions = [], [], []
+    for array in arrays:
+        locations = pa.types.is_struct(array.type)
+        for value in array.to_pylist():
+            if value is None:
+                values.append(None)
+                continue
+            if locations:
+                ref = value["file"], value["offset"], value["length"]
+            elif BlobViewStruct.is_blob_view_struct(value):
+                raise ValueError("read_blobs does not support unresolved blob-view columns")
+            elif BlobDescriptorSerde.is_descriptor(value):
+                descriptor = _deserialize(value)
+                ref = descriptor.uri, descriptor.offset, descriptor.length
+            else:
+                values.append(value)
+                continue
+            positions.append(len(values))
+            ranges.append(ref)
+            values.append(None)
+    if ranges:
+        for index, body in zip(positions, file_io.read_ranges_coalesced(ranges, parallelism)):
+            values[index] = body
+    return values

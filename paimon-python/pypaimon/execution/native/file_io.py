@@ -58,8 +58,8 @@ class RustFileIO(FileIO):
         from pypaimon_rust import data
         return data
 
-    def _read_blob_descriptors(self, descriptors, parallelism):
-        return self._io.read_blobs(descriptors, parallelism=parallelism)
+    def _read_blob_batch(self, inputs, parallelism):
+        return self._io.read_blobs(inputs, parallelism=parallelism)
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
@@ -84,7 +84,7 @@ class RustFileIO(FileIO):
                 # Inline data and user-defined readers own their conversion.
                 results[index] = blob.to_data()
         for source, items in groups.items():
-            values = source._read_blob_descriptors([descriptor for _, descriptor in items], parallelism)
+            values = source._read_blob_batch([descriptor for _, descriptor in items], parallelism)
             for (index, _), value in zip(items, values):
                 results[index] = value
         return results

@@ -38,7 +38,7 @@ FILE_PHYSICAL_TYPE = pa.struct(
 
 
 def _files(column, config, file_io, *, nested):
-    locations = blob_codec(file_io).blob_locations(column)
+    locations = blob_codec(file_io).deserialize_blob_descriptors(column)
     files, offsets, lengths = locations.flatten()
     configs = pc.if_else(locations.is_valid(), pa.scalar(config, pa.large_binary()), None)
     # Daft's top-level File uses a null URL. A null nested element must stay null itself.
