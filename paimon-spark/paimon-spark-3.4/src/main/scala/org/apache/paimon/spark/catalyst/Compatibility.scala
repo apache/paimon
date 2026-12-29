@@ -29,6 +29,9 @@ import org.apache.spark.sql.types.DataType
 
 object Compatibility {
 
+  // Spark 3.2 and 3.3 wrap decimal operands before checking overflow.
+  def unwrapDecimalOperand(e: Expression): Expression = e
+
   def repartitionByExpression(
       expressions: Seq[Expression],
       query: LogicalPlan,
