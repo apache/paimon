@@ -38,9 +38,12 @@ import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.FixedBucketRowKeyExtractor;
+import org.apache.paimon.table.sink.PartitionBucketMapping;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
+import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.StreamTableScan;
 import org.apache.paimon.table.source.TableScan;
@@ -69,6 +72,53 @@ import static org.assertj.core.api.Assertions.assertThat;
 class SparseUpdateTableTest {
 
     @TempDir Path warehouse;
+
+    @Test
+    void testProjectedWriteWithPartitionBucketMapping() throws Exception {
+        Identifier id = Identifier.create("db", "t");
+        try (Catalog catalog = createCatalog()) {
+            catalog.createTable(
+                    id,
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("a", DataTypes.INT())
+                            .column("b", DataTypes.INT())
+                            .column("pt", DataTypes.INT())
+                            .primaryKey("id", "pt")
+                            .partitionKeys("pt")
+                            .option("merge-engine", "sparse-update")
+                            .option("bucket-function.type", "mod")
+                            .option("bucket", "2")
+                            .build(),
+                    false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite();
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(3, 10, 99, 1));
+                commit.commit(write.prepareCommit());
+            }
+
+            // The existing partition still has two buckets, so key 3 must stay in bucket 1.
+            Options options = new Options(table.options());
+            options.setString("bucket", "4");
+            options.setString("bucket.per-partition-count-enabled", "true");
+            table = table.copy(table.schema().copy(options.toMap()));
+            PartitionBucketMapping mapping = PartitionBucketMapping.loadFromTable(table);
+            try (TableWriteImpl<?> write =
+                            table.newWrite(
+                                    "user",
+                                    0,
+                                    new FixedBucketRowKeyExtractor(table.schema(), mapping));
+                    StreamTableCommit commit = table.newCommit("user")) {
+                write.withWriteType(table.rowType().project(Arrays.asList("pt", "a", "id")));
+                assertThat(write.writeAndReturn(GenericRow.of(1, 11, 3), mapping).bucket())
+                        .isEqualTo(1);
+                commit.commit(0, write.prepareCommit(true, 0));
+            }
+            assertThat(read(table.newReadBuilder())).containsExactly(Arrays.asList(3, 11, 99, 1));
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({"orc,false", "parquet,false", "parquet,true"})
