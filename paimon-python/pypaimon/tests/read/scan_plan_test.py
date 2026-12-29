@@ -433,39 +433,12 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan.snapshot_id, 9)
         fs.scan.assert_not_called()
 
-    def test_global_index_row_ranges_require_data_evolution_append_table(self):
-        result = GlobalIndexResult.from_range(Range(1, 1))
+    def test_plan_rejects_unknown_index_result_at_conversion(self):
+        from pypaimon.execution.native.read.native_search_plan import to_native_index_result
+        with self.assertRaisesRegex(TypeError, "global-index result"):
+            to_native_index_result(Mock(), object())
 
-        for data_evolution, primary_key in ((False, False), (True, True)):
-            with self.subTest(
-                    data_evolution=data_evolution, primary_key=primary_key):
-                fs = Mock(partition_key_predicate=None)
-                scan = _scan(NativeTableScan, file_scanner=fs)
-                fs.data_evolution = data_evolution
-                fs._global_index_result = result
-                scan.table.is_primary_key_table = primary_key
-
-                with patch('pypaimon.execution.native.read.plan.native_plan') as np:
-                    with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
-                        scan.plan()
-
-                np.assert_not_called()
-                fs.scan.assert_not_called()
-
-    def test_plan_rejects_for_unsupported_scan_context(self):
-        # These cases cannot be reconstructed by native planning even with the
-        # current Rust bindings.
-        def check(setup):
-            fs = Mock(partition_key_predicate=None)
-            scan = _scan(NativeTableScan, file_scanner=fs)
-            setup(scan, fs)
-            with patch('pypaimon.execution.native.read.plan.native_plan') as np:
-                with self.assertRaisesRegex(NotImplementedError, 'native.enabled=false'):
-                    scan.plan()
-            np.assert_not_called()
-            fs.scan.assert_not_called()
-
-        check(lambda s, fs: setattr(fs, '_global_index_result', object()))
+    def test_unrelated_io_context_does_not_affect_scan_selection(self):
         # These context markers are not consumed by Python FileIO either.
         for attr in ('hadoop_conf', 'prefer_io_loader', 'fallback_io_loader'):
             fs = Mock(partition_key_predicate=None)

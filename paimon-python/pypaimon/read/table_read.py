@@ -113,7 +113,7 @@ class TableRead(source.TableRead):
 
     def _arrow_input(self, splits):
         if isinstance(splits, Plan):
-            splits = self._reader_type.plan_input(splits)
+            splits = splits._read_input()
         return splits
 
     _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
@@ -222,7 +222,7 @@ class TableRead(source.TableRead):
         """
         import ray
 
-        if not splits:
+        if not self._arrow_input(splits):
             schema = self._output_arrow_schema()
             if self.include_row_kind:
                 schema = self._add_row_kind_to_schema(schema)
@@ -318,7 +318,7 @@ class TableRead(source.TableRead):
             sharding_world_size: Explicit size of that process group.
         """
         if isinstance(splits, Plan):
-            splits = splits.splits() if streaming else splits._row_id_input(self.table)
+            splits = splits._read_input() if streaming else splits._row_id_input(self.table)
         if streaming and (cache_blob_descriptors or descriptor_cache_max_bytes is not None):
             raise ValueError("BLOB descriptor caching requires streaming=False")
         if streaming and blob_parallelism is not None:

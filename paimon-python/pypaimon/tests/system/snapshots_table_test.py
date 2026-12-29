@@ -58,6 +58,7 @@ def _seed_two_snapshots(table):
         commit_identifier=100,
         commit_kind="APPEND",
         time_millis=_T0,
+        operation="WRITE",
         writer_version="python-2.1.dev-commit-one",
         watermark=7,
     )
@@ -118,7 +119,7 @@ class SnapshotsTableTest(unittest.TestCase):
             ("changelog_manifest_list", True),
             ("total_record_count", True), ("delta_record_count", True),
             ("changelog_record_count", True), ("watermark", True),
-            ("next_row_id", True), ("writer_version", True),
+            ("next_row_id", True), ("operation", True), ("writer_version", True),
         ]
         self.assertEqual([n for n, _ in expected],
                          [f.name for f in row_type.fields])
@@ -241,6 +242,7 @@ class SnapshotsTableTest(unittest.TestCase):
                          arrow_table.column("changelog_record_count").to_pylist())
         self.assertEqual([None, None],
                          arrow_table.column("next_row_id").to_pylist())
+        self.assertEqual(["WRITE", None], arrow_table.column("operation").to_pylist())
         self.assertEqual(["python-2.1.dev-commit-one", None],
                          arrow_table.column("writer_version").to_pylist())
 

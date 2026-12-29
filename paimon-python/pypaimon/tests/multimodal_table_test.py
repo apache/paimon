@@ -2695,11 +2695,41 @@ class MultimodalTableTest(unittest.TestCase):
         with self.assertRaisesRegex(KeyError, "tags_k"):
             docs.take_batch([0], columns=["tags['k']", "tags_k"])
 
+    @pytest.mark.execution_defaults
+    def test_take_batch_on_append_binds_row_id_before_flattening(self):
+        docs = self.conn.create_table(
+            "docs", schema=_schema({"_ROW": pa.struct([("ID", pa.int32())])}),
+            data=[{"_ROW": {"ID": 47}}, {"_ROW": {"ID": 48}}], options=_PARQUET_OPTIONS)
+        table = docs.copy({"data-evolution.enabled": "false"})
+        batch = table.take_batch([1, 0, 1], columns=["_ROW.ID", "_ROW_ID"])
+        assert batch.to_pydict() == {"_ROW.ID": [48, 47, 48], "_ROW_ID": [1, 0, 1]}
+
+    def test_take_batch_on_row_tracked_append_table(self):
+        from pypaimon import CatalogFactory
+
+        catalog = CatalogFactory.create({"warehouse": self.warehouse})
+        catalog.create_database("default", True)
+        schema = PaimonSchema.from_pyarrow_schema(
+            _schema({"id": pa.int32()}), options={"row-tracking.enabled": "true"})
+        catalog.create_table("default.tracked", schema, False)
+        table = pmm.MultimodalTable(catalog, "default.tracked", catalog.get_table("default.tracked"))
+        table.add([{"id": 10}, {"id": 20}])
+        ids = pa.chunked_array([[1], [0, 1]], type=pa.int64())
+        assert table.take_batch(ids, columns="id")["id"].to_pylist() == [20, 10, 20]
+        assert table.take_batch([], columns="id").num_rows == 0
+        with self.assertRaisesRegex(KeyError, "Row IDs not found"):
+            table.take_batch([0, 9])
+
     def test_take_batch_empty_and_missing_rows(self):
         docs = self.conn.create_table(
             "docs", data=[{"id": i} for i in range(3)],
             schema=_schema({"id": pa.int32()}), options=_PARQUET_OPTIONS,
         )
+        from unittest.mock import patch
+        ids = pa.chunked_array([[2], [0, 2]], type=pa.int64())
+        with patch("pypaimon.multimodal.table._coerce_row_ids", side_effect=AssertionError("scalar conversion")):
+            assert docs.take_batch(ids, columns="id")["id"].to_pylist() == [2, 0, 2]
+
         empty = docs.take_batch([], columns=["id", "_ROW_ID"])
         self.assertEqual(
             pa.schema([pa.field("id", pa.int32()), pa.field("_ROW_ID", pa.int64())]),

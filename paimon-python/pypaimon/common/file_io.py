@@ -216,6 +216,10 @@ class FileIO(ABC):
         finally:
             stream.close()
 
+    def _read_arrow_ranges(self, ranges, parallelism):
+        from pypaimon.execution.python.file_io import _read_arrow_ranges
+        return _read_arrow_ranges(self, ranges, parallelism)
+
     def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
         """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
         bytes in the same order. Same-file nearby ranges are merged into one read

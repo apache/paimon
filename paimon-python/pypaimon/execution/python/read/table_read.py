@@ -177,10 +177,6 @@ class PythonTableRead:
         return batch_utils._sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
 
     @staticmethod
-    def plan_input(plan):
-        return plan.splits()
-
-    @staticmethod
     def supports_row_id_projection(read):
         return not read.include_row_kind and not read.nested_name_paths
 

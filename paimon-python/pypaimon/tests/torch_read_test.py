@@ -1176,8 +1176,14 @@ class TorchReadTest(unittest.TestCase):
                 result = dataset.__getitems__(positions)
                 self.assertEqual([rows[i] for i in positions],
                                  [{'id': row['id'], 'image': row['image']} for row in result])
-                self.assertEqual(1, arrow.call_count)
-                self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
+                if is_rust_table(table):
+                    arrow.assert_not_called()
+                    self.assertEqual(workers, dataset._blob_parallelism)
+                    if not lazy:
+                        self.assertIn(read._row_kind_column, result[0])
+                else:
+                    arrow.assert_called_once()
+                    self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
         for invalid in (0, -1, True, 2.5):
             with self.assertRaisesRegex(ValueError, 'blob_parallelism'):
                 read.to_torch(splits, blob_parallelism=invalid)
@@ -2728,6 +2734,28 @@ class TorchReadTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "streaming=True"):
             table_read.to_torch(splits, streaming=False, shuffle=True)
+
+    def test_distributed_limit_uses_known_upper_bound_for_pk_plan(self):
+        schema = Schema.from_pyarrow_schema(
+            self.pk_pa_schema, primary_keys=['user_id'], options={'bucket': '1', 'write-only': 'true'})
+        name = 'default.test_torch_limit_pk'
+        self.catalog.create_table(name, schema, False)
+        table = self.catalog.get_table(name)
+        self._write_test_table(table)
+        self._write_test_table(table)
+
+        def rows(limit, rank, expand):
+            builder = table.new_read_builder().with_projection(['user_id']).with_limit(limit)
+            plan = builder.new_scan().plan()
+            dataset = builder.new_read().to_torch(
+                plan.splits() if expand else plan, streaming=True,
+                sharding_rank=rank, sharding_world_size=2)
+            return self._collect_torch_user_ids(dataset, num_workers=0)
+
+        for expand in (False, True):
+            self.assertEqual(sorted(rows(100, 0, expand) + rows(100, 1, expand)), list(range(1, 9)))
+            with self.assertRaisesRegex(ValueError, 'limit is not supported'):
+                rows(1, 0, expand)
 
     def test_torch_streaming_shuffle_accepts_pk_table_splits(self):
         pa_schema = pa.schema([

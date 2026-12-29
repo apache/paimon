@@ -114,16 +114,13 @@ def check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snaps
             for value in (latest_snapshot_id, check_from_snapshot))
             or check_from_snapshot > latest_snapshot_id):
         raise ValueError('Row-ID conflict checks require 0 < check-from snapshot <= latest snapshot')
-    baselines = [message.check_from_snapshot for message in messages if message.check_from_snapshot is not None]
-    invalid_baseline = any(
-        not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > (1 << 63) - 1
-        for value in baselines)
-    missing_baseline = any(
-        message.check_from_snapshot is None and any(
-            file.first_row_id is not None for file in message.new_files + message.deleted_files)
-        for message in messages)
-    if (not baselines or invalid_baseline or min(baselines) != check_from_snapshot or missing_baseline):
-        raise ValueError('Row-ID conflict check baseline must match the commit messages')
+    # Java v14 writes a nullable long. Reject values struct.pack would coerce or overflow.
+    if iter(messages) is messages:
+        messages = list(messages)
+    for message in messages:
+        baseline = message.check_from_snapshot
+        if baseline is not None and (type(baseline) is not int or not 0 <= baseline < 1 << 63):
+            raise ValueError('Invalid row-ID conflict check snapshot')
     return table._write.check_row_id_conflicts(table, messages, latest_snapshot_id, check_from_snapshot)
 
 

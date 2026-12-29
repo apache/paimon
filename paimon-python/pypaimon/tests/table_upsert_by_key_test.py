@@ -1478,18 +1478,14 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
     def test_non_data_evolution_table_raises(self):
         """Upsert on a table without data-evolution enabled is rejected."""
-        plain = pa.schema([
-            ('id', pa.int32()),
-            ('name', pa.string()),
-        ])
-        # No data-evolution / row-tracking options
-        table = self._create_table(pa_schema=plain, options={})
-        data = pa.Table.from_pydict({'id': [1], 'name': ['A']}, schema=plain)
-        with self.assertRaises(ValueError) as ctx:
-            wb = self._make_write_builder(table)
-            tu = wb.new_update()
-            self._apply_upsert(tu, data, ['id'], self._next_commit_id())
-        self.assertIn('data-evolution.enabled', str(ctx.exception))
+        for key_type, key in [(pa.int32(), 1), (pa.list_(pa.int32()), [1])]:
+            with self.subTest(key_type=key_type):
+                plain = pa.schema([('id', key_type), ('name', pa.string())])
+                table = self._create_table(pa_schema=plain, options={})
+                data = pa.table({'id': [key], 'name': ['A']}, schema=plain)
+                update = self._make_write_builder(table).new_update()
+                with self.assertRaisesRegex(ValueError, 'data-evolution.enabled'):
+                    self._apply_upsert(update, data, ['id'], self._next_commit_id())
 
 
 # ======================================================================

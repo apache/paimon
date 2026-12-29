@@ -160,9 +160,9 @@ def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
     elif case == 'filter':
         reader = _native(table)
         reader.with_filter(_predicate_to_native(table.new_read_builder().new_predicate_builder().equal('id', 1)))
-        with pytest.raises(NotImplementedError,
-                           match='[Ff]ull-text row filters require a row-tracked append table'):
-            reader.new_full_text_read()
+        result = reader.new_full_text_read().read_plan(plan)
+        batches = result.new_read_builder().with_projection(['id']).read()
+        assert [key for batch in batches for key in batch.column('id').to_pylist()] == [1]
     elif case == 'kind':
         changed = table.copy({'pk-full-text.index.columns': ''})
         reader = _native(changed).new_full_text_read()

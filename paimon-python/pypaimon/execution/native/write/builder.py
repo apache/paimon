@@ -96,6 +96,20 @@ def shard_update(table, projection, columns, commit_user, shard, count, plan):
                           projection, columns, shard, count, plan=plan)
 
 
+def update_columns_by_row_id(operation, table, source, columns):
+    from pypaimon.multimodal.columns import _InvalidRowId
+
+    try:
+        return operation.write_columns(table, source, columns)
+    except ValueError as error:
+        code = getattr(error, 'paimon_error_code', None)
+        if code == 'PAIMON_INVALID_ROW_ID':
+            raise _InvalidRowId(str(error)) from error
+        if code == 'PAIMON_ROW_ID_NOT_FOUND':
+            operation.phase = "validate"
+        raise
+
+
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     if precomputed is not None and not isinstance(precomputed, CapturedRowIdPlan):
