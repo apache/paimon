@@ -23,10 +23,15 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.ReadBuilder;
@@ -36,8 +41,11 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -133,13 +141,99 @@ public class DeletionVectorsMergeOnReadTest {
         assertThat(query(table)).isEmpty();
 
         // override with dynamic option to enable merge-on-read
-        table =
-                table.copy(
-                        java.util.Collections.singletonMap(
-                                "deletion-vectors.merge-on-read", "true"));
+        table = table.copy(Collections.singletonMap("deletion-vectors.merge-on-read", "true"));
         List<GenericRow> result = query(table);
         assertThat(result)
                 .containsExactlyInAnyOrder(
                         GenericRow.of(1, 11), GenericRow.of(2, 20), GenericRow.of(3, 30));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFilterPartialUpdateWithLevel0(boolean compactFirst) throws Exception {
+        FileStoreTable table = createMergeEngineTable("partial-update");
+        writeCommit(table, compactFirst, GenericRow.of(1, 10, null));
+        writeCommit(table, false, GenericRow.of(1, null, 20));
+
+        // no single file has a row with a = 10 and b = 20
+        PredicateBuilder builder = new PredicateBuilder(table.rowType());
+        Predicate filter = PredicateBuilder.and(builder.equal(1, 10), builder.equal(2, 20));
+        assertThat(query(table.newReadBuilder().withFilter(filter)))
+                .containsExactly(GenericRow.of(1, 10, 20));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFilterAggregationWithLevel0(boolean compactFirst) throws Exception {
+        FileStoreTable table = createMergeEngineTable("aggregation");
+        writeCommit(table, compactFirst, GenericRow.of(1, 60, 1));
+        writeCommit(table, false, GenericRow.of(1, 50, 1));
+
+        // 60 + 50 matches, but neither file has a value above 100
+        Predicate filter = new PredicateBuilder(table.rowType()).greaterThan(1, 100);
+        assertThat(query(table.newReadBuilder().withFilter(filter)))
+                .containsExactly(GenericRow.of(1, 110, 2));
+    }
+
+    @Test
+    public void testShardKeepsOverlappingFilesTogether() throws Exception {
+        FileStoreTable table = createMergeEngineTable("aggregation");
+        for (int i = 0; i < 8; i++) {
+            writeCommit(table, i == 0, GenericRow.of(1, 1, 1));
+        }
+
+        List<GenericRow> result = new ArrayList<>();
+        for (int shard = 0; shard < 3; shard++) {
+            result.addAll(query(table.newReadBuilder().withShard(shard, 3)));
+        }
+        assertThat(result).containsExactly(GenericRow.of(1, 8, 8));
+    }
+
+    private FileStoreTable createMergeEngineTable(String mergeEngine) throws Exception {
+        Schema.Builder schemaBuilder = Schema.newBuilder();
+        schemaBuilder.column("k", DataTypes.INT());
+        schemaBuilder.column("a", DataTypes.INT());
+        schemaBuilder.column("b", DataTypes.INT());
+        schemaBuilder.primaryKey("k");
+        schemaBuilder.option("bucket", "1");
+        schemaBuilder.option("merge-engine", mergeEngine);
+        if (mergeEngine.equals("aggregation")) {
+            schemaBuilder.option("fields.default-aggregate-function", "sum");
+        }
+        schemaBuilder.option("deletion-vectors.enabled", "true");
+        schemaBuilder.option("deletion-vectors.merge-on-read", "true");
+        schemaBuilder.option("write-only", "true");
+        catalog.createTable(identifier, schemaBuilder.build(), true);
+        return (FileStoreTable) catalog.getTable(identifier);
+    }
+
+    private void writeCommit(FileStoreTable table, boolean compact, GenericRow row)
+            throws Exception {
+        BatchWriteBuilder writeBuilder =
+                table.copy(Collections.singletonMap("write-only", String.valueOf(!compact)))
+                        .newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.withIOManager(IOManager.create(tempDir.toString()));
+            write.write(row);
+            if (compact) {
+                write.compact(BinaryRow.EMPTY_ROW, 0, true);
+            }
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private List<GenericRow> query(ReadBuilder readBuilder) throws Exception {
+        List<GenericRow> result = new ArrayList<>();
+        readBuilder
+                .newRead()
+                .executeFilter()
+                .createReader(readBuilder.newScan().plan())
+                .forEachRemaining(
+                        row ->
+                                result.add(
+                                        GenericRow.of(
+                                                row.getInt(0), row.getInt(1), row.getInt(2))));
+        return result;
     }
 }

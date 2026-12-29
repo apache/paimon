@@ -313,9 +313,12 @@ public class KeyValueFileStoreScan extends AbstractFileStoreScan {
 
     private List<ManifestEntry> filterWholeBucketAllFiles(List<ManifestEntry> entries) {
         // A sparse row can satisfy a predicate only after values from overlapping files merge.
+        // So can a partial-update or aggregation row, unless deletion vectors have already masked
+        // the older versions, which is not the case for level 0 files.
         if (mergeEngine == SPARSE_UPDATE
-                || (!deletionVectorsEnabled
-                        && (mergeEngine == PARTIAL_UPDATE || mergeEngine == AGGREGATE))) {
+                || ((mergeEngine == PARTIAL_UPDATE || mergeEngine == AGGREGATE)
+                        && (!deletionVectorsEnabled
+                                || entries.stream().anyMatch(e -> e.file().level() == 0)))) {
             return entries;
         }
 

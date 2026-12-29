@@ -55,6 +55,8 @@ public class MergeTreeSplitGenerator implements SplitGenerator {
 
     private final MergeEngine mergeEngine;
 
+    private final boolean deletionVectorsMergeOnRead;
+
     private final boolean pkClusteringMergeOnRead;
     private final int clusteringKeyStatsArity;
 
@@ -64,6 +66,8 @@ public class MergeTreeSplitGenerator implements SplitGenerator {
         this.targetSplitSize = options.splitTargetSize();
         this.openFileCost = options.splitOpenFileCost();
         this.deletionVectorsEnabled = options.deletionVectorsEnabled();
+        this.deletionVectorsMergeOnRead =
+                deletionVectorsEnabled && options.deletionVectorsMergeOnRead();
         this.mergeEngine = options.mergeEngine();
         this.pkClusteringMergeOnRead = options.pkClusteringMergeOnRead();
         this.clusteringKeyStatsArity =
@@ -78,7 +82,8 @@ public class MergeTreeSplitGenerator implements SplitGenerator {
 
     @Override
     public boolean alwaysRawConvertible() {
-        return !pkClusteringMergeOnRead
+        // merge-on-read also reads level 0 files, which have to be merged
+        return !deletionVectorsMergeOnRead
                 && mergeEngine != SPARSE_UPDATE
                 && (deletionVectorsEnabled || mergeEngine == FIRST_ROW);
     }

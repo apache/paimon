@@ -412,13 +412,11 @@ public class SnapshotReaderImpl implements SnapshotReader {
                     file ->
                             Math.abs(file.hashCode() % numberOfParallelSubtasks)
                                     == indexOfThisSubtask);
-        } else if (options.pkClusteringMergeOnRead()) {
+        } else {
             // Keep the files of each bucket together, including the negative postpone bucket.
             withBucketFilter(
                     bucket ->
                             Math.floorMod(bucket, numberOfParallelSubtasks) == indexOfThisSubtask);
-        } else {
-            withBucketFilter(bucket -> bucket % numberOfParallelSubtasks == indexOfThisSubtask);
         }
         return this;
     }
