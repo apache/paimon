@@ -252,6 +252,7 @@ public abstract class UpdatedDataFieldsProcessFunctionBase<I, O> extends Process
                         TypeMapping.TypeMappingMode.ALLOW_NON_STRING_TO_STRING)) {
             if (oldIdx < 0 && newIdx >= 0) {
                 return canCastNonStringToString(oldType, newType)
+                                && hasCompatibleStringWidth(oldType, newType)
                         ? ConvertAction.CONVERT
                         : ConvertAction.EXCEPTION;
             }

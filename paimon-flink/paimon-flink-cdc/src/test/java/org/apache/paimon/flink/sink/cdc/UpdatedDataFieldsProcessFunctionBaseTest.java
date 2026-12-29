@@ -652,19 +652,24 @@ public class UpdatedDataFieldsProcessFunctionBaseTest {
         assertEquals(
                 ConvertAction.EXCEPTION, canConvert(DataTypes.STRING(), DataTypes.INT(), null));
 
-        // Non-string -> string (CONVERT) supports STRING and bounded VARCHAR for primitive types.
+        // Unbounded STRING accommodates primitive non-string types in both directions.
         assertEquals(ConvertAction.CONVERT, canConvert(DataTypes.INT(), DataTypes.STRING(), allow));
-        assertEquals(
-                ConvertAction.CONVERT,
-                canConvert(DataTypes.DOUBLE(), new VarCharType(true, 64), allow));
-        assertEquals(
-                ConvertAction.CONVERT,
-                canConvert(DataTypes.DATE(), new VarCharType(true, 20), allow));
-
-        // Pre-created string <- non-string (IGNORE) requires compatible target width.
         assertEquals(ConvertAction.IGNORE, canConvert(DataTypes.STRING(), DataTypes.INT(), allow));
         assertEquals(
+                ConvertAction.CONVERT, canConvert(DataTypes.DOUBLE(), DataTypes.STRING(), allow));
+        assertEquals(
                 ConvertAction.IGNORE, canConvert(DataTypes.STRING(), DataTypes.DOUBLE(), allow));
+
+        // Bounded VARCHAR requires sufficient width in both directions to avoid truncation.
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(DataTypes.INT(), new VarCharType(true, 2), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(DataTypes.INT(), new VarCharType(true, 10), allow));
+        assertEquals(
+                ConvertAction.CONVERT,
+                canConvert(DataTypes.INT(), new VarCharType(true, 11), allow));
         assertEquals(
                 ConvertAction.EXCEPTION,
                 canConvert(new VarCharType(true, 10), DataTypes.INT(), allow));
@@ -677,6 +682,9 @@ public class UpdatedDataFieldsProcessFunctionBaseTest {
         assertEquals(
                 ConvertAction.IGNORE,
                 canConvert(new VarCharType(true, 12), DataTypes.DECIMAL(10, 2), allow));
+        assertEquals(
+                ConvertAction.EXCEPTION,
+                canConvert(DataTypes.DOUBLE(), new VarCharType(true, 20), allow));
         assertEquals(
                 ConvertAction.EXCEPTION,
                 canConvert(new VarCharType(true, 20), DataTypes.DOUBLE(), allow));

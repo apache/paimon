@@ -289,10 +289,18 @@ public class SchemaEvolutionTest extends TableTestBase {
         assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceInt, null));
         assertTrue(CdcActionCommonUtils.schemaCompatible(tableSchema, sourceInt, allow));
 
-        // Narrow VARCHAR(2) cannot store arbitrary INT values.
-        List<DataField> narrowTarget =
-                Collections.singletonList(new DataField(0, "narrow_str", DataTypes.INT()));
-        assertFalse(CdcActionCommonUtils.schemaCompatible(tableSchema, narrowTarget, allow));
+        // Narrow VARCHAR(2) is rejected in both directions to avoid write failure or truncation.
+        assertFalse(
+                CdcActionCommonUtils.schemaCompatible(
+                        tableSchema,
+                        Collections.singletonList(new DataField(0, "narrow_str", DataTypes.INT())),
+                        allow));
+        assertFalse(
+                CdcActionCommonUtils.schemaCompatible(
+                        tableSchema,
+                        Collections.singletonList(
+                                new DataField(0, "int_col", DataTypes.VARCHAR(2))),
+                        allow));
 
         // Non-key INT -> STRING widening: allowed only when enabled.
         List<DataField> sourceString =

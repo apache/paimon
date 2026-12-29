@@ -264,7 +264,7 @@ class SyncTableActionBaseTest {
                             .primaryKey("id")
                             .build();
             action.beforeBuildingSourceSink();
-            action.writeRecord(1, "init", "10", "20");
+            action.writeRecord(1, "init", "123", "20");
 
             action.sourceSchema =
                     Schema.newBuilder()
@@ -280,14 +280,49 @@ class SyncTableActionBaseTest {
                             "Paimon schema and source table schema are not compatible");
 
             action.withTypeMapping(allowNonStringToString);
+
+            // Narrow VARCHAR(2) on v (INT holding 123) is rejected before altering the table.
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.VARCHAR(2))
+                            .column("w", DataTypes.STRING().notNull())
+                            .primaryKey("id")
+                            .build();
+            assertThatThrownBy(action::beforeBuildingSourceSink)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(
+                            "Paimon schema and source table schema are not compatible");
+            assertThatThrownBy(
+                            () ->
+                                    action.evolveSchema(
+                                            CdcSchema.newBuilder()
+                                                    .column("id", DataTypes.INT().notNull())
+                                                    .column("s", DataTypes.INT().notNull())
+                                                    .column("v", DataTypes.VARCHAR(2))
+                                                    .column("w", DataTypes.STRING().notNull())
+                                                    .primaryKey("id")
+                                                    .build()))
+                    .isInstanceOf(UnsupportedOperationException.class);
+
+            // Sufficient string widths succeed and preserve historical value 123 intact.
+            action.sourceSchema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT().notNull())
+                            .column("s", DataTypes.INT().notNull())
+                            .column("v", DataTypes.VARCHAR(11))
+                            .column("w", DataTypes.STRING().notNull())
+                            .primaryKey("id")
+                            .build();
             action.beforeBuildingSourceSink();
 
-            // First schema event keeps s as VARCHAR(11) and widens v/w to nullable STRING.
+            // First schema event keeps s as VARCHAR(11) and widens v to VARCHAR(11), w to STRING.
             action.evolveSchema(
                     CdcSchema.newBuilder()
                             .column("id", DataTypes.INT().notNull())
                             .column("s", DataTypes.INT().notNull())
-                            .column("v", DataTypes.STRING())
+                            .column("v", DataTypes.VARCHAR(11))
                             .column("w", DataTypes.STRING().notNull())
                             .primaryKey("id")
                             .build());
@@ -296,13 +331,13 @@ class SyncTableActionBaseTest {
                     .containsExactly(
                             tuple("id", DataTypes.INT().notNull()),
                             tuple("s", DataTypes.VARCHAR(11)),
-                            tuple("v", DataTypes.STRING()),
+                            tuple("v", DataTypes.VARCHAR(11)),
                             tuple("w", DataTypes.STRING()));
 
             // Write full-width INT into kept VARCHAR(11) and strings into evolved v/w, then read.
             action.writeRecord(2, "-2147483648", "hello", "world");
             assertThat(action.readRecords())
-                    .containsExactlyInAnyOrder("1,init,10,20", "2,-2147483648,hello,world");
+                    .containsExactlyInAnyOrder("1,init,123,20", "2,-2147483648,hello,world");
 
             // Primary key type change (INT -> STRING) is rejected at startup.
             action.sourceSchema =
