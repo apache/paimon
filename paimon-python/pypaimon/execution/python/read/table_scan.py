@@ -361,7 +361,7 @@ class PythonTableScan:
 
     def file_group_ranges(self):
         from pypaimon.utils.range_helper import RangeHelper
-        files = [file for split in self.plan_all().splits() for file in split.files]
+        files = [entry.file for entry in self.scan_files(self._scan.file_scanner)]
         groups = RangeHelper(lambda file: file.non_null_row_id_range()).merge_overlapping_ranges(files)
         return sorted((Range(min(file.non_null_row_id_range().from_ for file in group),
                              max(file.non_null_row_id_range().to for file in group))

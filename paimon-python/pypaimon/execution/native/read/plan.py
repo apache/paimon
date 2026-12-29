@@ -148,7 +148,7 @@ class NativeTableScan:
 
     def file_group_ranges(self):
         from pypaimon.utils.range import Range
-        return [Range(start, end) for start, end in captured_plan(self.plan_all()).file_group_ranges()]
+        return [Range(start, end) for start, end in self._file_scan().file_group_ranges()]
 
     def _file_scan(self, filters=None):
         # File and partition metadata share the same selectors, before projection and LIMIT.

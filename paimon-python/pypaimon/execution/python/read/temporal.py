@@ -326,7 +326,7 @@ def window(source, anchor_rows, fetcher):
         slices[index] = (start + offset, end - start)
     values = fetcher.fetch(unique_ids)
     aggregations_by_source = {}
-    for index, (_, source_name, aggregation) in enumerate(source.aggregations):
+    for index, (source_name, aggregation) in enumerate(source.aggregations.values()):
         aggregations_by_source.setdefault(source_name, []).append(
             (index, aggregation))
 

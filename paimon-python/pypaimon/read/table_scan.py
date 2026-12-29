@@ -90,7 +90,7 @@ class TableScan(source.TableScan):
         return self._planner().list_partition_entries()
 
     def file_group_ranges(self):
-        """List inclusive bounds of overlapping row-tracked files in row-ID order."""
+        """List overlapping row-ID ranges before projection, row selection and LIMIT."""
         return self._planner().file_group_ranges()
 
     def plan_all(self) -> Plan:

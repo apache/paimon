@@ -51,6 +51,21 @@ def _append(table, ids):
     writer.close()
 
 
+def test_single_group_uses_the_captured_index(table):
+    _append(table, [1, 2])
+    _append(table, [3])
+    captured = capture_row_id_plan(table)
+    group = captured.groups[1]
+    with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan',
+               side_effect=AssertionError('rebuilt the captured plan')), \
+            patch('pypaimon.read.table_scan.TableScan.plan_all', side_effect=AssertionError('worker replanned')):
+        for worker in (captured.for_group(1), captured.for_group(group), captured.for_split(group[2])):
+            assert worker.snapshot_id == captured.snapshot_id
+            assert worker.first_row_ids == [2]
+            assert worker.route_by_bucket(pa.array([2])).to_pylist() == [2]
+            assert [f.file_name for f in worker.plan.splits()[0].files] == [f.file_name for f in group[2].files]
+
+
 @pytest.mark.execution_defaults
 def test_routing_keeps_uninspected_scan_in_rust(table):
     _append(table, [1, 2])
@@ -60,7 +75,9 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         plan = table.new_read_builder().new_scan().plan_all()
         assert plan.snapshot_id == 2
         assert plan.stats() is not None
-        ranges = table.new_read_builder().new_scan().file_group_ranges()
+        with patch('pypaimon.execution.native.read.plan.NativeTableScan.plan_all',
+                   side_effect=AssertionError('built a split plan for file metadata')):
+            ranges = table.new_read_builder().with_limit(1).new_scan().file_group_ranges()
         assert [(r.from_, r.to) for r in ranges] == [(0, 1), (2, 2)]
         routing = capture_row_id_plan(table, plan)
         workers = pickle.loads(pickle.dumps(list(routing.iter_groups())))

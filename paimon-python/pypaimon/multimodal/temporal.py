@@ -485,9 +485,7 @@ class _WindowJoinRight(_AsOfJoinRight):
         self.aggregations = _normalize_aggregations(
             aggregations, self.payload_schema, self.label,
             self._SUPPORTED_AGGREGATIONS)
-        source_names = {
-            specification[1] for specification in self.aggregations
-        }
+        source_names = {name for name, _ in self.aggregations.values()}
         self.payload_schema = pa.schema([
             field for field in self.payload_schema
             if field.name in source_names
@@ -495,7 +493,7 @@ class _WindowJoinRight(_AsOfJoinRight):
 
     def output_fields(self, payload_schema, effective=True):
         fields = []
-        for output_name, source_name, aggregation in self.aggregations:
+        for output_name, (source_name, aggregation) in self.aggregations.items():
             source = payload_schema.field(source_name)
             try:
                 output_type = _aggregate_output_type(
@@ -516,7 +514,7 @@ class _WindowJoinRight(_AsOfJoinRight):
 def _normalize_aggregations(aggregations, schema, label, supported):
     if not isinstance(aggregations, dict) or not aggregations:
         raise ValueError("aggregations must be a non-empty dict.")
-    normalized = []
+    normalized = {}
     missing = []
     for output_name, specification in aggregations.items():
         if not isinstance(output_name, str) or not output_name:
@@ -540,11 +538,11 @@ def _normalize_aggregations(aggregations, schema, label, supported):
             raise ValueError(
                 "Unsupported aggregation %r for output %r; expected one of "
                 "%r." % (aggregation, output_name, sorted(supported)))
-        normalized.append((output_name, source_name, aggregation))
+        normalized[output_name] = source_name, aggregation
     if missing:
         raise ValueError(
             "%s is missing aggregation columns %r." % (label, missing))
-    return tuple(normalized)
+    return normalized
 
 
 def _aggregate_output_type(data_type, aggregation):

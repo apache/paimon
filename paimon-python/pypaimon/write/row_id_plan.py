@@ -71,18 +71,20 @@ class CapturedRowIdPlan:
     def iter_groups(self):
         """Yield self-contained worker plans without exposing the driver's mutable splits."""
         for index in range(len(self)):
-            yield CapturedRowIdPlan(self.table, self._execution.for_group(index))
+            yield self.for_group(index)
 
     def for_group(self, group):
-        plan = self.plan._with_splits([group[2]])
-        return CapturedRowIdPlan(self.table, self._execution.for_plan(plan, [group]))
+        """Select by position, accepting a legacy (start, end, split) tuple as well."""
+        if isinstance(group, tuple):
+            return self.for_split(group[2])
+        return CapturedRowIdPlan(self.table, self._execution.for_group(group))
 
     def for_split(self, split):
         """Keep one complete logical group and its captured snapshot metadata."""
         names = {file.file_name for file in split.files}
-        groups = [group for group in self.groups
-                  if group[2].bucket == split.bucket and group[2].partition == split.partition
-                  and {file.file_name for file in group[2].files} == names]
+        groups = [index for index, (_, _, candidate) in enumerate(self.groups)
+                  if candidate.bucket == split.bucket and candidate.partition == split.partition
+                  and {file.file_name for file in candidate.files} == names]
         if len(groups) != 1:
             raise ValueError('Split is not a complete captured row-ID group')
         return self.for_group(groups[0])

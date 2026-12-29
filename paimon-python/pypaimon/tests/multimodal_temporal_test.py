@@ -774,14 +774,14 @@ class MultimodalTemporalTest(unittest.TestCase):
         source._preceding_key = 5
         source._following_key = 0
         source.closed = "both"
-        specifications = (
-            ("average", "value", "mean"),
-            ("first_label", "label", "first"),
-            ("minimum", "value", "min"),
-            ("last_label", "label", "last"),
-            ("maximum", "value", "max"),
-            ("valid_count", "label", "count"),
-        )
+        specifications = {
+            "average": ("value", "mean"),
+            "first_label": ("label", "first"),
+            "minimum": ("value", "min"),
+            "last_label": ("label", "last"),
+            "maximum": ("value", "max"),
+            "valid_count": ("label", "count"),
+        }
         values = pa.table({
             "value": pa.array([1, None, 5, None], type=pa.int32()),
             "label": pa.array(["a", None, "c", None], type=pa.string()),
@@ -798,8 +798,9 @@ class MultimodalTemporalTest(unittest.TestCase):
             "last": pa.array(["a", "c", None, None], type=pa.string()),
             "count": pa.array([1, 1, 0, 0], type=pa.int64()),
         }
-        for aggregations in (specifications[:1], specifications[::2],
-                             specifications):
+        names = list(specifications)
+        for selected in (names[:1], names[::2], names):
+            aggregations = {name: specifications[name] for name in selected}
             with self.subTest(aggregations=aggregations):
                 source.aggregations = aggregations
                 fetcher = mock.Mock(schema=values.schema)
@@ -810,7 +811,7 @@ class MultimodalTemporalTest(unittest.TestCase):
 
                 fetcher.fetch.assert_called_once_with([11, 12, 13, 14])
                 self.assertEqual(len(aggregations), len(arrays))
-                for (_, _, operation), array in zip(aggregations, arrays):
+                for (_, operation), array in zip(aggregations.values(), arrays):
                     self.assertEqual(expected[operation].type, array.type)
                     self.assertEqual(expected[operation], array)
                 take.assert_not_called()
@@ -864,7 +865,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         source._preceding_key = size - 1
         source._following_key = 0
         source.closed = "both"
-        source.aggregations = (("count", "value", "count"),)
+        source.aggregations = {"count": ("value", "count")}
         values = pa.table({"value": pa.array(range(size), type=pa.int64())})
         fetcher = mock.Mock(schema=values.schema)
         fetcher.fetch.return_value = values

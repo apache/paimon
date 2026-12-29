@@ -184,7 +184,4 @@ class PythonRowIdPlan:
 
     def for_group(self, index):
         group = self.groups[index]
-        return self.for_plan(self.plan._with_splits([group[2]]), [group])
-
-    def for_plan(self, plan, groups):
-        return PythonRowIdPlan(plan, groups)
+        return PythonRowIdPlan(self.plan._with_splits([group[2]]), [group])
