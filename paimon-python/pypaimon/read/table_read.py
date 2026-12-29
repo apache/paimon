@@ -308,6 +308,8 @@ class TableRead(source.TableRead):
         prefetch_concurrency: int = 1,
         *,
         blob_parallelism: Optional[int] = None,
+        cache_blob_descriptors: bool = False,
+        descriptor_cache_max_bytes: Optional[int] = None,
         batch_format: str = "row",
         batch_size: Optional[int] = None,
         to_tensor_fn: Optional[Callable] = None,
@@ -333,6 +335,12 @@ class TableRead(source.TableRead):
                 for map-style datasets. None uses automatic concurrency for
                 aligned Python OSS BLOB batches with automatic split parallelism.
                 Other reads keep the Arrow reader default.
+            cache_blob_descriptors: Preload projected scalars and one managed
+                BLOB location per row for repeated map-style position reads
+                on unfiltered Python Data Evolution splits.
+            descriptor_cache_max_bytes: Limit on retained Arrow data and encoded
+                file paths when caching (default 64 MiB). Exceeding this
+                limit raises MemoryError during Dataset construction.
             batch_format: ``"row"``, ``"pyarrow"``, or ``"torch"``. Batch
                 formats require streaming. Map-style row format supports named
                 columns, nested paths and float32 VARIANT extractions. Named
@@ -347,6 +355,8 @@ class TableRead(source.TableRead):
             sharding_rank: Explicit rank in the intended DDP process group.
             sharding_world_size: Explicit size of that process group.
         """
+        if streaming and (cache_blob_descriptors or descriptor_cache_max_bytes is not None):
+            raise ValueError("BLOB descriptor caching requires streaming=False")
         if streaming and blob_parallelism is not None:
             raise ValueError("blob_parallelism requires streaming=False")
         valid_batch_formats = {"row", "pyarrow", "torch"}
@@ -443,8 +453,10 @@ class TableRead(source.TableRead):
             return dataset
         else:
             from pypaimon.read.datasource.torch_dataset import TorchDataset
-            dataset = TorchDataset(self, splits, blob_parallelism=blob_parallelism)
-            return dataset
+            return TorchDataset(
+                self, splits, blob_parallelism=blob_parallelism,
+                cache_blob_descriptors=cache_blob_descriptors,
+                descriptor_cache_max_bytes=descriptor_cache_max_bytes)
 
     convert_rows_to_arrow_batch = staticmethod(read_support.convert_rows_to_arrow_batch)
 

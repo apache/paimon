@@ -62,6 +62,10 @@ class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
     @staticmethod
+    def preload_torch_descriptors(dataset, max_bytes):
+        raise ValueError("cache_blob_descriptors requires the Python reader")
+
+    @staticmethod
     def read_torch_rows(dataset, splits, row_ids):
         return dataset._read_selected_rows(splits, row_ids)
 

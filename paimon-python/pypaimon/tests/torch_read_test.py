@@ -785,15 +785,11 @@ class TorchReadTest(unittest.TestCase):
             self.assertIsNone(restored._io_session)
         self.assertIs(session, dataset._range_session())
 
-    def test_map_demand_reads_requested_blobs_only(self):
+    def _map_blob_source(self, identifier):
         self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
-        from pypaimon.common.file_io import pread
         from pypaimon.data.generic_variant import GenericVariant
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
-        from pypaimon.globalindex.indexed_split import IndexedSplit
-        from pypaimon.read.query_auth_split import QueryAuthSplit
 
-        identifier = 'default.test_map_demand_blobs'
         schema = Schema(fields=[
             DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB')),
             DataField(2, 'info', AtomicType('VARIANT'))
@@ -803,13 +799,14 @@ class TorchReadTest(unittest.TestCase):
         table = self.catalog.get_table(identifier).copy({"source.split.target-size": "1 b"})
         variant = GenericVariant.from_python(1)
         info = {'value': variant.value(), 'metadata': variant.metadata()}
+        images = {2: None, 8: b''}
 
         def append(start):
             builder = table.new_batch_write_builder()
             writer, commit = builder.new_write(), builder.new_commit()
             try:
                 writer.write_arrow(pa.Table.from_pylist(
-                    [{'id': i, 'image': None if i == 2 else bytes([i]), 'info': info}
+                    [{'id': i, 'image': images.get(i, bytes([i])), 'info': info}
                      for i in range(start, start + 5)],
                     schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
                 commit.commit(writer.prepare_commit())
@@ -819,6 +816,85 @@ class TorchReadTest(unittest.TestCase):
 
         append(0)
         append(5)
+        return table, info, append
+
+    def test_map_descriptor_cache(self):
+        table, _, append = self._map_blob_source('default.test_map_descriptor_cache')
+        builder = table.new_read_builder().with_projection(['image', 'id'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()[::-1]
+        expected = read.to_arrow(splits).to_pylist()
+        self.assertEqual(b'', expected[3]['image'])
+        self.assertIsNone(expected[7]['image'])
+        io = table.file_io
+        with patch.object(io, 'read_ranges_coalesced', wraps=io.read_ranges_coalesced) as fetch:
+            dataset = read.to_torch(splits, cache_blob_descriptors=True, blob_parallelism=8)
+            self.addCleanup(dataset.close)
+            fetch.assert_not_called()
+            self.assertGreater(dataset.descriptor_cache_bytes, 0)
+            self.assertEqual([], dataset.__getitems__([]))
+            with self.assertRaises(IndexError):
+                dataset[len(dataset)]
+            with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('unexpected scan')):
+                positions = [6, 7, 3, 6, -1]
+                loader = DataLoader(dataset, sampler=positions, batch_size=len(positions), collate_fn=list)
+                self.assertEqual([expected[i] for i in positions], next(iter(loader)))
+                self.assertEqual(1, fetch.call_count)
+                self.assertEqual(8, fetch.call_args[0][1])
+                self.assertEqual(expected, dataset[:])
+        append(10)
+        self.assertEqual(expected, dataset[:])
+        self.assertEqual([expected[2]], dataset.get_by_row_ids([expected[2]['id']]))
+        restored = pickle.loads(pickle.dumps(dataset))
+        self.addCleanup(restored.close)
+        self.assertIsNone(restored._io_session)
+        self.assertEqual(expected[-1], restored[-1])
+        with self.assertRaisesRegex(MemoryError, 'descriptor_cache_max_bytes'):
+            read.to_torch(splits, cache_blob_descriptors=True,
+                          descriptor_cache_max_bytes=dataset.descriptor_cache_bytes - 1)
+
+    def test_map_descriptor_cache_restrictions(self):
+        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.read.query_auth_split import QueryAuthSplit
+
+        table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_restrictions')
+        builder = table.new_read_builder().with_projection(['image', 'id'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()
+        auth = TableQueryAuthResult(filter=None, column_masking=None)
+        with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('unexpected scan')):
+            for invalid in (0, -1, True, 2.5):
+                with self.assertRaisesRegex(ValueError, 'descriptor_cache_max_bytes'):
+                    read.to_torch(splits, cache_blob_descriptors=True, descriptor_cache_max_bytes=invalid)
+            with self.assertRaises(ValueError):
+                read.to_torch(splits, descriptor_cache_max_bytes=100)
+            with self.assertRaises(ValueError):
+                read.to_torch(splits, cache_blob_descriptors=1)
+            with self.assertRaises(ValueError):
+                read.to_torch(splits, cache_blob_descriptors=True, streaming=True)
+            for unsupported in ([QueryAuthSplit(splits[0], auth)], [IndexedSplit(splits[0], [Range(0, 1)])],
+                                [splits[0], splits[0]]):
+                with self.assertRaises(ValueError):
+                    read.to_torch(unsupported, cache_blob_descriptors=True)
+            predicate = builder.new_predicate_builder().greater_than('id', 1)
+            for unsupported in (TableRead(table, predicate, table.fields),
+                                TableRead(table, None, table.fields, limit=1),
+                                TableRead(table, None, table.fields, include_row_kind=True),
+                                table.copy({'blob-as-descriptor': 'true'}).new_read_builder().new_read(),
+                                table.copy({'blob-descriptor-field': 'image'}).new_read_builder().new_read(),
+                                table.copy({'query-auth.enabled': 'true'}).new_read_builder().new_read()):
+                with self.assertRaises(ValueError):
+                    unsupported.to_torch(splits, cache_blob_descriptors=True)
+            from pypaimon.execution.native.read.table_read import NativeTableRead
+            with patch.object(read, '_reader_type', NativeTableRead), self.assertRaisesRegex(ValueError, 'Python'):
+                read.to_torch(splits, cache_blob_descriptors=True)
+
+    def test_map_demand_reads_requested_blobs_only(self):
+        from pypaimon.common.file_io import pread
+        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.read.query_auth_split import QueryAuthSplit
+
+        table, info, append = self._map_blob_source('default.test_map_demand_blobs')
         builder = table.new_read_builder().with_projection(['image', 'id'])
         read = builder.new_read()
         splits = builder.new_scan().plan().splits()
