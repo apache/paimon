@@ -85,18 +85,18 @@ class CatalogFactory:
 
     @staticmethod
     def create(catalog_options: Dict) -> Catalog:
-        options = Options(catalog_options)
-        return CatalogFactory._create(options, None, True)
+        return CatalogFactory._create(Options(catalog_options))
 
     @staticmethod
     def create_from_context(
             context: CatalogContext,
             config_required: bool = True
     ) -> Catalog:
-        return CatalogFactory._create(context.options, context, config_required)
+        """Open a new catalog. Only the Python REST client uses config_required."""
+        return CatalogFactory._create(context.options, context, config_required=config_required)
 
     @staticmethod
-    def _create(options, context, config_required):
+    def _create(options, context=None, config_required=True):
         registry = CatalogFactory.CATALOG_REGISTRY
         identifier = options.get(CatalogOptions.METASTORE)
         if identifier not in registry:
@@ -107,8 +107,13 @@ class CatalogFactory:
         # registrations always use their own constructors.
         if (identifier in _NATIVE_CATALOGS and registry.is_builtin(identifier)
                 and options.get(CatalogOptions.NATIVE_ENABLED)):
+            from pypaimon.common.native_support import unsupported_native
             from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
-            return RustCatalog.create(context or CatalogContext.create_from_options(options), config_required)
+            from pypaimon.execution.native.runtime import native_runtime_available
+            if not native_runtime_available():
+                unsupported_native('pypaimon-rust is unavailable')
+            context = context or CatalogContext.create_from_options(options)
+            return RustCatalog.create(context)
 
         if identifier == "hive" and registry.is_builtin(identifier):
             raise NotImplementedError("Hive catalog requires native.enabled=true.")

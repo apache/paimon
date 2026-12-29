@@ -123,6 +123,7 @@ class SnapshotsTableTest(unittest.TestCase):
         ]
         self.assertEqual([n for n, _ in expected],
                          [f.name for f in row_type.fields])
+        self.assertEqual(list(range(len(expected))), [f.id for f in row_type.fields])
         for field, (_, expected_nullable) in zip(row_type.fields, expected):
             self.assertEqual(expected_nullable, field.type.nullable,
                              "field {} nullability".format(field.name))

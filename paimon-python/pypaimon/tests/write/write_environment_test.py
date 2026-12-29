@@ -125,7 +125,7 @@ def test_native_write_commit_and_truncate_keep_rest_binding(tmp_path, rest_clien
     if fuse:
         mount = tmp_path / 'mount'
         (mount / 'default' / 't').mkdir(parents=True)
-        options = table.catalog_loader.context().options.to_map()
+        options = table.catalog_loader.context().options.to_map().copy()
         options.update({'fuse.enabled': 'true', 'fuse.root': str(mount), 'fuse.validation-mode': 'none'})
         table = CatalogFactory.create(options).get_table(table.identifier)
     if copied_branch:
