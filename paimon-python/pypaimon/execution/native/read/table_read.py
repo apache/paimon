@@ -23,7 +23,6 @@ import pyarrow as pa
 
 from pypaimon.read.read_support import close_read_source, read_row_ids
 from pypaimon.execution.native import runtime
-from pypaimon.execution.native.table import validate_native_blob_view
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
 
@@ -67,6 +66,11 @@ def project_reader(reader, read):
 
 class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
+
+    @staticmethod
+    def rebatch(batches, batch_size):
+        from pypaimon_rust.data import rebatch
+        return rebatch(batches, batch_size)
 
     @staticmethod
     def shuffle_batches(batches, buffer_size, seed, *, batch_size=None):
@@ -145,16 +149,8 @@ class NativeTableRead:
             ordered: bool = False):
         """Read batches using the selected Rust table."""
         read = self._read
-        import os
         read._resolve_blob_parallelism(blob_parallelism)
-        effective = read._resolve_parallelism(parallelism, len(splits))
-        # Core sizes its worker pool by independent file groups, not just split count.
-        parallelism = (os.cpu_count() or 1) if parallelism is None and read._read_parallelism is None else effective
-        from pypaimon.read.push_down_utils import predicate_field_names
-        names = {field.name for field in read.read_type}
-        if read.predicate is not None:
-            names.update(predicate_field_names(read.predicate))
-        validate_native_blob_view(read.table, names)
+        parallelism = read._resolve_parallelism(parallelism)
         from pypaimon_rust import Plan
         if not isinstance(splits, Plan):
             from pypaimon.execution.native.read.split_adapter import read_split

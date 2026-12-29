@@ -72,6 +72,13 @@ def search(frames, kind="vector", **options):
     return query.pre_filter("eligible = true").select(["state", "action"]).limit(2)
 
 
+def test_search_dataset_uses_compact_row_ranges(frames):
+    dataset = search(frames).to_torch(streaming=False)
+    assert dataset.table_read.predicate is None
+    assert len(dataset) == 2
+    assert sorted(row["state"] for row in dataset) == [2, 5]
+
+
 def datasets(result, kind):
     return result if kind == "batch" else [result]
 

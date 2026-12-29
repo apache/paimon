@@ -26,7 +26,7 @@ class _ClosableArrowBatchReader:
     @classmethod
     def from_batches(cls, schema, batches):
         iterator = iter(batches)
-        return cls(pyarrow.RecordBatchReader.from_batches(schema, iterator), iterator)
+        return cls(pyarrow.ipc.RecordBatchReader.from_batches(schema, iterator), iterator)
 
     def __init__(self, reader, batch_iterator):
         self._reader = reader

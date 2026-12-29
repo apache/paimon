@@ -21,7 +21,7 @@ from functools import cached_property
 
 import pyarrow as pa
 
-from pypaimon.execution.native.write.native_commit import create_native_write_table
+from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.write.bucket_plan import PostponeBucketPlan
 
@@ -64,7 +64,7 @@ class NativePostponeBucketPlanner:
             self.target_row_num_per_bucket = options.postpone_target_row_num_per_bucket()
             if self.target_row_num_per_bucket is None:
                 self.target_size_per_bucket = options.postpone_target_size_per_bucket()
-        native_table = create_native_write_table(table)
+        native_table = _native_table(table)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table, native_table)
         self._plan = (known_num_buckets if isinstance(known_num_buckets, PostponeBucketPlan)
@@ -74,7 +74,7 @@ class NativePostponeBucketPlanner:
     def _prepare(self, native_table=None):
         from pypaimon_rust.datafusion import PostponeBucketPlanner
         if native_table is None:
-            native_table = create_native_write_table(self.table)
+            native_table = _native_table(self.table)
         self._planner = PostponeBucketPlanner(
             native_table.schema(), self._plan.to_arrow(self.table))
 
@@ -93,12 +93,11 @@ class NativePostponeBucketPlanner:
         return stats.rename_columns([str(i) for i in range(stats.num_columns)])
 
     def combine_statistics(self, batches):
-        tables = list(batches)
-        if not tables:
-            return {}
-        stats = pa.concat_tables(tables)
         schema = self._statistics_schema()
-        return pa.RecordBatch.from_arrays([column.combine_chunks() for column in stats.columns], schema=schema)
+        # Ray uses positional names to allow partition keys named row_count or data_size.
+        partials = (pa.RecordBatch.from_arrays(batch.columns, schema=schema)
+                    for table in batches for batch in table.to_batches())
+        return pa.RecordBatchReader.from_batches(schema, partials)
 
     def input_partition_stats(self, data):
         # Only the standalone mapping API needs Python keys. Ray passes the
@@ -114,7 +113,7 @@ class NativePostponeBucketPlanner:
         return schema
 
     def plan(self, partition_stats):
-        if not isinstance(partition_stats, pa.RecordBatch):
+        if not isinstance(partition_stats, (pa.RecordBatch, pa.RecordBatchReader, pa.Table)):
             partition_stats = self._statistics_batch(partition_stats)
         self._plan = _ArrowBucketPlan(self._ensure_planner().plan(partition_stats))
         return self._plan
@@ -141,7 +140,7 @@ class NativePostponeBucketPlanner:
         # Writer restoration uses the catalog's write identity. Query plans
         # would add SELECT rules and can combine different physical layouts.
         if native_table is None:
-            native_table = create_native_write_table(table)
+            native_table = _native_table(table)
         plan = native_table.new_postpone_fixed_bucket_write_builder().resolve_bucket_plan()
         # A partition key may itself be called total_buckets. Keep the
         # positional schema used by the Core plan and with_bucket_plan input.

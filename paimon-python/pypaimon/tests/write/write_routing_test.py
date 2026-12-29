@@ -18,7 +18,8 @@
 """Existing writer APIs stay native without changing query-read policies."""
 
 import json
-from contextlib import ExitStack
+import os
+from contextlib import ExitStack, nullcontext
 from types import ModuleType
 from unittest.mock import Mock, patch
 
@@ -30,7 +31,7 @@ from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import create_native_write_table
+from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_write import (
     NativeBatchTableWrite, NativePostponeFixedBucketTableWrite, NativeTableWrite,
 )
@@ -66,59 +67,35 @@ def _writer(table, native_writer, partition=None):
     return NativeBatchTableWrite(table, 'job', partition, native_writer)
 
 
-@pytest.mark.parametrize('impl', [None, 'jindo', 'cpp', 'legacy'])
-@pytest.mark.parametrize('catalogless', [False, True])
-def test_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl, catalogless):
-    from pypaimon.execution.native.table import _catalog_options, _resolved_schema_file_io_options
-    from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-    from pypaimon.table.rust_table import RustTable
-    from pypaimon.catalog.rust_catalog import RustCatalogLoader
-
-    table = _writer_table(tmp_path)
-    options = table.catalog_environment.catalog_loader.context().options
-    if impl is not None:
-        options.data['fs.oss.impl'] = impl
-    options.data['fs.oss.securityToken'] = 'test-token'
-    if not catalogless:
-        context = table.catalog_environment.catalog_loader.context()
-        table.catalog_environment.catalog_loader = RustCatalogLoader(context, config_required=False)
-    read_handle = Mock() if catalogless and impl in ('jindo', 'cpp') else None
-    table = RustTable(ResolvingFileIO(options), table.identifier, 'oss://bucket/t',
-                      table.table_schema, None if catalogless else table.catalog_environment, native=read_handle)
-    module = ModuleType('pypaimon_rust.datafusion')
-    module.Table = Mock()
-    with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
-            patch.object(RustCatalogLoader, 'native_catalog', return_value=None), \
-            patch('pypaimon.common.jindo.JINDO_AVAILABLE', True):
-        assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
-        write_options = module.Table.from_resolved_schema.call_args[1]['options']
-        assert write_options['fs.oss.impl'] == 'legacy'
-        assert write_options['fs.oss.securityToken'] == 'test-token'
-        properties = _resolved_schema_file_io_options(table) if catalogless else _catalog_options(table)
-        assert properties.get('fs.oss.impl') == (
-            impl if catalogless else impl or 'jindo')
-        assert options.to_map().get('fs.oss.impl') == impl
-
-
 @native
+@pytest.mark.parametrize('impl,missing', [
+    (None, False), ('legacy', False), ('jindo', True), ('cpp', True), ('jindo', False), ('cpp', False)
+])
 @pytest.mark.parametrize('guarded', [False, True])
 @pytest.mark.execution_defaults
-def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
+def test_oss_write_and_commit_reuse_the_read_table(rest_catalog, guarded, impl, missing, tmp_path):
     import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
+    from urllib.parse import unquote
 
     from pypaimon.execution.python.rest.rest_token import RESTToken
-    from pypaimon.execution.native.table import _catalog_options, _native_table
 
+    sdk = impl in ('jindo', 'cpp')
+    if sdk:
+        env = 'PAIMON_JINDO_SDK_LIBRARY' if impl == 'jindo' else 'OSS_CPP_BRIDGE_LIBRARY'
+        library = str(tmp_path / 'missing.so') if missing else os.getenv(env)
+        if not library:
+            pytest.skip(f'Set {env} to test OSS uploads')
     uploads = {}
 
     class Store(BaseHTTPRequestHandler):
         def do_PUT(self):
-            uploads[self.path] = (self.headers.get('x-oss-security-token'),
-                                  self.rfile.read(int(self.headers['Content-Length'])))
+            data = self.rfile.read(int(self.headers['Content-Length']))
+            uploads[unquote(self.path)] = (self.headers.get('x-oss-security-token'), data)
             self.send_response(200)
             self.send_header('ETag', '"test"')
+            self.send_header('Content-Length', '0')
             self.end_headers()
 
         def log_message(self, *args):
@@ -127,41 +104,56 @@ def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
     catalog, server = rest_catalog
     original = _table(catalog, 'data-evolution', guarded=guarded)
     # OpenDAL prepends the bucket to the endpoint, forming 127.0.0.1.
-    server.table_path_overrides[original.identifier.get_full_name()] = 'oss://127/segment'
+    # Native SDKs use path-style access, making a backend switch observable.
+    bucket, host = ('bucket', '127.0.0.1') if sdk else ('127', '0.0.1')
+    server.table_path_overrides[original.identifier.get_full_name()] = f'oss://{bucket}/segment'
     options = dict(catalog.context.options.to_map(), **{'data-token.enabled': 'true'})
+    if impl is not None:
+        options['fs.oss.impl'] = impl
+    if impl == 'jindo':
+        options.update({'fs.jindo.library.path': library, 'fs.oss.second.level.domain.enable': 'true'})
+    elif impl == 'cpp':
+        options.update({'fs.oss.cpp.library.path': library, 'fs.oss.cpp.path-style': 'true'})
     with ThreadingHTTPServer(('127.0.0.1', 0), Store) as store, \
-            patch('pypaimon.common.jindo.JINDO_AVAILABLE', True), \
             patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
                   side_effect=AssertionError('Python commit')):
         server.set_table_token(original.identifier, RESTToken({
-            'fs.oss.endpoint': 'http://0.0.1:%s' % store.server_port,
+            'fs.oss.endpoint': f'http://{host}:{store.server_port}',
             'fs.oss.accessKeyId': 'test-ak', 'fs.oss.accessKeySecret': 'test-sk',
-            'fs.oss.securityToken': 'test-token',
+            'fs.oss.securityToken': 'test-token', 'fs.oss.region': 'cn-hangzhou',
         }, int(time.time() * 1000) + 7_200_000))
         table = CatalogFactory.create(options).get_table(original.identifier).copy({'write-only': 'true'})
         if guarded:
-            # Warm the pinned read cache before the authorization-aware writer uses it.
             table = table._copy_with_snapshot(None)
-            _native_table(table)
+        handle = _native_table(table)
+        assert handle is table._native
         thread = Thread(target=store.serve_forever, args=(0.01,), daemon=True)
         thread.start()
         try:
-            builder = table.new_batch_write_builder()
-            writer, commit = builder.new_write(), builder.new_commit()
-            try:
-                assert isinstance(writer, NativeTableWrite)
-                writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='p', value='test')], schema=SCHEMA))
-                commit.commit(writer.prepare_commit())
-            finally:
-                writer.close()
-                commit.close()
+            expected = 'Jindo' if impl == 'jindo' else 'fs.oss.cpp.library.path'
+            with pytest.raises(ValueError, match=expected) if missing else nullcontext():
+                builder = table.new_batch_write_builder()
+                writer, commit = builder.new_write(), builder.new_commit()
+                try:
+                    assert isinstance(writer, NativeTableWrite)
+                    writer.write_arrow(pa.Table.from_pylist([dict(id=1, pt='p', value='test')], schema=SCHEMA))
+                    commit.commit(writer.prepare_commit())
+                finally:
+                    writer.close()
+                    commit.close()
         finally:
             store.shutdown()
             thread.join()
-        assert _catalog_options(table)['fs.oss.impl'] == 'jindo'
+        assert table.catalog_loader.context().options.to_map().get('fs.oss.impl') == impl
+        assert _native_table(table) is handle
+        if missing:
+            assert not uploads
+            return
         assert original.snapshot_manager().get_latest_snapshot().id == 1
         assert any(path.endswith('.parquet') and body.startswith(b'PAR1') for path, (_, body) in uploads.items())
-        assert any(path.startswith('/segment/manifest/') for path in uploads)
+        prefix = '/bucket/segment/' if sdk else '/segment/'
+        assert all(path.startswith(prefix) for path in uploads)
+        assert any(path.startswith(prefix + 'manifest/') for path in uploads)
         assert all(token == 'test-token' for token, _ in uploads.values())
 
 
@@ -323,9 +315,8 @@ def test_stream_new_bucket_restores_sequences_after_a_checkpoint(rest_catalog):
 
 
 @pytest.mark.parametrize('query_auth', ['true', 'on'])
-@pytest.mark.parametrize('invalid', [None, 'captured-uuid', 'captured-path', 'captured-branch'])
 @pytest.mark.execution_defaults
-def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_catalog, query_auth, invalid):
+def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_catalog, query_auth):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange
 
@@ -333,26 +324,9 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     table = _table(catalog, guarded=True).copy({'query-auth.enabled': query_auth})
     catalog.alter_table('default.t', [SchemaChange.add_column('extra', AtomicType('INT'))])
     assert table.table_schema.id != catalog.get_table('default.t').table_schema.id
-    captured = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
-    captured.location.return_value = '/different' if invalid == 'captured-path' else table.table_path
-    captured.uuid.return_value = (
-        'replacement-uuid' if invalid == 'captured-uuid' else table.catalog_environment.uuid)
-    captured.branch.return_value = 'dev' if invalid == 'captured-branch' else 'main'
-    captured.copy_with_resolved_schema.return_value = captured
-    loader = table.catalog_environment.catalog_loader
-    with patch.object(loader, 'native_catalog', side_effect=AssertionError('reopen')), \
-            patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
-        if invalid is not None:
-            with pytest.raises(NotImplementedError, match='native.enabled=false'):
-                create_native_write_table(table)
-        else:
-            assert create_native_write_table(table) is captured
-    restore.assert_called_once_with(table, for_write=True)
-    captured.copy_with_resolved_schema.assert_not_called()
-    if invalid is not None:
-        return
-    from pypaimon.execution.native.table import _native_table
-    assert _native_table(table, for_write=True).schema().options()['query-auth.enabled'] == 'true'
+    with patch.object(table.catalog_loader, 'native_catalog', side_effect=AssertionError('reopen')):
+        assert _native_table(table) is table._native
+        assert table._native.schema().options()['query-auth.enabled'] == 'true'
 
 
 @pytest.mark.execution_defaults
@@ -361,7 +335,7 @@ def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_ca
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
-    with patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
+    with patch('pypaimon.execution.native.write.native_update._native_table') as create:
         create_native_update(table, 'test', ['value'])
     create.assert_called_once_with(table)
 

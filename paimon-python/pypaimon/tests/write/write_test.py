@@ -90,7 +90,7 @@ def test_sequence_write_capabilities(tmp_path, type_, order, supported):
     table = _table(tmp_path, primary_key=True, id_type=type_, table_options={
         'sequence.field': 'id', 'sequence.field.sort-order': order,
     })
-    with patch('pypaimon.execution.native.write.native_write.create_native_write_table') as native:
+    with patch('pypaimon.execution.native.write.native_write._native_table') as native:
         writer = create_native_write(table, 'test')
         if supported:
             assert isinstance(writer, RawNativeWrite)

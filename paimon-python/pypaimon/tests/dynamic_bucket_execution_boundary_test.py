@@ -92,7 +92,7 @@ sdk.DynamicBucketAssigner.return_value.restore_snapshot_id = snapshot.id
 sdk.DynamicBucketAssigner.return_value.assign.return_value = buckets
 native_table = Mock()
 with patch.dict(sys.modules, {'pypaimon_rust.datafusion': sdk}), \
-        patch('pypaimon.execution.native.write.input_routing.create_native_write_table', return_value=native_table):
+        patch('pypaimon.execution.native.write.input_routing._native_table', return_value=native_table):
     router = create_dynamic_bucket_assigner_router(table, 1, 1)
     assert router.route(rows).equals(routing)
     assigner = create_dynamic_bucket_assigner(table, 1, 1, 0, base_snapshot_id=snapshot.id)

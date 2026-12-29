@@ -72,14 +72,12 @@ def python_groups(table, plan):
 class NativeRowIdPlan:
     """Transport Arrow row IDs to Core without reading or replanning files."""
 
-    def __init__(self, table, plan, groups=None):
+    def __init__(self, table, plan, *, native=None):
         self.table = table
-        self._native = create_native_row_id_plan(table, plan)
+        self._native = native if native is not None else create_native_row_id_plan(table, plan)
         # Keep only the planning counters. Asking a selected plan for stats here
         # would materialize its Python splits just to count the output files.
         self._template = replace(plan, _splits=[])
-        if groups is not None:
-            self.groups = groups
 
     @property
     def snapshot_id(self):
@@ -116,5 +114,5 @@ class NativeRowIdPlan:
         # Workers can select groups without restoring the driver's full scan.
         return self._template._with_splits(_NativeSplits(self.table, self._native.select(row_ids)))
 
-    def for_plan(self, plan, groups):
-        return NativeRowIdPlan(self.table, plan, groups=groups)
+    def for_group(self, index):
+        return NativeRowIdPlan(self.table, self._template._with_splits([]), native=self._native.for_group(index))

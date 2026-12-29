@@ -22,6 +22,8 @@ from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 
 def manifest_entries(table, entries, *, native=None, drop_stats=False):
+    if not entries:
+        return []
     if native is None:
         native = table._native_table()
     keys = table.trimmed_primary_keys_fields

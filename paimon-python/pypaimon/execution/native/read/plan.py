@@ -146,6 +146,10 @@ class NativeTableScan:
     def plan_all(self):
         return self._plan(all_files=True)
 
+    def file_group_ranges(self):
+        from pypaimon.utils.range import Range
+        return [Range(start, end) for start, end in self._file_scan().file_group_ranges()]
+
     def _file_scan(self, filters=None):
         # File and partition metadata share the same selectors, before projection and LIMIT.
         request = self._scan_request()
@@ -210,13 +214,6 @@ class NativeTableScan:
     def _plan(self, all_files=False) -> Plan:
         try:
             return native_plan(self._scan.table, self._request(), all_files=all_files)
-        except ValueError as error:
-            # Keep the public validation message without the Rust DataInvalid wrapper.
-            message = str(error)
-            prefix, suffix = 'Paimon data invalid for ', ': None'
-            if message.startswith(prefix) and message.endswith(suffix):
-                raise ValueError(message[len(prefix):-len(suffix)]) from error
-            raise
         except Exception as e:
             runtime._raise_if_native_fork_safety_error(e)
             raise
