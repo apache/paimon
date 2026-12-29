@@ -15,11 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.table.simple_table import SimpleTable
+import sys
+from importlib import import_module
 
-
-class IcebergTable(SimpleTable):
-    """Metadata-only Iceberg table."""
-
-    def new_read_builder(self):
-        raise self._unsupported("read")
+sys.modules[__name__] = import_module("pypaimon.execution.python.table.iceberg.iceberg_table")

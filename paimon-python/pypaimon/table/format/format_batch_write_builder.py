@@ -15,46 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Optional
+import sys
+from importlib import import_module
 
-from pypaimon.table.sink import BatchWriteBuilder
-from pypaimon.table.format.format_table import FormatTable
-from pypaimon.table.format.format_table_commit import FormatTableCommit
-from pypaimon.table.format.format_table_write import FormatTableWrite
-
-
-class FormatBatchWriteBuilder(BatchWriteBuilder):
-    def __init__(self, table: FormatTable):
-        self.table = table
-        self._overwrite = False
-        self._static_partition: Optional[dict] = None
-
-    def validate_input_columns(self, names: List[str]) -> None:
-        self.table.validate_write_columns(names)
-
-    def overwrite(self, static_partition: Optional[dict] = None) -> "FormatBatchWriteBuilder":
-        self._validate_static_partition(static_partition)
-        self._overwrite = True
-        self._static_partition = dict(static_partition or {})
-        return self
-
-    def _validate_static_partition(self, static_partition: Optional[dict]) -> None:
-        if not static_partition:
-            return
-        if not self.table.partition_keys:
-            raise ValueError(
-                "Format table is not partitioned, static partition values are not allowed."
-            )
-        for key in static_partition:
-            if key not in self.table.partition_keys:
-                raise ValueError(f"Unknown static partition column: {key}")
-
-    def new_write(self) -> FormatTableWrite:
-        return FormatTableWrite(
-            self.table,
-            overwrite=self._overwrite,
-            static_partitions=self._static_partition,
-        )
-
-    def new_commit(self) -> FormatTableCommit:
-        return FormatTableCommit(self.table, self._static_partition)
+sys.modules[__name__] = import_module("pypaimon.execution.python.table.format.format_batch_write_builder")

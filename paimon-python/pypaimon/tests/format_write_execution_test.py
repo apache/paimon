@@ -84,14 +84,17 @@ def test_removed_lance_format_cannot_publish_data(tmp_path, format_option):
         assert table.snapshot_manager().get_latest_snapshot() is None
 
 
-def test_public_format_import_does_not_import_python_execution():
+def test_public_format_types_load_execution_only_for_concrete_classes():
     code = """
 import sys
+from pypaimon.table.format import Format, FormatDataSplit
+if sys.version_info >= (3, 7):
+    assert not any(name.startswith('pypaimon.execution.python.table.format') for name in sys.modules)
 from pypaimon.table.format import FormatTableWrite, FormatTableCommit
-assert FormatTableWrite.__module__ == 'pypaimon.table.format.format_table_write'
-assert FormatTableCommit.__module__ == 'pypaimon.table.format.format_table_commit'
-for name in ('format_table_write', 'format_table_commit'):
-    assert 'pypaimon.execution.python.write.' + name not in sys.modules
+from pypaimon.execution.python.table.format.format_table_write import FormatTableWrite as Writer
+from pypaimon.execution.python.table.format.format_table_commit import FormatTableCommit as Commit
+assert FormatTableWrite is Writer
+assert FormatTableCommit is Commit
 """
     subprocess.run([sys.executable, '-c', code], check=True)
 

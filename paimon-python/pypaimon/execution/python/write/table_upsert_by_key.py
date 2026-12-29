@@ -361,7 +361,7 @@ class PythonTableUpsert:
                 for k, v in partition_spec.items()
             ])
         if scan_table.options.global_index_enabled():
-            from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+            from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
             snapshot = TimeTravelUtil.resolve_snapshot(scan_table)
             scan_table = scan_table._copy_with_snapshot(snapshot)

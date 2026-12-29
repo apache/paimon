@@ -49,9 +49,10 @@ for name in (
 import pypaimon.globalindex as indexes
 for name in indexes.__all__:
     getattr(indexes, name)
-from pypaimon.schema.data_type_casts import supports_cast
-from pypaimon.schema.data_types import AtomicType
-assert supports_cast(AtomicType('INT'), AtomicType('BIGINT'))
+from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.schema.data_types import AtomicType, DataField
+predicate = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))]).equal('id', 1)
+assert predicate.field == 'id'
 assert not any(name.startswith(('pypaimon.execution.python.', 'pypaimon.execution.native.'))
                for name in sys.modules)
 '''
@@ -160,3 +161,39 @@ def test_old_filesystem_imports_and_pickles_resolve_to_the_same_class(module, na
     assert getattr(importlib.import_module(old_module), name) is expected
     # Protocol 0 GLOBAL from workers that serialized the previous qualified name.
     assert pickle.loads(f'c{old_module}\n{name}\n.'.encode('ascii')) is expected
+
+
+def test_legacy_schema_cast_import():
+    from pypaimon.schema.data_type_casts import supports_cast
+    from pypaimon.schema.data_types import AtomicType
+
+    assert supports_cast(AtomicType('INT'), AtomicType('BIGINT'))
+
+
+@pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+def test_primary_key_write_and_explain_keep_python_execution_unloaded(tmp_path):
+    script = r"""
+import sys
+import pyarrow as pa
+from pypaimon import CatalogFactory, Schema
+
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': True})
+catalog.create_database('db', True)
+data = pa.table({'id': [1, 2], 'value': [10, 20]})
+catalog.create_table('db.t', Schema.from_pyarrow_schema(
+    data.schema, primary_keys=['id'], options={'bucket': '1'}), False)
+table = catalog.get_table('db.t')
+builder = table.new_batch_write_builder()
+writer, commit = builder.new_write(), builder.new_commit()
+try:
+    writer.write_arrow(data)
+    commit.commit(writer.prepare_commit())
+finally:
+    writer.close()
+    commit.close()
+reader = table.new_read_builder().with_filter('id = 1').with_projection(['value'])
+assert reader.explain().file_count == 1
+assert reader.new_read().to_arrow(reader.new_scan().plan())['value'].to_pylist() == [10]
+assert not any(m.startswith('pypaimon.execution.python') for m in sys.modules)
+"""
+    subprocess.run([sys.executable, '-c', script, str(tmp_path)], check=True, timeout=60)

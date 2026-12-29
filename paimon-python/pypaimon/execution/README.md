@@ -64,11 +64,16 @@ pypaimon/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     python/
-      catalog/                  Filesystem and REST catalog implementations
+      catalog/                  Filesystem, JDBC and REST catalogs and loaders
+      common/                   Range reads, blob index cache and transform schema
+      schema/                   Type casts and field defaults
+      snapshot/                 Snapshot loaders, time travel and publication
+      table/                    Format, Object and Iceberg tables and rollback
+      partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
-      read/                     File scanners/readers and merge execution
+      read/                     File scanners, readers, predicate evaluation and merge execution
         search/                 Vector/text/hybrid search, hit selection and batch lookup
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
@@ -91,6 +96,11 @@ pypaimon/
 ```
 
 ## Public APIs and dependencies
+
+Compatibility modules at the old import paths re-export the moved Python
+implementations. Code that explicitly imports a concrete Python implementation
+selects that implementation. Common APIs and Native calls can use the public
+models without importing the Python backend.
 
 Corresponding Paimon APIs keep configuration, validation and explicit delegation;
 they do not inherit either backend. Documented public method signatures, defaults, class

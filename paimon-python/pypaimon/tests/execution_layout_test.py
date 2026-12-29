@@ -56,7 +56,7 @@ modules = [
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
     'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
-    'pypaimon.catalog.filesystem_catalog_loader', 'pypaimon.catalog.metadata',
+    'pypaimon.catalog.catalog_context', 'pypaimon.catalog.metadata',
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
     'pypaimon.table.source.deletion_file', 'pypaimon.index.deletion_vector_meta',
     'pypaimon.index.index_file_meta',
@@ -65,13 +65,13 @@ modules = [
     'pypaimon.tag.tag_manager', 'pypaimon.consumer.consumer_manager',
     'pypaimon.changelog.changelog_manager', 'pypaimon.branch.filesystem_branch_manager',
     'pypaimon.snapshot.time_travel_util',
-    'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_type_casts',
+    'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
     'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',
     'pypaimon.common.predicate_json_parser',
-    'pypaimon.common.transform_schema', 'pypaimon.common.arrow_predicate',
+    'pypaimon.common.predicate', 'pypaimon.common.arrow_predicate',
     'pypaimon.common.external_path_provider',
-    'pypaimon.common.uri_reader', 'pypaimon.common.blob_index_cache',
-    'pypaimon.common.delta_varint_compressor', 'pypaimon.common.file_io',
+    'pypaimon.common.uri_reader', 'pypaimon.table.format',
+    'pypaimon.table.object', 'pypaimon.common.file_io',
 ]
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES
 modules.extend('pypaimon.table.system.' + name + '_table' for name in SYSTEM_TABLES)
@@ -93,3 +93,63 @@ assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.executi
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize('name', [
+    'catalog.filesystem_catalog_loader',
+    'catalog.jdbc_catalog',
+    'catalog.jdbc_catalog_loader',
+    'catalog.table_rollback',
+    'common.delta_varint_compressor',
+    'common.jindo',
+    'common.mp4_moov',
+    'common.range_read_session',
+    'common.transform_schema',
+    'common.user_agent',
+    'globalindex.global_index_evaluation',
+    'index.data_evolution_index_source_meta',
+    'index.file_index_format',
+    'index.pk.primary_key_index_source_file',
+    'index.pk.primary_key_index_source_meta',
+    'read.partition_info',
+    'read.reader.iface.record_batch_reader',
+    'read.reader.iface.record_iterator',
+    'read.reader.iface.record_reader',
+    'schema.data_type_casts',
+    'schema.default_value',
+    'snapshot.catalog_snapshot_commit',
+    'snapshot.renaming_snapshot_commit',
+    'snapshot.snapshot_loader',
+    'table.rollback_helper',
+    'table.row.key_value',
+    'table.row.projected_row',
+    'table.source.primary_key_sorted_index_result',
+    'utils.data_evolution_utils',
+    'utils.file_type',
+    'utils.range_helper',
+    'common.blob_index_cache',
+    'common.decimal_arrow_predicate',
+    'read.sequence_fields',
+])
+def test_legacy_execution_imports_resolve_to_the_same_module(name):
+    from importlib import import_module
+
+    legacy = import_module('pypaimon.' + name)
+    assert legacy is import_module('pypaimon.execution.python.' + name)
+
+
+def test_legacy_pickle_names_and_exports():
+    import pickle
+    from pypaimon.execution.python.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
+    from pypaimon.execution.python.read.predicate import Equal
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.table.row.key_value import KeyValue
+
+    for module, cls in [('catalog.filesystem_catalog_loader', FileSystemCatalogLoader),
+                        ('table.row.key_value', KeyValue), ('common.predicate', Equal),
+                        ('snapshot.time_travel_util', TimeTravelUtil)]:
+        payload = 'cpypaimon.{}\n{}\n.'.format(module, cls.__name__).encode()
+        assert pickle.loads(payload) is cls
+        names = {}
+        exec('from pypaimon.{} import *'.format(module), names)
+        assert names[cls.__name__] is cls

@@ -15,21 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.table.source import TableScan
-from pypaimon.read.plan import Plan
+import sys
+from importlib import import_module
 
-
-class ObjectTableScan(TableScan):
-    """Scan for ObjectTable.
-
-    Always produces exactly one ObjectSplit containing the file_io and location.
-    File enumeration happens during the read phase, not the scan phase.
-    """
-
-    def __init__(self, table):
-        from pypaimon.table.object.object_table import ObjectTable
-        self.table: ObjectTable = table
-
-    def plan(self) -> Plan:
-        from pypaimon.execution.python.read.object_table_scan import plan
-        return plan(self)
+sys.modules[__name__] = import_module("pypaimon.execution.python.table.object.object_table_scan")

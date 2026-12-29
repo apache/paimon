@@ -149,7 +149,5 @@ class StreamTableWrite(TableWrite):
 def initialize_write(owner, table, commit_user, static_partition=None, stream=False,
                      restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     # Direct public constructors and subclasses keep their own hooks.
-    from pypaimon.read.merge_engine_support import check_sequence_field_supported
-    check_sequence_field_supported(table)
     table._write.initialize_write(owner, table, commit_user, static_partition, stream,
                                   restore_snapshot_id, fixed_bucket, bucket_plan)

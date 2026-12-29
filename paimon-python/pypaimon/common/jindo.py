@@ -15,14 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Optional Jindo client detection shared by catalog configuration and Python FileIO."""
+import sys
+from importlib import import_module
 
-# The PyArrow and PVFS paths use separate pyjindo modules.
-try:
-    import pyjindo.fs as jfs
-    import pyjindo.util as jutil
-    JINDO_AVAILABLE = True
-except ImportError:
-    JINDO_AVAILABLE = False
-    jfs = None
-    jutil = None
+sys.modules[__name__] = import_module("pypaimon.execution.python.common.jindo")

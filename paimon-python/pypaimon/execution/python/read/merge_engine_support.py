@@ -33,8 +33,7 @@ results when the table configures, e.g., ``ignore-delete=true``.
 from typing import Set
 
 from pypaimon.common.options.core_options import MergeEngine
-from pypaimon.read.merge_engine_support import (
-    check_sequence_field_valid, check_sequence_field_supported)
+from pypaimon.read.merge_engine_support import check_sequence_field_valid
 
 # Boolean-valued options that, when truthy, opt the table into behaviour
 # the Python ``PartialUpdateMergeFunction`` does not implement.
@@ -76,6 +75,50 @@ _FIELDS_PREFIX = "fields."
 _FIELD_SEQUENCE_GROUP_SUFFIX = ".sequence-group"
 _FIELD_AGGREGATE_FUNCTION_SUFFIX = ".aggregate-function"
 _DEFAULT_AGGREGATE_FUNCTION_KEY = "fields.default-aggregate-function"
+
+
+def _unsupported_sequence_fields(table) -> Set[str]:
+    """Configured ``sequence.field`` names whose type pypaimon cannot order.
+    Java's ``UserDefinedSeqComparator`` delegates to ``RecordComparator``
+    and supports ARRAY / VECTOR / MAP / MULTISET / ROW, but pypaimon's
+    ``builtin_seq_comparator`` only compares orderable atomic types. This
+    flags both complex (non-atomic) types and the atomic-but-unorderable
+    VARIANT, so a raw-convertible split (which skips the merge reader) can't
+    silently bypass the limitation.
+    """
+    from pypaimon.execution.python.read.sequence_fields import is_comparable_seq_field
+    flagged: Set[str] = set()
+    for field in table.options.sequence_field():
+        data_field = table.field_dict.get(field)
+        if data_field is not None and not is_comparable_seq_field(data_field):
+            flagged.add(field)
+    return flagged
+
+
+def check_sequence_field_supported(table) -> None:
+    """Validate sequence configuration and types before reading or writing."""
+    if not table.is_primary_key_table:
+        return
+    # ``sequence.field`` validity is engine-independent in Java
+    # (SchemaValidation.validateSequenceField). pypaimon has no
+    # schema-creation validation, so enforce the same invariants here on
+    # both paths, before per-engine dispatch.
+    check_sequence_field_valid(table)
+    # ``sequence.field`` validity (above) is Java-aligned and engine
+    # independent. Some field *types* are valid in Java but unimplemented in
+    # pypaimon's orderable-atomic-only comparator (complex types, plus the
+    # atomic-but-unorderable VARIANT), so reject them as NotImplementedError
+    # here -- before per-engine dispatch, so a raw-convertible split can't
+    # bypass the merge reader and skip the check.
+    unsupported_seq = _unsupported_sequence_fields(table)
+    if unsupported_seq:
+        raise NotImplementedError(
+            "sequence.field with unsupported type is not implemented in "
+            "pypaimon yet: {}. pypaimon only supports orderable atomic "
+            "sequence-field types; complex types (ARRAY / MAP / ROW etc., "
+            "handled by Java via RecordComparator) and VARIANT are not "
+            "supported. Open an issue to track support.".format(
+                ", ".join(sorted(unsupported_seq))))
 
 
 def validate_read(read) -> None:

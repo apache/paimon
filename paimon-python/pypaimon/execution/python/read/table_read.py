@@ -39,7 +39,7 @@ from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader, AuthMaskingReader, ColumnProjectReader,
     RecordReaderToBatchAdapter, BatchToRecordReaderAdapter,
     apply_auth_masking, compile_auth_masking_rules)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.reader.limited_record_reader import LimitedRecordBatchReader
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
 from pypaimon.read.split import Split

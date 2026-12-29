@@ -170,7 +170,7 @@ class FileSystemCatalog(Catalog):
         table_schema = self.get_table_schema(identifier)
 
         # Create catalog environment for filesystem catalog
-        from pypaimon.catalog.filesystem_catalog_loader import \
+        from pypaimon.execution.python.catalog.filesystem_catalog_loader import \
             FileSystemCatalogLoader
         catalog_environment = CatalogEnvironment(
             identifier=identifier,

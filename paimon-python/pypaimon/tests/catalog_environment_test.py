@@ -105,6 +105,26 @@ class CatalogEnvironmentTest(unittest.TestCase):
         self.assertEqual(environment.copy(main).snapshot_commit(None).uuid, "loaded-uuid")
         self.assertIsNone(environment.copy(dev).snapshot_commit(None).uuid)
 
+    def test_cache_shared_before_first_read(self):
+        options = {"cache.blob-index.max-size": "2 mb"}
+        context = CatalogContext.create_from_options(options)
+        copy = context.with_options(options)
+        smaller = context.with_options({"cache.blob-index.max-size": "1 mb"})
+        self.assertIs(copy.blob_index_cache, context.blob_index_cache)
+        self.assertIsNot(smaller.blob_index_cache, context.blob_index_cache)
+        self.assertEqual(smaller.blob_index_cache.max_size_bytes, 1024 * 1024)
+
+    def test_catalog_context_restores_legacy_cache(self):
+        import pickle
+        context = CatalogContext.create_from_options({"cache.blob-index.max-size": "2 mb"})
+        cache = context.blob_index_cache
+        legacy = {key: val for key, val in vars(context).items() if not key.startswith('_')}
+        legacy['blob_index_cache'] = cache
+        context.__dict__ = legacy
+        restored = pickle.loads(pickle.dumps(context))
+        self.assertEqual(restored.blob_index_cache.max_size_bytes, 2 * 1024 * 1024)
+        self.assertIs(restored.blob_index_cache, restored.with_options(restored.options).blob_index_cache)
+
     def test_dependency_read_context_for_rest_catalog(self):
         root = Identifier.create("db", "root", branch="dev")
         options = Options({"other-option": "value"})

@@ -23,7 +23,7 @@ import pyarrow.fs as pafs
 
 from pypaimon.table.object.object_split import ObjectSplit
 
-from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
+from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
 
 
 def _normalize_path(path_str: str) -> str:

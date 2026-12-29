@@ -18,8 +18,8 @@
 from typing import Optional
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.reader.iface.record_iterator import RecordIterator
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.table.row.internal_row import InternalRow
 
 

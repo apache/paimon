@@ -116,7 +116,7 @@ class DataEvolutionFullTextRead(FullTextRead):
         from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import (
             DataEvolutionGlobalIndexCoverage,
         )
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         covered = RoaringBitmap64()
         files = {}

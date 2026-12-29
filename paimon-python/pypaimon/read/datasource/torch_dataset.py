@@ -438,16 +438,9 @@ class _BaseTorchIterDataset(IterableDataset):
         limit = self.table_read.limit
         if limit is None:
             return True
-        if hasattr(self.splits, "merged_row_count"):
-            rows = self.splits.merged_row_count()
-            if rows is not None:
-                return rows <= limit
-            # Merging and query authorization can only reduce the physical row
-            # count. Format and object splits may lack a physical count entirely.
-            from pypaimon.table.format.format_table import FormatTable
-            from pypaimon.table.object.object_table import ObjectTable
-            if self.table_read.table._table_type_name in (FormatTable._table_type_name, ObjectTable._table_type_name):
-                return False
+        if hasattr(self.splits, "row_count_upper_bound"):
+            rows = self.splits.row_count_upper_bound()
+            return rows is not None and rows <= limit
         total_rows = 0
         for split in self.splits:
             physical_row_count = getattr(split, "row_count", None)
@@ -557,12 +550,16 @@ class TorchIterDataset(_BaseTorchIterDataset):
         worker_info = torch.utils.data.get_worker_info()
         splits_to_process = self._worker_splits(worker_info)
 
-        # A binding limit needs one reader quota across all selected splits.
-        if self.prefetch_concurrency > 1 and self._limit_covers_all_splits():
+        reader_type = getattr(self.table_read, '_reader_type', None)
+        if self.prefetch_concurrency > 1 and hasattr(reader_type, 'prefetch_rows'):
+            # A single ordered reader shares the row quota across all splits.
+            worker_iterator = reader_type(self.table_read).prefetch_rows(
+                splits_to_process, self.prefetch_concurrency)
+        elif self.prefetch_concurrency > 1 and self._limit_covers_all_splits():
             yield from self._iter_rows(splits_to_process)
             return
-
-        worker_iterator = self.table_read.to_iterator(splits_to_process)
+        else:
+            worker_iterator = self.table_read.to_iterator(splits_to_process)
         try:
             for offset_row in worker_iterator:
                 yield self._row_to_dict(offset_row)

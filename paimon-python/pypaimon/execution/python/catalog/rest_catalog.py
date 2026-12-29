@@ -70,10 +70,10 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table import table_factory
-from pypaimon.table.format.format_table import FormatTable, Format
-from pypaimon.table.iceberg.iceberg_table import IcebergTable
+from pypaimon.execution.python.table.format.format_table import FormatTable, Format
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.table.instant import Instant
-from pypaimon.table.object.object_table import ObjectTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.table.table import Table
 
 

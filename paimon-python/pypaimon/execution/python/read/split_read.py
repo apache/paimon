@@ -43,7 +43,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
 from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
-from pypaimon.read.partition_info import PartitionInfo
+from pypaimon.execution.python.read.partition_info import PartitionInfo
 from pypaimon.read.push_down_utils import (
     predicate_field_names,
     predicate_for_physical_fields,
@@ -81,9 +81,9 @@ from pypaimon.execution.python.read.reader.format_pyarrow_reader import FormatPy
 from pypaimon.execution.python.read.reader.format_row_reader import FormatRowReader
 from pypaimon.execution.python.read.reader.format_mosaic_reader import FormatMosaicReader
 from pypaimon.execution.python.read.reader.format_vortex_reader import FormatVortexReader
-from pypaimon.read.reader.iface.record_batch_reader import (RecordBatchReader,
-                                                            RowPositionReader, EmptyRecordBatchReader)
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import (
+    RecordBatchReader, RowPositionReader, EmptyRecordBatchReader)
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.execution.python.read.reader.key_value_unwrap_reader import \
     KeyValueUnwrapRecordReader
 from pypaimon.execution.python.read.reader.key_value_wrap_reader import KeyValueWrapReader
@@ -99,7 +99,7 @@ from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file, row_id_groups
+from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file, row_id_groups
 
 KEY_PREFIX = "_KEY_"
 # Match Java's reserved key-field range without overlapping valid user IDs.
@@ -1653,7 +1653,7 @@ class DataEvolutionSplitRead(SplitRead):
         Align with Java's configureBlobViewPrescanRead: pass limit to prescan reader
         to avoid scanning entire split when there's a LIMIT clause.
         """
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
 
         prescan_fields = [f for f in self.read_fields if f.name in field_names]
         if not prescan_fields:

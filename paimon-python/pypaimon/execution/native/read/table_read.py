@@ -165,6 +165,9 @@ class NativeTableRead:
             raise
 
     def read_rows(self, splits):
+        return self.prefetch_rows(splits, 1)
+
+    def prefetch_rows(self, splits, parallelism):
         read = self._read
         from copy import copy
         from pypaimon.execution.native.read.row_iterator import native_rows
@@ -177,7 +180,7 @@ class NativeTableRead:
         fields = output_fields(read.read_type, read.output_projection)
         if not splits:
             return iter(())
-        batches = NativeTableRead(read).read_batches(splits, parallelism=1, ordered=True)
+        batches = NativeTableRead(read).read_batches(splits, parallelism=parallelism, ordered=True)
 
         def rows():
             failure = None

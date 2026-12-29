@@ -167,21 +167,23 @@ def test_changelog_only_commit_keeps_snapshot_and_recovers_once(
         assert all(table.file_io.exists(path) for path in paths)
 
         if stream:
-            with _publication(server, commit) as empty_attempts:
-                commit.commit([], 8)
+            with _publication(server, commit, lose_response) as empty_attempts:
+                commit.commit([], 8, snapshot_properties={'checkpoint': 'empty'})
             latest = table.snapshot_manager().get_latest_snapshot()
-            if ignore_empty:
-                assert empty_attempts == []
-                assert latest.id == 1
-                callback.call.assert_called_once()
-            else:
-                assert empty_attempts == [200]
-                assert latest.id == 2
-                assert latest.commit_identifier == 8
-                assert latest.properties is None
-                assert latest.changelog_manifest_list is None
-                assert latest.changelog_record_count is None
-                assert callback.call.call_count == 2
+            assert empty_attempts == [200]
+            assert latest.id == 2
+            assert latest.commit_identifier == 8
+            assert latest.properties == {'checkpoint': 'empty'}
+            assert latest.changelog_manifest_list is None
+            assert latest.changelog_record_count is None
+            assert callback.call.call_count == 2
+            assert callback.call.call_args[0][0].identifier == 8
+            commit.commit([], 9)
+            latest = table.snapshot_manager().get_latest_snapshot()
+            assert latest.id == 3
+            assert latest.commit_identifier == 9
+            assert latest.properties is None
+            assert callback.call.call_count == 3
         else:
             with pytest.raises(RuntimeError, match='one-time'):
                 commit.commit([])

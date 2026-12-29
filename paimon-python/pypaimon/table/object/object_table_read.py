@@ -15,40 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Optional
+import sys
+from importlib import import_module
 
-import pyarrow
-
-from pypaimon.common.predicate import Predicate
-from pypaimon.table.source import TableRead
-from pypaimon.table.object.object_split import ObjectSplit
-
-# Shared schema remains available at the public module path.
-OBJECT_TABLE_ARROW_SCHEMA = pyarrow.schema([
-    pyarrow.field("path", pyarrow.string(), nullable=False),
-    pyarrow.field("name", pyarrow.string(), nullable=False),
-    pyarrow.field("length", pyarrow.int64(), nullable=False),
-    pyarrow.field("mtime", pyarrow.int64(), nullable=False),
-    pyarrow.field("atime", pyarrow.int64(), nullable=False),
-    pyarrow.field("owner", pyarrow.string(), nullable=True),
-])
-
-
-class ObjectTableRead(TableRead):
-    """Public object-table reader; enumeration executes lazily in Python."""
-
-    def __init__(
-        self,
-        table,
-        projection: Optional[List[str]] = None,
-        limit: Optional[int] = None,
-        predicate: Optional[Predicate] = None,
-    ):
-        self.table = table
-        self.projection = projection
-        self.limit = limit
-        self.predicate = predicate
-
-    def to_arrow(self, splits: List[ObjectSplit]) -> pyarrow.Table:
-        from pypaimon.execution.python.read.object_table_read import to_arrow
-        return to_arrow(self, splits)
+sys.modules[__name__] = import_module("pypaimon.execution.python.table.object.object_table_read")

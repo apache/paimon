@@ -15,32 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-class TableRollback:
-    """Rollback table to instant by delegating to catalog.rollback_to."""
+import sys
+from importlib import import_module
 
-    def __init__(self, catalog, identifier, table_uuid=None):
-        self._catalog = catalog
-        self._identifier = identifier
-        self._table_uuid = table_uuid
-
-    def rollback_to(self, instant, from_snapshot=None):
-        """Rollback table to the given instant via catalog.
-
-        Args:
-            instant: The Instant (SnapshotInstant or TagInstant) to rollback to.
-            from_snapshot: Optional snapshot ID. Success only occurs when the
-                latest snapshot is this snapshot.
-
-        Raises:
-            RuntimeError: If the rollback fails.
-        """
-        try:
-            if self._table_uuid is None:
-                self._catalog.rollback_to(self._identifier, instant, from_snapshot)
-            else:
-                self._catalog.rollback_to(
-                    self._identifier, instant, from_snapshot, table_uuid=self._table_uuid)
-        except Exception as e:
-            raise RuntimeError(
-                "Failed to rollback table {}: {}".format(
-                    self._identifier, e)) from e
+sys.modules[__name__] = import_module("pypaimon.execution.python.catalog.table_rollback")

@@ -220,3 +220,30 @@ def test_reader_rechecks_partition_filter_on_independently_planned_splits(source
         {'method': 'equal', 'field': 'region', 'literals': ['west']})
     rows = [row for batch in builder.new_read().read_arrow(plan.splits()) for row in batch.to_pylist()]
     assert sorted(row['id'] for row in rows) == [3, 4]
+
+
+def test_partition_spec_is_typed_copied_and_independent_from_row_filter(rest_catalog):
+    catalog, _ = rest_catalog
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.int32())])
+    catalog.create_table('default.spec', Schema.from_pyarrow_schema(
+        schema, partition_keys=['pt'], options={'partition.default-name': 'missing'}), False)
+    table = catalog.get_table('default.spec')
+    wb = table.new_batch_write_builder()
+    writer, commit = wb.new_write(), wb.new_commit()
+    try:
+        writer.write_arrow(pa.table({'id': [1, 2, 3, 4], 'pt': [10, 10, 20, None]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    for view in (table, python_table(table)):
+        assert _read(view, {'pt': '10'}, PredicateBuilder(view.fields).greater_than('id', 1))[1] == [2]
+        assert _read(view, {'pt': 'missing'})[1] == [4]
+        spec = {'pt': '10'}
+        builder = view.new_read_builder().with_partition_filter(spec)
+        spec['pt'] = '20'
+        assert builder.new_read().to_arrow(builder.new_scan().plan()).num_rows == 2
+        builder.with_partition_filter({})
+        assert builder.new_read().to_arrow(builder.new_scan().plan()).num_rows == 4
+        with pytest.raises(ValueError, match='partition'):
+            view.new_read_builder().with_partition_filter({'id': '1'}).new_scan().plan()

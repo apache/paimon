@@ -47,7 +47,7 @@ class _CatalogRegistry(MutableMapping):
             from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
             return RustCatalog
         if key == "jdbc":
-            from pypaimon.catalog.jdbc_catalog import JdbcCatalog
+            from pypaimon.execution.python.catalog.jdbc_catalog import JdbcCatalog
             return JdbcCatalog
         from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         return RESTCatalog

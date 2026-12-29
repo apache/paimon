@@ -15,17 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Global index evaluation result shared with scan planning."""
+import sys
+from importlib import import_module
 
-from typing import FrozenSet, NamedTuple, Optional, Tuple
-
-from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.utils.range import Range
-
-
-class GlobalIndexEvaluation(NamedTuple):
-    """Matches and fields whose supported indexes contributed."""
-
-    result: GlobalIndexResult
-    contributing_field_ids: FrozenSet[int]
-    indexed_ranges: Optional[Tuple[Range, ...]] = None
+sys.modules[__name__] = import_module("pypaimon.execution.python.globalindex.global_index_evaluation")

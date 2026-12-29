@@ -120,7 +120,9 @@ def test_ray_planning_uses_native_metadata_and_input_routing(
 def test_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python_execution):
     pytest.importorskip('ray')
     table = _table(tmp_path)
-    explicit = PostponeBucketPlan({('existing',): 7})
+    from pypaimon.execution.native.write.postpone_bucket import _ArrowBucketPlan
+    expected = {('existing',): 7}
+    explicit = _ArrowBucketPlan(PostponeBucketPlan(expected).to_arrow(table))
     writer = NativePostponeFixedBucketTableWrite(table, 'user', None, explicit, Mock())
     dataset = Mock()
     native_table = _native_table(table)
@@ -130,8 +132,9 @@ def test_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python_execut
                   return_value=_native_table(table)), \
             patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
             patch('pypaimon.write.ray_datasink._write_primary_key_groups') as write:
-        writer.write_ray(dataset)
-        assert write.call_args[1]['postpone_bucket_plan'].as_dict() == explicit.as_dict()
+        with patch.object(explicit, 'as_dict', side_effect=AssertionError('converted Arrow plan to dict')):
+            writer.write_ray(dataset)
+        assert write.call_args[1]['postpone_bucket_plan'].as_dict() == expected
         native_table.new_postpone_fixed_bucket_write_builder.assert_not_called()
     writer.close()
 

@@ -15,24 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from abc import ABC, abstractmethod
-from typing import Generic, Optional, TypeVar
+import sys
+from importlib import import_module
 
-T = TypeVar('T')
-
-
-class RecordIterator(Generic[T], ABC):
-    """
-    An internal iterator interface which presents a more restrictive API than Iterator
-    """
-
-    @abstractmethod
-    def next(self) -> Optional[T]:
-        """
-        Gets the next record from the iterator. Returns null if this iterator has no more elements.
-        """
-
-    def return_pos(self) -> int:
-        """
-        Returns the current position of the file.
-        """
+sys.modules[__name__] = import_module("pypaimon.execution.python.read.reader.iface.record_iterator")

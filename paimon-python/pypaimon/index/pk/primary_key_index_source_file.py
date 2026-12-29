@@ -8,22 +8,14 @@
 #
 #   http://www.apache.org/licenses/LICENSE-2.0
 #
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
 
-from dataclasses import dataclass
+import sys
+from importlib import import_module
 
-
-@dataclass(frozen=True)
-class PrimaryKeyIndexSourceFile:
-    file_name: str
-    row_count: int
-
-    def __post_init__(self):
-        if not self.file_name:
-            raise ValueError("Primary-key index source file name must not be empty.")
-        if self.row_count < 0:
-            raise ValueError("Primary-key index source row count must not be negative.")
+sys.modules[__name__] = import_module("pypaimon.execution.python.index.pk.primary_key_index_source_file")

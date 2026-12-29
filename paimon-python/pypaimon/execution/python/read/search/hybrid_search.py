@@ -121,7 +121,7 @@ def execute_local(self) -> ScoredGlobalIndexResult:
 
 def route_builders(self) -> List[HybridSearchRouteBuilder]:
     self._validate_search()
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
     execution = copy(self)
     execution._table = self._table._copy_with_snapshot(TimeTravelUtil.resolve_snapshot(self._table))
     builders = []

@@ -30,7 +30,6 @@ from pypaimon.read.push_down_utils import (
 from pypaimon.read.scan_distribution import validate_shard, validate_slice
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_array
-from pypaimon.utils.range import Range
 
 
 def capture_row_ranges(ranges):
@@ -54,7 +53,7 @@ class ScanRequest:
     partition_keys: Tuple[str, ...] = ()
     predicate: Optional[Predicate] = None
     user_predicate: Optional[Predicate] = None
-    partition_key_predicate: Optional[Predicate] = None
+    partition_key_predicate: Optional[Union[Predicate, dict]] = None
     explicit_partition_filter: bool = False
     auth_has_non_partition_filter: bool = False
     limit: Optional[int] = None
@@ -69,7 +68,7 @@ class ScanRequest:
     row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array]] = None
     read_predicate: Optional[Predicate] = None
     read_limit: Optional[int] = None
-    partition_filter: Optional[Predicate] = None
+    partition_filter: Optional[Union[Predicate, dict]] = None
     read_type: Optional[Tuple[DataField, ...]] = None
     file_filters: Optional[Tuple[bool, bool]] = None
 
@@ -211,7 +210,7 @@ def normalize_row_ranges(row_ranges, data_evolution, global_index_result):
         if row_ranges.null_count:
             raise ValueError("Row IDs cannot contain nulls")
         return as_array(row_ranges)
-    return Range.sort_and_merge_overlap(list(row_ranges), True)
+    return list(row_ranges)
 
 
 def validate_chunk_shuffle(seed, chunk_size):

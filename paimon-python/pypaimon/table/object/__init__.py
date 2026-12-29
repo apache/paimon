@@ -15,16 +15,27 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.table.object.object_table import ObjectTable
-from pypaimon.table.object.object_split import ObjectSplit
-from pypaimon.table.object.object_read_builder import ObjectReadBuilder
-from pypaimon.table.object.object_table_scan import ObjectTableScan
-from pypaimon.table.object.object_table_read import ObjectTableRead
+import sys
+from importlib import import_module
 
-__all__ = [
-    "ObjectTable",
-    "ObjectSplit",
-    "ObjectReadBuilder",
-    "ObjectTableScan",
-    "ObjectTableRead",
-]
+_EXPORTS = {
+    "ObjectTable": "pypaimon.table.object.object_table",
+    "ObjectSplit": "pypaimon.table.object.object_split",
+    "ObjectReadBuilder": "pypaimon.table.object.object_read_builder",
+    "ObjectTableScan": "pypaimon.table.object.object_table_scan",
+    "ObjectTableRead": "pypaimon.table.object.object_table_read",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(_EXPORTS[name]), name)
+    globals()[name] = value
+    return value
+
+
+if sys.version_info < (3, 7):
+    for _name in __all__:
+        __getattr__(_name)

@@ -27,7 +27,7 @@ import pyarrow.compute as pc
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
-from pypaimon.common.transform_schema import effective_masked_schema as _effective_masked_schema
+from pypaimon.execution.python.common.transform_schema import effective_masked_schema as _effective_masked_schema
 from pypaimon.read.query_auth_split import QueryAuthSplit, resolve_auth_result
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.multimodal.temporal import (

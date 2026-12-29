@@ -27,7 +27,7 @@ import pyarrow.dataset as ds
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals, _timestamp_literal_in_field_units
 from pypaimon.read.push_down_utils import has_array_predicate, predicate_field_names, predicate_supports_arrow_filter
-from pypaimon.read.reader.iface.record_batch_reader import (
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import (
     InternalRowWrapperIterator,
     RecordBatchReader,
     _polars_arrow_table,

@@ -20,13 +20,13 @@ from typing import Any, Callable, List, Optional
 
 from pypaimon.execution.python.read.reader.deduplicate_merge_function import \
     DeduplicateMergeFunction
-from pypaimon.read.reader.iface.record_iterator import RecordIterator
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.schema.data_types import DataField
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.table.row.key_value import KeyValue
-from pypaimon.read.sequence_fields import (
+from pypaimon.execution.python.table.row.key_value import KeyValue
+from pypaimon.execution.python.read.sequence_fields import (
     _base_type_name, _COMPARABLE_TYPE_NAMES, is_comparable_seq_field)
 from pypaimon.utils.numeric_utils import java_float_compare
 

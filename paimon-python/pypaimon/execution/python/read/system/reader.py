@@ -25,7 +25,8 @@ import pyarrow
 from pyarrow import compute as pyarrow_compute
 from pyarrow import dataset as pyarrow_dataset
 
-from pypaimon.common.predicate import Like, Predicate, _timestamp_literal_in_field_units, _unwrap_encoded_scalar
+from pypaimon.common.predicate import Predicate, _timestamp_literal_in_field_units, _unwrap_encoded_scalar
+from pypaimon.execution.python.read.predicate import Like
 from pypaimon.read.push_down_utils import (
     predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser

@@ -15,23 +15,31 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.table.format.format_data_split import FormatDataSplit
-from pypaimon.table.format.format_table import FormatTable, Format
-from pypaimon.table.format.format_read_builder import FormatReadBuilder
-from pypaimon.table.format.format_table_scan import FormatTableScan
-from pypaimon.table.format.format_table_read import FormatTableRead
-from pypaimon.table.format.format_batch_write_builder import FormatBatchWriteBuilder
-from pypaimon.table.format.format_table_write import FormatTableWrite
-from pypaimon.table.format.format_table_commit import FormatTableCommit
+import sys
+from importlib import import_module
 
-__all__ = [
-    "FormatDataSplit",
-    "FormatTable",
-    "Format",
-    "FormatReadBuilder",
-    "FormatTableScan",
-    "FormatTableRead",
-    "FormatBatchWriteBuilder",
-    "FormatTableWrite",
-    "FormatTableCommit",
-]
+_EXPORTS = {
+    "FormatDataSplit": "pypaimon.table.format.format_data_split",
+    "FormatTable": "pypaimon.table.format.format_table",
+    "Format": "pypaimon.table.format.format",
+    "FormatReadBuilder": "pypaimon.table.format.format_read_builder",
+    "FormatTableScan": "pypaimon.table.format.format_table_scan",
+    "FormatTableRead": "pypaimon.table.format.format_table_read",
+    "FormatBatchWriteBuilder": "pypaimon.table.format.format_batch_write_builder",
+    "FormatTableWrite": "pypaimon.table.format.format_table_write",
+    "FormatTableCommit": "pypaimon.table.format.format_table_commit",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(_EXPORTS[name]), name)
+    globals()[name] = value
+    return value
+
+
+if sys.version_info < (3, 7):
+    for _name in __all__:
+        __getattr__(_name)

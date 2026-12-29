@@ -15,34 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import List, Optional
+import sys
+from importlib import import_module
 
-from pypaimon.table.sink import BatchTableCommit
-from pypaimon.table.format.format_commit_message import FormatTableCommitMessage
-from pypaimon.table.format.format_table import FormatTable
-
-
-class FormatTableCommit(BatchTableCommit):
-    """Public commit API for the Python-only format-table implementation."""
-
-    def __init__(self, table: FormatTable, overwrite_partition: Optional[dict] = None):
-        from pypaimon.execution.python.write.format_table_commit import PythonFormatTableCommit
-
-        self._execution = PythonFormatTableCommit(table, overwrite_partition)
-
-    @property
-    def table(self):
-        return self._execution.table
-
-    @table.setter
-    def table(self, table):
-        self._execution.table = table
-
-    def commit(self, commit_messages: List[FormatTableCommitMessage]) -> None:
-        return self._execution.commit(commit_messages)
-
-    def abort(self, commit_messages: List[FormatTableCommitMessage]) -> None:
-        return self._execution.abort(commit_messages)
-
-    def close(self) -> None:
-        return self._execution.close()
+sys.modules[__name__] = import_module("pypaimon.execution.python.table.format.format_table_commit")

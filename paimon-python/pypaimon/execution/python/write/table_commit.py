@@ -47,9 +47,9 @@ class PythonTableCommit:
 
 def snapshot_commit(environment, manager):
     if environment.catalog_loader is not None and environment.supports_version_management:
-        from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+        from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
         return CatalogSnapshotCommit(environment.catalog_loader.load(), environment.identifier, environment.uuid)
-    from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+    from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
     return RenamingSnapshotCommit(manager)
 
 
@@ -57,13 +57,16 @@ def create_python_commit(owner):
     """Allocate snapshot publication and conflict checks for Python execution."""
     from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
 
+    from pypaimon.write.table_commit import StreamTableCommit
+
     snapshot_commit = owner.table.new_snapshot_commit()
     if snapshot_commit is None:
         raise RuntimeError("Table does not provide a SnapshotCommit instance")
     try:
         commit = FileStoreCommit(
             snapshot_commit, owner.table, owner.commit_user,
-            commit_callbacks=owner._commit_callbacks, close_commit_callbacks=False)
+            commit_callbacks=owner._commit_callbacks, close_commit_callbacks=False,
+            stream=isinstance(owner, StreamTableCommit))
         return PythonTableCommit(commit, owner.overwrite_partition)
     except Exception:
         close = getattr(snapshot_commit, 'close', None)

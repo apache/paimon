@@ -61,7 +61,7 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
         result = getattr(scan, method)()
     plan = result[0] if method == 'scan_with_stats' else result
     assert plan.snapshot_id == 7
-    assert native.call_args[0][1].row_ranges == ((1, 8),)
+    assert native.call_args[0][1].row_ranges == ((1, 4), (3, 8))
     request = native.call_args[0][1]
     assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
 
