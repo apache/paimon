@@ -171,7 +171,7 @@ class TorchDataset(Dataset):
             if cache_blob_descriptors:
                 if self._row_ids is None:
                     raise ValueError("cache_blob_descriptors requires disjoint ranges without deletions")
-                self._data, self._paths, self._blob_name, self.descriptor_cache_bytes = (
+                self._data, self._blob_name, self.descriptor_cache_bytes = (
                     table_read._reader_type.preload_torch_descriptors(
                         self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
             elif self._row_ids is None:
@@ -339,20 +339,9 @@ class TorchDataset(Dataset):
         return self._read_row_ids(row_ids)
 
     def _read_cached_positions(self, positions):
-        from pypaimon.common.file_io import FileIO
-
         rows = self._data.take(positions).to_pylist()
-        ranges = []
-        for row in rows:
-            ref = row[self._blob_name]
-            ranges.append(None if ref is None else (self._paths[ref['file']], ref['offset'], ref['length']))
-        session = self._range_session()
-        limit = session.capacity if session.auto_oss else min(session.capacity, self._blob_parallelism or 1)
-        fetch = self.table_read.table.file_io.read_ranges_coalesced
-        if getattr(fetch, '__func__', None) is FileIO.read_ranges_coalesced:
-            payloads = fetch(ranges, limit, _session=session)
-        else:
-            payloads = fetch(ranges, limit)
+        refs = [row[self._blob_name] for row in rows]
+        payloads = self.table_read._reader_type.read_cached_blobs(self, refs)
         for row, value in zip(rows, payloads):
             row[self._blob_name] = value
         return rows

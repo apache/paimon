@@ -348,7 +348,7 @@ class TableRead(source.TableRead):
                 Other reads keep the Arrow reader default.
             cache_blob_descriptors: Preload projected scalars and one managed
                 BLOB location per row for repeated map-style position reads
-                on unfiltered Python Data Evolution splits.
+                on unfiltered Data Evolution splits.
             descriptor_cache_max_bytes: Limit on retained Arrow data and encoded
                 file paths when caching (default 64 MiB). Exceeding this
                 limit raises MemoryError during Dataset construction.

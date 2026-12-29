@@ -133,6 +133,20 @@ class PythonTableRead:
         return preload_torch_descriptors(dataset, max_bytes)
 
     @staticmethod
+    def read_cached_blobs(dataset, refs):
+        from pypaimon.common.file_io import FileIO
+
+        ranges = []
+        for ref in refs:
+            ranges.append(None if ref is None else (dataset._paths[ref['file']], ref['offset'], ref['length']))
+        session = dataset._range_session()
+        limit = session.capacity if session.auto_oss else min(session.capacity, dataset._blob_parallelism or 1)
+        fetch = dataset.table_read.table.file_io.read_ranges_coalesced
+        if getattr(fetch, '__func__', None) is FileIO.read_ranges_coalesced:
+            return fetch(ranges, limit, _session=session)
+        return fetch(ranges, limit)
+
+    @staticmethod
     def read_torch_rows(dataset, row_ids):
         from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
         from pypaimon.read.table_read import TableRead

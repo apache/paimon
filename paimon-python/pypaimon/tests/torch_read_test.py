@@ -786,7 +786,6 @@ class TorchReadTest(unittest.TestCase):
         self.assertIs(session, dataset._range_session())
 
     def _map_blob_source(self, identifier):
-        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         from pypaimon.data.generic_variant import GenericVariant
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 
@@ -832,6 +831,7 @@ class TorchReadTest(unittest.TestCase):
             self.addCleanup(dataset.close)
             fetch.assert_not_called()
             self.assertGreater(dataset.descriptor_cache_bytes, 0)
+            self.assertEqual(['image', 'id'], dataset._data.column_names)
             self.assertEqual([], dataset.__getitems__([]))
             with self.assertRaises(IndexError):
                 dataset[len(dataset)]
@@ -852,6 +852,19 @@ class TorchReadTest(unittest.TestCase):
         with self.assertRaisesRegex(MemoryError, 'descriptor_cache_max_bytes'):
             read.to_torch(splits, cache_blob_descriptors=True,
                           descriptor_cache_max_bytes=dataset.descriptor_cache_bytes - 1)
+
+    def test_map_descriptor_cache_blob_only(self):
+        table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_blob_only')
+        builder = table.new_read_builder().with_projection(['image'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()
+        dataset = read.to_torch(splits, cache_blob_descriptors=True)
+        self.addCleanup(dataset.close)
+        bounded = read.to_torch(splits, cache_blob_descriptors=True,
+                                descriptor_cache_max_bytes=dataset.descriptor_cache_bytes)
+        self.addCleanup(bounded.close)
+        self.assertEqual([{'image': None}, {'image': b''}, {'image': b'\x03'}, {'image': None}],
+                         bounded.__getitems__([2, 8, 3, 2]))
 
     def test_map_descriptor_cache_restrictions(self):
         from pypaimon.globalindex.indexed_split import IndexedSplit
@@ -885,15 +898,13 @@ class TorchReadTest(unittest.TestCase):
                                 table.copy({'query-auth.enabled': 'true'}).new_read_builder().new_read()):
                 with self.assertRaises(ValueError):
                     unsupported.to_torch(splits, cache_blob_descriptors=True)
-            from pypaimon.execution.native.read.table_read import NativeTableRead
-            with patch.object(read, '_reader_type', NativeTableRead), self.assertRaisesRegex(ValueError, 'Python'):
-                read.to_torch(splits, cache_blob_descriptors=True)
 
     def test_map_demand_reads_requested_blobs_only(self):
         from pypaimon.common.file_io import pread
         from pypaimon.globalindex.indexed_split import IndexedSplit
         from pypaimon.read.query_auth_split import QueryAuthSplit
 
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
         table, info, append = self._map_blob_source('default.test_map_demand_blobs')
         builder = table.new_read_builder().with_projection(['image', 'id'])
         read = builder.new_read()

@@ -229,6 +229,9 @@ class NativeRowIdReadIndex:
     def take(self, indices):
         return self._index.row_ids_at(indices)
 
+    def preload_blob_descriptors(self, read, max_bytes):
+        return read.preload_blob_descriptors(self._index, max_bytes)
+
     def take_indices(self, found, requested):
         import pyarrow as pa
         return self._index.take_indices(found.combine_chunks(), pa.array(requested, type=pa.int64()))

@@ -252,4 +252,5 @@ def preload_torch_descriptors(dataset, max_bytes):
     if start != len(dataset):
         raise RuntimeError("Descriptor count differs from Dataset length")
     data = pa.Table.from_batches(pieces).combine_chunks() if pieces else pa.table({})
-    return data, tuple(paths), name, size
+    dataset._paths = tuple(paths)
+    return data, name, size

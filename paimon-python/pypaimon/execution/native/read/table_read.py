@@ -28,15 +28,18 @@ from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
 
 
-def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
-    """Apply the public read configuration once and stream from Rust."""
+def _table_reader(read, blob_parallelism=None):
     builder = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(read.table), read.predicate, read.limit, None,
         read_type=read.read_type, include_row_kind=read.include_row_kind)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
-    reader = builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
-    batches = reader.read_arrow(splits, parallelism=parallelism, ordered=ordered)
+    return builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
+
+
+def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
+    """Apply the public read configuration once and stream from Rust."""
+    batches = _table_reader(read, blob_parallelism).read_arrow(splits, parallelism=parallelism, ordered=ordered)
     return project_reader(batches, read)
 
 
@@ -72,7 +75,24 @@ class NativeTableRead:
 
     @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
-        raise ValueError("cache_blob_descriptors requires the Python reader")
+        from pypaimon.read.split import DataSplit
+        from pypaimon.schema.data_types import is_blob_type
+
+        read = dataset.table_read
+        projection = read.output_projection
+        if projection and (projection.named or projection.columns != [(f.name, [f.name]) for f in read.read_type]):
+            raise ValueError("cache_blob_descriptors requires a flat projection")
+        if any(not isinstance(split, DataSplit) for split in dataset.splits):
+            raise ValueError("cache_blob_descriptors requires unrestricted splits")
+        data = dataset._row_id_index.preload_blob_descriptors(_table_reader(read), max_bytes)
+        name = next(field.name for field in read.read_type if is_blob_type(field.type))
+        return data.combine_chunks(), name, data.nbytes
+
+    @staticmethod
+    def read_cached_blobs(dataset, refs):
+        ranges = [None if ref is None else (ref['file'], ref['offset'], ref['length']) for ref in refs]
+        limit = min(dataset.table_read._MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
+        return dataset.table_read.table.file_io.read_ranges_coalesced(ranges, limit)
 
     @staticmethod
     def read_torch_rows(dataset, row_ids):

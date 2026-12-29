@@ -43,15 +43,13 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: fe0a0cca7210e8fe4d2650dffadb6f0fcd354836  # paimon-rust #1940
+          ref: 6aa7a9af9ccd369a3d3e8c06c543d6bc1cf4db89  # paimon-rust #1938
           persist-credentials: false
       - name: Apply pending paimon-rust changes
         shell: bash
         run: |
           commits=(
-            89cef7229181bc6fd87314b097fc7bf7520b478b  # paimon-rust #1938
-            8b80f267d556cc409e161c5a111ae5e5fb01f150  # paimon-rust #1938
-            1201b59a70f32b3d640946881187926db6ab8c69  # paimon-rust #1938
+            11c253d1e08b60372e62186c0e02619cb21ab7fb  # paimon-rust #1945
           )
           git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
           git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"
