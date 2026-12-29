@@ -17,8 +17,7 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from pypaimon.common.native_support import require_native, unsupported_native
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
@@ -85,49 +84,67 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
     return scan
 
 
+class _NativeSplits:
+    """Keep the captured SDK plan until the public, mutable splits are requested."""
+
+    def __init__(self, table, native):
+        self.table = table
+        self.native = native
+
+    def __call__(self):
+        from pypaimon_rust import TableType
+        from pypaimon.execution.native.read.split_adapter import from_native_split
+        table = self.table
+        splits = self.native.splits()
+        if table.table_type is TableType.FORMAT_TABLE:
+            from pypaimon.execution.native.file_table import format_split
+            return [format_split(table, split) for split in splits]
+        if table.table_type is TableType.OBJECT_TABLE:
+            from pypaimon.table.object.object_split import ObjectSplit
+            return [ObjectSplit(table.file_io, table.location(), split) for split in splits]
+        return [from_native_split(table, split) for split in splits]
+
+
 def _from_native_plan(table, rust_plan) -> Plan:
-    """Keep one split/metadata bridge for batch and streaming planning."""
-    from pypaimon_rust import TableType
-    rust_splits = rust_plan.splits()
-    if table.table_type is TableType.FORMAT_TABLE:
-        from pypaimon.execution.native.file_table import format_split
-        return Plan([format_split(table, split) for split in rust_splits], _native_stats=rust_plan.stats())
-    if table.table_type is TableType.OBJECT_TABLE:
-        from pypaimon.table.object.object_split import ObjectSplit
-        return Plan([ObjectSplit(table.file_io, table.location(), split) for split in rust_splits],
-                    _native_stats=rust_plan.stats())
-    from pypaimon.execution.native.read.split_adapter import from_native_split
-    splits = [from_native_split(table, split) for split in rust_splits]
-    snapshot_id = rust_plan.snapshot_id()
-    return Plan(splits, snapshot_id=snapshot_id, _native_stats=rust_plan.stats())
+    return Plan(_NativeSplits(table, rust_plan), snapshot_id=rust_plan.snapshot_id(),
+                _native_stats=rust_plan.stats())
+
+
+def captured_plan(plan):
+    # Once the list escapes, its current contents are authoritative.
+    splits = plan._splits if isinstance(plan, Plan) else None
+    if isinstance(splits, _NativeSplits) and splits.native.snapshot_id() == plan.snapshot_id:
+        return splits.native
+    return None
 
 
 class NativeTableScan:
     """Adapt the public scan configuration to Core planning."""
 
-    _is_native = True
-
     def __init__(self, scan):
         self._scan = scan
 
-    @classmethod
-    def prepare(cls, scan):
-        if scan._has_scanner_hooks():
-            unsupported_native('custom Python scanner hooks')
-        if scan.table.options.options.contains(CoreOptions.INCREMENTAL_TO_AUTO_TAG):
-            unsupported_native('incremental-to-auto-tag')
-        return cls(scan)
+    def _has_scanner_hooks(self):
+        from pypaimon.read.file_scanner import FileScanner
+        scanner = vars(self._scan).get('_file_scanner')
+        return scanner is not None and (
+            type(scanner) is not FileScanner or not FileScanner._EXECUTION_HOOKS.isdisjoint(vars(scanner)))
 
-    def plan(self, *, base=False):
+    def _scan_request(self):
+        if self._has_scanner_hooks():
+            unsupported_native('custom Python scanner hooks')
+        return self._scan._scan_request()
+
+    def plan(self):
         # Core requests and captures query authorization with its own plan.
-        return require_native(self._plan(), 'scan planning')
+        return self._plan()
 
     def plan_all(self):
-        return require_native(self._plan(all_files=True), 'whole-table planning')
+        return self._plan(all_files=True)
 
     def _file_scan(self, filters=None):
         # File and partition metadata share the same selectors, before projection and LIMIT.
-        request = self._scan._scan_request()
+        request = self._scan_request()
         builder = native_builder._configure_native_read_builder(
             native_builder._native_read_builder(self._scan.table),
             request.predicate, None, None)
@@ -150,20 +167,24 @@ class NativeTableScan:
             runtime._raise_if_native_fork_safety_error(error)
             raise
 
-    def scan_files(self, scanner, *, base=False):
-        entries, snapshot_id = require_native(
-            self.plan_files(scanner.skip_level0, scanner.only_read_real_buckets), 'file planning')
+    def file_scanner_call(self, scanner, method):
+        if method == 'plan_files':
+            return self.scan_files(scanner)
+        return self.plan() if method == 'scan' else self.scan_with_stats()
+
+    def scan_files(self, scanner):
+        entries, snapshot_id = self.plan_files(scanner.skip_level0, scanner.only_read_real_buckets)
         scanner._scanned_snapshot = None
         scanner._scanned_snapshot_id = snapshot_id
         return entries
 
-    def scan_with_stats(self, *, base=False):
+    def scan_with_stats(self):
         # Core records counters in the same planning pass.
         plan = self.plan()
         return plan, plan.stats()
 
     def _request(self) -> ScanRequest:
-        request = self._scan._scan_request()
+        request = self._scan_request()
         if request.chunk_shuffle is not None:
             request.validate_chunk_shuffle_compat()
         if not self._native_global_index_result_supported(request):

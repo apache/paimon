@@ -22,6 +22,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.MapType;
@@ -30,6 +31,7 @@ import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Test;
 
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -66,6 +68,43 @@ public class BaseVariantReaderTest {
         shredded = castShredded(GenericVariant.fromJson("{\"a\": 27}"), schema);
         assertThat(reader.read(shredded, shredded.getBinary(schema.topLevelMetadataIdx)))
                 .isEqualTo(GenericRow.of(27, null));
+    }
+
+    @Test
+    void testRowReaderWithOneBasedTargetRowType() {
+        VariantCastArgs castArgs = new VariantCastArgs(true, ZoneOffset.UTC);
+        RowType oneBasedTarget =
+                new RowType(
+                        Arrays.asList(
+                                new DataField(1, "a", DataTypes.INT()),
+                                new DataField(2, "b", DataTypes.STRING())));
+
+        // Index 0 ("a", fieldId=1) unshredded, index 1 ("b", fieldId=2) shredded.
+        VariantSchema onlyBShredded =
+                buildVariantSchema(
+                        variantShreddingSchema(
+                                RowType.of(
+                                        new DataType[] {DataTypes.STRING()}, new String[] {"b"})));
+        BaseVariantReader readerAUnshredded =
+                BaseVariantReader.create(onlyBShredded, oneBasedTarget, castArgs, false);
+        InternalRow row1 =
+                castShredded(
+                        GenericVariant.fromJson("{\"a\": 11, \"b\": \"hello\"}"), onlyBShredded);
+        assertThat(readerAUnshredded.read(row1, row1.getBinary(onlyBShredded.topLevelMetadataIdx)))
+                .isEqualTo(GenericRow.of(11, BinaryString.fromString("hello")));
+
+        // Index 0 ("a", fieldId=1) shredded, index 1 ("b", fieldId=2) unshredded.
+        VariantSchema onlyAShredded =
+                buildVariantSchema(
+                        variantShreddingSchema(
+                                RowType.of(new DataType[] {DataTypes.INT()}, new String[] {"a"})));
+        BaseVariantReader readerBUnshredded =
+                BaseVariantReader.create(onlyAShredded, oneBasedTarget, castArgs, false);
+        InternalRow row2 =
+                castShredded(
+                        GenericVariant.fromJson("{\"a\": 22, \"b\": \"world\"}"), onlyAShredded);
+        assertThat(readerBUnshredded.read(row2, row2.getBinary(onlyAShredded.topLevelMetadataIdx)))
+                .isEqualTo(GenericRow.of(22, BinaryString.fromString("world")));
     }
 
     @Test

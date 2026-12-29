@@ -50,7 +50,7 @@ from pypaimon.execution.python.write.commit.overwrite_changes_provider import Ov
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_id_conflict import validate_row_id_update_fields
+from pypaimon.execution.python.write.commit.row_id_fields import validate_row_id_update_fields
 from pypaimon.execution.python.write.partition_spec import _UNREPRESENTABLE_PARTITION_VALUE, _partition_spec_value
 
 logger = logging.getLogger(__name__)
@@ -357,7 +357,7 @@ class FileStoreCommit:
         if acquire_on_retry:
             if not self.table.options.rest_commit_lock_enabled():
                 raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
-            from pypaimon.catalog.rest.commit_lease import RESTCommitLease
+            from pypaimon.execution.python.rest.commit_lease import RESTCommitLease
             from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
             if not isinstance(self.snapshot_commit, CatalogSnapshotCommit):
                 raise ValueError("REST commit leases require a REST catalog.")

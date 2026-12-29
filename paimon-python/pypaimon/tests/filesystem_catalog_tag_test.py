@@ -32,10 +32,11 @@ import unittest
 from unittest.mock import patch
 
 import pyarrow as pa
+import pytest
 
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema
-from pypaimon.api.api_response import GetTagResponse, PagedList
+from pypaimon.execution.python.rest.api_response import GetTagResponse, PagedList
 from pypaimon.catalog.catalog_exception import (TableNotExistException,
                                                 TagAlreadyExistException,
                                                 TagNotExistException)
@@ -194,6 +195,38 @@ class FileSystemCatalogTagCRUDTest(unittest.TestCase):
                     self.identifier, "t1", time_retained=retained)
             with raises_catalog_error(self.catalog, TagNotExistException, 404):
                 self.catalog.get_tag(self.identifier, "t1")
+
+    @pytest.mark.python_only
+    def test_create_tag_uses_table_default_time_retained(self):
+        # Like Java, a tag created without a retention takes the table's
+        # tag.default-time-retained, so tag expiration can remove it later.
+        identifier = Identifier.from_string("default.test_tag_default_retention")
+        self.catalog.create_table(
+            identifier,
+            Schema.from_pyarrow_schema(
+                self.pa_schema, options={"tag.default-time-retained": "1 d"}),
+            False,
+        )
+        table = self.catalog.get_table(identifier)
+        wb = table.new_batch_write_builder()
+        w = wb.new_write()
+        w.write_arrow(pa.Table.from_pydict(
+            {"id": [1], "value": ["a"]}, schema=self.pa_schema))
+        wb.new_commit().commit(w.prepare_commit())
+        w.close()
+
+        self.catalog.create_tag(identifier, "t1")
+        table.create_tag("t2")
+        # An explicit retention still wins over the table default.
+        self.catalog.create_tag(identifier, "t3", time_retained="1h")
+
+        for tag_name, seconds, iso in (
+                ("t1", 86400.0, "PT24H"), ("t2", 86400.0, "PT24H"), ("t3", 3600.0, "PT1H")):
+            content = json.loads(table.file_io.read_file_utf8(
+                table.tag_manager().tag_path(tag_name)))
+            self.assertEqual(content["tagTimeRetained"], seconds)
+            self.assertEqual(
+                self.catalog.get_tag(identifier, tag_name).tag_time_retained, iso)
 
     def test_create_tag_table_not_exists(self):
         with raises_catalog_error(self.catalog, TableNotExistException, 404):

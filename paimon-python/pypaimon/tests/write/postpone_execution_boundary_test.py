@@ -209,4 +209,4 @@ def test_bucket_plan_keeps_a_partition_named_total_buckets(tmp_path):
         pa.array(['west', 'east']), pa.array([3, 7], type=pa.int32())],
         names=['total_buckets', 'total_buckets'])
     with patch('pypaimon.execution.native.write.postpone_bucket.create_native_write_table', return_value=native):
-        assert NativePostponeBucketPlanner._load_bucket_metadata(table) == {('west',): 3, ('east',): 7}
+        assert NativePostponeBucketPlanner._load_bucket_metadata(table).as_dict() == {('west',): 3, ('east',): 7}

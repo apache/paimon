@@ -93,6 +93,26 @@ def validate_live_row_ids(table, split, files, row_ids):
                 raise ValueError("Cannot update deleted _ROW_ID {}.".format(row_id))
 
 
+def _mutation_routing_split(split):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.query_auth_split import QueryAuthSplit
+
+    if isinstance(split, QueryAuthSplit):
+        complete = _mutation_routing_split(split.split)
+        return split if complete is split.split else QueryAuthSplit(complete, split.auth_result)
+    if isinstance(split, IndexedSplit):
+        # A trusted scan's index selection limits reads, not the physical file
+        # group rewritten by an update. Keep every file and deletion vector;
+        # the caller's read predicate still selects the rows to mutate.
+        return _mutation_routing_split(split.data_split())
+    return split
+
+
+def _mutation_plan(plan):
+    from dataclasses import replace
+    return replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
+
+
 class PythonRowIdPlan:
     """Route captured metadata with no file access or mutation state."""
 
@@ -112,6 +132,14 @@ class PythonRowIdPlan:
             identity = (GenericRowSerializer.to_bytes(split.partition), split.bucket)
             bucket_owners.append(owners.setdefault(identity, first))
         self._bucket_owners = np.asarray(bucket_owners, dtype=np.int64)
+        self.bucket_count = len(owners)
+
+    @property
+    def snapshot_id(self):
+        return self.plan.snapshot_id
+
+    def __len__(self):
+        return len(self.groups)
 
     def _positions(self, row_ids):
         import numpy as np

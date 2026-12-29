@@ -86,7 +86,7 @@ else:
         assert batch.column_names == ['s.id', 's.value', 't.id', 't.value']
         return batch.column('s.value')
     matched = [WhenMatched.update({'value': assignment}, condition='s.value > t.value')]
-    with patch('pypaimon.execution.native.write.native_merge_into._native_row_id_table', return_value=core), \
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_write_table', return_value=core), \
             patch('pypaimon.execution.native.write.native_merge_into.from_native_commit_messages',
                   side_effect=lambda table, messages: messages):
         assert merge_into(table, data, on=['id'], when_matched=matched, commit_user='test') == []

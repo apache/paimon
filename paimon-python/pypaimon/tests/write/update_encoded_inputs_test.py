@@ -353,6 +353,6 @@ def test_union_update_casts_do_not_relax_append_validation(tmp_path):
     builder = table.new_batch_write_builder()
     snapshot = table.snapshot_manager().get_latest_snapshot().id
     with _native_only(table), pytest.raises((ValueError, TypeError, NotImplementedError)):
-        builder.new_update().with_update_type(['value']).upsert_by_arrow_with_key(data, ['id'])
+        builder.new_update().with_update_type(['value']).upsert_by_key(data, ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot
     _check(table, [None] * 4)

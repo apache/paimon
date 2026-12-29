@@ -43,7 +43,7 @@ class RowIdFileIndex:
         groups = plan.groups
         return cls(
             snapshot_id=plan.snapshot_id,
-            first_row_ids=plan.first_row_ids,
+            first_row_ids=[start for start, _, _ in groups],
             first_row_id_index={start: (split, split.files) for start, _, split in groups},
             valid_row_id_ranges=Range.sort_and_merge_overlap(
                 [Range(start, end) for start, end, _ in groups], True, True),

@@ -32,36 +32,24 @@ from typing import Any, Dict, List, Optional, Tuple, Union, TYPE_CHECKING
 from urllib.parse import urlparse
 
 if TYPE_CHECKING:
-    from pypaimon.catalog.rest.rest_token import RESTToken
+    from pypaimon.execution.python.rest.rest_token import RESTToken
 
-from pypaimon.api.api_request import (AlterDatabaseRequest, AlterTableRequest,
-                                      CreateBranchRequest,
-                                      CreateDatabaseRequest,
-                                      CreatePartitionsRequest,
-                                      CreateTableRequest, CreateTagRequest,
-                                      DropPolicyRequest,
-                                      GrantPermissionRequest, PolicyRequest,
-                                      RenameTableRequest,
-                                      RevokePermissionRequest)
-from pypaimon.api.api_response import (ConfigResponse, CreatePartitionsResponse,
-                                       GetDatabaseResponse,
-                                       GetFunctionResponse,
-                                       GetTableResponse, GetTagResponse,
-                                       ListBranchesResponse,
-                                       ListDatabasesResponse,
-                                       ListFunctionDetailsResponse,
-                                       ListFunctionsGloballyResponse,
-                                       ListFunctionsResponse,
-                                       ListPartitionsResponse,
-                                       ListPermissionsResponse,
-                                       ListPoliciesResponse, ListTablesResponse,
-                                       ListTagsResponse,
-                                       PagedList, Partition,
-                                       RESTResponse, ErrorResponse)
-from pypaimon.api.model import (CreateModelRequest, GetModelResponse,
-                                ListModelsResponse)
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.rest_util import RESTUtil
+from pypaimon.execution.python.rest.api_request import (
+    AlterDatabaseRequest, AlterTableRequest, CreateBranchRequest, CreateDatabaseRequest, CreatePartitionsRequest,
+    CreateTableRequest, CreateTagRequest, DropPolicyRequest, GrantPermissionRequest, PolicyRequest,
+    RenameTableRequest, RevokePermissionRequest
+)
+from pypaimon.execution.python.rest.api_response import (
+    ConfigResponse, CreatePartitionsResponse, GetDatabaseResponse, GetFunctionResponse, GetTableResponse,
+    GetTagResponse, ListBranchesResponse, ListDatabasesResponse, ListFunctionDetailsResponse,
+    ListFunctionsGloballyResponse, ListFunctionsResponse, ListPartitionsResponse, ListPermissionsResponse,
+    ListPoliciesResponse, ListTablesResponse, ListTagsResponse, PagedList, Partition, RESTResponse, ErrorResponse
+)
+from pypaimon.execution.python.rest.model import (
+    CreateModelRequest, GetModelResponse, ListModelsResponse
+)
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.rest_util import RESTUtil
 from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 BranchNotExistException,
                                                 ColumnAlreadyExistException,
@@ -80,9 +68,9 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 TagNotExistException,
                                                 TagAlreadyExistException)
 from pypaimon.schema import data_type_casts as casts
-from pypaimon.catalog.rest.table_metadata import TableMetadata
+from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.identifier import Identifier
-from pypaimon.api.typedef import RESTAuthParameter
+from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.time_utils import (duration_to_iso8601,
@@ -102,7 +90,7 @@ from pypaimon import Schema
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField, DataType, DataTypeParser, MapType,
                                         MultisetType, RowType, VectorType, current_highest_field_id)
 from pypaimon.schema.schema_change import Actions, SchemaChange
-from pypaimon.schema.schema_manager import SchemaManager
+from pypaimon.execution.python.schema_manager import SchemaManager
 from pypaimon.schema.table_schema import TableSchema
 
 # Constants
@@ -1035,7 +1023,7 @@ class RESTCatalogServer:
                     data=data or "",
                     parameters=params or {},
                 )
-                from pypaimon.api.auth.base import RESTAuthFunction
+                from pypaimon.execution.python.rest.auth.base import RESTAuthFunction
                 auth_fn = RESTAuthFunction({}, server_instance.auth_provider)
                 expected_headers = auth_fn(rest_auth_parameter)
                 expected_token = expected_headers.get(
@@ -2171,7 +2159,7 @@ class RESTCatalogServer:
             raise TableNotExistException(identifier)
         select = json.loads(data).get('select')
         self._check_column_grants(identifier, select)
-        from pypaimon.api.api_response import AuthTableQueryResponse
+        from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
         response = self.table_query_auth_store.get(identifier.get_full_name())
         if response is None:
             response = AuthTableQueryResponse(*self._policy_rules(identifier))
@@ -2186,7 +2174,7 @@ class RESTCatalogServer:
         if identifier.get_full_name() not in self.table_metadata_store:
             raise TableNotExistException(identifier)
 
-        from pypaimon.api.api_response import GetTableTokenResponse
+        from pypaimon.execution.python.rest.api_response import GetTableTokenResponse
 
         token_key = identifier.get_full_name()
         if token_key in self.table_token_store:
@@ -2229,8 +2217,8 @@ class RESTCatalogServer:
 
         try:
             # Parse the commit request
-            from pypaimon.api.api_request import CommitTableRequest
-            from pypaimon.api.api_response import CommitTableResponse
+            from pypaimon.execution.python.rest.api_request import CommitTableRequest
+            from pypaimon.execution.python.rest.api_response import CommitTableResponse
 
             commit_request = JSON.from_json(data, CommitTableRequest)
 
@@ -2388,7 +2376,7 @@ class RESTCatalogServer:
                 404)
             return self._mock_response(response, 404)
 
-        from pypaimon.api.api_response import GetTableSnapshotResponse
+        from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
         from pypaimon.snapshot.table_snapshot import TableSnapshot
 
         table_snapshot = TableSnapshot(

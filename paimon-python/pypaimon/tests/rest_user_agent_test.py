@@ -24,8 +24,8 @@ from unittest import mock
 import requests
 
 from pypaimon import PaimonVirtualFileSystem, build_info
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.token_loader import HTTPClient
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.token_loader import HTTPClient
 from pypaimon.common import user_agent
 from pypaimon.common.options import Options
 

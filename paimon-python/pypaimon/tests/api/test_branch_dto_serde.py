@@ -30,9 +30,9 @@ returns plain ``List<String>`` — pypaimon mirrors this).
 import json
 import unittest
 
-from pypaimon.api.api_request import CreateBranchRequest, ForwardBranchRequest
-from pypaimon.api.api_response import ListBranchesResponse
-from pypaimon.api.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.api_request import CreateBranchRequest, ForwardBranchRequest
+from pypaimon.execution.python.rest.api_response import ListBranchesResponse
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
 from pypaimon.common.json_util import JSON
 
 

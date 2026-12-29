@@ -24,6 +24,7 @@ import org.apache.paimon.spark.catalyst.plans.logical.PaimonTableValuedFunctions
 import org.apache.paimon.spark.commands.BucketExpression
 import org.apache.paimon.spark.execution.{OldCompatibleStrategy, PaimonStrategy}
 import org.apache.paimon.spark.execution.adaptive.DisablePostponeCarrierShuffleCoalescing
+import org.apache.paimon.spark.read.PaimonScanMerging
 
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -121,12 +122,14 @@ class PaimonSparkSessionExtensions extends (SparkSessionExtensions => Unit) {
     extensions.injectOptimizerRule(spark => ReplacePaimonFunctions(spark))
     extensions.injectOptimizerRule(spark => OptimizeMetadataOnlyDeleteFromPaimonTable(spark))
     extensions.injectOptimizerRule(_ => MergePaimonScalarSubqueries)
+    extensions.injectOptimizerRule(_ => PaimonScanMerging)
     // Spark 3.2 uses the V1 filter translation path, which cannot translate the
     // comparison wrappers used to push down array and text predicates.
     if (org.apache.spark.SPARK_VERSION >= "3.3") {
       extensions.injectOptimizerRule(_ => PushDownArrayPredicates)
       extensions.injectOptimizerRule(_ => PushDownTextMatch)
     }
+    extensions.injectPreCBORule(_ => CompactDecimalArithmetic)
     extensions.injectOptimizerRule(_ => RepartitionLateralVectorSearchInput)
     extensions.injectOptimizerRule(_ => PushDownLateralVectorSearchFilter)
     extensions.injectOptimizerRule(_ => PruneVectorRangeSearchColumns)

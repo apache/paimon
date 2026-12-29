@@ -161,7 +161,7 @@ def test_search_and_lookup_use_one_view_across_commit(rest_catalog, family, chan
 
 @pytest.mark.parametrize('family', ['scan', 'vector', 'batch', 'text'])
 def test_captured_view_skips_rest_snapshot_lookup_and_keeps_cache_isolated(rest_catalog, family):
-    from pypaimon.api.api_response import ErrorResponse
+    from pypaimon.execution.python.rest.api_response import ErrorResponse
     catalog, server = rest_catalog
     table = hybrid._table(catalog)
     first = table.snapshot_manager().get_latest_snapshot()
@@ -191,7 +191,7 @@ def test_captured_view_skips_rest_snapshot_lookup_and_keeps_cache_isolated(rest_
 @pytest.mark.parametrize('family', ['vector', 'batch', 'text'])
 @pytest.mark.parametrize('response', ['empty', 'error'])
 def test_rest_snapshot_response_is_authoritative_without_search_retry(rest_catalog, family, response):
-    from pypaimon.api.api_response import ErrorResponse, GetTableSnapshotResponse
+    from pypaimon.execution.python.rest.api_response import ErrorResponse, GetTableSnapshotResponse
     catalog, server = rest_catalog
     table = hybrid._table(catalog)
     # A 503 is retried by the HTTP client. Use 500 so the request count

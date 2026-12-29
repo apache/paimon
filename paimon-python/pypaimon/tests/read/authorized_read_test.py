@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 import pytest
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.table.rust_table import RustTable
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
@@ -91,7 +91,7 @@ def test_copied_branch_does_not_rebind_an_existing_fuse_mount(tmp_path):
 @pytest.mark.parametrize('mode', ['pvfs', 'raw'])
 def test_copied_fuse_view_reconstructs_original_non_main_binding(tmp_path, target_branch, mode):
     from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
+    from pypaimon.filesystem.fuse_support import FusePathResolver
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.options.options import Options
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO
@@ -147,7 +147,7 @@ def test_fuse_binding_rejects_unreconstructible_mount_before_catalog_io(tmp_path
 @pytest.mark.parametrize('cached', [False, True])
 def test_catalog_preserves_a_reconstructible_fuse_binding(tmp_path, mode, branch, cached):
     from pypaimon.catalog.catalog_context import CatalogContext
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
+    from pypaimon.filesystem.fuse_support import FusePathResolver
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.options.options import Options
     from pypaimon.filesystem.caching_file_io import CachingFileIO

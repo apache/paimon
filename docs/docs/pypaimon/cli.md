@@ -112,8 +112,12 @@ paimon table file demo.people --file /path/to/data-example.parquet
 paimon table list-indexes demo.people --limit 20
 paimon table list-file-indexes demo.people --limit 20
 paimon table list-file-key-ranges demo.people --limit 20
+paimon table list-row-ranges demo.people --limit 20
 paimon table explain demo.people --where "id = 2"
 ```
+
+For a Data Evolution table, use [`list-row-ranges`](./cli-query#table-list-row-ranges)
+to see which row ID ranges can be rewritten independently.
 
 ## Table Commands
 
@@ -130,6 +134,7 @@ paimon table explain demo.people --where "id = 2"
 <span id="table-list-indexes"></span>
 <span id="table-list-file-indexes"></span>
 <span id="table-list-file-key-ranges"></span>
+<span id="table-list-row-ranges"></span>
 <span id="table-create"></span>
 <span id="table-import"></span>
 <span id="import-from-csv"></span>

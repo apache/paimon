@@ -16,12 +16,14 @@
 # under the License.
 
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Iterator, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate_json_parser import (
@@ -94,6 +96,7 @@ class PythonTableRead:
     @staticmethod
     def configure(read):
         from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
+        file_projection.configure(read)
         validate_read(read)
         read._parquet_row_group_cache = None
         # Output positions in ``read_type``, not ``_scan_read_type``. Predicate
@@ -117,6 +120,11 @@ class PythonTableRead:
         )
 
     @staticmethod
+    def preload_torch_descriptors(dataset, max_bytes):
+        from pypaimon.execution.python.read.torch_blob_batch import preload_torch_descriptors
+        return preload_torch_descriptors(dataset, max_bytes)
+
+    @staticmethod
     def read_torch_rows(dataset, splits, row_ids):
         from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
         if isinstance(dataset._row_ids, _RowIdRangeIndex):
@@ -127,7 +135,8 @@ class PythonTableRead:
         return dataset._read_selected_rows(splits, row_ids)
 
     @staticmethod
-    def requires_batch_iterator_cleanup(read, splits, effective):
+    def requires_batch_iterator_cleanup(read, splits, parallelism):
+        effective = read._resolve_parallelism(parallelism, len(splits))
         return (effective >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits)
 
     def __init__(self, read):
@@ -208,7 +217,7 @@ class PythonTableRead:
                 if read.output_projection is not None or not read._adapter_read_type:
                     from pypaimon.execution.python.read.reader.outer_projection_record_reader import (
                         OuterProjectionRecordReader)
-                    _, paths = read._reader_adapter()
+                    paths = read._adapter_paths
                     outputs = adapter_output_paths(read.output_projection, read._adapter_read_type, paths)
                     reader = OuterProjectionRecordReader(
                         reader, [field.name for field in read._adapter_read_type],
@@ -252,10 +261,10 @@ class PythonTableRead:
                             batch = batch.slice(0, remaining)
                         batch = self._serialize_blob_views_as_descriptors(
                             batch, reader)
-                        batch = read._project_batch_to_output(batch)
+                        batch = file_projection.project_batch_to_output(read, batch)
                         if read.include_row_kind:
                             if "_row_kind" not in batch.schema.names:
-                                batch = read._add_row_kind_column_to_batch(batch, "+I")
+                                batch = _add_row_kind_column_to_batch(read, batch)
                         # Auth masks may change types. Align Python results
                         # before Arrow exposes them through its fixed schema.
                         yield read._try_to_pad_batch_by_schema(
@@ -390,10 +399,10 @@ class PythonTableRead:
                         batch = batch.slice(0, allowed)
                     batch = self._serialize_blob_views_as_descriptors(
                         batch, reader)
-                    batch = read._project_batch_to_output(batch)
+                    batch = file_projection.project_batch_to_output(read, batch)
                     if read.include_row_kind:
                         if "_row_kind" not in batch.schema.names:
-                            batch = read._add_row_kind_column_to_batch(batch, "+I")
+                            batch = _add_row_kind_column_to_batch(read, batch)
                     out.append(batch)
                     if remaining_state.exhausted():
                         break
@@ -449,7 +458,7 @@ class PythonTableRead:
         for batch in self._convert_rows_to_arrow_batches_with_row_kind(
                 row_tuples, row_kinds, physical_schema):
             yield read._try_to_pad_batch_by_schema(
-                read._project_batch_to_output(batch), schema, allow_type_cast=True)
+                file_projection.project_batch_to_output(read, batch), schema, allow_type_cast=True)
 
     def _convert_rows_to_arrow_batches_with_row_kind(
         self,
@@ -501,7 +510,48 @@ class PythonTableRead:
         )
         sr._blob_parallelism = blob_parallelism
         sr._parquet_row_group_cache = self._resolve_row_group_cache(read._parquet_row_group_cache)
+        if sr._parquet_row_group_cache is None and isinstance(sr, DataEvolutionSplitRead):
+            sr._parquet_row_group_cache = self._lookup_cache(sr)
         return sr
+
+    @staticmethod
+    def _lookup_cache(reader):
+        """Reuse decoded integers, never matching row IDs, across lookups on a single snapshot."""
+        predicate = reader.predicate_for_reader
+        if (predicate is None or predicate.method not in ('in', 'equal')
+                or reader.row_ranges is not None or reader.limit is not None
+                or reader._post_merge_filter is not None):
+            return None
+
+        from pypaimon.schema.data_types import AtomicType
+        from pypaimon.table.special_fields import SpecialFields
+        fields = reader.read_fields
+        if (SpecialFields.ROW_ID not in fields or len(fields) < 2
+                or any(not isinstance(f.type, AtomicType) or f.type.type not in ('INT', 'BIGINT') for f in fields)):
+            return None
+
+        table = reader.table
+        split = reader.split
+        snapshot_id = table.options.scan_snapshot_id()
+        if (snapshot_id is None or split.snapshot_id != snapshot_id or table.options.query_auth_enabled
+                or table.catalog_environment.rest_table_response is not None
+                or split.is_streaming or any(split.data_deletion_files or ())):
+            return None
+
+        from pypaimon.filesystem.oss_file_io import OssFileIO
+        # Limit a candidate file to at most 512 KiB of integer values.
+        if (type(table.file_io) is not OssFileIO
+                or any(f.external_path is not None or f.row_count * len(fields) > 65536 for f in split.files)):
+            return None
+
+        from pypaimon.execution.python.read.reader.format_pyarrow_reader import _PointLookupCache
+        cache = getattr(table, '_lookup_row_groups', None)
+        if cache is None:
+            cache = vars(table).setdefault('_lookup_row_groups', _PointLookupCache())
+        elif cache.pid != os.getpid():
+            # Never acquire a lock inherited from a parent thread after fork.
+            table._lookup_row_groups = cache = _PointLookupCache()
+        return cache
 
     def _build_split_read(self, split: Split, read_type=None,
                           limit: Optional[int] = None,
@@ -517,10 +567,11 @@ class PythonTableRead:
             read.limit if limit is None else limit
         ) if push_down_limit else None
         effective_read_type = read_type if read_type is not None else read._adapter_read_type
-        scan_read_type = read._with_predicate_extra_fields(read_type) if read_type is not None else read._scan_read_type
+        scan_read_type = (file_projection.with_predicate_extra_fields(read, read_type)
+                          if read_type is not None else read._scan_read_type)
         # the columns authorization widens the read with are plain top-level ones, so each
         # gets a one-segment path; without them the outer extraction sees fewer paths than fields
-        nested_name_paths = read.nested_name_paths
+        nested_name_paths = file_projection.nested_name_paths(read)
         if nested_name_paths and len(nested_name_paths) < len(effective_read_type):
             nested_name_paths = list(nested_name_paths) + [
                 [f.name] for f in effective_read_type[len(nested_name_paths):]]
@@ -533,8 +584,8 @@ class PythonTableRead:
                     len(p) > 1 for p in nested_name_paths):
                 # Inner: full ROW for the merge function. Outer: extract
                 # the requested sub-paths back to the user's flat schema.
-                inner_read_type = read._with_predicate_extra_fields(
-                    self._widen_to_top_level_for_merge(nested_name_paths))
+                inner_read_type = file_projection.with_predicate_extra_fields(
+                    read, self._widen_to_top_level_for_merge(nested_name_paths))
                 outer_extract_name_paths = nested_name_paths
 
             # When the user's projection drops a ``sequence.field``, the merge
@@ -562,8 +613,8 @@ class PythonTableRead:
                         # user's requested (flat) columns in order.
                         outer_extract_name_paths = [
                             [f.name] for f in effective_read_type]
-            if read_type is None and outer_extract_name_paths is None and read._needs_output_projection():
-                outer_extract_name_paths = read._output_extract_name_paths()
+            if read_type is None and outer_extract_name_paths is None and file_projection.needs_output_projection(read):
+                outer_extract_name_paths = file_projection.output_extract_name_paths(read)
             return MergeFileSplitRead(
                 table=read.table,
                 predicate=predicate,
@@ -582,15 +633,15 @@ class PythonTableRead:
                     raise NotImplementedError(
                         "ROW nested-field projection on data-evolution tables "
                         "is not yet supported")
-                scan_read_type = read._with_predicate_extra_fields(
-                    self._widen_to_top_level_for_merge(nested_name_paths))
+                scan_read_type = file_projection.with_predicate_extra_fields(
+                    read, self._widen_to_top_level_for_merge(nested_name_paths))
                 outer_extract_name_paths = nested_name_paths
             else:
                 outer_extract_name_paths = None
             if (outer_extract_name_paths is None
                     and read_type is None
-                    and read._needs_output_projection()):
-                outer_extract_name_paths = read._output_extract_name_paths()
+                    and file_projection.needs_output_projection(read)):
+                outer_extract_name_paths = file_projection.output_extract_name_paths(read)
             return DataEvolutionSplitRead(
                 table=read.table,
                 predicate=predicate,
@@ -619,11 +670,11 @@ class PythonTableRead:
                 # only valid against the latest schema, not each file's own
                 # names/types), then extract the requested sub-paths back to
                 # the user's flat schema.
-                inner_read_type = read._with_predicate_extra_fields(
-                    self._widen_to_top_level_for_merge(nested_name_paths))
+                inner_read_type = file_projection.with_predicate_extra_fields(
+                    read, self._widen_to_top_level_for_merge(nested_name_paths))
                 outer_extract_name_paths = nested_name_paths
-            if read_type is None and outer_extract_name_paths is None and read._needs_output_projection():
-                outer_extract_name_paths = read._output_extract_name_paths()
+            if read_type is None and outer_extract_name_paths is None and file_projection.needs_output_projection(read):
+                outer_extract_name_paths = file_projection.output_extract_name_paths(read)
             return RawFileSplitRead(
                 table=read.table,
                 predicate=predicate,
@@ -675,8 +726,8 @@ class PythonTableRead:
     def _widen_to_top_level_for_merge(self, name_paths=None) -> List[DataField]:
         """Unique top-level fields from ``name_paths``, in path order."""
         read = self._read
-        paths = read.nested_name_paths if name_paths is None else name_paths
-        table_fields_by_name = {f.name: f for f in read._table_read_fields()}
+        paths = file_projection.nested_name_paths(read) if name_paths is None else name_paths
+        table_fields_by_name = {f.name: f for f in file_projection.table_read_fields(read)}
         paths_by_top = {}
         for path in paths or []:
             paths_by_top.setdefault(path[0], []).append(path)
@@ -713,7 +764,7 @@ class PythonTableRead:
     def _only_map_key_nested_paths(self) -> bool:
         read = self._read
         table_fields = {field.name: field for field in read.table.fields}
-        for path in read.nested_name_paths or []:
+        for path in file_projection.nested_name_paths(read) or []:
             if len(path) == 1:
                 continue
             field = table_fields.get(path[0])
@@ -725,7 +776,7 @@ class PythonTableRead:
     def _has_map_key_projection(self) -> bool:
         read = self._read
         table_fields = {field.name: field for field in read.table.fields}
-        for path in read.nested_name_paths or []:
+        for path in file_projection.nested_name_paths(read) or []:
             field = table_fields.get(path[0])
             if len(path) == 2 and field is not None \
                     and isinstance(field.type, MapType):
@@ -775,8 +826,9 @@ class PythonTableRead:
         masked_fields = set(masks)
         # Split reads may filter loosely (merged rows, nested leaves), so filter exactly before LIMIT.
         post_filter = read.predicate
-        filter_read_fields = read._with_predicate_extra_fields(read_fields) if post_filter is not None else read_fields
-        from pypaimon.read.auth_support import latest_auth_fields, validate_auth_rules
+        filter_read_fields = (file_projection.with_predicate_extra_fields(read, read_fields)
+                              if post_filter is not None else read_fields)
+        from pypaimon.execution.python.read.auth_support import latest_auth_fields, validate_auth_rules
         # a split can carry rules without having been planned by a validating scan
         snapshot = getattr(read, "_auth_schema", None)
         if snapshot is None:
@@ -784,7 +836,7 @@ class PythonTableRead:
         latest_fields = validate_auth_rules(read.table, auth_result, snapshot)
         # bind to the latest schema: a generated alias may since have become a real column
         auth_result.validate_read_type(
-            latest_fields, filter_read_fields, read.nested_name_paths, table_fields)
+            latest_fields, filter_read_fields, file_projection.nested_name_paths(read), table_fields)
 
         extra_fields = auth_result.get_extra_fields(filter_read_fields, table_fields)
         effective_read_type = filter_read_fields + extra_fields
@@ -893,7 +945,7 @@ class PythonTableRead:
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
-        effective = read._effective_parallelism(parallelism, len(splits))
+        effective = _effective_parallelism(read, parallelism, len(splits))
         if _should_run_parallel(read, splits, effective):
             return self._to_arrow_parallel(splits, schema, effective, blob_parallelism)
 
@@ -911,12 +963,33 @@ class PythonTableRead:
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
-        effective = read._effective_parallelism(parallelism, len(splits))
+        effective = _effective_parallelism(read, parallelism, len(splits))
         if _should_run_parallel(read, splits, effective):
             blob_parallelism = read._cap_blob_parallelism(
                 min(effective, len(splits)), blob_parallelism)
         return self._arrow_batch_generator(
             splits, schema, blob_parallelism)
+
+
+def _effective_parallelism(
+        read, runtime: Optional[int], num_splits: int) -> int:
+    """Resolve parallelism and bound speculative unfiltered LIMIT reads."""
+    effective = read._resolve_parallelism(runtime, num_splits)
+    if read.limit is None or (read.limit > 0 and read.predicate is not None):
+        return effective
+    return min(effective, max(1, read.limit))
+
+
+def _add_row_kind_column_to_batch(
+    read,
+    batch: pyarrow.RecordBatch,
+    default_row_kind: str = "+I"
+) -> pyarrow.RecordBatch:
+    """Add a _row_kind column to an existing batch."""
+    row_kind_array = pyarrow.array([default_row_kind] * batch.num_rows, type=pyarrow.string())
+    new_schema = read._add_row_kind_to_schema(batch.schema)
+    columns = [row_kind_array] + batch.columns
+    return pyarrow.RecordBatch.from_arrays(columns, schema=new_schema)
 
 
 def _should_run_parallel(read, splits, effective):
@@ -960,7 +1033,7 @@ def _begin_auth_read(self, splits):
     so a per-split refresh would ask the catalog once per worker; a per-reader one would let
     a later read reuse a schema fetched for an earlier one.
     """
-    from pypaimon.read.auth_support import latest_auth_fields
+    from pypaimon.execution.python.read.auth_support import latest_auth_fields
 
     self._auth_schema = None
     for split in splits:

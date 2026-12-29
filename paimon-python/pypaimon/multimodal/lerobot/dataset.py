@@ -337,10 +337,8 @@ class PaimonDatasetReader(ABC):
             if isinstance(table_options, CoreOptions)
             else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
         )
-        from pypaimon.table.table_factory import as_rust_table
-        video_source = as_rust_table(self._read_table)
-        if video_source is None:
-            video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
+        video_source = SimpleNamespace(
+            file_io=self._file_io, options=table_options)
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [
             VideoFrameCollator(
@@ -513,7 +511,7 @@ class PaimonDatasetReader(ABC):
                     _restore_image_blob_sources(image_sources)
                 try:
                     _resolve_image_blobs(
-                        self._read_table if self._read_table is not None else self._file_io,
+                        self._file_io,
                         row_groups,
                         self._image_keys,
                         self.blob_parallelism,

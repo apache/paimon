@@ -1298,6 +1298,17 @@ public class FileStoreCommitImpl implements FileStoreCommit {
                 null);
     }
 
+    /** Stats remain valid if only options or the table comment changed. */
+    private boolean isStatsSchemaCompatible(long statsSchemaId, TableSchema latestSchema) {
+        if (statsSchemaId == latestSchema.id()) {
+            return true;
+        }
+        TableSchema statsSchema = schemaManager.schema(statsSchemaId);
+        return statsSchema.fields().equals(latestSchema.fields())
+                && statsSchema.primaryKeys().equals(latestSchema.primaryKeys())
+                && statsSchema.partitionKeys().equals(latestSchema.partitionKeys());
+    }
+
     private boolean isRtasAfterTruncate(@Nullable Snapshot latestSnapshot, CommitKind commitKind) {
         if (latestSnapshot == null || operation == null) {
             return false;
@@ -1672,7 +1683,8 @@ public class FileStoreCommitImpl implements FileStoreCommit {
             } else if (latestSnapshot != null && !resetSnapshotStateForRtas) {
                 Optional<Statistics> previousStatistic = statsFileHandler.readStats(latestSnapshot);
                 if (previousStatistic.isPresent()) {
-                    if (previousStatistic.get().schemaId() != latestSchemaId) {
+                    if (!isStatsSchemaCompatible(
+                            previousStatistic.get().schemaId(), latestSchema)) {
                         LOG.warn("Schema changed, stats will not be inherited");
                     } else {
                         statsFileName = latestSnapshot.statistics();

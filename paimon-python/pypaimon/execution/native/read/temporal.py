@@ -50,30 +50,27 @@ def native_matches(source, keys, mode):
 
 
 def _gather(source, fetcher, positions):
-    # Fetch shared endpoints only once, then restore their anchor order.
-    indices = [pc.if_else(pc.less(pos, 0), None, pos) for pos in positions]
-    ids = [pc.take(source._row_ids, index) for index in indices]
-    unique = pc.unique(pc.drop_null(pa.concat_arrays(ids)))
-    values = fetcher.fetch(unique.to_numpy())
-    return values, indices, [pc.index_in(array, value_set=unique) for array in ids]
+    from pypaimon_rust import TemporalGather
+    gather = TemporalGather(source._row_ids, positions)
+    return gather, fetcher.fetch(gather.row_ids().to_numpy())
 
 
 def asof(source, keys, fetcher):
     first, _ = native_matches(source, keys, source.direction)
-    values, _, (take,) = _gather(source, fetcher, [first])
-    return [pc.take(values[field.name], take) for field in source.payload_schema]
+    gather, values = _gather(source, fetcher, [first])
+    indices = gather.take_indices()
+    return [pc.take(values[field.name].combine_chunks(), indices) for field in source.payload_schema]
 
 
 def interpolate(source, keys, fetcher):
     from pypaimon_rust import temporal_interpolate
-    matches = native_matches(source, keys, "interpolate")
-    values, indices, (left, right) = _gather(source, fetcher, matches)
+    gather, values = _gather(source, fetcher, native_matches(source, keys, "interpolate"))
     times = pa.array(source._time_keys)
-    before, after = (pc.take(times, index) for index in indices)
-    return [temporal_interpolate(before, after, keys[0],
-                                 pc.take(values[field.name], left).combine_chunks(),
-                                 pc.take(values[field.name], right).combine_chunks())
-            for field in source.payload_schema]
+    before, after = (pc.take(times, gather.source_positions(index)) for index in range(2))
+    left, right = gather.take_indices(), gather.take_indices(1)
+    columns = (values[field.name].combine_chunks() for field in source.payload_schema)
+    return [temporal_interpolate(before, after, keys[0], pc.take(column, left), pc.take(column, right))
+            for column in columns]
 
 
 def window(source, keys, fetcher):

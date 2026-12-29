@@ -10,10 +10,10 @@ This PyPi package contains the Python APIs for using Paimon.
 
 Pypaimon requires Python 3.6+.
 
-Python 3.10+ requires `pypaimon-rust>=0.6.0rc2`. To test the release candidate,
-install its wheel before installing PyPaimon. CI builds the wheel from the
-[0.6.0 RC2 tag](https://github.com/apache/paimon-rust/tree/v0.6.0-rc2)
-with the [patches used by the Python CI workflow](../.github/workflows/ci-python.yml).
+Development builds on Python 3.10+ require the Rust bindings from the
+[pinned revision and patches used by CI](../.github/workflows/ci-python.yml).
+Install that wheel before installing PyPaimon. The published 0.6.0 RC2
+wheel does not include all of these bindings.
 
 On Python 3.10+, PyPaimon uses Rust by default for supported filesystem and
 REST catalog operations, split planning, reads, writes, updates and commits.
@@ -23,6 +23,17 @@ Older Python versions default to Python. If the Rust extension is missing or
 an operation is unsupported, native execution raises an error. To use Python,
 reopen the catalog or table with `native.enabled=false`. PyPaimon never
 retries a failed native operation through the Python backend.
+
+Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
+and `table.branch_manager()` to share the table's backend and branch. The existing
+manager imports and direct constructors remain available for compatibility.
+Constructing a manager directly from a Python `FileIO` uses the Python implementation.
+
+Native writers and bucket routers accept chunked `pyarrow.Table` inputs directly.
+Existing `RecordBatch` inputs and custom `write_arrow_batch` hooks are supported.
+For row-ID updates, pass the scan plan directly to reuse the captured Rust splits.
+Calling `plan.splits()` still returns a mutable list and subsequent operations
+respect changes to that list.
 
 # Build
 

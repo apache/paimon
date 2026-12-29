@@ -20,7 +20,8 @@
 import re
 from typing import Optional
 
-from pypaimon.catalog.catalog import Catalog, _responses
+from pypaimon.catalog.catalog import Catalog
+from pypaimon.catalog.metadata import PagedList, Partition
 from pypaimon.common.identifier import Identifier
 from pypaimon.table.table import Table
 
@@ -108,13 +109,11 @@ def check_not_system_table(identifier: Identifier, method: str) -> None:
             .format(method, identifier.get_full_name()))
 
 
-def list_partitions_from_file_system(table: Table) -> '_responses.PagedList[_responses.Partition]':
+def list_partitions_from_file_system(table: Table) -> 'PagedList[Partition]':
     """Convert the selected scan's partition entries to a single catalog page.
 
     Mirrors Java CatalogUtils.listPartitionsFromFileSystem for file stores and format tables.
     """
-    from pypaimon.api.api_response import PagedList, Partition
-
     scan = table.new_read_builder().new_scan()
     # Include partitions whose files are all at level zero, even with deletion vectors.
     if table.options.batch_scan_skip_level0():

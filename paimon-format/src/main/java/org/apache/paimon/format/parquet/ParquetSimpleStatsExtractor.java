@@ -126,7 +126,7 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
         if (stats == null) {
             return new SimpleColStats(null, null, null);
         }
-        long nullCount = stats.getNumNulls();
+        Long nullCount = stats.isNumNullsSet() ? stats.getNumNulls() : null;
         if (!stats.hasNonNullValue()) {
             return collector.convert(new SimpleColStats(null, null, nullCount));
         }
@@ -216,12 +216,16 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
                         new SimpleColStats(doubleStats.getMin(), doubleStats.getMax(), nullCount);
                 break;
             case TIMESTAMP_WITHOUT_TIME_ZONE:
-                fieldStats = toTimestampStats(stats, ((TimestampType) field.type()).getPrecision());
+                fieldStats =
+                        toTimestampStats(
+                                stats, ((TimestampType) field.type()).getPrecision(), nullCount);
                 break;
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
                 fieldStats =
                         toTimestampStats(
-                                stats, ((LocalZonedTimestampType) field.type()).getPrecision());
+                                stats,
+                                ((LocalZonedTimestampType) field.type()).getPrecision(),
+                                nullCount);
                 break;
             default:
                 fieldStats = new SimpleColStats(null, null, nullCount);
@@ -229,10 +233,11 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
         return collector.convert(fieldStats);
     }
 
-    private SimpleColStats toTimestampStats(Statistics<?> stats, int precision) {
+    private SimpleColStats toTimestampStats(
+            Statistics<?> stats, int precision, @Nullable Long nullCount) {
         // the typed statistics class for Int96 is BinaryStatistics
         if (stats instanceof BinaryStatistics) {
-            return new SimpleColStats(null, null, stats.getNumNulls());
+            return new SimpleColStats(null, null, nullCount);
         }
 
         LogicalTypeAnnotation annotation = stats.type().getLogicalTypeAnnotation();
@@ -244,20 +249,20 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
                 return new SimpleColStats(
                         Timestamp.fromEpochMillis(longStats.getMin()),
                         Timestamp.fromEpochMillis(longStats.getMax()),
-                        stats.getNumNulls());
+                        nullCount);
             } else if (unit == LogicalTypeAnnotation.TimeUnit.MICROS && precision <= 3) {
                 // the field reads a value v as the millisecond floor(v / 1000)
                 return new SimpleColStats(
                         Timestamp.fromEpochMillis(Math.floorDiv(longStats.getMin(), 1000L)),
                         Timestamp.fromEpochMillis(Math.floorDiv(longStats.getMax(), 1000L)),
-                        stats.getNumNulls());
+                        nullCount);
             } else if (unit == LogicalTypeAnnotation.TimeUnit.MICROS) {
                 return new SimpleColStats(
                         Timestamp.fromMicros(longStats.getMin()),
                         Timestamp.fromMicros(longStats.getMax()),
-                        stats.getNumNulls());
+                        nullCount);
             }
-            return new SimpleColStats(null, null, stats.getNumNulls());
+            return new SimpleColStats(null, null, nullCount);
         }
 
         if (precision <= 3) {
@@ -265,15 +270,15 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
             return new SimpleColStats(
                     Timestamp.fromEpochMillis(longStats.getMin()),
                     Timestamp.fromEpochMillis(longStats.getMax()),
-                    stats.getNumNulls());
+                    nullCount);
         } else if (precision <= 6) {
             LongStatistics longStats = (LongStatistics) stats;
             return new SimpleColStats(
                     Timestamp.fromMicros(longStats.getMin()),
                     Timestamp.fromMicros(longStats.getMax()),
-                    stats.getNumNulls());
+                    nullCount);
         } else {
-            return new SimpleColStats(null, null, stats.getNumNulls());
+            return new SimpleColStats(null, null, nullCount);
         }
     }
 
@@ -287,7 +292,7 @@ public class ParquetSimpleStatsExtractor implements SimpleStatsExtractor {
             Statistics<?> stats,
             int precision,
             int scale,
-            long nullCount) {
+            @Nullable Long nullCount) {
         switch (primitive.getPrimitiveTypeName()) {
             case BINARY:
             case FIXED_LEN_BYTE_ARRAY:

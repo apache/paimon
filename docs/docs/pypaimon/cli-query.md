@@ -621,6 +621,33 @@ snapshot_id partition bucket                                                    
           2        {}      0 /warehouse/mydb.db/orders/bucket-0/data-dae2b679-f133-4b02-b54d-8affc2e18a4c-0.parquet     parquet         0     0            3               1128       -       -            0
 ```
 
+## Table List Row Ranges
+
+List the row ID ranges that can be rewritten independently in a Data Evolution table.
+The command reads the [`$row_ranges` system table](./system-tables#row_ranges) without
+scanning data file contents.
+
+```shell
+paimon table list-row-ranges default.samples
+paimon table list-row-ranges default.samples --snapshot-id 3 --format json
+paimon table list-row-ranges default.samples --limit 20
+```
+
+**Options:**
+
+- `--snapshot-id`: Positive snapshot ID. Omit it to use the latest snapshot.
+- `--limit, -l`: Positive maximum number of row ID ranges to display. Omit it to show all.
+- `--format, -f`: Output format: `table` (default) or `json`.
+
+JSON output contains `table`, `snapshot_id`, and a `row_ranges` array.
+Tables with `query-auth.enabled=true` do not support this command.
+
+```text
+snapshot_id partition start_row_id end_row_id file_count file_size_in_bytes
+          3        {}            0          1          2               1335
+          3        {}            2          3          1                822
+```
+
 ## Table List Partitions
 
 List partitions of a Paimon table. Supports optional pattern filtering to match specific partitions.

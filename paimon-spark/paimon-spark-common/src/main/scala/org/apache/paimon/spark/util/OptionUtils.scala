@@ -27,7 +27,7 @@ import org.apache.paimon.table.Table
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.internal.StaticSQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 
 import java.util.{Collections, HashMap => JHashMap, Map => JMap}
 import java.util.regex.Pattern
@@ -41,8 +41,11 @@ object OptionUtils extends SQLConfHelper with Logging {
   private val PAIMON_SPARK_SESSION_EXTENSIONS =
     "org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions"
 
-  def paimonExtensionEnabled(sparkSession: SparkSession): Boolean = {
-    sparkSession.sessionState.conf
+  def paimonExtensionEnabled(sparkSession: SparkSession): Boolean =
+    paimonExtensionEnabled(sparkSession.sessionState.conf)
+
+  def paimonExtensionEnabled(sqlConf: SQLConf): Boolean = {
+    sqlConf
       .getConf(StaticSQLConf.SPARK_SESSION_EXTENSIONS)
       .getOrElse(Seq.empty)
       .contains(PAIMON_SPARK_SESSION_EXTENSIONS)

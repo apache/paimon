@@ -22,18 +22,26 @@ Ray transports Python metadata; file grouping belongs to the selected backend.
 Workers reuse complete logical groups and the original snapshot.
 """
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 import pyarrow as pa
-
-from pypaimon.read.plan import Plan
 
 
 @dataclass(frozen=True)
 class CapturedRowIdPlan:
     table: object
-    plan: Plan
-    _execution: object = field(repr=False, compare=False)
+    _execution: object = field(repr=False)
+
+    @property
+    def plan(self):
+        return self._execution.plan
+
+    def __len__(self):
+        return len(self._execution)
+
+    @property
+    def bucket_count(self):
+        return self._execution.bucket_count
 
     @property
     def groups(self):
@@ -41,7 +49,8 @@ class CapturedRowIdPlan:
 
     @property
     def snapshot_id(self):
-        return self.plan.snapshot_id if self.plan.snapshot_id is not None else -1
+        snapshot_id = self._execution.snapshot_id
+        return snapshot_id if snapshot_id is not None else -1
 
     @property
     def first_row_ids(self):
@@ -61,7 +70,7 @@ class CapturedRowIdPlan:
 
     def for_group(self, group):
         plan = self.plan._with_splits([group[2]])
-        return CapturedRowIdPlan(self.table, plan, self._execution.for_plan(plan, [group]))
+        return CapturedRowIdPlan(self.table, self._execution.for_plan(plan, [group]))
 
     def for_split(self, split):
         """Keep one complete logical group and its captured snapshot metadata."""
@@ -83,21 +92,6 @@ def _row_id_array(row_ids):
     return row_ids.combine_chunks() if isinstance(row_ids, pa.ChunkedArray) else row_ids
 
 
-def _mutation_routing_split(split):
-    from pypaimon.globalindex.indexed_split import IndexedSplit
-    from pypaimon.read.query_auth_split import QueryAuthSplit
-
-    if isinstance(split, QueryAuthSplit):
-        complete = _mutation_routing_split(split.split)
-        return split if complete is split.split else QueryAuthSplit(complete, split.auth_result)
-    if isinstance(split, IndexedSplit):
-        # A trusted scan's index selection limits reads, not the physical file
-        # group rewritten by an update. Keep every file and deletion vector;
-        # the caller's read predicate still selects the rows to mutate.
-        return _mutation_routing_split(split.data_split())
-    return split
-
-
 def capture_row_id_plan(table, plan=None):
     """Resolve one read view before planning, then retain it across Ray tasks."""
     snapshot = table.resolve_snapshot()
@@ -106,8 +100,7 @@ def capture_row_id_plan(table, plan=None):
     table = table.copy_with_snapshot(snapshot)
     if plan is None:
         plan = table.new_read_builder().new_scan().plan_all()
-    plan = replace(plan, _splits=[_mutation_routing_split(split) for split in plan.splits()])
-    return CapturedRowIdPlan(table, plan, create_row_id_plan_execution(table, plan))
+    return CapturedRowIdPlan(table, create_row_id_plan_execution(table, plan))
 
 
 def create_row_id_plan_execution(table, plan):

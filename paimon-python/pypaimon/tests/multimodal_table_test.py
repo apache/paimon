@@ -567,11 +567,15 @@ class MultimodalTableTest(unittest.TestCase):
             options={"video-frame-field": "video"},
         )
         uri = "oss://source-bucket/episode.mp4"
-        factory = mp4_table.raw_table.file_io.uri_reader_factory
-        orig_create = factory.create
-        reader = Mock()
+        # Install the reader on the writer so both execution backends see it.
+        reader = Mock(spec=['new_input_stream'])
         reader.new_input_stream.side_effect = lambda p: io.BytesIO(original_mp4)
-        with patch.object(factory, "create", side_effect=lambda p: reader if p == uri else orig_create(p)):
+        factory = Mock(spec=['create'])
+        factory.create.return_value = reader
+        builder = mp4_table.raw_table.new_batch_write_builder()
+        writer = builder.new_write().with_blob_uri_reader_factory(factory)
+        with patch.object(mp4_table.raw_table, "new_batch_write_builder", return_value=builder), \
+                patch.object(builder, "new_write", return_value=writer):
             mp4_table.add_video(pmm.BlobDescriptor(uri, 0, len(original_mp4)), rows_24)
         reader.new_input_stream.assert_called_once_with(uri)
         _, mp4_bodies = mp4_table.scan().read_blobs("video")
@@ -1501,7 +1505,6 @@ class MultimodalTableTest(unittest.TestCase):
             table.raw_table.snapshot_manager().get_latest_snapshot()
         )
 
-    @pytest.mark.python_only
     def test_replace_video_updates_only_matching_frame_rows(self):
         from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
@@ -1766,10 +1769,12 @@ class MultimodalTableTest(unittest.TestCase):
                           return_value="https://signed-url") as presign:
             validity = timedelta(minutes=30)
             self.assertEqual("https://signed-url", cat.to_presigned_url(validity))
-            presign.assert_called_once_with(cat.table_root, cat.descriptor, validity)
+            presign.assert_called_once_with(cat.table_root, cat.descriptor, validity, endpoint=None)
             presign.reset_mock()
             ranged = store.get_object("images/cat.jpg", range="bytes=1-4")
-            self.assertEqual("https://signed-url", ranged.to_presigned_url(validity))
+            self.assertEqual("https://signed-url", ranged.to_presigned_url(
+                validity, endpoint="download.example.com"))
+            self.assertEqual({"endpoint": "download.example.com"}, presign.call_args[1])
             root, descriptor, expiry = presign.call_args[0]
             self.assertEqual(cat.table_root, root)
             self.assertEqual(cat.descriptor.uri, descriptor.uri)

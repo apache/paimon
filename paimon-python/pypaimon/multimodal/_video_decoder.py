@@ -77,8 +77,10 @@ def iter_clip_frames(file_io, descriptor, count, indices):
     except ImportError as error:
         raise ImportError("VideoClip.iter_frames requires pypaimon[video].") from error
 
-    blob = Blob.from_file(file_io, descriptor.uri, descriptor.offset, descriptor.length)
-    with blob.new_input_stream() as raw, io.BufferedReader(raw, buffer_size=256 * 1024) as source:
+    from pypaimon.common.file_io import FileIO
+    stream = (file_io._open_video(descriptor) if isinstance(file_io, FileIO) else
+              Blob.from_file(file_io, descriptor.uri, descriptor.offset, descriptor.length).new_input_stream())
+    with stream as raw, io.BufferedReader(raw, buffer_size=256 * 1024) as source:
         source.video_moov_range = (descriptor.moov_offset, descriptor.moov_length)
         with closing(ContainerFrameIndex(source, descriptor.length)) as index:
             stop = len(index.pts) if count is None else first + count

@@ -19,6 +19,7 @@
 package org.apache.paimon.spark.execution
 
 import org.apache.paimon.spark.catalyst.plans.logical.{CopyFileFormat, FileFormatType}
+import org.apache.paimon.spark.util.DefaultValueConverter
 import org.apache.paimon.types.DataField
 
 import org.apache.spark.internal.Logging
@@ -171,7 +172,7 @@ private[execution] class CopyIntoDataFrameBuilder(
       val sparkType =
         org.apache.paimon.spark.SparkTypeUtils.fromPaimonType(field.`type`())
       try {
-        val parsed = spark.sessionState.sqlParser.parseExpression(defaultVal)
+        val parsed = DefaultValueConverter.toSparkExpression(defaultVal)
         SparkShimLoader.shim.classicApi.column(parsed).cast(sparkType).as(colName)
       } catch {
         case e: Exception =>

@@ -298,6 +298,27 @@ The rules exclude query authorization, row tracking, data evolution, deletion ve
 explicit scan buckets and automatic scan protection tags. Logical rewrites also skip
 per-read overrides.
 
+### Compact decimal arithmetic
+
+For batch queries on ordinary append tables, Spark 3 and Spark 4 can evaluate
+exact decimal expressions using unscaled longs. This optimization is disabled
+by default. To enable it for subsequent queries in the session, run
+
+```sql
+SET `spark.paimon.decimal.compact-arithmetic.enabled`=true;
+```
+
+For example, multiplying an `INT` quantity by a `DECIMAL(7, 2)` price fits in
+18 digits at scale 2. The rule restores Spark's decimal type before aggregation.
+It also supports addition and subtraction at the same scale and division by
+a constant when the unscaled result is an exact integer multiple of the input.
+Dividing by 2 from scale 2 to scale 6 multiplies the unscaled value by 5000.
+Dividing by 3 keeps Spark's rounding behavior.
+
+The rule checks each projection and aggregate separately, including all branches
+of a union below it. In both ANSI and non-ANSI modes, it preserves the original
+expression if any input could cause rounding, overflow or a change in nullability.
+
 ### TopN with NaN File Statistics
 
 Spark sorts `NaN` above numeric values. In Spark 3.5.9, descending

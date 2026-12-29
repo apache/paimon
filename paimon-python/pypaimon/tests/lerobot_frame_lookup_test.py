@@ -222,7 +222,8 @@ def test_lookup_preserves_query_authorization(frames, denied):
     try:
         with patch("pypaimon.execution.native.read.plan.native_plan",
                    side_effect=PermissionError("denied") if denied else native_plan) as plan, \
-                patch("pypaimon.read.table_scan.authorize", side_effect=AssertionError("Python authorization")), \
+                patch("pypaimon.execution.python.read.table_scan.authorize",
+                      side_effect=AssertionError("Python authorization")), \
                 patch("pypaimon.execution.python.read.lerobot._FrameLocator", side_effect=AssertionError("bypass")):
             if denied:
                 with pytest.raises(PermissionError, match="denied"):

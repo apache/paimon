@@ -20,6 +20,7 @@ package org.apache.paimon.flink.sink.listener;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.flink.FlinkConnectorOptions;
+import org.apache.paimon.flink.sink.state.MemoryBackendStateStore;
 import org.apache.paimon.flink.sink.state.OperatorBackendStateStore;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionTimeExtractor;
@@ -30,8 +31,13 @@ import org.apache.paimon.types.RowType;
 import org.apache.flink.streaming.api.operators.collect.utils.MockOperatorStateStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -131,6 +137,138 @@ class PartitionMarkDoneTriggerTest {
                 trigger.donePartitions(
                         false, toEpochMillis("2024-02-06") + idleTime.toMillis() + 1);
         assertThat(partitions).containsOnly("dt=2024-02-04");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "true,  ,              ,              2025-03-01T11:00:00Z",
+        "true,  ,              Asia/Shanghai, 2025-03-01T11:00:00Z",
+        "true,  Asia/Shanghai, UTC,           2025-03-01T03:00:00Z",
+        "false, Asia/Shanghai, UTC,           2025-03-01T11:00:00Z",
+        "false, UTC,           Asia/Shanghai, 2025-03-01T03:00:00Z"
+    })
+    void testPartitionTimeZone(
+            boolean watermark, String watermarkZone, String processZone, String end)
+            throws Exception {
+        PartitionMarkDoneTrigger trigger =
+                createTrigger(watermarkZone, processZone, Duration.ofHours(1));
+        assertPartitionEnd(
+                trigger, "pt=2025-03-01 10", watermark, Instant.parse(end).toEpochMilli());
+    }
+
+    @Test
+    void testDatePartitionWithWatermarkTimeZone() throws Exception {
+        RowType partitionType = RowType.of(new DataType[] {DataTypes.DATE()}, new String[] {"dt"});
+        Options options = new Options();
+        options.set(CoreOptions.PARTITION_DEFAULT_NAME, "0");
+        options.set(CoreOptions.PARTITION_TIMESTAMP_FORMATTER, "yyyy-MM-dd");
+        options.set(CoreOptions.SINK_WATERMARK_TIME_ZONE, "Asia/Shanghai");
+        options.set(FlinkConnectorOptions.PARTITION_TIME_INTERVAL, timeInterval);
+        options.set(FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE, idleTime);
+        PartitionMarkDoneTrigger trigger =
+                PartitionMarkDoneTrigger.create(
+                        new CoreOptions(options),
+                        partitionType,
+                        false,
+                        new MemoryBackendStateStore());
+
+        // Epoch day 20148 is 2025-03-01. The day ends at midnight in Shanghai.
+        String partition = "dt=20148/";
+        trigger.notifyPartition("dt=0/", 0L);
+        trigger.notifyPartition(partition, 0L);
+        long end = Instant.parse("2025-03-01T16:00:00Z").toEpochMilli();
+        assertThat(trigger.donePartitions(false, end, true)).isEmpty();
+        assertDoneAfterIdleTime(trigger, partition, true, end);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = "Asia/Shanghai")
+    void testDefaultProcessingTimeZone(String watermarkZone) throws Exception {
+        PartitionMarkDoneTrigger trigger = createTrigger(watermarkZone, null, Duration.ofHours(1));
+        long end =
+                LocalDateTime.parse("2025-03-01T11:00")
+                        .atZone(ZoneId.systemDefault())
+                        .toInstant()
+                        .toEpochMilli();
+        assertPartitionEnd(trigger, "pt=2025-03-01 10", false, end);
+    }
+
+    @Test
+    void testRepeatedHour() throws Exception {
+        PartitionMarkDoneTrigger trigger =
+                createTrigger("America/New_York", null, Duration.ofHours(1));
+        String partition = "pt=2025-11-02 01";
+        trigger.notifyPartition(partition, Instant.parse("2025-11-02T05:45:00Z").toEpochMilli());
+        long watermark = Instant.parse("2025-11-02T06:20:00Z").toEpochMilli();
+        assertThat(trigger.donePartitions(false, watermark, true)).isEmpty();
+        long end = Instant.parse("2025-11-02T07:00:00Z").toEpochMilli();
+        assertThat(trigger.donePartitions(false, end, true)).isEmpty();
+        assertDoneAfterIdleTime(trigger, partition, true, end);
+    }
+
+    @Test
+    void testRepeatedHalfHour() throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.PARTITION_TIMESTAMP_FORMATTER, "yyyy-MM-dd HH:mm");
+        options.set(CoreOptions.SINK_WATERMARK_TIME_ZONE, "America/New_York");
+        options.set(FlinkConnectorOptions.PARTITION_TIME_INTERVAL, Duration.ofMinutes(30));
+        options.set(FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE, Duration.ofMinutes(5));
+        PartitionMarkDoneTrigger trigger =
+                PartitionMarkDoneTrigger.create(
+                        new CoreOptions(options), false, new MemoryBackendStateStore());
+
+        String partition = "pt=2025-11-02 01%3A00/";
+        trigger.notifyPartition(partition, Instant.parse("2025-11-02T05:10:00Z").toEpochMilli());
+
+        // The second 01:00-01:30 interval ends at 06:30 UTC.
+        long watermark = Instant.parse("2025-11-02T06:05:00Z").toEpochMilli();
+        assertThat(trigger.donePartitions(false, watermark, true)).isEmpty();
+        long deadline = Instant.parse("2025-11-02T06:35:00Z").toEpochMilli();
+        assertThat(trigger.donePartitions(false, deadline, true)).isEmpty();
+        assertThat(trigger.donePartitions(false, deadline + 1, true)).containsExactly(partition);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "2025-11-02 00,   60, 2025-11-02T05:00:00Z",
+        "2025-11-02 00, 1440, 2025-11-03T05:00:00Z",
+        "2025-03-09 00, 1440, 2025-03-10T04:00:00Z"
+    })
+    void testDaylightSavingTime(String start, long minutes, String end) throws Exception {
+        PartitionMarkDoneTrigger trigger =
+                createTrigger("America/New_York", null, Duration.ofMinutes(minutes));
+        assertPartitionEnd(trigger, "pt=" + start, true, Instant.parse(end).toEpochMilli());
+    }
+
+    private PartitionMarkDoneTrigger createTrigger(
+            String watermarkZone, String processZone, Duration interval) throws Exception {
+        Options options = new Options();
+        options.set(CoreOptions.PARTITION_TIMESTAMP_FORMATTER, "yyyy-MM-dd HH");
+        options.set(FlinkConnectorOptions.PARTITION_TIME_INTERVAL, interval);
+        options.set(FlinkConnectorOptions.PARTITION_IDLE_TIME_TO_DONE, idleTime);
+        if (watermarkZone != null) {
+            options.set(CoreOptions.SINK_WATERMARK_TIME_ZONE, watermarkZone);
+        }
+        if (processZone != null) {
+            options.set(CoreOptions.SINK_PROCESS_TIME_ZONE, processZone);
+        }
+        return PartitionMarkDoneTrigger.create(
+                new CoreOptions(options), false, new MemoryBackendStateStore());
+    }
+
+    private void assertPartitionEnd(
+            PartitionMarkDoneTrigger trigger, String partition, boolean watermark, long end) {
+        trigger.notifyPartition(partition, 0L);
+        assertDoneAfterIdleTime(trigger, partition, watermark, end);
+    }
+
+    private void assertDoneAfterIdleTime(
+            PartitionMarkDoneTrigger trigger, String partition, boolean watermark, long end) {
+        long deadline = end + idleTime.toMillis();
+        assertThat(trigger.donePartitions(false, deadline, watermark)).isEmpty();
+        assertThat(trigger.donePartitions(false, deadline + 1, watermark))
+                .containsExactly(partition);
     }
 
     @Test

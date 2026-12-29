@@ -32,7 +32,7 @@ from pypaimon.catalog.catalog_exception import (
     TableNotExistException
 )
 from pypaimon.catalog.jdbc_catalog import JdbcCatalog, _convert_qmark_placeholders
-from pypaimon.catalog.rest.property_change import PropertyChange
+from pypaimon.catalog.property_change import PropertyChange
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 

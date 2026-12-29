@@ -17,14 +17,14 @@
 
 """Execute a LeRobot scan using Episode metadata as the only Ray datasource."""
 
-from pypaimon.multimodal.lerobot.episode_scan import _EpisodeVideos, _metadata_windows
+from pypaimon.multimodal.lerobot.episode_scan import _episode_videos, _metadata_windows
 from pypaimon.ray.ray_paimon import _require_ray_data
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 
 
 def _resolve_block(batch, *, frames, dataset_id, names, columns, schema):
     """Resolve all views within a worker without shuffling frame rows."""
-    videos = _EpisodeVideos(frames, dataset_id, names, columns, schema)
+    videos = _episode_videos(frames, dataset_id, names, columns, schema)
     for window in _metadata_windows(batch.to_batches()):
         metadata = cast_arrow_read_table(window, schema)
         keys = metadata["episode_index"].to_pylist()

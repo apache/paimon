@@ -18,6 +18,10 @@
 
 from collections import namedtuple
 from copy import copy
+from functools import reduce
+
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.table.source.search_types import (PrimaryKeyVectorSearchSplit, PrimaryKeyVectorScanPlan)
@@ -36,7 +40,6 @@ from pypaimon.execution.python.read.search.global_index_live_row_filter import t
 from pypaimon.execution.python.read.search.vector_search_scan import VectorSearchScan
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.utils.range import Range
-from pypaimon.utils.roaring_bitmap import RoaringBitmap
 
 
 class PrimaryKeyVectorScan(VectorSearchScan):
@@ -247,6 +250,59 @@ def _select_bucket_payloads(split, active, payloads, allow_pruned_sources):
     return current, covered
 
 
+_INTEGER_COMPARISONS = {
+    'equal': pc.equal,
+    'lessThan': pc.less,
+    'lessOrEqual': pc.less_equal,
+    'greaterThan': pc.greater,
+    'greaterOrEqual': pc.greater_equal,
+}
+
+
+def _is_integer_comparison(predicate, schema):
+    if not predicate.literals:
+        return False
+    if predicate.method == 'and':
+        return all(_is_integer_comparison(child, schema) for child in predicate.literals)
+    if predicate.method != 'between' and predicate.method not in _INTEGER_COMPARISONS:
+        return False
+    return (pa.types.is_signed_integer(schema.field(predicate.field).type)
+            and all(type(value) is int and -2 ** 63 <= value < 2 ** 63
+                    for value in predicate.literals))
+
+
+def _integer_mask(predicate, data):
+    if predicate.method == 'and':
+        return reduce(pc.and_kleene, (_integer_mask(child, data) for child in predicate.literals))
+    column = data.column(predicate.field)
+    if predicate.method == 'between':
+        lower, upper = predicate.literals
+        return pc.and_kleene(pc.greater_equal(column, lower), pc.less_equal(column, upper))
+    return _INTEGER_COMPARISONS[predicate.method](column, predicate.literals[0])
+
+
+def _residual_matches(predicate, fields, data):
+    if _is_integer_comparison(predicate, data.schema):
+        # Run the kernels on the file's chunked columns once, even for small read batches.
+        # NULLs and non-matches still consume one live physical position each.
+        mask = _integer_mask(predicate, data)
+        if mask.null_count:
+            mask = mask.fill_null(False)
+        return mask.to_numpy()
+    return (predicate.test(GenericRow([row[field.name] for field in fields], fields))
+            for batch in data.to_batches() for row in batch.to_pylist())
+
+
+def _live_positions(vector, selected):
+    """Return the positions in the selected ranges that the deletion vector keeps."""
+    deleted = vector.bit_map()
+    # The deletion vector may use a 32-bit or a 64-bit bitmap.
+    candidates = type(deleted)()
+    for r in selected:
+        candidates.add_range(r.from_, r.to)
+    return type(deleted).remove_all(candidates, deleted)
+
+
 def _residual_row_ranges(table, predicate, split, candidate_ranges):
     """Evaluate the residual predicate on physical rows before ANN search."""
     from pypaimon.execution.python.read.split_read import _PreloadedDeletionVectorSplit
@@ -279,10 +335,7 @@ def _residual_row_ranges(table, predicate, split, candidate_ranges):
             # Use the same deletion vector for the predicate reader and the
             # physical positions of the rows it returns, in file order.
             vector = DeletionVector.read(table.file_io, deletion_file)
-            candidates = RoaringBitmap()
-            for r in selected:
-                candidates.add_range(r.from_, r.to)
-            live = RoaringBitmap.remove_all(candidates, vector.bit_map())
+            live = _live_positions(vector, selected)
             if live.is_empty():
                 continue
             positions = iter(live)
@@ -294,19 +347,17 @@ def _residual_row_ranges(table, predicate, split, candidate_ranges):
 
         read_split = IndexedSplit(single, selected, None) if ranges is not None else single
         matched = []
-        for batch in reader.to_arrow([read_split]).to_batches():
-            for row in batch.to_pylist():
-                try:
-                    position = next(positions)
-                except StopIteration:
-                    raise ValueError(
-                        "Residual filter row count does not match physical positions.")
-                if residual.test(GenericRow(
-                        [row[field.name] for field in fields], fields)):
-                    if matched and matched[-1].to + 1 == position:
-                        matched[-1] = Range(matched[-1].from_, position)
-                    else:
-                        matched.append(Range(position, position))
+        for matches in _residual_matches(residual, fields, reader.to_arrow([read_split])):
+            try:
+                position = next(positions)
+            except StopIteration:
+                raise ValueError(
+                    "Residual filter row count does not match physical positions.")
+            if matches:
+                if matched and matched[-1].to + 1 == position:
+                    matched[-1] = Range(matched[-1].from_, position)
+                else:
+                    matched.append(Range(position, position))
         try:
             next(positions)
             raise ValueError(

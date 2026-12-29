@@ -102,6 +102,14 @@ public class SparkConnectorOptions {
                             "Whether to discard rows that cannot qualify for a bounded rank before shuffling an "
                                     + "append table. Spark still computes the final rank.");
 
+    public static final ConfigOption<Boolean> COMPACT_DECIMAL_ARITHMETIC_ENABLED =
+            key("decimal.compact-arithmetic.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Evaluate exact compact decimal arithmetic on append table columns using unscaled "
+                                    + "longs. Operations that can round or overflow keep Spark decimal evaluation.");
+
     public static final ConfigOption<Integer> VECTOR_SEARCH_LATERAL_JOIN_PARALLELISM =
             key("vector-search.lateral-join.parallelism")
                     .intType()

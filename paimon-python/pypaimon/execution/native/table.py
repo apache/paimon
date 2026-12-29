@@ -97,12 +97,13 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
     loader = environment.catalog_loader
     if loader is None:
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.execution.native.file_io import RustFileIO
         from pypaimon.filesystem.local_file_io import LocalFileIO
         from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
         from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
         # A custom environment or FileIO can supply metadata outside the path.
         if (type(environment) is not CatalogEnvironment
-                or type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
+                or type(table.file_io) not in (RustFileIO, LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
             return None
         return _options_to_native(table.file_io.properties.to_map())
     if _catalog_metastore(loader) != 'filesystem':
@@ -167,7 +168,7 @@ def _resolved_schema_json(table, *, for_write=False) -> str:
 
 def _validate_native_fuse_binding(table):
     """Find the catalog table whose construction reproduces the bound FileIO."""
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
+    from pypaimon.filesystem.fuse_support import FusePathResolver
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO
@@ -211,32 +212,46 @@ def _native_table(table, *, for_write=False):
     if type(environment) is not CatalogEnvironment or 'table_query_auth' in vars(environment):
         unsupported_native('custom Python catalog environment')
     identifier = _validate_native_fuse_binding(table) or table.identifier
-    file_io_options = _resolved_schema_file_io_options(table)
-    if file_io_options is None and _catalog_metastore(environment.catalog_loader) != 'rest':
-        unsupported_native('this catalog or FileIO')
-    options = _catalog_options(table) if file_io_options is None else file_io_options
-    if for_write:
-        options = _native_write_options(table, options)
+    loader = environment.catalog_loader
+    if loader is None:
+        file_io_options = _resolved_schema_file_io_options(table)
+        if file_io_options is None:
+            unsupported_native('this catalog or FileIO')
+        options = _native_write_options(table, file_io_options) if for_write else file_io_options
+        binding = _resolved_table_cache_binding(table.table_path, options)
+        storage = None if binding is None else (options, binding)
+    else:
+        if _catalog_metastore(loader) not in ('filesystem', 'rest'):
+            unsupported_native('this catalog or FileIO')
+        # Catalog normalization and client lookup belong on the cache miss path.
+        storage = (loader, loader.metastore)
 
-    catalog = _table_catalog(table, options)
-    storage = _storage_key(table, catalog, options)
     # Only noncanonical boolean spellings need a different schema for writing.
     schema = table.table_schema
     normalize = for_write and any(schema.options.get(k, 'false') not in ('true', 'false')
                                   for k in _WRITE_BOOLEAN_OPTIONS)
 
     def load():
-        # A path table opened on a read-only OSS backend needs a writable FileIO.
-        base = None if catalog is None and options != file_io_options else table._native
+        if loader is None:
+            catalog = None
+            properties = options
+            base = None if options != file_io_options else table._native
+        else:
+            properties = _catalog_options(table)
+            if for_write:
+                properties = _native_write_options(table, properties)
+            catalog = _table_catalog(table, properties)
+            base = table._native
         if base is not None and catalog is not None:
             base = base._with_catalog(catalog)
-        if base is None and file_io_options is None:
+        if base is None and _catalog_metastore(loader) == 'rest':
             # A manually constructed table can lack a native handle.
             base = catalog.get_table((identifier.get_database_name(), identifier.get_object_name()))
             if base.location() != table.table_path:
                 raise RuntimeError('Native catalog resolved a different table location')
         if base is None:
-            return _load_filesystem_table(table, catalog, options, _resolved_schema(table, for_write=normalize))
+            return _load_filesystem_table(table, catalog, properties,
+                                          _resolved_schema(table, for_write=normalize))
         branch = table.current_branch()
         if base.branch() != branch:
             base = base.copy({'branch': branch})
@@ -248,22 +263,14 @@ def _native_table(table, *, for_write=False):
     if storage is None:
         native = load()
     else:
-        # Options may be edited in place. Capture them independently of the schema object.
-        key = (storage, identifier.get_full_name(), environment.uuid, table._native,
-               schema, schema.options.copy())
-        native = table._native_handle.get_or_create(key, load, variant=normalize)
+        key = (storage, table.table_path, table.identifier.get_full_name(), table.file_io,
+               identifier.get_full_name(), environment.uuid, table._native, schema)
+        mutable = (schema.options,) if loader is None else (schema.options, loader.context().options.to_map())
+        writable_oss = for_write and str(table.table_path).startswith('oss://')
+        native = table._native_handle.get_or_create(key, load, variant=(normalize, writable_oss), options=mutable)
     if table.current_branch() != 'main' and native.branch() != table.current_branch():
         raise RuntimeError("Native table did not resolve the requested branch")
     return native
-
-
-def _storage_key(table, catalog, options):
-    if catalog is None:
-        binding = _resolved_table_cache_binding(table.table_path, options)
-        if binding is None:
-            return None
-        catalog = tuple(sorted(options.items())), binding
-    return catalog, table.table_path, table.identifier.get_full_name(), table.file_io
 
 
 def _resolved_table_cache_binding(path, options):

@@ -101,9 +101,8 @@ def test_builder_row_id_rejects_unsupported_native_update():
 
     from pypaimon.execution.native.write import builder
     table = Mock(_write=builder)
-    with patch('pypaimon.write.update_validation._authorize_update'), \
-            patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
-                  return_value=None) as prepare, \
+    with patch('pypaimon.execution.native.write.native_update.create_native_update_by_row_id',
+               side_effect=NotImplementedError) as prepare, \
             patch.object(RowIdFileIndex, 'from_table') as python_index:
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
             BatchTableUpdate(table, 'user').new_update_by_row_id()

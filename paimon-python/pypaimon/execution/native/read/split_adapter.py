@@ -40,6 +40,27 @@ class _DataSplit(DataSplit):
         self.bucket_path = split.bucket_path()
         self.total_buckets = split.total_buckets()
 
+    @property
+    def row_count(self):
+        # IndexedSplit owns the selection. Its inner DataSplit reports physical rows.
+        if '_files' not in vars(self) and self._source.row_ranges() is None:
+            return self._source.row_count()
+        return super().row_count
+
+    @property
+    def file_size(self):
+        if '_files' not in vars(self):
+            return self._source.total_size()
+        return super().file_size
+
+    def merged_row_count(self):
+        if (vars(self).keys().isdisjoint(('_files', 'data_deletion_files'))
+                and self._source.row_ranges() is None
+                and self.raw_convertible == self._source.raw_convertible()
+                and self.is_streaming == self._source.is_streaming()):
+            return self._source.merged_row_count()
+        return super().merged_row_count()
+
     @cached_property
     def _partition(self):
         return GenericRowDeserializer.from_bytes(self._source.partition_bytes(), self._partition_fields)
@@ -177,6 +198,10 @@ class NativeRowIdReadIndex:
 
     def take(self, indices):
         return self._index.row_ids_at(indices)
+
+    def take_indices(self, found, requested):
+        import pyarrow as pa
+        return self._index.take_indices(found.combine_chunks(), pa.array(requested, type=pa.int64()))
 
     def select(self, row_ids):
         import pyarrow as pa

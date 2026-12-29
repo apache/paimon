@@ -22,13 +22,13 @@ from unittest.mock import Mock
 
 
 from pypaimon.tests.catalog_errors import raises_catalog_error
-from pypaimon.api.model import (
+from pypaimon.execution.python.rest.model import (
     CreateModelRequest,
     GetModelResponse,
     ListModelsResponse,
 )
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import (
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import (
     AlreadyExistsException,
     NoSuchResourceException,
 )

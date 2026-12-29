@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_commit import create_native_write_table
@@ -107,7 +107,7 @@ def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
-    from pypaimon.catalog.rest.rest_token import RESTToken
+    from pypaimon.execution.python.rest.rest_token import RESTToken
     from pypaimon.execution.native.table import _catalog_options, _native_table
 
     uploads = {}
@@ -340,27 +340,27 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
     captured.copy_with_resolved_schema.return_value = captured
     with patch('pypaimon.execution.native.table._table_catalog', side_effect=AssertionError('reopen')), \
             patch('pypaimon.execution.native.table._native_table', return_value=captured) as restore:
-        result = create_native_write_table(table)
-    if invalid is not None:
-        assert result is None
-        captured.copy_with_resolved_schema.assert_not_called()
-        restore.assert_called_once_with(table, for_write=True)
-        return
-    assert result is captured
+        if invalid is not None:
+            with pytest.raises(NotImplementedError, match='native.enabled=false'):
+                create_native_write_table(table)
+        else:
+            assert create_native_write_table(table) is captured
     restore.assert_called_once_with(table, for_write=True)
     captured.copy_with_resolved_schema.assert_not_called()
+    if invalid is not None:
+        return
     from pypaimon.execution.native.table import _native_table
     assert _native_table(table, for_write=True).schema().options()['query-auth.enabled'] == 'true'
 
 
 @pytest.mark.execution_defaults
 def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_catalog):
-    from pypaimon.execution.native.write.native_update import _native_row_id_table
+    from pypaimon.execution.native.write.native_update import create_native_update
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
     with patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
-        assert _native_row_id_table(table) is create.return_value
+        create_native_update(table, 'test', ['value'])
     create.assert_called_once_with(table)
 
 

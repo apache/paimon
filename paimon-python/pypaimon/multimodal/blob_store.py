@@ -17,7 +17,7 @@
 
 import io
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import BinaryIO, Dict, Iterable, List, Mapping, Optional, Sequence
 from urllib.parse import urlparse
@@ -60,7 +60,6 @@ class BlobObject:
     file_io: object
     range_header: Optional[str] = None
     table_root: Optional[str] = None
-    _table: object = field(default=None, repr=False, compare=False)
 
     @property
     def size(self) -> int:
@@ -75,25 +74,27 @@ class BlobObject:
         return _descriptor_for_range(self.descriptor, self.range_header)
 
     def open(self) -> BinaryIO:
-        from pypaimon.table.table_factory import as_rust_table
         descriptor = self.to_descriptor()
-        if as_rust_table(self._table) is not None:
-            return self._table._open_blob(descriptor)
+        from pypaimon.common.file_io import FileIO
+        if isinstance(self.file_io, FileIO):
+            return self.file_io._open_blob(descriptor, self.table_root)
         return _resolve_blob_ref(self.file_io, self.table_root, descriptor).new_input_stream()
 
     def read(self) -> bytes:
         with self.open() as stream:
             return stream.read()
 
-    def to_presigned_url(self, validity: timedelta) -> str:
+    def to_presigned_url(self, validity: timedelta, *, endpoint: Optional[str] = None) -> str:
         """Create a temporary URL for this object, honoring its selected byte range.
 
         Requires a table-bound object and a FileIO that supports presigning.
+        Set endpoint to a same-region OSS hostname or HTTPS endpoint to override
+        the download address for this call.
         """
         if self.table_root is None:
             raise ValueError("BlobObject must be bound to a table root for presigning.")
         return self.file_io.create_blob_presigned_url(
-            self.table_root, self.to_descriptor(), validity)
+            self.table_root, self.to_descriptor(), validity, endpoint=endpoint)
 
 
 def _resolve_blob_ref(file_io, table_root, descriptor):
@@ -206,7 +207,6 @@ class BlobStore:
             descriptor=info.descriptor,
             columns=info.columns,
             file_io=self._raw_table.file_io,
-            _table=self._raw_table,
             range_header=range,
             table_root=self._raw_table.location(),
         )

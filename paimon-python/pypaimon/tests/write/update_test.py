@@ -111,8 +111,8 @@ def test_partitioned_upsert_and_incremental_update_use_core(tmp_path, stream):
     input_rows = pa.table({'p': ['a', 'c', None], 'id': [1, 1, 1], 'v': [11, 40, 31]}, schema=schema)
     with patch.object(PythonTableUpsert, '_upsert_partition',
                       side_effect=AssertionError('Python partition upsert selected')):
-        messages = (update.upsert_by_arrow_with_key(input_rows, ['id'], 1) if stream
-                    else update.upsert_by_arrow_with_key(input_rows, ['id']))
+        messages = (update.upsert_by_key(input_rows, ['id'], 1) if stream
+                    else update.upsert_by_key(input_rows, ['id']))
     commit = builder.new_commit()
     commit.commit(messages, 1) if stream else commit.commit(messages)
     commit.close()
@@ -447,7 +447,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     builder = table.new_batch_write_builder()
     with patch.object(PythonTableUpsert, '_upsert_partition',
                       side_effect=AssertionError('Python upsert selected')):
-        messages = builder.new_update().upsert_by_arrow_with_key(updates, ['id'])
+        messages = builder.new_update().upsert_by_key(updates, ['id'])
     builder.new_commit().commit(messages)
     builder = table.new_batch_write_builder()
     with patch.object(PythonTableUpsert, '_upsert_row_partition',
@@ -471,7 +471,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     }, schema=schema)
     with patch.object(PythonTableUpsert, '_upsert_partition',
                       side_effect=AssertionError('Python stream selected')):
-        messages = stream.new_update().upsert_by_arrow_with_key(
+        messages = stream.new_update().upsert_by_key(
             stream_updates, ['id'], 77)
     stream.new_commit().commit(messages, 77)
     read_builder = table.new_read_builder()
@@ -490,12 +490,13 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
     more_updates = pa.Table.from_pydict({
         'id': [2, 6], 'age': [26, 60],
     }, schema=schema)
-    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', return_value=None), \
-            patch('pypaimon.execution.native.write.native_update.create_native_update', return_value=None):
+    with patch('pypaimon.execution.native.write.native_update.create_native_upsert', side_effect=NotImplementedError), \
+            patch('pypaimon.execution.native.write.native_update.create_native_update',
+                  side_effect=NotImplementedError):
         with pytest.raises(NotImplementedError, match='native.enabled=false'):
-            builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
+            builder.new_update().upsert_by_key(more_updates, ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot.id
-    messages = builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
+    messages = builder.new_update().upsert_by_key(more_updates, ['id'])
     builder.new_commit().commit(messages)
     read_builder = table.new_read_builder()
     actual = read_builder.new_read().to_arrow(
@@ -515,7 +516,7 @@ def test_upsert_matches_duplicate_source_and_target_keys(tmp_path):
             patch.object(PythonTableUpsert, '_upsert_row_partition',
                          side_effect=AssertionError('retried as Python row upsert')):
         with pytest.raises(RuntimeError, match='core upsert failed'):
-            builder.new_update().upsert_by_arrow_with_key(more_updates, ['id'])
+            builder.new_update().upsert_by_key(more_updates, ['id'])
         with pytest.raises(RuntimeError, match='core upsert failed'):
             builder.new_update().upsert_by_key([GenericRow([2, 27], table.fields)], ['id'])
     assert table.snapshot_manager().get_latest_snapshot().id == snapshot_id

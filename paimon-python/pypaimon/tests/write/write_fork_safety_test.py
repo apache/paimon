@@ -106,7 +106,7 @@ def _operation(tmp_path, operation):
             elif operation == 'predicate-delete':
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
-                factory = 'create_native_predicate_delete'
+                factory = 'create_native_predicate_update'
                 invoke = lambda: updater.delete_by_predicate(None)
         yield invoke, module + factory, pure
 
@@ -142,7 +142,7 @@ def test_permission_wrapper_preserves_fork_error_priority(chain):
     prepare = Mock(side_effect=permission)
     with patch('pypaimon_rust.ForkSafetyError', _ForkSafetyError):
         with pytest.raises(_ForkSafetyError) as raised:
-            prepare_native('write', prepare)
+            prepare_native(prepare)
     assert raised.value is fork
     prepare.assert_called_once()
 

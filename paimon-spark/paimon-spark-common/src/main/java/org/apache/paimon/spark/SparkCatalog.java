@@ -37,6 +37,7 @@ import org.apache.paimon.spark.catalog.SupportView;
 import org.apache.paimon.spark.catalog.functions.FunctionIdentifierConverter;
 import org.apache.paimon.spark.catalog.functions.PaimonFunctions;
 import org.apache.paimon.spark.catalyst.analysis.PaimonGeneratedColumn;
+import org.apache.paimon.spark.util.DefaultValueConverter;
 import org.apache.paimon.spark.utils.CatalogUtils;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
@@ -801,7 +802,8 @@ public class SparkCatalog extends SparkBaseCatalog
                     type,
                     comment,
                     field.metadata().contains(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
-                            ? field.metadata().getString(CURRENT_DEFAULT_COLUMN_METADATA_KEY)
+                            ? DefaultValueConverter.toPaimonDefaultValue(
+                                    field.metadata().getString(CURRENT_DEFAULT_COLUMN_METADATA_KEY))
                             : null,
                     generationExpression);
         }

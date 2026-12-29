@@ -237,6 +237,9 @@ def test_explicit_file_scanner_hooks_survive_backend_selection(search_table, ini
     hook.assert_called_once_with()
     assert '_python_file_scanner' not in vars(scan)
     assert scan._execution._file_scanner() is not scanner
+    delattr(scanner, hook_name)
+    assert scan.plan().snapshot_id != expected.snapshot_id
+    hook.assert_called_once_with()
 
 
 def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table):
@@ -251,7 +254,8 @@ def test_removing_scanner_hook_allows_native_after_reconfiguration(search_table)
     expected = Plan([], 42)
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=expected):
         assert scan.plan().snapshot_id == expected.snapshot_id
-    assert scan._execution._is_native
+    from pypaimon.execution.native.read.plan import NativeTableScan
+    assert isinstance(scan._execution, NativeTableScan)
 
 
 def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(search_table):

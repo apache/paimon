@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import sys
 from contextlib import contextmanager
 
 import pytest
@@ -23,9 +24,9 @@ import pytest
 @contextmanager
 def raises_catalog_error(catalog, python_error, status, **kwargs):
     """Check the Python exception or the status returned by the Rust catalog."""
-    from pypaimon.catalog.rust_catalog import RustCatalog
-
-    if isinstance(catalog, RustCatalog):
+    # A Rust catalog has already loaded its module. Keep Python-only tests independent of it.
+    native = sys.modules.get('pypaimon.execution.native.catalog.rust_catalog')
+    if native is not None and isinstance(catalog, native.RustCatalog):
         from pypaimon_rust import CatalogError
         with pytest.raises(CatalogError, **kwargs) as error:
             yield error

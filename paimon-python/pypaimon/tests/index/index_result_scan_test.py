@@ -252,7 +252,7 @@ def test_de_supplied_result_preserves_explicit_incremental_window(vector_table):
     ('data-evolution', {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}),
 ], indirect=True)
 def test_authorized_scans_ignore_external_raw_index_selections(guarded_table):
-    from pypaimon.api.api_response import AuthTableQueryResponse
+    from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
     from pypaimon.read.plan import Plan
     table, server = guarded_table

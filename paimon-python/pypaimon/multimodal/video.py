@@ -35,8 +35,7 @@ except ImportError:  # Python 3.6
     copy_context = None
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.uri_reader import FileUriReader
-from pypaimon.table.row.blob import Blob, OffsetInputStream, VideoFrameDescriptor
+from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 
 
 _TORCH_AUTOCAST_DEVICE_TYPES = ("cpu", "cuda", "xpu", "ipu", "hpu", "xla", "mps")
@@ -443,8 +442,7 @@ class _RawVideoRemuxSession:
 
         self._release_active()
 
-        reader = self._raw_table.file_io.uri_reader_factory.create(payload.uri)
-        with Blob.from_descriptor(reader, payload).new_input_stream() as stream:
+        with self._raw_table.file_io._open_blob(payload, self._raw_table.table_path) as stream:
             head = stream.read(64)
             if not _is_raw_annexb_prefix(head):
                 return payload
@@ -751,106 +749,6 @@ class _VideoStorageScope:
         return isinstance(other, _VideoStorageScope) and self._file_io is other._file_io
 
 
-class _VideoFileHandle:
-    def __init__(self, stream):
-        self.stream = stream
-        self.leases = weakref.WeakSet()
-        self.failed = False
-
-
-class _VideoFileCursor(io.RawIOBase):
-    """An independent cursor on a pooled Arrow input file."""
-
-    def __init__(self, handle):
-        super().__init__()
-        self._handle = handle
-        self._position = 0
-
-    def readable(self):
-        return True
-
-    def seekable(self):
-        return True
-
-    def tell(self):
-        self._checkClosed()
-        return self._position
-
-    def seek(self, offset, whence=io.SEEK_SET):
-        self._checkClosed()
-        if whence == io.SEEK_CUR:
-            offset += self._position
-        elif whence == io.SEEK_END:
-            offset += self._handle.stream.size()
-        elif whence != io.SEEK_SET:
-            raise ValueError("Invalid seek origin: %s" % whence)
-        if offset < 0:
-            raise ValueError("Negative seek position: %s" % offset)
-        self._position = offset
-        return offset
-
-    def read(self, size=-1):
-        self._checkClosed()
-        stream = self._handle.stream
-        try:
-            remaining = max(0, stream.size() - self._position)
-            size = remaining if size is None or size < 0 else min(size, remaining)
-            data = stream.read_at(size, self._position) if size else b""
-        except Exception:
-            self._handle.failed = True
-            raise
-        self._position += len(data)
-        return data
-
-    def readinto(self, buffer):
-        data = self.read(len(buffer))
-        buffer[:len(data)] = data
-        return len(data)
-
-
-class _PooledVideoInputStream(OffsetInputStream):
-    def readinto(self, buffer):
-        view = memoryview(buffer).cast("B")
-        if view.readonly:
-            raise TypeError("readinto requires a writable buffer")
-        return super().readinto(view)
-
-
-class _VideoFilePool:
-    def __init__(self, capacity):
-        self._capacity = capacity
-        self._handles = OrderedDict()
-
-    def open(self, file_io, path):
-        key = (file_io, path)
-        handle = self._handles.get(key)
-        if handle is not None and handle.failed:
-            if any(not lease.closed for lease in handle.leases):
-                return None
-            self._handles.pop(key)
-            handle.stream.close()
-            handle = None
-        if handle is None:
-            if len(self._handles) >= self._capacity:
-                idle = next((item for item, candidate in self._handles.items()
-                             if all(lease.closed for lease in candidate.leases)), None)
-                if idle is None:
-                    return None
-                self._handles.pop(idle).stream.close()
-            handle = _VideoFileHandle(FileUriReader(file_io).new_input_stream(path))
-            self._handles[key] = handle
-        self._handles.move_to_end(key)
-        cursor = _VideoFileCursor(handle)
-        handle.leases.add(cursor)
-        return cursor
-
-    def close(self):
-        with ExitStack() as close:
-            for handle in self._handles.values():
-                close.callback(handle.stream.close)
-            self._handles.clear()
-
-
 class VideoFrameCollator:
     """Decode frame rows in a DataLoader worker while reusing video sessions.
 
@@ -938,9 +836,7 @@ class VideoFrameCollator:
         if metadata_cache is not None and not isinstance(metadata_cache, VideoMetadataCache):
             raise TypeError("metadata_cache must be a VideoMetadataCache.")
 
-        from pypaimon.table.table_factory import as_rust_table
         raw_table = getattr(table, "raw_table", table)
-        self._table = as_rust_table(raw_table)
         file_io = getattr(raw_table, "file_io", None)
         if file_io is None:
             raise ValueError("table must provide raw_table.file_io or file_io.")
@@ -1170,8 +1066,7 @@ class VideoFrameCollator:
             stream.video_length = descriptor.length
             stream.video_moov_range = (getattr(descriptor, "moov_offset", 0),
                                        getattr(descriptor, "moov_length", 0))
-            read_ranges = (self._table._read_blob_ranges if self._table is not None
-                           else getattr(self.file_io, "read_ranges_coalesced", None))
+            read_ranges = getattr(self.file_io, "read_ranges_coalesced", None)
             if callable(read_ranges):
                 stream.video_read_ranges = lambda ranges: read_ranges(
                     [(descriptor.uri, descriptor.offset + offset, length)
@@ -1195,30 +1090,11 @@ class VideoFrameCollator:
         return decoder
 
     def _open_video_stream(self, descriptor):
-        if self._table is not None:
-            return self._table._open_blob(descriptor)
-        file_io = self.file_io
-        if self._max_cached_video_files and descriptor.uri.endswith(".video"):
-            import pyarrow.fs as pafs
-            from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
-            from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-
-            if type(file_io) is RESTTokenFileIO:
-                file_io = file_io.file_io()
-            # Arrow may raise ImportError for missing optional backends.
-            if isinstance(file_io, PyArrowFileIO) and isinstance(
-                    file_io.filesystem, vars(pafs).get("S3FileSystem", ())):
-                if self._video_file_pool is None:
-                    self._video_file_pool = _VideoFilePool(self._max_cached_video_files)
-                cursor = self._video_file_pool.open(file_io, descriptor.uri)
-                if cursor is not None:
-                    try:
-                        return _PooledVideoInputStream(cursor, descriptor.offset, descriptor.length)
-                    except BaseException:
-                        cursor.close()
-                        raise
+        from pypaimon.common.file_io import FileIO
+        if isinstance(self.file_io, FileIO):
+            return self.file_io._open_video(descriptor, self)
         return Blob.from_file(
-            file_io, descriptor.uri, descriptor.offset, descriptor.length).new_input_stream()
+            self.file_io, descriptor.uri, descriptor.offset, descriptor.length).new_input_stream()
 
     def _collate(self, rows):
         if self.collate_fn is not None:

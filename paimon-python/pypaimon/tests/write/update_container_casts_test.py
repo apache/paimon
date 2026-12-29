@@ -133,8 +133,8 @@ def _apply(table, source, stream, operation):
                         else update.update_by_predicate(predicate, {'value': assignment}, **kwargs))
         elif operation == 'upsert':
             data = pa.table({'id': ids, 'value': chunks})
-            messages = update.upsert_by_arrow_with_key(data, ['id'], 31) if stream else \
-                update.upsert_by_arrow_with_key(data, ['id'])
+            messages = update.upsert_by_key(data, ['id'], 31) if stream else \
+                update.upsert_by_key(data, ['id'])
         else:
             data = pa.table({'id': ids, 'value': chunks})
             kwargs = {'commit_identifier': 31} if stream else {}

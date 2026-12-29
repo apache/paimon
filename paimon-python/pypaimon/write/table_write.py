@@ -39,7 +39,10 @@ class TableWrite:
 
     def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
-        return self._execution.write_arrow(data, bucket)
+        callback = self.write_arrow_batch
+        if getattr(callback, '__func__', None) is TableWrite.write_arrow_batch:
+            return self._execution.write_arrow(data, bucket)
+        return self._execution.write_arrow(data, bucket, write_batch=callback)
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
         return self._execution.write_arrow_batch(data, bucket)
@@ -52,7 +55,7 @@ class TableWrite:
         return self._execution.write_row(row)
 
     def write_pandas(self, dataframe):
-        return self._execution.write_pandas(dataframe)
+        return self._execution.write_pandas(dataframe, write_batch=self.write_arrow_batch)
 
     def with_write_type(self, write_cols: List[str]):
         write_cols = validate_write_columns(write_cols)
