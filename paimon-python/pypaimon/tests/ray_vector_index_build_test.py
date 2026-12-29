@@ -133,8 +133,9 @@ def test_validate_before_empty_plan(table, kwargs, match):
         table.create_index("embedding", "ivf-flat", options=OPTIONS, **kwargs)
 
 
+@pytest.mark.python_only
 def test_reject_non_vector_ray_build(table):
-    with pytest.raises(ValueError, match="only native vector"):
+    with pytest.raises(ValueError, match="only vector"):
         table.create_index("id", "btree", execution="ray")
 
 

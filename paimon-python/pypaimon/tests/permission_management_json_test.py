@@ -18,9 +18,10 @@
 import json
 import unittest
 
-from pypaimon.api.api_request import (GrantPermissionRequest,
-                                      RevokePermissionRequest)
-from pypaimon.api.api_response import ListPermissionsResponse
+from pypaimon.execution.python.rest.api_request import (
+    GrantPermissionRequest, RevokePermissionRequest
+)
+from pypaimon.execution.python.rest.api_response import ListPermissionsResponse
 from pypaimon.common.json_util import JSON
 from pypaimon.management.list_permissions_request import \
     ListPermissionsRequest

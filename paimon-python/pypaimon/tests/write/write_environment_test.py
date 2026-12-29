@@ -27,7 +27,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
-from pypaimon.execution.native.write.native_commit import _rest_catalog_supported
+from pypaimon.execution.native.write.native_commit import create_native_write_table
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 pytestmark = pytest.mark.execution_defaults
@@ -120,7 +120,7 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
 
 
 def _bind_fuse(table, root, cached=False):
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
+    from pypaimon.filesystem.fuse_support import FusePathResolver
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO
 
@@ -142,27 +142,25 @@ def test_builtin_fuse_is_accepted_without_relaxing_custom_file_io(tmp_path, rest
 
     table = _table(tmp_path, rest_client)
     mount = _bind_fuse(table, tmp_path / 'fuse', cached)
-    assert _rest_catalog_supported(table)
+    assert create_native_write_table(table).uuid() == table.catalog_environment.uuid
 
     class CustomFuse(FuseLocalFileIO):
         pass
 
     table.file_io = CustomFuse(table.table_path, str(mount))
-    assert not _rest_catalog_supported(table)
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        create_native_write_table(table)
 
 
 @pytest.mark.parametrize('cached', [False, True])
 @pytest.mark.parametrize('invalid', [None, 'source-uuid', 'target-path', 'target-branch'])
 def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
         tmp_path, rest_client, cached, invalid):
-    from pypaimon.execution.native.write.native_commit import create_native_write_table
-
     original = _table(tmp_path, rest_client)
     _bind_fuse(original, tmp_path / 'fuse', cached)
     original.branch_manager().create_branch('dev')
     table = original.copy_without_time_travel({'branch': 'dev'})
     assert table.catalog_environment.uuid is None
-    assert _rest_catalog_supported(table)
 
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
@@ -201,7 +199,8 @@ def test_copied_fuse_write_requires_original_table(tmp_path, rest_client):
     table.branch_manager().create_branch('dev')
     table = table.copy_without_time_travel({'branch': 'dev'})
     table._native = None
-    assert not _rest_catalog_supported(table)
+    with pytest.raises(NotImplementedError, match='native.enabled=false'):
+        create_native_write_table(table)
 
 
 @native

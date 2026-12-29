@@ -17,29 +17,38 @@
 
 """Adapt already filtered native batches to the existing InternalRow view."""
 
-from pypaimon.common.uri_reader import UriReader
+from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
 from pypaimon.read.reader.field_indices import (
     blob_field_indices, descriptor_field_indices_for_table, vector_field_indices)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
 from pypaimon.table.row.offset_row import OffsetRow
 from pypaimon.table.row.row_kind import RowKind
 
 
-class NativeUriReader(UriReader):
-    def __init__(self, table):
-        self.table = table
-
+class NativeUriReader(FileUriReader):
     def new_input_stream(self, uri):
-        return self.table._open_blob(BlobDescriptor(uri, 0, -1))
+        return self.file_io._open_blob(BlobDescriptor(uri, 0, -1))
 
 
 class _NativeBlobRef(BlobRef):
     def new_input_stream(self):
-        return self.uri_reader.table._open_blob(self.to_descriptor())
+        return self.uri_reader.file_io._open_blob(self.to_descriptor())
+
+
+def native_blob_ref(table, descriptor, ref=None):
+    if ref is not None:
+        from pypaimon.filesystem.local_file_io import LocalFileIO
+        reader = ref.uri_reader
+        if not (type(reader) is HttpUriReader or
+                (type(reader) is NativeUriReader and reader.file_io is table.file_io) or
+                (type(reader) is FileUriReader and
+                 (reader.file_io is table.file_io or type(reader.file_io) is LocalFileIO))):
+            raise NotImplementedError("Custom audio URI readers require native.enabled=false.")
+    return _NativeBlobRef(NativeUriReader(table.file_io), descriptor)
 
 
 def native_rows(batches, table, fields):
+    from pypaimon_rust.data import iter_rows
     # Descriptor options name source fields. Match their physical identity so
     # duplicate output columns and collision suffixes keep the same accessor.
     source = table.fields
@@ -49,7 +58,7 @@ def native_rows(batches, table, fields):
     descriptor_ids = ({source[index].id for index in descriptor_field_indices_for_table(table, source)}
                       if descriptors else set())
 
-    reader = NativeUriReader(table)
+    reader = NativeUriReader(table.file_io)
 
     def decode_blob(raw, descriptor):
         if descriptor or (descriptors and BlobDescriptorSerde.is_descriptor(raw)):
@@ -62,16 +71,7 @@ def native_rows(batches, table, fields):
         descriptor_field_indices={i for i, field in enumerate(fields) if field.id in descriptor_ids},
         vector_field_indices=vector_field_indices(fields))
     for batch in batches:
-        # The caller requests row kind even for snapshot reads, so an empty
-        # user projection still has a physical column preserving its row count.
-        # Use the same MAP/ROW conversion as Python RecordBatchReader, including
-        # NULL containers and list-of-entry dictionaries for MAP values.
-        if len(set(batch.schema.names)) != batch.num_columns:
-            # Arrow permits duplicate result names; Polars requires unique
-            # names. Row access here is positional and retains every copy.
-            batch = batch.rename_columns([str(index) for index in range(batch.num_columns)])
-        rows, _ = RecordBatchReader._batch_rows(batch)
-        for values in rows:
+        for values in iter_rows(batch):
             row.replace(values[1:])
             row.set_row_kind_byte(RowKind.from_string(values[0]).value)
             yield row

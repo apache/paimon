@@ -785,15 +785,10 @@ class TorchReadTest(unittest.TestCase):
             self.assertIsNone(restored._io_session)
         self.assertIs(session, dataset._range_session())
 
-    def test_map_demand_reads_requested_blobs_only(self):
-        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
-        from pypaimon.common.file_io import pread
+    def _map_blob_source(self, identifier):
         from pypaimon.data.generic_variant import GenericVariant
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
-        from pypaimon.globalindex.indexed_split import IndexedSplit
-        from pypaimon.read.query_auth_split import QueryAuthSplit
 
-        identifier = 'default.test_map_demand_blobs'
         schema = Schema(fields=[
             DataField(0, 'id', AtomicType('INT')), DataField(1, 'image', AtomicType('BLOB')),
             DataField(2, 'info', AtomicType('VARIANT'))
@@ -803,13 +798,14 @@ class TorchReadTest(unittest.TestCase):
         table = self.catalog.get_table(identifier).copy({"source.split.target-size": "1 b"})
         variant = GenericVariant.from_python(1)
         info = {'value': variant.value(), 'metadata': variant.metadata()}
+        images = {2: None, 8: b''}
 
         def append(start):
             builder = table.new_batch_write_builder()
             writer, commit = builder.new_write(), builder.new_commit()
             try:
                 writer.write_arrow(pa.Table.from_pylist(
-                    [{'id': i, 'image': None if i == 2 else bytes([i]), 'info': info}
+                    [{'id': i, 'image': images.get(i, bytes([i])), 'info': info}
                      for i in range(start, start + 5)],
                     schema=PyarrowFieldParser.from_paimon_schema(table.fields)))
                 commit.commit(writer.prepare_commit())
@@ -819,6 +815,97 @@ class TorchReadTest(unittest.TestCase):
 
         append(0)
         append(5)
+        return table, info, append
+
+    def test_map_descriptor_cache(self):
+        table, _, append = self._map_blob_source('default.test_map_descriptor_cache')
+        builder = table.new_read_builder().with_projection(['image', 'id'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()[::-1]
+        expected = read.to_arrow(splits).to_pylist()
+        self.assertEqual(b'', expected[3]['image'])
+        self.assertIsNone(expected[7]['image'])
+        io = table.file_io
+        with patch.object(io, 'read_ranges_coalesced', wraps=io.read_ranges_coalesced) as fetch:
+            dataset = read.to_torch(splits, cache_blob_descriptors=True, blob_parallelism=8)
+            self.addCleanup(dataset.close)
+            fetch.assert_not_called()
+            self.assertGreater(dataset.descriptor_cache_bytes, 0)
+            self.assertEqual(['image', 'id'], dataset._data.column_names)
+            self.assertEqual([], dataset.__getitems__([]))
+            with self.assertRaises(IndexError):
+                dataset[len(dataset)]
+            with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('unexpected scan')):
+                positions = [6, 7, 3, 6, -1]
+                loader = DataLoader(dataset, sampler=positions, batch_size=len(positions), collate_fn=list)
+                self.assertEqual([expected[i] for i in positions], next(iter(loader)))
+                self.assertEqual(1, fetch.call_count)
+                self.assertEqual(8, fetch.call_args[0][1])
+                self.assertEqual(expected, dataset[:])
+        append(10)
+        self.assertEqual(expected, dataset[:])
+        self.assertEqual([expected[2]], dataset.get_by_row_ids([expected[2]['id']]))
+        restored = pickle.loads(pickle.dumps(dataset))
+        self.addCleanup(restored.close)
+        self.assertIsNone(restored._io_session)
+        self.assertEqual(expected[-1], restored[-1])
+        with self.assertRaisesRegex(MemoryError, 'descriptor_cache_max_bytes'):
+            read.to_torch(splits, cache_blob_descriptors=True,
+                          descriptor_cache_max_bytes=dataset.descriptor_cache_bytes - 1)
+
+    def test_map_descriptor_cache_blob_only(self):
+        table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_blob_only')
+        builder = table.new_read_builder().with_projection(['image'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()
+        dataset = read.to_torch(splits, cache_blob_descriptors=True)
+        self.addCleanup(dataset.close)
+        bounded = read.to_torch(splits, cache_blob_descriptors=True,
+                                descriptor_cache_max_bytes=dataset.descriptor_cache_bytes)
+        self.addCleanup(bounded.close)
+        self.assertEqual([{'image': None}, {'image': b''}, {'image': b'\x03'}, {'image': None}],
+                         bounded.__getitems__([2, 8, 3, 2]))
+
+    def test_map_descriptor_cache_restrictions(self):
+        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.read.query_auth_split import QueryAuthSplit
+
+        table, _, _ = self._map_blob_source('default.test_map_descriptor_cache_restrictions')
+        builder = table.new_read_builder().with_projection(['image', 'id'])
+        read = builder.new_read()
+        splits = builder.new_scan().plan().splits()
+        auth = TableQueryAuthResult(filter=None, column_masking=None)
+        with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('unexpected scan')):
+            for invalid in (0, -1, True, 2.5):
+                with self.assertRaisesRegex(ValueError, 'descriptor_cache_max_bytes'):
+                    read.to_torch(splits, cache_blob_descriptors=True, descriptor_cache_max_bytes=invalid)
+            with self.assertRaises(ValueError):
+                read.to_torch(splits, descriptor_cache_max_bytes=100)
+            with self.assertRaises(ValueError):
+                read.to_torch(splits, cache_blob_descriptors=1)
+            with self.assertRaises(ValueError):
+                read.to_torch(splits, cache_blob_descriptors=True, streaming=True)
+            for unsupported in ([QueryAuthSplit(splits[0], auth)], [IndexedSplit(splits[0], [Range(0, 1)])],
+                                [splits[0], splits[0]]):
+                with self.assertRaises(ValueError):
+                    read.to_torch(unsupported, cache_blob_descriptors=True)
+            predicate = builder.new_predicate_builder().greater_than('id', 1)
+            for unsupported in (TableRead(table, predicate, table.fields),
+                                TableRead(table, None, table.fields, limit=1),
+                                TableRead(table, None, table.fields, include_row_kind=True),
+                                table.copy({'blob-as-descriptor': 'true'}).new_read_builder().new_read(),
+                                table.copy({'blob-descriptor-field': 'image'}).new_read_builder().new_read(),
+                                table.copy({'query-auth.enabled': 'true'}).new_read_builder().new_read()):
+                with self.assertRaises(ValueError):
+                    unsupported.to_torch(splits, cache_blob_descriptors=True)
+
+    def test_map_demand_reads_requested_blobs_only(self):
+        from pypaimon.common.file_io import pread
+        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.read.query_auth_split import QueryAuthSplit
+
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table, info, append = self._map_blob_source('default.test_map_demand_blobs')
         builder = table.new_read_builder().with_projection(['image', 'id'])
         read = builder.new_read()
         splits = builder.new_scan().plan().splits()
@@ -839,6 +926,20 @@ class TorchReadTest(unittest.TestCase):
             self.assertEqual(4, len(fetch.call_args.args[0]))
             self.assertEqual(64, fetch.call_args.args[1])
             self.assertEqual(expected[1], ds[1])
+        # Only the selected scalar columns survive a request. Images still
+        # have to be read, and position order and duplicates must survive.
+        cache = ds._scalar_cache
+        self.assertEqual(8 * 1024 * 1024, cache.max_size)
+        self.assertGreater(cache.estimated_size, 0)
+        self.assertLessEqual(cache.estimated_size, cache.max_size)
+        with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('repeated scalar scan')), \
+                patch.object(io, 'read_blobs_concurrent', wraps=io.read_blobs_concurrent) as fetch:
+            self.assertEqual([expected[i] for i in positions], ds.__getitems__(positions))
+            fetch.assert_called()
+        self.assertIsNone(pickle.loads(pickle.dumps(ds))._scalar_cache)
+        ds.close()
+        self.assertIsNone(ds._scalar_cache)
+
         # Block both sides until they overlap. A sequential reader must fail
         # the barrier instead of passing on a fast filesystem.
         from threading import Barrier
@@ -858,9 +959,26 @@ class TorchReadTest(unittest.TestCase):
         with patch.object(TableRead, 'to_arrow', scalar), patch.object(io, 'read_blobs_concurrent', images):
             self.assertEqual(expected[1], ds[1])
 
+        # Two concurrent first requests for one scalar file share one load.
+        from concurrent.futures import ThreadPoolExecutor
+        cold = read.to_torch(splits)
+        self.addCleanup(cold.close)
+        start = Barrier(2, timeout=10)
+
+        def first_read(position):
+            start.wait()
+            return cold[position]
+
+        with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=original_arrow) as scans, \
+                ThreadPoolExecutor(2) as pool:
+            self.assertEqual(expected[:2], list(pool.map(first_read, [0, 1])))
+            self.assertEqual(1, scans.call_count)
+        self.assertIsNot(cold._scalar_cache, ds._scalar_cache)
+
         # Older pickles have no session field and do not run __init__.
         legacy_state = ds.__getstate__()
         del legacy_state["_io_session"]
+        del legacy_state["_scalar_cache"]
         restored = type(ds).__new__(type(ds))
         restored.__dict__.update(pickle.loads(pickle.dumps(legacy_state)))
         self.addCleanup(restored.close)
@@ -900,6 +1018,11 @@ class TorchReadTest(unittest.TestCase):
         ds.close()
         self.assertIsNone(ds._io_session)
         self.assertEqual(expected[0], ds[0])
+        self.assertIsNot(cache, ds._scalar_cache)
+        # An entry too large for the budget must not be retained.
+        ds._scalar_cache.resize(1)
+        self.assertEqual(expected[0], ds[0])
+        self.assertEqual(0, ds._scalar_cache.estimated_size)
 
         append(10)
         self.assertEqual(10, len(ds))
@@ -943,6 +1066,7 @@ class TorchReadTest(unittest.TestCase):
         with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as arrow:
             alt = read.to_torch(protected, blob_parallelism=64)
             self.assertEqual(expected[1], alt[1])
+            self.assertIsNone(alt._scalar_cache)
             self.assertIn('image', [field.name for field in arrow.call_args.args[0].read_type])
         with self.assertRaises(ValueError):
             alt.get_by_row_ids([1])
@@ -960,12 +1084,13 @@ class TorchReadTest(unittest.TestCase):
         restricted = [IndexedSplit(splits[0], [Range(1, 2), Range(4, 4)])]
         partial = read.to_torch(restricted)
         self.assertEqual([expected[i] for i in [2, 1, 2]], partial.__getitems__([1, 0, 1]))
+        from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
+        self.assertIsInstance(partial._scalar_cache, _ParquetRowGroupCacheRequest)
         self.assertEqual([by_id[4], by_id[1]], partial.get_by_row_ids(iter([4, 1])))
         with self.assertRaises(KeyError):
             partial.get_by_row_ids([1, 3])
 
-    @parameterized.expand([("materialized", False), ("lazy", True)])
-    def test_map_blob_parallelism(self, name, lazy):
+    def _create_blob_table(self, name):
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 
         schema = Schema(fields=[
@@ -985,15 +1110,60 @@ class TorchReadTest(unittest.TestCase):
         finally:
             writer.close()
             commit.close()
+        return table, rows
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires fork')
+    def test_fork_resets_scalar_cache_and_oss_budget(self):
+        self.catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': False})
+        table, rows = self._create_blob_table('fork')
+        builder = table.new_read_builder()
+        dataset = builder.new_read().to_torch(builder.new_scan().plan().splits())
+        self.addCleanup(dataset.close)
+
+        def read_in_child():
+            # Inherit a warm Dataset, but give the child a different CPU budget.
+            self.assertIs(parent_cache, dataset._scalar_cache)
+            with patch('os.sched_getaffinity', return_value={0}, create=True):
+                self.assertEqual(rows[1], dataset[1])
+            self.assertIsNot(parent_cache, dataset._scalar_cache)
+            self.assertGreater(dataset._scalar_cache.estimated_size, 0)
+            self.assertEqual(os.getpid(), dataset._io_session.pid)
+            self.assertTrue(dataset._io_session.auto_oss)
+            self.assertEqual(8, dataset._io_session.capacity)
+            dataset.close()
+
+        # Use the real local BLOBs with automatic OSS scheduling.
+        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(table.file_io)), \
+                patch('os.sched_getaffinity', return_value={0, 1}, create=True):
+            self.assertEqual(rows[1], dataset[1])
+            parent_cache = dataset._scalar_cache
+            parent_session = dataset._io_session
+            self.assertGreater(parent_cache.estimated_size, 0)
+            self.assertEqual(16, parent_session.capacity)
+            worker = multiprocessing.get_context('fork').Process(target=read_in_child)
+            worker.start()
+            worker.join(15)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+                self.fail('forked Dataset read did not finish')
+            self.assertEqual(0, worker.exitcode)
+            self.assertEqual(rows[0], dataset[0])
+            self.assertIs(parent_cache, dataset._scalar_cache)
+            self.assertIs(parent_session, dataset._io_session)
+
+    @parameterized.expand([("materialized", False), ("lazy", True)])
+    def test_map_blob_parallelism(self, name, lazy):
+        table, rows = self._create_blob_table(name)
         splits = table.new_read_builder().new_scan().plan().splits()
-        # Row-kind projections use the materialized Dataset path.
+        from pypaimon.table.table_factory import is_rust_table
         read = TableRead(table, None, table.fields, include_row_kind=not lazy)
         original = TableRead.to_arrow
         for workers in (None, 1, 8):
             with self.subTest(workers=workers), patch.object(
                     TableRead, 'to_arrow', autospec=True, side_effect=original) as arrow:
                 dataset = read.to_torch(splits, blob_parallelism=workers)
-                self.assertEqual(0 if lazy else 1, arrow.call_count)
+                self.assertEqual(0 if lazy or is_rust_table(table) else 1, arrow.call_count)
                 positions = [-1, 0, -1]
                 result = dataset.__getitems__(positions)
                 self.assertEqual([rows[i] for i in positions],

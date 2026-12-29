@@ -243,6 +243,9 @@ class LocalDiskCacheManager:
         for path, size in to_delete:
             try:
                 os.unlink(path)
+            except FileNotFoundError:
+                # Another worker may have already evicted this block.
+                pass
             except OSError:
                 with self._lock:
                     self._entry_index[path] = size
@@ -601,8 +604,8 @@ class CachingFileIO(FileIO):
     def create_blob_presigned_url(self, *args, **kwargs):
         return self._delegate.create_blob_presigned_url(*args, **kwargs)
 
-    def _presign_video_clip(self, clip, validity, **options):
-        return self._delegate._presign_video_clip(clip, validity, **options)
+    def create_temporary_presigned_blob(self, *args, **kwargs):
+        return self._delegate.create_temporary_presigned_blob(*args, **kwargs)
 
     def write_parquet(self, *args, **kwargs):
         return self._delegate.write_parquet(*args, **kwargs)
@@ -628,9 +631,6 @@ class CachingFileIO(FileIO):
 
 
 def _open_input_stream_with_known_size(file_io, path, file_size):
-    if file_size is not None and file_size > 0:
-        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-        resolved = file_io._get_fileio(path) if isinstance(file_io, ResolvingFileIO) else file_io
-        if isinstance(resolved, CachingFileIO):
-            return resolved._new_input_stream_with_known_size(path, file_size)
+    if isinstance(file_io, CachingFileIO) and file_size is not None and file_size > 0:
+        return file_io._new_input_stream_with_known_size(path, file_size)
     return file_io.new_input_stream(path)

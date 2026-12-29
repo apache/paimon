@@ -22,7 +22,35 @@ import pyarrow
 from pypaimon.common.predicate import _unwrap_encoded_scalar
 from pypaimon.execution.native.read.builder import _predicate_to_native, _with_snapshot
 from pypaimon.execution.native.table import _native_table
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.schema.data_types import DataField, DataTypeParser, PyarrowFieldParser, RowType
+from pypaimon.table.system.system_table import SystemTable
+
+
+class RustSystemTable(SystemTable):
+    """System tables with a schema supplied entirely by Core."""
+
+    def __init__(self, base_table, name):
+        self._name = name
+        super().__init__(base_table)
+
+    def system_table_name(self):
+        return self._name
+
+    def _with_base(self, base):
+        return RustSystemTable(base, self._name)
+
+
+def system_table_type(table):
+    # A declared schema is available before a query grant is issued. The read
+    # itself always goes through SystemRead with the table's authorization.
+    if table._schema is not None and table.base_table.options.query_auth_enabled:
+        return table._schema
+    reader = _native_table(table.base_table).new_system_read(table.system_table_name())
+    return RowType(False, [
+        DataField(field.id(), field.name(), DataTypeParser.parse_data_type(field.data_type()),
+                  field.description(), field.default_value())
+        for field in reader.read_type()
+    ])
 
 
 def read_system_table(read, split):
@@ -36,7 +64,8 @@ def read_system_table(read, split):
     reader.with_projection(output.names)
     if read.limit is not None:
         reader.with_limit(read.limit)
-    return pyarrow.Table.from_batches([reader.read()]).cast(output)
+    result = pyarrow.Table.from_batches([reader.read()])
+    return result if result.schema.equals(output, check_metadata=True) else result.cast(output)
 
 
 def _predicate(predicate, schema):

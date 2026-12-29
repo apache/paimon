@@ -125,8 +125,8 @@ def _upsert(table, source, stream, columns=('value',)):
         update = builder.new_update()
         if columns is not None:
             update.with_update_type(list(columns))
-        messages = (update.upsert_by_arrow_with_key(source, ['key'], 37) if stream
-                    else update.upsert_by_arrow_with_key(source, ['key']))
+        messages = (update.upsert_by_key(source, ['key'], 37) if stream
+                    else update.upsert_by_key(source, ['key']))
     commit = builder.new_commit()
     try:
         commit.commit(messages, 37) if stream else commit.commit(messages)

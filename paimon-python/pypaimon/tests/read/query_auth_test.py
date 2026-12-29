@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1

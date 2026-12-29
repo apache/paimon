@@ -19,6 +19,7 @@
 """Typed split transport for Core's captured row-ID plans."""
 
 
+from dataclasses import replace
 from functools import cached_property
 
 
@@ -45,6 +46,10 @@ def _with_bucket_path(table, split):
 
 
 def native_plan(table, plan):
+    from pypaimon.execution.native.read.plan import captured_plan
+    original = captured_plan(plan)
+    if original is not None:
+        return original
     from pypaimon_rust.datafusion import Plan
     from pypaimon.execution.native.read.split_adapter import plan_split
 
@@ -67,37 +72,49 @@ def python_groups(table, plan):
 class NativeRowIdPlan:
     """Transport Arrow row IDs to Core without reading or replanning files."""
 
-    def __init__(self, table, plan, native=None, groups=None):
+    def __init__(self, table, plan, groups=None):
         self.table = table
-        self.plan = plan
-        self._native = native
+        self._native = create_native_row_id_plan(table, plan)
+        # Keep only the planning counters. Asking a selected plan for stats here
+        # would materialize its Python splits just to count the output files.
+        self._template = replace(plan, _splits=[])
         if groups is not None:
             self.groups = groups
 
+    @property
+    def snapshot_id(self):
+        return self._native.snapshot_id()
+
+    def __len__(self):
+        return len(self._native)
+
+    @property
+    def bucket_count(self):
+        return self._native.bucket_count()
+
     @cached_property
     def groups(self):
-        return python_groups(self.table, self._ensure_native())
+        return python_groups(self.table, self._native)
 
-    def _ensure_native(self):
-        if self._native is None:
-            self._native = create_native_row_id_plan(self.table, self.plan)
-        return self._native
+    @cached_property
+    def plan(self):
+        # A worker doing routing alone never needs Python split wrappers.
+        from pypaimon.execution.native.read.plan import _NativeSplits
+        return replace(self._template, _splits=_NativeSplits(self.table, self._native.plan()))
+
+    def __getstate__(self):
+        return dict(table=self.table, _native=self._native, _template=self._template)
 
     def route(self, row_ids):
-        return self._ensure_native().route(row_ids)
+        return self._native.route(row_ids)
 
     def route_by_bucket(self, row_ids):
-        return self._ensure_native().route_by_bucket(row_ids)
+        return self._native.route_by_bucket(row_ids)
 
     def select(self, row_ids):
-        from pypaimon.execution.native.read.plan import _from_native_plan
-        selected = _from_native_plan(self.table, self._ensure_native().select(row_ids))
-        return self.plan._with_splits(selected.splits())
+        from pypaimon.execution.native.read.plan import _NativeSplits
+        # Workers can select groups without restoring the driver's full scan.
+        return self._template._with_splits(_NativeSplits(self.table, self._native.select(row_ids)))
 
     def for_plan(self, plan, groups):
         return NativeRowIdPlan(self.table, plan, groups=groups)
-
-    def __getstate__(self):
-        state = self.__dict__.copy()
-        state['_native'] = None
-        return state

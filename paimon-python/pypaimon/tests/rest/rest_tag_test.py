@@ -17,7 +17,7 @@
 
 import unittest
 
-from pypaimon.api.api_response import GetTagResponse
+from pypaimon.catalog.metadata import GetTagResponse
 from pypaimon.catalog.catalog_exception import (TableNotExistException,
                                                 TagAlreadyExistException,
                                                 TagNotExistException)

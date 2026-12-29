@@ -34,7 +34,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _BLOB_FINGERPRINT_METADATA = "paimon-blob-descriptor-sha256"
 _BLOB_FINGERPRINT_HEADER = "x-oss-meta-" + _BLOB_FINGERPRINT_METADATA
-_VIDEO_UPLOAD_HEADER = "x-oss-meta-paimon-video-upload-id"
+_UPLOAD_HEADER = "x-oss-meta-paimon-blob-upload-id"
 _BLOB_CONTENT_TYPE = "application/octet-stream"
 _BLOB_COPY_MIN_PART_SIZE = 100 * 1024 * 1024
 _MAX_MULTIPART_UPLOAD_PARTS = 10_000
@@ -42,11 +42,12 @@ _MAX_MULTIPART_UPLOAD_PARTS = 10_000
 
 def create_presigned_url(
         bucket, table_root, descriptor, validity, sse_headers=None,
-        has_security_token=False) -> str:
+        has_security_token=False, *, endpoint=None) -> str:
     """Create a presigned URL with the same object layout as Java Paimon."""
-    endpoint = urlsplit(bucket.endpoint)
-    if endpoint.scheme.lower() != "https" or not endpoint.hostname:
+    configured = urlsplit(bucket.endpoint)
+    if configured.scheme.lower() != "https" or not configured.hostname:
         raise ValueError("OSS BLOB presigning requires an HTTPS endpoint.")
+    signer = _signing_bucket(bucket, endpoint)
     validity_seconds = _validity_seconds(validity, has_security_token)
     source_key = _source_key(table_root, descriptor)
     sse_headers = dict(sse_headers or {})
@@ -73,7 +74,7 @@ def create_presigned_url(
                     "Materialized blob object metadata does not match "
                     "descriptor.")
 
-        return _signed_get(bucket, target_key, validity_seconds)
+        return _signed_get(signer, target_key, validity_seconds)
     except (OSError, ValueError):
         raise
     except Exception as error:
@@ -219,6 +220,20 @@ def _materialize(bucket, source_key, target_key, byte_range, headers, *,
         raise
 
 
+def _signing_bucket(bucket, endpoint):
+    """Use the requested host only for signing, keeping all I/O on the table endpoint."""
+    if endpoint is None:
+        return bucket
+
+    import oss2
+
+    match = re.fullmatch(r"(?:https://)?([a-zA-Z0-9.-]+)/*", endpoint)
+    if not match:
+        raise ValueError("OSS presigning requires an HTTPS endpoint.")
+    return oss2.Bucket(bucket.auth, "https://" + match.group(1), bucket.bucket_name,
+                       session=bucket.session, region=bucket.region)
+
+
 def _signed_get(bucket, key, seconds):
     url = bucket.sign_url("GET", key, seconds, slash_safe=True)
     _validate_presigned_url(bucket, url, key)
@@ -237,7 +252,7 @@ def _validate_presigned_url(bucket, url, target_key):
             "OSS client generated a presigned URL for an invalid target.")
 
 
-def _video_destination(prefix, source_bucket, source_key):
+def _temporary_destination(prefix, source_bucket, source_key):
     if prefix is None:
         return source_bucket, source_key[:source_key.rfind('/') + 1]
     dest = urlsplit(prefix)
@@ -248,19 +263,7 @@ def _video_destination(prefix, source_bucket, source_key):
     return dest.netloc, dest.path.strip("/") + "/"
 
 
-def _video_signer(bucket, internal):
-    """Use the consumer's endpoint while keeping the copy on the worker's endpoint."""
-    import oss2
-
-    region = bucket.region
-    if not region or not re.fullmatch(r"[a-z0-9-]+", region):
-        raise ValueError("Set a valid fs.oss.region to sign video URLs.")
-    endpoint = "https://oss-{}{}.aliyuncs.com".format(region, "-internal" if internal else "")
-    return oss2.Bucket(bucket.auth, endpoint, bucket.bucket_name,
-                       session=bucket.session, region=region)
-
-
-def _delete_video_copy(get_file_io, bucket_name, key, *, version_id=None, upload_marker=None):
+def _delete_temporary_copy(get_file_io, bucket_name, key, *, version_id=None, upload_marker=None):
     import oss2
 
     try:
@@ -271,7 +274,7 @@ def _delete_video_copy(get_file_io, bucket_name, key, *, version_id=None, upload
                 # Completion may have published the object before the client timed out.
                 # A key conflict alone does not establish ownership.
                 target = _head_object_if_exists(bucket, key)
-                if target is None or target.headers.get(_VIDEO_UPLOAD_HEADER) != upload_marker:
+                if target is None or target.headers.get(_UPLOAD_HEADER) != upload_marker:
                     return
                 version_id = target.versionid
             if version_id is None:
@@ -279,48 +282,55 @@ def _delete_video_copy(get_file_io, bucket_name, key, *, version_id=None, upload
             else:
                 bucket.delete_object(key, params={"versionId": version_id})
     except Exception:
-        _LOGGER.warning("Video cleanup failed. Check deletion permissions and the staging prefix lifecycle.")
+        _LOGGER.warning("Temporary blob cleanup failed. Check deletion permissions and the staging prefix lifecycle.")
 
 
-def presign_video(file_io, clip, validity, *, staging_prefix, internal,
-                  width, height, has_security_token, cleanup_file_io=None):
+class PresignedBlob:
+    def __init__(self, url, cleanup):
+        self.url = url
+        self._cleanup = cleanup
+
+    def close(self):
+        if self._cleanup is not None:
+            self._cleanup()
+            self._cleanup = None
+
+
+def create_temporary_presigned_blob(file_io, table_root, descriptor, validity, *, has_security_token,
+                                    header=b"", content_type=_BLOB_CONTENT_TYPE, staging_prefix=None,
+                                    endpoint=None, cleanup_file_io=None):
     """Give each reader its own temporary object so cleanup cannot invalidate other URLs."""
     import oss2
 
-    d = clip.first_frame
     seconds = _validity_seconds(validity, has_security_token)
-    source_key = _source_key(clip.table_root, d)
-    source_bucket = file_io._extract_oss_bucket(d.uri)
-    bucket_name, prefix = _video_destination(staging_prefix, source_bucket, source_key)
-    key = prefix + "_videourl_" + uuid.uuid4().hex + ".mp4"
+    source_key = _source_key(table_root, descriptor)
+    source_bucket = file_io._extract_oss_bucket(descriptor.uri)
+    bucket_name, prefix = _temporary_destination(staging_prefix, source_bucket, source_key)
+    key = prefix + "_tmp_bloburl_" + uuid.uuid4().hex
     marker = uuid.uuid4().hex
-    delete = partial(_delete_video_copy, cleanup_file_io or (lambda: file_io), bucket_name, key)
+    delete = partial(_delete_temporary_copy, cleanup_file_io or (lambda: file_io), bucket_name, key)
 
     session = oss2.Session()
     try:
         src = file_io._create_oss_bucket(session, source_bucket)
         dest = src if bucket_name == source_bucket else file_io._create_oss_bucket(session, bucket_name)
-        signer = _video_signer(dest, internal)
+        signer = _signing_bucket(dest, endpoint)
         head = src.head_object(source_key)
-        _validate_range(d, head.content_length)
+        _validate_range(descriptor, head.content_length)
         etag = head.headers.get("ETag")
         if not etag:
-            raise OSError("Missing source ETag for video range copy.")
-        plan = clip.plan(width=width, height=height)
-        if plan.offset < d.offset or plan.length <= 0 or plan.offset + plan.length > d.offset + d.length:
-            raise ValueError("Copy plan is outside the video payload.")
+            raise OSError("Missing source ETag for blob range copy.")
         headers = dict(file_io._sse_headers())
-        headers.update({"Content-Type": "video/mp4", "x-oss-object-acl": "private", _VIDEO_UPLOAD_HEADER: marker})
-        upload = _materialize(dest, source_key, key, plan, headers, prefix=plan.header,
+        headers.update({"Content-Type": content_type, "x-oss-object-acl": "private", _UPLOAD_HEADER: marker})
+        upload = _materialize(dest, source_key, key, descriptor, headers, prefix=header,
                               source_bucket=source_bucket, source_etag=etag, forbid_overwrite=True,
                               on_complete_error=partial(delete, upload_marker=marker))
         cleanup = partial(delete, version_id=upload.versionid)
         try:
             result = dest.head_object(key)
-            if (result.content_length != len(plan.header) + plan.length
-                    or result.content_type != "video/mp4"):
-                raise OSError("Temporary video size or type mismatch.")
-            return _signed_get(signer, key, seconds), cleanup, plan
+            if result.content_length != len(header) + descriptor.length or result.content_type != content_type:
+                raise OSError("Temporary blob size or type mismatch.")
+            return PresignedBlob(_signed_get(signer, key, seconds), cleanup)
         except BaseException:
             cleanup()
             raise

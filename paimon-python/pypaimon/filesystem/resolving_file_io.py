@@ -44,14 +44,11 @@ class ResolvingFileIO(FileIO):
         uri = urlparse(path)
         return (uri.scheme or 'file', uri.netloc or '')
 
-    def _create_fileio(self, path: str) -> FileIO:
-        return FileIO.get(path, self._options)
-
     def _get_fileio(self, path: str) -> FileIO:
         cache_key = self._cache_key(path)
         fileio = self._fileio_cache.get(cache_key)
         if fileio is None:
-            created = self._create_fileio(path)
+            created = FileIO.get(path, self._options)
             fileio = self._fileio_cache.setdefault(cache_key, created)
             if fileio is not created:
                 created.close()
@@ -107,17 +104,18 @@ class ResolvingFileIO(FileIO):
     def try_to_write_atomic(self, path: str, content: str) -> bool:
         return self._get_fileio(path).try_to_write_atomic(path, content)
 
-    def create_blob_presigned_url(self, table_root, descriptor, validity) -> str:
+    def create_blob_presigned_url(self, table_root, descriptor, validity, *, endpoint=None) -> str:
         return self._get_fileio(descriptor.uri).create_blob_presigned_url(
-            table_root, descriptor, validity)
+            table_root, descriptor, validity, endpoint=endpoint)
 
-    def _presign_video_clip(self, clip, validity, **options):
-        uri = clip.first_frame.uri
+    def create_temporary_presigned_blob(self, table_root, descriptor, validity, **options):
+        uri = descriptor.uri
         resolve = options.get("cleanup_file_io")
         if resolve is not None:
             # Refreshed REST credentials yield a new resolver with its own delegates.
             options["cleanup_file_io"] = lambda: resolve()._get_fileio(uri)
-        return self._get_fileio(uri)._presign_video_clip(clip, validity, **options)
+        return self._get_fileio(uri).create_temporary_presigned_blob(
+            table_root, descriptor, validity, **options)
 
     def get_file_size(self, path: str) -> int:
         return self._get_fileio(path).get_file_size(path)

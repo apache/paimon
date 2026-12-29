@@ -74,6 +74,8 @@ public class AllTableOptionsTableTest extends TableTestBase {
 
     @Test
     public void testAllTableOptionsTable() throws Exception {
+        assertThat(allTableOptionsTable.primaryKeys())
+                .containsExactly("database_name", "table_name", "key");
         List<String> result =
                 read(allTableOptionsTable).stream()
                         .map(Objects::toString)

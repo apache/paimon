@@ -35,8 +35,10 @@ import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Parquet utilities that support to extract the metadata, assert expected stats, etc. */
 public class ParquetUtil {
@@ -64,12 +66,17 @@ public class ParquetUtil {
      * from storage, which is critical for object stores (like OSS/S3) where the file may not be
      * immediately visible after close.
      *
+     * <p>A row group may lack statistics. A null count, or a min and max, that does not cover every
+     * row group is left unset in the result.
+     *
      * @param parquetMetadata the in-memory Parquet metadata (footer)
      * @return result sets as map, key is column name, value is statistics
      */
     public static Map<String, Statistics<?>> extractColumnStats(ParquetMetadata parquetMetadata) {
         List<BlockMetaData> blockMetaDataList = parquetMetadata.getBlocks();
         Map<String, Statistics<?>> resultStats = new HashMap<>();
+        Set<String> unknownNullCounts = new HashSet<>();
+        Set<String> unknownMinMax = new HashSet<>();
         for (BlockMetaData blockMetaData : blockMetaDataList) {
             List<ColumnChunkMetaData> columnChunkMetaDataList = blockMetaData.getColumns();
             for (ColumnChunkMetaData columnChunkMetaData : columnChunkMetaDataList) {
@@ -79,6 +86,14 @@ public class ParquetUtil {
                 }
                 Statistics<?> stats = columnChunkMetaData.getStatistics();
                 String columnName = columnChunkMetaData.getPath().toDotString();
+                if (!stats.isNumNullsSet()) {
+                    unknownNullCounts.add(columnName);
+                }
+                // a column chunk with only nulls has no min and max to miss
+                if (!stats.hasNonNullValue()
+                        && stats.getNumNulls() != columnChunkMetaData.getValueCount()) {
+                    unknownMinMax.add(columnName);
+                }
                 Statistics<?> midStats;
                 if (!resultStats.containsKey(columnName)) {
                     midStats = stats;
@@ -89,7 +104,28 @@ public class ParquetUtil {
                 resultStats.put(columnName, midStats);
             }
         }
+        resultStats.replaceAll(
+                (columnName, stats) ->
+                        dropUnknownStats(
+                                stats,
+                                unknownNullCounts.contains(columnName),
+                                unknownMinMax.contains(columnName)));
         return resultStats;
+    }
+
+    private static Statistics<?> dropUnknownStats(
+            Statistics<?> stats, boolean unknownNullCount, boolean unknownMinMax) {
+        if (!unknownNullCount && !unknownMinMax) {
+            return stats;
+        }
+        Statistics.Builder builder = Statistics.getBuilderForReading(stats.type());
+        if (!unknownNullCount) {
+            builder.withNumNulls(stats.getNumNulls());
+        }
+        if (!unknownMinMax && stats.hasNonNullValue()) {
+            builder.withMin(stats.getMinBytes()).withMax(stats.getMaxBytes());
+        }
+        return builder.build();
     }
 
     /**

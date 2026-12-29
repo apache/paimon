@@ -337,10 +337,8 @@ class PaimonDatasetReader(ABC):
             if isinstance(table_options, CoreOptions)
             else CoreOptions.READ_VIDEO_PREFETCH_MAX_BYTES.default_value()
         )
-        from pypaimon.table.table_factory import as_rust_table
-        video_source = as_rust_table(self._read_table)
-        if video_source is None:
-            video_source = SimpleNamespace(file_io=self._file_io, options=table_options)
+        video_source = SimpleNamespace(
+            file_io=self._file_io, options=table_options)
         self._video_decode_pool = _VideoDecodePool()
         self._video_collators = [
             VideoFrameCollator(
@@ -513,7 +511,7 @@ class PaimonDatasetReader(ABC):
                     _restore_image_blob_sources(image_sources)
                 try:
                     _resolve_image_blobs(
-                        self._read_table if self._read_table is not None else self._file_io,
+                        self._file_io,
                         row_groups,
                         self._image_keys,
                         self.blob_parallelism,
@@ -1520,7 +1518,7 @@ def _local_frame_control_stats(table, dataset_id, columns):
     builder.with_projection(columns)
     plan = builder.new_scan().plan()
     stats = {}
-    with builder.new_read().to_arrow_batch_reader(plan.splits()) as batches:
+    with builder.new_read().to_arrow_batch_reader(plan) as batches:
         for batch in batches:
             for name in columns:
                 values = pc.drop_null(batch[name])
@@ -1750,7 +1748,7 @@ def _merged_source_stats(sources, episodes_table, *, dataset_index=None):
         if legacy_ids:
             builder = episodes_table.new_read_builder().with_projection(["dataset_id", "stats"])
             builder.with_filter(builder.new_predicate_builder().is_in("dataset_id", sorted(legacy_ids)))
-            legacy_rows = builder.new_read().to_arrow(builder.new_scan().plan().splits()).to_pylist()
+            legacy_rows = builder.new_read().to_arrow(builder.new_scan().plan()).to_pylist()
             for row in legacy_rows:
                 if row["dataset_id"] not in legacy_ids or not row["stats"]:
                     continue
@@ -1831,7 +1829,7 @@ def _read_arrow(table, projection=None, predicate=None):
     if predicate is not None:
         builder = builder.with_filter(predicate)
     plan = builder.new_scan().plan()
-    return builder.new_read().to_arrow(plan.splits())
+    return builder.new_read().to_arrow(plan)
 
 
 def _episode_dataset(table, datasets=None, dataset_id=None, _data=None):

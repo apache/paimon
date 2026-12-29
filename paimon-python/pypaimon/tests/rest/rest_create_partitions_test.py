@@ -119,7 +119,7 @@ class RESTCreatePartitionsTest(RESTBaseTest):
         self.rest_catalog.create_partitions(table_name, [old])
 
         # Only the REST wire API returns the created and existing specs.
-        from pypaimon.api.rest_api import RESTApi
+        from pypaimon.execution.python.rest.rest_api import RESTApi
         api = RESTApi(self.rest_catalog.context.options, config_required=False)
         response = api.create_partitions(
             Identifier.from_string(table_name), [old, new], True)

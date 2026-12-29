@@ -21,10 +21,10 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qsl, urlsplit
 
-from pypaimon.api.resource_paths import ResourcePaths
-from pypaimon.api.rest_api import RESTApi
-from pypaimon.api.rest_exception import ForbiddenException
-from pypaimon.api.rest_permission_management import RESTPermissionManagement
+from pypaimon.execution.python.rest.resource_paths import ResourcePaths
+from pypaimon.execution.python.rest.rest_api import RESTApi
+from pypaimon.execution.python.rest.rest_exception import ForbiddenException
+from pypaimon.execution.python.rest.rest_permission_management import RESTPermissionManagement
 from pypaimon.management.list_permissions_request import \
     ListPermissionsRequest
 from pypaimon.management.permission_assignment import PermissionAssignment

@@ -56,7 +56,7 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
         scan = table.new_read_builder().new_scan()
         if unrestricted_auth:
             scan._query_auth_fn = object()
-            stack.enter_context(patch('pypaimon.read.table_scan.authorize', return_value=None))
+            stack.enter_context(patch('pypaimon.execution.python.read.table_scan.authorize', return_value=None))
         scan.with_shard(1, 3).with_row_ranges([Range(1, 4), Range(3, 8)])
         result = getattr(scan, method)()
     plan = result[0] if method == 'scan_with_stats' else result
@@ -89,7 +89,8 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, me
         stack.enter_context(patch.object(
             table.catalog_environment, 'table_query_auth', return_value=object()))
         stack.enter_context(patch(
-            'pypaimon.read.table_scan.authorize', side_effect=AssertionError('Python authorization ran')))
+            'pypaimon.execution.python.read.table_scan.authorize',
+            side_effect=AssertionError('Python authorization ran')))
         native = stack.enter_context(patch(
             'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
         scan = table.new_read_builder().new_scan()

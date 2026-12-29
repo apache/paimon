@@ -131,7 +131,7 @@ def cmd_db_alter(args):
         args: Parsed command line arguments.
     """
     from pypaimon.cli.cli import load_catalog_config, create_catalog
-    from pypaimon.catalog.rest.property_change import PropertyChange
+    from pypaimon.catalog.property_change import PropertyChange
 
     config = load_catalog_config(args.config)
     catalog = create_catalog(config)

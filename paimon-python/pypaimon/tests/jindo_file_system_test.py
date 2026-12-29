@@ -35,8 +35,8 @@ import pyarrow.parquet as pq
 
 from pyarrow import PythonFile
 from pyarrow.fs import PyFileSystem
-from pypaimon.catalog.rest.rest_token import RESTToken
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.execution.python.rest.rest_token import RESTToken
+from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions

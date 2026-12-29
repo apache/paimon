@@ -754,7 +754,7 @@ def test_snapshot_id_window_earliest_beyond_default_probe(history):
     manager = history.snapshot_manager()
     for snapshot_id in (1, 2):
         history.file_io.delete_quietly(manager.get_snapshot_path(snapshot_id))
-    with patch('pypaimon.snapshot.snapshot_manager.EARLIEST_SNAPSHOT_DEFAULT_RETRY_NUM', 1):
+    with patch('pypaimon.execution.python.snapshot_manager.EARLIEST_SNAPSHOT_DEFAULT_RETRY_NUM', 1):
         assert _read_incremental_options(history, {'incremental-between': '2,3'})[0].snapshot_id == 3
 
 
@@ -829,8 +829,37 @@ def test_incremental_scan_mode_skips_compact_and_overwrite(history):
     assert sorted((row['k'], row['v']) for row in rows) == [(1, 'intermediate'), (3, 'third'), (5, 'fifth')]
 
 
+@pytest.mark.python_only
 @pytest.mark.parametrize('mode', ['default', 'incremental'])
 def test_incremental_to_auto_tag_is_explicitly_unsupported(catalog, mode):
     table = _table(catalog, 'auto_tag')
     with pytest.raises(NotImplementedError, match='incremental-to-auto-tag'):
         _read_incremental_options(table, {'scan.mode': mode, 'incremental-to-auto-tag': '2026-10-27'})
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('kind', ['pk', 'append', 'evolution'])
+def test_incremental_to_auto_tag_uses_previous_period(catalog, kind):
+    primary = kind == 'pk'
+    options = {'bucket': '1' if primary else '-1'}
+    if kind == 'evolution':
+        options.update({'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    table = _table(catalog, 'tag_diff', primary_key=primary, options=options)
+    for idx, value in enumerate(['before', 'after', 'latest'], 1):
+        rows = [{'k': 1 if primary else idx, 'v': value}]
+        if primary and idx == 1:
+            rows.append({'k': 2, 'v': 'unchanged'})
+        _write(table, 1000 * idx, rows)
+    table.create_tag('2026-10-23', 1)
+    table.create_tag('2026-10-27', 2)
+    for tag in ['2026-10-23', '2026-10-26']:
+        _, rows = _read_incremental_options(table, {'incremental-to-auto-tag': tag})
+        assert rows == []
+    builder = table.copy({'incremental-to-auto-tag': '2026-10-27'}).new_read_builder()
+    plan = builder.new_scan().plan()
+    reader = builder.new_read()
+    assert plan.snapshot_id == 2
+    assert reader.to_arrow(plan)['v'].to_pylist() == ['after']
+    # Inspecting metadata must preserve the before-image used to suppress unchanged keys.
+    assert plan.splits()[0].files
+    assert reader.to_arrow(plan.splits())['v'].to_pylist() == ['after']

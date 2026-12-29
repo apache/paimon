@@ -17,19 +17,22 @@
 """Lossless metadata adaptation for Core file scans."""
 
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.table.row.generic_row import GenericRowDeserializer
 
 
-def manifest_entry(table, entry):
-    partition = GenericRowDeserializer.from_bytes(entry.partition, table.partition_keys_fields)
-    file = data_file(entry.file, table.trimmed_primary_keys_fields)
-    if not file.external_path:
-        file.file_path = canonical_data_file_path(table, partition.values, entry.bucket, file.file_name)
-    return ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file)
+def manifest_entries(table, entries, *, native=None, drop_stats=False):
+    if native is None:
+        native = table._native_table()
+    keys = table.trimmed_primary_keys_fields
+    fields = table.partition_keys_fields
+    result = []
+    for entry, path in zip(entries, native.data_file_paths(entries)):
+        partition = GenericRowDeserializer.from_bytes(entry.partition, fields)
+        file = data_file(entry.file, keys, file_path=path, drop_stats=drop_stats)
+        result.append(ManifestEntry(entry.kind, partition, entry.bucket, entry.total_buckets, file))
+    return result
 
 
 def from_native_file_plan(table, plan):
-    entries = [manifest_entry(table, entry) for entry in plan.files()]
-    return entries, plan.snapshot_id()
+    return manifest_entries(table, plan.files()), plan.snapshot_id()

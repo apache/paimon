@@ -104,6 +104,43 @@ CALL sys.create_global_index(
     `options` => 'full-text.tokenizer=simple,full-text.stem=true,full-text.remove-stop-words=true');
 ```
 
+## compact_global_index
+
+Merge small global index files for adjacent row-ID ranges in the same partition.
+See [Compact Small Index Files](../../multimodal-table/global-index/manage-indexes#compact-small-index-files)
+for supported index types and size limits.
+
+- `table` (required) identifies the target table.
+
+- `index_column` (required) names the indexed column. For a composite BTree index, list the columns in key order, separated by commas.
+
+- `index_type` (required) specifies the existing index type, such as `btree`, `bitmap`, or `fm`.
+
+- `partitions` (optional) limits compaction to the specified partitions. Omit it for all partitions.
+
+- `options` (optional) overrides table options for this call.
+
+**Syntax**
+
+```sql
+CALL [catalog.]sys.compact_global_index(
+    `table` => 'table',
+    `index_column` => 'columnName',
+    `index_type` => 'indexType',
+    `partitions` => 'partitions',
+    `options` => 'key1=value1,key2=value2');
+```
+
+**Example**
+
+```sql
+CALL sys.compact_global_index(
+    `table` => 'default.T',
+    `index_column` => 'name',
+    `index_type` => 'btree',
+    `partitions` => 'pt=p1');
+```
+
 ## drop_global_index
 
 To drop global index files from a table. Arguments:

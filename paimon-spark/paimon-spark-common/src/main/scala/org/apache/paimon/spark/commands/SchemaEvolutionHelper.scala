@@ -23,7 +23,7 @@ import org.apache.paimon.schema.{SchemaMergingUtils, TableSchema}
 import org.apache.paimon.spark.{SparkConnectorOptions, SparkTable, SparkTypeUtils}
 import org.apache.paimon.spark.catalyst.analysis.PaimonOutputResolver
 import org.apache.paimon.spark.schema.SparkSystemColumns
-import org.apache.paimon.spark.util.OptionUtils
+import org.apache.paimon.spark.util.{DefaultValueConverter, OptionUtils}
 import org.apache.paimon.spark.write.SparseUpdateSparkWrite
 import org.apache.paimon.table.FileStoreTable
 import org.apache.paimon.types.{ArrayType => PaimonArrayType, DataType => PaimonType, DataTypeChecks, MapType => PaimonMapType, RowType, VarCharType}
@@ -138,11 +138,32 @@ private[spark] object SchemaEvolutionHelper {
     val target = SparkTypeUtils.fromPaimonRowType(stored)
     val resolved = resolveNullTypes(filtered, Some(target), Nil, caseSensitive)
     val incoming = SparkTypeUtils.toPaimonType(resolved).asInstanceOf[RowType]
-    if (DataTypeChecks.containsDecimal256(stored)) {
+    val restored = if (DataTypeChecks.containsDecimal256(stored)) {
       restoreDecimalTypes(incoming, stored, caseSensitive).asInstanceOf[RowType]
     } else {
       incoming
     }
+    toPaimonDefaultValues(restored, stored, caseSensitive)
+  }
+
+  // Data read from a Paimon table carries the column defaults as SQL, and a column that is added
+  // keeps its default. Existing columns keep the stored one.
+  private def toPaimonDefaultValues(
+      incoming: RowType,
+      stored: RowType,
+      caseSensitive: Boolean): RowType = {
+    def isStored(name: String): Boolean = stored.getFieldNames.asScala.exists(
+      n => if (caseSensitive) n == name else n.equalsIgnoreCase(name))
+    new RowType(
+      incoming.isNullable,
+      incoming.getFields.asScala.map {
+        field =>
+          if (field.defaultValue() == null || isStored(field.name())) field
+          else {
+            field.newDefaultValue(DefaultValueConverter.toPaimonDefaultValue(field.defaultValue()))
+          }
+      }.asJava
+    )
   }
 
   // Spark exposes wide decimals as STRING. Recover the stored type for matching fields only,

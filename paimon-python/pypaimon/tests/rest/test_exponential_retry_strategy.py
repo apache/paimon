@@ -21,7 +21,7 @@ import requests
 from requests.exceptions import ConnectionError, ConnectTimeout, Timeout
 from urllib3.exceptions import NewConnectionError, MaxRetryError
 
-from pypaimon.api.client import ExponentialRetry
+from pypaimon.execution.python.rest.client import ExponentialRetry
 
 
 class TestExponentialRetryStrategy(unittest.TestCase):

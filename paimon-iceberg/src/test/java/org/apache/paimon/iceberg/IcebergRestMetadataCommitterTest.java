@@ -2144,6 +2144,75 @@ public class IcebergRestMetadataCommitterTest {
         return actual;
     }
 
+    @Test
+    public void testAllPartitionKeyTableMatchingBaseSchemaAndEvolution() throws Exception {
+        Path warehouse = new Path(tempDir.toString(), "all_pt_warehouse");
+        FileSystemCatalog paimonCatalog = new FileSystemCatalog(LocalFileIO.create(), warehouse);
+        paimonCatalog.createDatabase("all_pt_db", false);
+        Identifier tableId = Identifier.create("all_pt_db", "t_all_pt");
+
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.FILE_FORMAT.key(), "parquet");
+        options.put(
+                IcebergOptions.METADATA_ICEBERG_STORAGE.key(),
+                IcebergOptions.StorageType.REST_CATALOG.toString());
+        options.put(
+                IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.URI,
+                restCatalog.properties().get(CatalogProperties.URI));
+        options.put(
+                IcebergOptions.REST_CONFIG_PREFIX + CatalogProperties.WAREHOUSE_LOCATION,
+                restCatalog.properties().get(CatalogProperties.WAREHOUSE_LOCATION));
+
+        // Schema with only a partition column at field ID 1 causes createTable() to build base
+        // schema 0 identical to shifted schema 1.
+        org.apache.paimon.schema.Schema schema =
+                new org.apache.paimon.schema.Schema(
+                        Collections.singletonList(new DataField(1, "pt", DataTypes.STRING())),
+                        Collections.singletonList("pt"),
+                        Collections.emptyList(),
+                        options,
+                        null);
+        paimonCatalog.createTable(tableId, schema, false);
+
+        for (String pt : Arrays.asList("p1", "p2")) {
+            FileStoreTable t = (FileStoreTable) paimonCatalog.getTable(tableId);
+            String user = UUID.randomUUID().toString();
+            try (TableWriteImpl<?> write = t.newWrite(user);
+                    TableCommitImpl commit = t.newCommit(user)) {
+                write.write(GenericRow.of(BinaryString.fromString(pt)));
+                commit.commit(1, write.prepareCommit(false, 1));
+            }
+        }
+
+        paimonCatalog.alterTable(
+                tableId,
+                Collections.singletonList(SchemaChange.addColumn("v", DataTypes.INT())),
+                false);
+        FileStoreTable evolved = (FileStoreTable) paimonCatalog.getTable(tableId);
+        String user = UUID.randomUUID().toString();
+        try (TableWriteImpl<?> write = evolved.newWrite(user);
+                TableCommitImpl commit = evolved.newCommit(user)) {
+            write.write(GenericRow.of(BinaryString.fromString("p3"), 99));
+            commit.commit(1, write.prepareCommit(false, 1));
+        }
+
+        Table icebergTable = restCatalog.loadTable(TableIdentifier.of("all_pt_db", "t_all_pt"));
+        assertThat(icebergTable.schemas()).hasSize(2);
+        assertThat(icebergTable.snapshots())
+                .hasSize(3)
+                .allSatisfy(s -> assertThat(icebergTable.schemas()).containsKey(s.schemaId()));
+
+        List<String> rows = new ArrayList<>();
+        try (CloseableIterable<Record> records = IcebergGenerics.read(icebergTable).build()) {
+            for (Record r : records) {
+                rows.add(r.toString());
+            }
+        }
+        assertThat(rows)
+                .containsExactlyInAnyOrder(
+                        "Record(p1, null)", "Record(p2, null)", "Record(p3, 99)");
+    }
+
     private String randomFormat() {
         ThreadLocalRandom random = ThreadLocalRandom.current();
         int i = random.nextInt(3);

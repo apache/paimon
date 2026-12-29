@@ -67,8 +67,8 @@ def _upsert(table, source, stream, columns=('value',)):
                 PythonTableUpsert, '_upsert_partition',
                 side_effect=AssertionError('upsert fell back to Python')))
         update = builder.new_update().with_update_type(list(columns))
-        messages = (update.upsert_by_arrow_with_key(source, ['key'], 17) if stream
-                    else update.upsert_by_arrow_with_key(source, ['key']))
+        messages = (update.upsert_by_key(source, ['key'], 17) if stream
+                    else update.upsert_by_key(source, ['key']))
     commit = builder.new_commit()
     try:
         commit.commit(messages, 17) if stream else commit.commit(messages)

@@ -31,7 +31,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pyarrow.fs as pafs
 
-from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options

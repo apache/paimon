@@ -130,7 +130,9 @@ class TorchDataset(Dataset):
     """
 
     def __init__(self, table_read: TableRead, splits: List[Split], *,
-                 blob_parallelism: Optional[int] = None):
+                 blob_parallelism: Optional[int] = None,
+                 cache_blob_descriptors: bool = False,
+                 descriptor_cache_max_bytes: Optional[int] = None):
         """
         Initialize TorchDataset.
 
@@ -138,7 +140,15 @@ class TorchDataset(Dataset):
             table_read: TableRead instance for reading data
             splits: List of splits to read
             blob_parallelism: Optional BLOB I/O concurrency within each split.
+            cache_blob_descriptors: Preload scalar values and BLOB locations.
+            descriptor_cache_max_bytes: Retained metadata budget (default 64 MiB).
         """
+        if not isinstance(cache_blob_descriptors, bool):
+            raise ValueError("cache_blob_descriptors must be a bool")
+        if descriptor_cache_max_bytes is not None and (
+                not cache_blob_descriptors or type(descriptor_cache_max_bytes) is not int
+                or descriptor_cache_max_bytes < 1):
+            raise ValueError("descriptor_cache_max_bytes requires caching and a positive integer")
         if blob_parallelism is not None and (
                 isinstance(blob_parallelism, bool)
                 or not isinstance(blob_parallelism, int)
@@ -146,15 +156,25 @@ class TorchDataset(Dataset):
             raise ValueError("blob_parallelism must be a positive int or None")
         self._blob_parallelism = blob_parallelism
         self._io_session = None
+        self._scalar_cache = None
         self.table_read = table_read
         self.splits = splits
         self._data = None
         self._row_ids = None
         self._row_id_index = None
-        if self._supports_lazy_row_id_read():
+        lazy = self._supports_lazy_row_id_read()
+        if cache_blob_descriptors and not lazy:
+            raise ValueError("cache_blob_descriptors requires a lazy Data Evolution read")
+        if lazy:
             self._row_id_index = table_read.table._read_builder_type.row_id_index(splits)
             self._row_ids = self._compact_row_id_index()
-            if self._row_ids is None:
+            if cache_blob_descriptors:
+                if self._row_ids is None:
+                    raise ValueError("cache_blob_descriptors requires disjoint ranges without deletions")
+                self._data, self._blob_name, self.descriptor_cache_bytes = (
+                    table_read._reader_type.preload_torch_descriptors(
+                        self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
+            elif self._row_ids is None:
                 row_id_read = TableRead(
                     table_read.table,
                     table_read.predicate,
@@ -188,6 +208,8 @@ class TorchDataset(Dataset):
                             and isinstance(read.table.file_io, OssFileIO))
                 session = range_read_session.RangeReadSession(
                     TableRead._MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
+                # Publish the session only after discarding any inherited cache and in-flight loads.
+                self._scalar_cache = None
                 self._io_session = session
             return session
 
@@ -195,13 +217,14 @@ class TorchDataset(Dataset):
         # Keep pickle's (dict, slots) layout for subclasses, including inherited
         # and name-mangled slots. object.__getstate__ requires Python 3.11.
         from copyreg import _slotnames
-        state = dict(self.__dict__, _io_session=None)
+        state = dict(self.__dict__, _io_session=None, _scalar_cache=None)
         slots = {name: getattr(self, name) for name in _slotnames(type(self))
-                 if name != '_io_session' and hasattr(self, name)}
+                 if name not in ('_io_session', '_scalar_cache') and hasattr(self, name)}
         return (state, slots) if slots else state
 
     def close(self):
-        """Release reusable range readers after the last batch in this process."""
+        """Release range readers and projected columns after the last batch in this process."""
+        self._scalar_cache = None
         session = getattr(self, '_io_session', None)
         if session is not None:
             self._io_session = None
@@ -215,14 +238,7 @@ class TorchDataset(Dataset):
             return False
         if not self.table_read.table.options.data_evolution_enabled():
             return False
-        if self.table_read.include_row_kind:
-            return False
-        if self.table_read.nested_name_paths:
-            return False
-        # Whole-column reads can still have nested result paths.
-        projection = self.table_read.output_projection
-        if (projection is not None and projection.named
-                and any(len(path) > 1 for _, path in projection.columns)):
+        if not self.table_read._reader_type.supports_row_id_projection(self.table_read):
             return False
         if any(self._row_id_is_masked(split) for split in self.splits):
             return False
@@ -313,12 +329,22 @@ class TorchDataset(Dataset):
             return self._data.take(pa.array(
                 normalized, type=pa.int64())).to_pylist()
 
+        if self._data is not None:
+            return self._read_cached_positions(normalized)
         if not isinstance(self._row_ids, pa.Array):
             row_ids = self._row_ids.take(normalized)
         else:
             row_ids = self._row_ids.take(pa.array(
                 normalized, type=pa.int64())).to_pylist()
         return self._read_row_ids(row_ids)
+
+    def _read_cached_positions(self, positions):
+        rows = self._data.take(positions).to_pylist()
+        refs = [row[self._blob_name] for row in rows]
+        payloads = self.table_read._reader_type.read_cached_blobs(self, refs)
+        for row, value in zip(rows, payloads):
+            row[self._blob_name] = value
+        return rows
 
     def get_by_row_ids(self, row_ids) -> List[dict]:
         """Return rows by Paimon ``_ROW_ID``, preserving order and repeats.
@@ -351,8 +377,7 @@ class TorchDataset(Dataset):
 
     def _read_row_ids(self, row_ids):
         unique_ids = set(row_ids)
-        splits = self._row_id_index.select(row_ids)
-        rows = self.table_read._reader_type.read_torch_rows(self, splits, row_ids)
+        rows = self.table_read._reader_type.read_torch_rows(self, row_ids)
         # In-place transforms must not affect other occurrences of the same sample.
         if len(unique_ids) < len(row_ids):
             for i, row_id in enumerate(row_ids):
@@ -361,32 +386,6 @@ class TorchDataset(Dataset):
                 else:
                     rows[i] = deepcopy(rows[i])
         return rows
-
-    def _read_selected_rows(self, splits, row_ids):
-        read_has_row_id = any(
-            field.name == SpecialFields.ROW_ID.name
-            for field in self.table_read.read_type
-        )
-        read_type = list(self.table_read.read_type)
-        if not read_has_row_id:
-            read_type.append(SpecialFields.ROW_ID)
-        batch_read = TableRead(
-            self.table_read.table,
-            self.table_read.predicate,
-            read_type,
-            include_row_kind=self.table_read.include_row_kind,
-        )
-        batch = self._read_batch(batch_read, splits)
-        # Capture physical row IDs before aliases can hide or overwrite them.
-        batch_row_ids = batch.column(SpecialFields.ROW_ID.name)
-        projection = self.table_read.output_projection
-        if projection is None:
-            batch = batch.select([field.name for field in self.table_read.read_type])
-        else:
-            batch = batch.select([path[0] for _, path in projection.columns])
-            batch = batch.rename_columns([alias for alias, _ in projection.columns])
-        positions = self._row_id_index.take_indices(batch_row_ids, row_ids)
-        return batch.take(positions).to_pylist()
 
     def _normalize_index(self, index) -> int:
         index = operator.index(index)

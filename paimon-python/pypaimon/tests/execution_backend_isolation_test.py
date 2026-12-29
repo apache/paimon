@@ -100,7 +100,7 @@ sys.meta_path.insert(0, BlockOtherBackend())
 import pickle
 import pypaimon.multimodal as pm
 from pypaimon import CatalogFactory, Schema, Table
-from pypaimon.table.table_factory import as_rust_table, is_rust_table
+from pypaimon.table.table_factory import is_rust_table
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES, load
 
 db = pm.connect(options={'warehouse': sys.argv[1], 'native.enabled': sys.argv[2]})
@@ -130,7 +130,6 @@ class CustomTable(expected):
 
 custom = CustomTable(table.file_io, table.identifier, table.location(), table.schema())
 assert not is_rust_table(custom)
-assert as_rust_table(custom) is (custom if native else None)
 assert len(db.catalog.list_partitions_paged('default.docs').elements) == 2
 assert table.manifest_file_reader().read_snapshot(table.latest_snapshot())
 for name in SYSTEM_TABLES:

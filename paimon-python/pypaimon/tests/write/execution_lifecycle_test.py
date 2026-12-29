@@ -259,7 +259,7 @@ def test_row_id_updater_does_not_construct_python_updater_or_file_index(tmp_path
     table = _data_evolution_table(tmp_path)
     native_table, builder = _core_builder()
     expected = [_message()]
-    with patch('pypaimon.execution.native.write.native_update._native_row_id_table', return_value=native_table), \
+    with patch('pypaimon.execution.native.write.native_update.create_native_write_table', return_value=native_table), \
             patch('pypaimon.execution.native.write.native_update.from_native_commit_messages', return_value=expected), \
             patch('pypaimon.execution.python.write.table_update_by_row_id.PythonTableUpdateByRowId.__init__',
                   side_effect=AssertionError('Python row-id updater was constructed')), \
@@ -282,7 +282,8 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     native_table, builder = _core_builder()
     expected = [_message()]
     encoded_clause = object()
-    with patch('pypaimon.execution.native.write.native_merge_into._native_row_id_table', return_value=native_table), \
+    with patch('pypaimon.execution.native.write.native_merge_into.create_native_write_table',
+               return_value=native_table), \
             patch('pypaimon.execution.native.write.native_merge_into.encode_merge_clause',
                   return_value=encoded_clause), \
             patch('pypaimon.execution.native.write.native_merge_into.from_native_commit_messages',

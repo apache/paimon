@@ -29,7 +29,8 @@ from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.execution.python.read.split_read import DataEvolutionSplitRead
 from pypaimon.multimodal import MultimodalConnection, VideoClipDescriptor, VideoClipError, VideoFrameDescriptor, connect
-from pypaimon.multimodal.lerobot.episode_clips import _spans, append_video_columns, read_episode_spans
+from pypaimon.execution.python.read.episode_reader import _spans, EpisodeReader, EpisodeVideoIndex, read_episode_spans
+from pypaimon.multimodal.lerobot.episode_clips import append_video_columns
 from pypaimon.multimodal.lerobot.episode_scan import _predicate
 from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import PyarrowFieldParser
@@ -80,7 +81,7 @@ def test_assemble_across_unordered_batches():
     for invalid in ([], spans[:-1], spans + spans[:1], [spans[0]] * 4):
         with pytest.raises(VideoClipError, match="incomplete_frame_sequence"):
             append_video_columns(metadata, invalid, names, [])
-    spans[-1][3][0] = frame(200).serialize()
+    spans[-1].first_frames[0] = frame(200).serialize()
     with pytest.raises(VideoClipError, match="discontinuous"):
         append_video_columns(metadata, spans, names, [])
 
@@ -267,7 +268,7 @@ def test_local_episode_scan(group, monkeypatch):
     plan.assert_not_called()
 
     # Exercise bounded windows even when the frame table has no usable global index.
-    monkeypatch.setattr(episode_scan.EpisodeVideoIndex, "create", lambda *args: None)
+    monkeypatch.setattr(EpisodeVideoIndex, "create", lambda *args: None)
     scan = conn.scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=["camera"])
     with scan.select(["tasks", "episode_index"]).to_arrow_batch_reader(batch_size=1) as reader:
         assert reader.schema.names == ["tasks", "episode_index", "camera"]
@@ -446,17 +447,17 @@ def test_read_episodes_with_ray(group, monkeypatch):
         videos([0, 2]).to_ray()
 
 
+@pytest.mark.python_only
 def test_index_lookup_does_not_read_frame_rows(group, monkeypatch):
-    from pypaimon.multimodal.lerobot import episode_scan
     from pypaimon.ray.episodes import _resolve_block
 
     _, opts, _, _, _, dataset_id = group
     scan = connect(options=opts).scan_lerobot_episodes(
         "robot", dataset_id=dataset_id, video_columns=["camera"]).select(["tasks", "episode_index"])
-    with patch.object(episode_scan.EpisodeVideoIndex, "create", return_value=None):
+    with patch.object(EpisodeVideoIndex, "create", return_value=None):
         expected = scan.to_arrow().sort_by("episode_index")
 
-    monkeypatch.setattr(episode_scan, "read_episode_spans", Mock(side_effect=AssertionError("frame scan")))
+    monkeypatch.setattr(EpisodeReader, "read_episode_spans", Mock(side_effect=AssertionError("frame scan")))
     assert scan.to_arrow().sort_by("episode_index").equals(expected)
     plan = scan._plan(distributed=True)
     metadata = plan.read.to_arrow(plan.splits).sort_by("episode_index")
@@ -464,6 +465,19 @@ def test_index_lookup_does_not_read_frame_rows(group, monkeypatch):
         blocks = _resolve_block(metadata.take(positions), frames=plan.frames, dataset_id=dataset_id,
                                 names=plan.video_columns, columns=plan.columns, schema=plan.schema)
         assert pa.concat_tables(list(blocks)).equals(expected.take(positions))
+
+
+@pytest.mark.execution_defaults
+def test_episode_read_uses_only_native_frame_execution(group, monkeypatch):
+    from pypaimon_rust import data
+    _, options, _, _, _, dataset_id = group
+    scan = connect(options=options).scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=["camera"])
+    monkeypatch.setattr(EpisodeVideoIndex, "create", Mock(side_effect=AssertionError("Python BTree lookup")))
+    monkeypatch.setattr(DataEvolutionSplitRead, "video_indexes", Mock(side_effect=AssertionError("Python split read")))
+    spans = Mock(wraps=data.lerobot_video_spans)
+    monkeypatch.setattr(data, "lerobot_video_spans", spans)
+    assert scan.to_arrow().num_rows == 2
+    spans.assert_called()
 
 
 def test_partial_frame_key_updates_use_current_episode_membership(group):
@@ -483,8 +497,8 @@ def test_partial_frame_key_updates_use_current_episode_membership(group):
     assert VideoClipDescriptor.from_struct(row["camera"]).first_frame.frame_index == 6
 
 
+@pytest.mark.python_only
 def test_truncated_index_uses_regular_reader(group, tmp_path):
-    from pypaimon.multimodal.lerobot.episode_index import EpisodeVideoIndex
 
     _, opts, _, _, _, dataset_id = group
     scan = connect(options=opts).scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=["camera"])
@@ -495,8 +509,9 @@ def test_truncated_index_uses_regular_reader(group, tmp_path):
     assert scan.to_arrow().sort_by("episode_index").equals(expected)
 
 
+@pytest.mark.python_only
 def test_unusable_indexes_fall_back_on_the_pinned_snapshot(group):
-    from pypaimon.multimodal.lerobot import episode_index, episode_scan
+    from pypaimon.execution.python.read import episode_index
 
     _, opts, frames, _, _, dataset_id = group
     conn = connect(options=opts)
@@ -507,7 +522,7 @@ def test_unusable_indexes_fall_back_on_the_pinned_snapshot(group):
     pinned = scan()
     expected = pinned.to_arrow()
     index = episode_index.EpisodeVideoIndex
-    with patch.object(episode_scan, "read_episode_spans", wraps=episode_scan.read_episode_spans) as regular:
+    with patch.object(EpisodeReader, "read_episode_spans", wraps=read_episode_spans) as regular:
         with patch.object(episode_index, "key_indexes_are_fresh", return_value=False):
             assert pinned.to_arrow().equals(expected)
         with patch.object(index, "_entries", return_value=iter(())):
@@ -523,7 +538,6 @@ def test_unusable_indexes_fall_back_on_the_pinned_snapshot(group):
 
 
 def test_index_ranges_check_each_key_and_skip_unselected_gaps():
-    from pypaimon.multimodal.lerobot.episode_index import EpisodeVideoIndex
     from pypaimon.utils.range import Range
 
     metadata = pa.table({

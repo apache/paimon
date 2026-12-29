@@ -89,33 +89,9 @@ class TableUpdate:
     def _row_update(self, columns, commit_identifier):
         return self.table._write.row_update(self, columns, commit_identifier)
 
-    def _upsert_by_arrow_with_key(
-            self, table: pa.Table, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
-        """Shared implementation for ``upsert_by_arrow_with_key``.
-
-        For each row in the input Arrow table:
-
-        * If one or more rows with the same composite ``upsert_keys`` value
-          already exist → update all of them in-place.
-        * Otherwise → append as a new row.
-
-        The public method lives on the concrete subclasses so each can
-        expose the signature appropriate to its mode (batch vs stream).
-
-        Args:
-            table: Input Arrow table containing rows to upsert.
-            upsert_keys: One or more column names forming the composite match key.
-            commit_identifier: Identifier to tag the produced commit messages with.
-
-        Returns:
-            List of :class:`CommitMessage` objects to be committed.
-        """
+    def _upsert_by_key(self, data, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
         return TableUpsertByKey(self.table, self.commit_user, commit_identifier).upsert(
-            table, upsert_keys, self.update_cols)
-
-    def _upsert_by_key(self, rows, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
-        return TableUpsertByKey(self.table, self.commit_user, commit_identifier).upsert_rows(
-            rows, upsert_keys, self.update_cols)
+            data, upsert_keys, self.update_cols)
 
     def _merge_into(self, source: Any, on, when_matched: Sequence, when_not_matched: Sequence,
                     commit_identifier: int) -> List[CommitMessage]:
@@ -132,12 +108,8 @@ class TableUpdate:
         literals or callables receiving one matched logical file group as an
         Arrow table.
         """
-        has_callable = any(callable(value) for value in assignments.values())
-        has_array = any(isinstance(value, (pa.Array, pa.ChunkedArray)) for value in assignments.values())
-        read_columns = tuple(read_columns or ())
-        self._validate_predicate_update(assignments, read_columns, has_callable, has_array)
         operation = self.table._write.predicate_update(
-            self, predicate, assignments, commit_identifier, has_callable, has_array)
+            self, predicate, assignments, commit_identifier, read_columns)
         return operation.update(assignments, read_columns)
 
     def _delete_by_predicate(self, predicate: Optional[Predicate], commit_identifier: int) -> List[CommitMessage]:
@@ -148,10 +120,6 @@ class TableUpdate:
         row_ids = normalize_row_ids(row_ids)
         operation = self.table._write.row_id_delete(self, commit_identifier)
         return operation.delete_by_row_id(row_ids)
-
-    def _validate_predicate_update(self, assignments, read_columns, has_callable, has_array):
-        from pypaimon.write.update_validation import _validate_predicate_update
-        return _validate_predicate_update(self, assignments, read_columns, has_callable, has_array)
 
 
 class BatchTableUpdate(TableUpdate):
@@ -177,21 +145,13 @@ class BatchTableUpdate(TableUpdate):
         """
         return self._row_update(self.update_cols, BATCH_COMMIT_IDENTIFIER).update_by_arrow_batches_with_row_id(tables)
 
-    def upsert_by_arrow_with_key(
-            self, table: pa.Table, upsert_keys: List[str]
-    ) -> List[CommitMessage]:
-        """Upsert rows into an append-only table by one or more key columns."""
-        return self._upsert_by_arrow_with_key(
-            table, upsert_keys, BATCH_COMMIT_IDENTIFIER
-        )
+    def upsert_by_key(self, rows, upsert_keys: List[str]) -> List[CommitMessage]:
+        """Upsert an Arrow table or rows into an append-only table by key."""
+        return self._upsert_by_key(rows, upsert_keys, BATCH_COMMIT_IDENTIFIER)
 
-    def upsert_by_key(
-            self, rows, upsert_keys: List[str]
-    ) -> List[CommitMessage]:
-        """Upsert rows into an append-only table by key columns."""
-        return self._upsert_by_key(
-            rows, upsert_keys, BATCH_COMMIT_IDENTIFIER
-        )
+    def upsert_by_arrow_with_key(self, table: pa.Table, upsert_keys: List[str]) -> List[CommitMessage]:
+        """Backward-compatible Arrow entry point for upsert_by_key."""
+        return self.upsert_by_key(table, upsert_keys)
 
     def update_by_predicate(
             self,
@@ -261,31 +221,18 @@ class StreamTableUpdate(TableUpdate):
         commit_identifier = validate_commit_identifier(commit_identifier)
         return self._update_by_arrow_with_row_id(table, commit_identifier)
 
-    def upsert_by_arrow_with_key(
-            self,
-            table: pa.Table,
-            upsert_keys: List[str],
-            commit_identifier: int,
-    ) -> List[CommitMessage]:
-        """Upsert rows into an append-only table by one or more key columns,
-        tagging the produced commit messages with ``commit_identifier``."""
-        commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._upsert_by_arrow_with_key(
-            table, upsert_keys, commit_identifier
-        )
-
     def upsert_by_key(
-            self,
-            rows,
-            upsert_keys: List[str],
-            commit_identifier: int,
+            self, rows, upsert_keys: List[str], commit_identifier: int,
     ) -> List[CommitMessage]:
-        """Upsert rows into an append-only table by key columns,
-        tagging the produced commit messages with ``commit_identifier``."""
+        """Upsert an Arrow table or rows by key for this stream commit."""
         commit_identifier = validate_commit_identifier(commit_identifier)
-        return self._upsert_by_key(
-            rows, upsert_keys, commit_identifier
-        )
+        return self._upsert_by_key(rows, upsert_keys, commit_identifier)
+
+    def upsert_by_arrow_with_key(
+            self, table: pa.Table, upsert_keys: List[str], commit_identifier: int,
+    ) -> List[CommitMessage]:
+        """Backward-compatible Arrow entry point for upsert_by_key."""
+        return self.upsert_by_key(table, upsert_keys, commit_identifier)
 
     def update_by_predicate(
             self,

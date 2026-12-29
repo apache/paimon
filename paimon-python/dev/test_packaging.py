@@ -199,7 +199,15 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/write/row_kind.py",
             "pypaimon/manifest/reader.py",
             "pypaimon/execution/python/read/search/hybrid_search.py",
-            "pypaimon/ray/vector_index_build.py",
+            "pypaimon/ray/global_index_build.py",
+            "pypaimon/catalog/metadata.py",
+            "pypaimon/execution/python/rest/rest_api.py",
+            "pypaimon/execution/python/rest/rest_token_file_io.py",
+            "pypaimon/execution/python/rest/pvfs.py",
+            "pypaimon/execution/native/file_io.py",
+            "pypaimon/execution/native/read/episode_reader.py",
+            "pypaimon/execution/python/read/episode_reader.py",
+            "pypaimon/execution/python/read/episode_index.py",
             "pypaimon/execution/python/globalindex/btree/btree_index_reader.py",
             "pypaimon/execution/python/globalindex/btree/block_handle.py",
             "pypaimon/execution/python/globalindex/block_compression.py",
@@ -240,6 +248,11 @@ class PackagingTest(unittest.TestCase):
             if name.startswith("pypaimon/execution/") and name.endswith(".py"):
                 self.assertIn(name.split("/")[2], ("python", "native", "__init__.py"))
         internal_aliases = (
+            "pypaimon/ray/vector_index_build.py",
+            "pypaimon/api/rest_api.py",
+            "pypaimon/catalog/rest/rest_token_file_io.py",
+            "pypaimon/multimodal/lerobot/episode_index.py",
+            "pypaimon/read/auth_support.py",
             "pypaimon/write/backend_dispatch.py",
             "pypaimon/read/read_dispatch.py",
             "pypaimon/globalindex/index_dispatch.py",

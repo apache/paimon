@@ -20,7 +20,7 @@
 
 def open_blob(table, descriptor):
     """Open a bounded stream using the storage of the selected table."""
-    return table._open_blob(descriptor)
+    return table.file_io._open_blob(descriptor, table.table_path)
 
 
 def fetch_blob_bodies(
@@ -33,7 +33,6 @@ def fetch_blob_bodies(
     Returned values preserve row and element order and are grouped per column.
     """
     from pypaimon.table.row.blob import BlobDescriptorSerde, BlobViewStruct
-    from pypaimon.table.table import Table
 
     descriptors = []
     targets = []
@@ -70,12 +69,9 @@ def fetch_blob_bodies(
                 append(rows, cell)
 
     if descriptors:
-        if isinstance(source, Table):
-            values = source._read_blob_descriptors(descriptors, parallelism)
-        else:
-            # Standalone tasks can supply a FileIO without a table.
-            from pypaimon.execution.python.read.blob_batch import read_descriptors
-            values = read_descriptors(source, descriptors, parallelism)
+        from pypaimon.common.file_io import FileIO
+        values = (source._read_blob_descriptors(descriptors, parallelism) if isinstance(source, FileIO)
+                  else FileIO._read_blob_descriptors(source, descriptors, parallelism))
         for (row, index, key), value in zip(targets, values):
             row[index] = value if key is ... else (key, value)
     return bodies

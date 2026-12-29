@@ -3828,13 +3828,9 @@ class LeRobotValidationTest(unittest.TestCase):
                 delta_timestamps={"camera": [0.0, 0.1]},
             )
             try:
-                from pypaimon.table.rust_table import RustTable
                 transferred = []
                 file_io = table.raw_table.file_io
-                if isinstance(dataset._read_table, RustTable):
-                    storage, method = dataset._read_table, "_read_blob_ranges"
-                else:
-                    storage, method = file_io, "read_ranges_coalesced"
+                storage, method = file_io, "read_ranges_coalesced"
                 read_ranges = getattr(storage, method)
                 read_file_range = file_io.read_file_range
                 selected = [descriptors[2], camera_b_descriptors[2]]

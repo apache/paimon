@@ -686,7 +686,7 @@ class _PinnedRowIdPlan:
             return arrow.to_pylist()
 
         bodies = fetch_blob_bodies(
-            self._table,
+            self._table.file_io,
             arrow.select(self._body_blob_columns).to_pydict(),
             self._body_blob_columns,
             self._blob_parallelism,

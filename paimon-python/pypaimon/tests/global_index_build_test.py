@@ -249,7 +249,7 @@ class GlobalIndexBuildTest(
             GlobalIndexBuilder(table, 'embedding', 'ivf-pq').build()
         self.assertEqual([], GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}).build())
         with self.assertRaisesRegex(ValueError, "extra_fields requires a centroid-sharded vector index"):
-            GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={})
+            GlobalIndexBuilder(table, 'embedding', 'ivf-pq', options={'sharding': 'range'}, extra_fields={}).build()
 
     def test_centroid_bitmaps_share_the_primary_vector_index_definition(self):
         self._check_centroid_scalar_index_definition(b'B')
@@ -1439,7 +1439,6 @@ class GlobalIndexBuildTest(
         schema_file = table.schema_manager._to_schema_path(legacy_schema.id)
         table.file_io.overwrite_file_utf8(
             schema_file, JSON.to_json(legacy_schema, indent=2))
-        table.schema_manager.schema_cache.pop(legacy_schema.id, None)
 
         legacy_table = self.catalog.get_table(name)
         self.assertEqual(bucket, legacy_table.options.bucket())
@@ -1495,7 +1494,8 @@ class GlobalIndexBuildTest(
                 build_options = {'deletion-vectors.enabled': str(not enabled).lower()}
                 if enabled:
                     with self.assertRaisesRegex(ValueError, 'deletion vectors'):
-                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options)
+                        GlobalIndexBuilder(table, 'name', index_type=FULL_TEXT_IDENTIFIER,
+                                           options=build_options).build()
                 else:
                     self.assertEqual([], GlobalIndexBuilder(
                         table, 'name', index_type=FULL_TEXT_IDENTIFIER, options=build_options).build())

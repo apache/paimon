@@ -43,7 +43,10 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
 from pypaimon.execution.python.globalindex.key_serializer import create_serializer
 from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER
 from pypaimon.execution.python.write.native_full_text_index_writer import NativeFullTextIndexWriter
-from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.common.options.options import Options
+from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.globalindex.vindex_options import VINDEX_IDENTIFIERS, is_multi_vector_type
 from pypaimon.execution.python.globalindex.vindex.vindex_vector_index_writer import (
     ADD_BATCH_SIZE,
     VindexVectorIndexWriter,
@@ -69,11 +72,102 @@ class PythonGlobalIndexBuilder:
         self._table = request._table
         self._index_columns = list(request._index_columns)
         self._index_type = request._index_type
-        self._options = request._options
-        self._core_options = request._core_options
         self._user_options = dict(request._user_options)
+        self._options = Options({**self._table.options.options.to_map(), **self._user_options})
+
+        if (
+            self._index_type not in _SORTED_INDEX_IDENTIFIERS
+            and self._index_type not in _GENERIC_INDEX_IDENTIFIERS
+        ):
+            raise ValueError(
+                "Python global index build currently supports %s and %s, got '%s'."
+                % (
+                    _SORTED_INDEX_IDENTIFIERS,
+                    _GENERIC_INDEX_IDENTIFIERS,
+                    self._index_type,
+                )
+            )
+        if len(self._index_columns) != 1:
+            raise ValueError(
+                "Python global index build currently supports one column, got %s."
+                % self._index_columns
+            )
+        column = self._index_columns[0]
+        self._centroid_sharding = False
+        if self._index_type in VINDEX_IDENTIFIERS:
+            self._options, layout = self._resolve_vector_build_options(column)
+            self._centroid_sharding = layout == "centroid"
+        else:
+            self._options = CoreOptions(self._options).global_index_options(self._index_type, column)
+        self._core_options = CoreOptions(self._options)
+        if not self._table.options.row_tracking_enabled():
+            raise ValueError(
+                "Table '%s' must enable 'row-tracking.enabled=true' before "
+                "creating global index." % self._table.identifier
+            )
+        self._validate_unaware_bucket_table()
+        if self._index_type in _GENERIC_INDEX_IDENTIFIERS:
+            self._validate_generic_index_table()
+        self._multi_vector = (self._index_type in VINDEX_IDENTIFIERS
+                              and is_multi_vector_type(self._table.field_dict[column].type))
+        if self._user_options.get("extra_fields") is not None and not self._centroid_sharding:
+            raise ValueError("extra_fields requires a centroid-sharded vector index.")
+
+    def _resolve_vector_build_options(self, column):
+        # Keep flat procedure overrides separate from the table's field JSON.
+        # A procedure can also replace a field JSON definition in the defaults.
+        table_values = dict(self._table.options.options.to_map())
+        field_keys = CoreOptions._field_index_option_keys(self._index_type, column)
+        for key, value in self._user_options.items():
+            if value is None:
+                table_values.pop(key, None)
+            elif key in field_keys:
+                table_values[key] = value
+        defaults = VectorIndexOptions.resolve(Options(table_values), self._index_type, column).options.to_map()
+        # Rust treats only values introduced by a field declaration as field defaults.
+        declared = {key: value for key, value in defaults.items() if value != table_values.get(key)}
+        explicit_values = {key: value for key, value in self._user_options.items() if value is not None}
+        explicit = VectorIndexOptions.resolve(
+            Options(explicit_values), self._index_type, column, default_metric=False).options.to_map()
+        field_key = "fields.%s.sharding" % column
+        index_key = self._index_type + ".sharding"
+        layout = next((str(value).strip() for value in (
+            explicit.get(field_key), explicit.get(index_key), explicit.get("sharding"),
+            declared.get(field_key), declared.get(index_key), declared.get("sharding"),
+            table_values.get(field_key), table_values.get(index_key),
+        ) if value is not None), "range")
+        if layout not in ("range", "centroid"):
+            raise ValueError("%s must be range or centroid, got %s" % (index_key, layout))
+        return Options({**defaults, **explicit}), layout
+
+    def _validate_unaware_bucket_table(self) -> None:
+        # Global index files live in bucket 0 and are keyed by the table-wide
+        # _ROW_ID, so every index type needs an unaware-bucket table. Check the
+        # table options: caller options only tune the index build.
+        bucket = self._table.options.bucket()
+        if bucket != -1:
+            raise ValueError(
+                "Global index only supports unaware-bucket tables "
+                "(bucket = -1), but table '%s' has bucket = %s."
+                % (self._table.identifier, bucket)
+            )
+
+    def _validate_generic_index_table(self) -> None:
+        if (self._table.options.deletion_vectors_enabled()
+                and not (self._index_type in VINDEX_IDENTIFIERS
+                         and self._table.options.data_evolution_enabled())):
+            raise ValueError(
+                "Global index build with deletion vectors requires a native "
+                "vector index on a data-evolution table. Table '%s', index type '%s'."
+                % (self._table.identifier, self._index_type)
+            )
 
     def build(self, partition_filter, *, execution="local", concurrency=None, ray_remote_args=None):
+        if execution == "ray" and self._index_type not in VINDEX_IDENTIFIERS:
+            raise ValueError("Python Ray index building supports only vector indexes.")
+        if self._centroid_sharding or self._multi_vector:
+            feature = 'Centroid-sharded vector indexes' if self._centroid_sharding else 'MultiVector indexes'
+            raise NotImplementedError('%s require native.enabled and pypaimon-rust.' % feature)
         read_builder = self._table.new_read_builder()
         if partition_filter is not None:
             read_builder = read_builder.with_partition_filter(partition_filter)

@@ -15,11 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import datetime
 import os
 import tempfile
 import unittest
 import shutil
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.types as pa_types
 import ray
@@ -868,6 +870,42 @@ class RayDataTest(unittest.TestCase):
         self.assertEqual(set(rows.keys()), {1, 2})
         self.assertEqual(rows[1]['payload_a'], 10)
         self.assertEqual(rows[2]['payload_a'], 20)
+
+    def test_transformed_dataset_uses_table_types(self):
+        """Values from Ray row and NumPy transforms are stored with the table's types."""
+        from pypaimon.ray import read_paimon, write_paimon
+
+        options = {'warehouse': self.warehouse}
+        pa_schema = pa.schema([
+            ('id', pa.int32()), ('score', pa.float32()), ('day', pa.date32()),
+            ('emb', pa.list_(pa.float32())), ('vec', pa.list_(pa.float32(), 2)),
+        ])
+        for name in ('src', 'rows', 'batches'):
+            self.catalog.create_table('default.typed_' + name, Schema.from_pyarrow_schema(pa_schema), False)
+
+        def embed(batch):
+            ids = batch['id']
+            matrix = np.stack([ids, ids + 0.1], axis=1).astype('float32')
+            return {'id': ids, 'score': matrix[:, 1], 'day': np.full(len(ids), '2024-01-05', 'datetime64[D]'),
+                    'emb': matrix, 'vec': matrix}
+
+        write_paimon(ray.data.range(20).map_batches(embed), 'default.typed_src', options)
+        expected = self._rows('typed_src')
+        self.assertEqual([row['id'] for row in expected], list(range(20)))
+        self.assertEqual(expected[3], {
+            'id': 3, 'score': float(np.float32(3.1)), 'day': datetime.date(2024, 1, 5),
+            'emb': [3.0, float(np.float32(3.1))], 'vec': [3.0, float(np.float32(3.1))]})
+
+        source = read_paimon('default.typed_src', options)
+        write_paimon(source.filter(lambda row: row['id'] < 5), 'default.typed_rows', options)
+        self.assertEqual(self._rows('typed_rows'), expected[:5])
+        write_paimon(source.map_batches(lambda batch: batch), 'default.typed_batches', options)
+        self.assertEqual(self._rows('typed_batches'), expected)
+
+    def _rows(self, name):
+        builder = self.catalog.get_table('default.' + name).new_read_builder()
+        rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+        return rows.sort_by('id').to_pylist()
 
 
 if __name__ == '__main__':

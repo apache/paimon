@@ -111,8 +111,8 @@ def _update(table, schema, stream, operation, columns, before):
                 messages = updater.update_columns(data, columns)
         elif operation == 'upsert':
             data = data.append_column('id', pa.array([1, 3], type=pa.int32())).append_column('pt', ['a', 'b'])
-            messages = (update.upsert_by_arrow_with_key(data, ['id'], 71) if stream
-                        else update.upsert_by_arrow_with_key(data, ['id']))
+            messages = (update.upsert_by_key(data, ['id'], 71) if stream
+                        else update.upsert_by_key(data, ['id']))
         elif operation == 'predicate':
             predicate = update.new_predicate_builder().is_in('id', [1, 3])
             values = {'score': 42, 'embedding': [9.0, 8.0], 'payload': b'new'}

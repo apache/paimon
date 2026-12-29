@@ -18,8 +18,6 @@
 """Engine-independent LeRobot Episode planning and local Arrow execution."""
 
 import json
-import logging
-import struct
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -30,9 +28,8 @@ from pypaimon.multimodal.lerobot.dataset import (
     _read_arrow, _resolve_group_tables, _select_source, _selected_episodes,
 )
 from pypaimon.multimodal.lerobot.episode_clips import (
-    _CLIP, append_video_columns, plan_episode_spans, read_episode_spans,
+    _CLIP, append_video_columns, plan_episode_spans,
 )
-from pypaimon.multimodal.lerobot.episode_index import EpisodeVideoIndex
 from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validate_tag_name
 from pypaimon.read.read_support import _ClosableArrowBatchReader
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
@@ -41,9 +38,6 @@ from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 if TYPE_CHECKING:
     import ray.data
-
-_LOG = logging.getLogger(__name__)
-_INDEX_ERRORS = (OSError, ValueError, IndexError, struct.error)
 
 
 class LeRobotEpisodeScan:
@@ -168,7 +162,7 @@ class _EpisodePlan:
         # bitmap between windows on full scans, never the rows or their descriptors.
         seen = RoaringBitmap64() if remaining is None else None
         if self.video_columns:
-            videos = _EpisodeVideos(self.frames, self.dataset_id, self.video_columns, self.columns, self.schema)
+            videos = _episode_videos(self.frames, self.dataset_id, self.video_columns, self.columns, self.schema)
         with self.read._to_managed_arrow_batch_reader(self.splits, parallelism=1) as reader:
             # Group small metadata batches only when looking up the corresponding frames.
             windows = (_metadata_windows(reader) if self.video_columns else
@@ -193,7 +187,12 @@ class _EpisodePlan:
             raise ValueError(f"Missing Episode indices: {sorted(remaining)[:20]}")
 
 
-class _EpisodeVideos:
+def _episode_videos(frames, dataset_id, names, columns, schema):
+    reader = frames._read_builder_type.episode_reader()
+    return reader(frames, dataset_id, names, columns, schema)
+
+
+class EpisodeVideos:
     """Resolve clips on the reader's node, reusing one index across metadata windows."""
 
     def __init__(self, frames, dataset_id, names, columns, schema):
@@ -201,28 +200,15 @@ class _EpisodeVideos:
         self.dataset_id = dataset_id
         self.names = names
         self.columns = columns
-        self.index = None
-        if {"dataset_from_index", "dataset_to_index"}.issubset(schema.names):
-            try:
-                self.index = EpisodeVideoIndex.create(frames, dataset_id, names)
-            except _INDEX_ERRORS as error:
-                _LOG.debug("Cannot open Episode indexes, using the regular reader: %s", error)
-        # A fallback must not reapply a stale or partially covered source index.
+        # A scan must not reapply a stale or partially covered source index.
         if (frames.options.global_index_column_update_action() == GlobalIndexColumnUpdateAction.IGNORE
                 or frames.options.scalar_scan_search_mode() == GlobalIndexSearchMode.FAST):
             self.frames = frames.copy_without_time_travel({"global-index.enabled": "false"})
 
     def resolve(self, metadata, keys):
-        if self.index is not None:
-            try:
-                result = self.index.lookup(metadata, self.columns)
-                if result is not None:
-                    return result
-            except _INDEX_ERRORS as error:
-                _LOG.debug("Cannot use Episode indexes, using the regular reader: %s", error)
         predicate = _predicate(self.frames, self.dataset_id, keys)
         splits = plan_episode_spans(self.frames, predicate, self.names)
-        spans = read_episode_spans(self.frames, splits, predicate, self.names)
+        spans = self.read_episode_spans(self.frames, splits, predicate, self.names)
         return append_video_columns(metadata, spans, self.names, self.columns)
 
 

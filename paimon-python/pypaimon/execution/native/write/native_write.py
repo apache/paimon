@@ -136,7 +136,9 @@ class NativeTableWrite:
 
     def write_arrow(self, data, bucket=None, *, write_batch=None):
         write_batch = write_batch or self.write_arrow_batch
-        if isinstance(data, pa.RecordBatch):
+        # Preserve per-batch callbacks only for user overrides.
+        if (isinstance(data, pa.RecordBatch)
+                or getattr(write_batch, '__func__', None) is NativeTableWrite.write_arrow_batch):
             return write_batch(data, bucket)
         # Cast a complete format table before writing its first batch.
         from pypaimon_rust import TableType
@@ -189,8 +191,8 @@ class NativeTableWrite:
     def roll_before_group_if_needed(self, row_count):
         if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count <= 0:
             raise ValueError('Group row count must be a positive integer.')
-        # Python's group boundary only affects packed video writers. Native
-        # selection excludes video, so ordinary Parquet/BLOB writes do not roll.
+        # Core detects payload changes across Arrow batches and rolls at the
+        # actual video boundary, independently of a caller's group estimates.
 
     def write_row(self, row):
         values = row_to_named_values(row, self.table.table_schema.fields)

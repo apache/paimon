@@ -124,7 +124,7 @@ def test_empty_native_read_does_not_open_a_reader(tmp_path, method):
 
 
 @pytest.mark.parametrize('failure', [False, True])
-def test_python_bound_all_files_restores_scanner_configuration_on_success_or_failure(failure):
+def test_python_bound_all_files_restores_scanner_configuration_on_success_or_failure(table, failure):
     scanner = SimpleNamespace(skip_level0=True)
     expected = Plan([], 9)
 
@@ -135,13 +135,13 @@ def test_python_bound_all_files_restores_scanner_configuration_on_success_or_fai
         return expected
 
     scanner.scan = scan
-    execution = PythonTableScan(SimpleNamespace(
-        _file_scanner=scanner, _query_auth_fn=None, _authorize=lambda **kwargs: None))
-    if failure:
-        with pytest.raises(OSError, match='planning failed'):
-            execution.plan_all()
-    else:
-        assert execution.plan_all() is expected
+    execution = PythonTableScan(table.new_read_builder().new_scan())
+    with patch.object(execution, '_file_scanner', return_value=scanner):
+        if failure:
+            with pytest.raises(OSError, match='planning failed'):
+                execution.plan_all()
+        else:
+            assert execution.plan_all() is expected
     assert scanner.skip_level0 is True
 
 

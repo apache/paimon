@@ -231,7 +231,6 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         self.assertEqual(list(range(7)), self._read_ids(table))
 
     def test_video_writer_rolls_between_payload_groups(self):
-        self.catalog = self._python_catalog()
         first = os.path.join(self.tempdir, 'first.mp4')
         second = os.path.join(self.tempdir, 'second.mp4')
         with open(first, 'wb') as output:
@@ -251,7 +250,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         )
         data = pa.Table.from_pydict(
             {
-                'id': list(range(5)),
+                'id': list(range(7)),
                 'payload': [
                     VideoFrameDescriptor(
                         first_descriptor.uri,
@@ -268,7 +267,7 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
                         frame,
                     ).serialize()
                     for frame in range(2)
-                ],
+                ] + [None, None],
             },
             schema=self.blob_schema,
         )
@@ -281,9 +280,9 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         normal_rows = sorted(
             f.row_count for f in files if not f.file_name.endswith('.video')
         )
-        self.assertEqual([2, 3], video_rows)
-        self.assertEqual([2, 3], normal_rows)
-        self.assertEqual(list(range(5)), self._read_ids(table))
+        self.assertEqual([1, 1, 2, 3], video_rows)
+        self.assertEqual([1, 1, 2, 3], normal_rows)
+        self.assertEqual(list(range(7)), self._read_ids(table))
 
     def test_video_batches_are_preserved_at_payload_boundaries(self):
         first = BlobDescriptor("file:/first.mp4", 0, 11)
@@ -322,7 +321,6 @@ class DataEvolutionRowRollingTest(unittest.TestCase):
         writer._write_bounded_batches.assert_not_called()
 
     def test_multiple_video_fields_roll_as_episode_aligned_groups(self):
-        self.catalog = self._python_catalog()
         paths = [
             os.path.join(self.tempdir, f'episode-{episode}-{camera}.mp4')
             for episode in range(2)

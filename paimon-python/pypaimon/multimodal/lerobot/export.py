@@ -335,7 +335,7 @@ def _read_source_episodes(table, dataset_id):
     predicate = builder.new_predicate_builder().equal("dataset_id", dataset_id)
     builder.with_filter(predicate)
     plan = builder.new_scan().plan()
-    rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
+    rows = builder.new_read().to_arrow(plan).to_pylist()
     schema = _target_schema(table)
     variant_groups = {
         field.name for field in schema
@@ -535,7 +535,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     stats.update([row[name] for row in rows])
                 if image_keys:
                     images = fetch_blob_bodies(
-                        reader._table, {k: [row[k] for row in rows] for k in image_keys}, image_keys, 4)
+                        reader._table.file_io, {k: [row[k] for row in rows] for k in image_keys}, image_keys, 4)
                 for position, row in enumerate(rows):
                     frame_timestamps.append(row["timestamp"])
                     del row["dataset_id"]

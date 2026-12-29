@@ -72,7 +72,6 @@ class _SelfMergeUpdatePlan:
 
     table: Any
     scan_table: Any
-    file_groups: list
     predicate: Any
     read_type: list
     clauses: List[_NormalizedClause]
@@ -187,12 +186,10 @@ def build_self_merge_update_plan(
     # A packed scan split may contain multiple logical row-id groups. Keep
     # each group intact, but do not materialize unrelated groups together.
     row_id_plan = capture_row_id_plan(scan_table, scan_plan)
-    file_groups = [split for _, _, split in row_id_plan.groups]
     update_schema = build_update_schema(target_pa_schema, update_cols, row_id_name)
     return _SelfMergeUpdatePlan(
         table=table,
         scan_table=scan_table,
-        file_groups=file_groups,
         predicate=scan_predicate,
         read_type=read_builder.read_type(),
         clauses=clauses,
@@ -285,7 +282,7 @@ def distributed_self_merge_update_apply(
     import ray
 
     captured = plan.row_id_plan
-    if not captured.groups:
+    if not captured:
         return [], 0, []
 
     remote_args = dict(ray_remote_args or {})
@@ -306,7 +303,7 @@ def distributed_self_merge_update_apply(
         callable_input_columns=plan.callable_input_columns,
     ))
     group_iter = iter(captured.groups)
-    max_in_flight = max(1, min(num_partitions, len(captured.groups)))
+    max_in_flight = max(1, min(num_partitions, len(captured)))
     pending = set()
     messages = []
     num_updated = 0
@@ -602,15 +599,15 @@ def distributed_update_apply(
     # Recovery can reuse a partition-pruned plan with complete file groups.
     # capture_row_id_plan validates it against the pinned snapshot.
     planner = capture_row_id_plan(scan_table, scan_plan)
-    sorted_first_row_ids = planner.first_row_ids
-    if not sorted_first_row_ids:
+    group_count = len(planner)
+    if not group_count:
         return [], 0, []
 
     num_partitions = _resolve_row_id_num_partitions(
         num_partitions,
         estimated_size_bytes,
         estimated_num_rows,
-        len(sorted_first_row_ids),
+        group_count,
         data_context=data_context,
     )
     if materialize_before_routing:
@@ -624,7 +621,6 @@ def distributed_update_apply(
 
     frid_col = "_FIRST_ROW_ID"
     sentinel_row_id = -1
-    captured_sorted = sorted_first_row_ids
 
     def _assign_frid(batch: pa.Table) -> pa.Table:
         return batch.append_column(frid_col, planner.route(batch.column(row_id_name)))
@@ -688,7 +684,7 @@ def distributed_update_apply(
 
     # One group per target data file; bounded by file count and num_partitions.
     group_partitions = max(
-        1, min(len(captured_sorted), num_partitions)
+        1, min(group_count, num_partitions)
     )
     msgs_ds = with_frid.groupby(
         frid_col, num_partitions=group_partitions
@@ -750,15 +746,15 @@ def distributed_read_by_row_id(
     # The caller pinned the resolved snapshot, including any retained tag metadata.
     from pypaimon.write.row_id_plan import capture_row_id_plan
     planner = capture_row_id_plan(table)
-    sorted_first_row_ids = planner.first_row_ids
-    if not sorted_first_row_ids:
+    group_count = len(planner)
+    if not group_count:
         return None
 
     num_partitions = _resolve_row_id_num_partitions(
         num_partitions,
         estimated_size_bytes,
         estimated_num_rows,
-        len(sorted_first_row_ids),
+        group_count,
         data_context=data_context,
     )
 
@@ -784,7 +780,7 @@ def distributed_read_by_row_id(
 
     map_kwargs = _map_kwargs(ray_remote_args)
     with_frid = row_ids_ds.map_batches(_assign_frid, **map_kwargs)
-    group_partitions = max(1, min(len(sorted_first_row_ids), num_partitions))
+    group_partitions = max(1, min(group_count, num_partitions))
     return with_frid.groupby(frid_col, num_partitions=group_partitions).map_groups(
         _read_group, **map_kwargs
     )
@@ -817,8 +813,8 @@ def distributed_delete_apply(
 
     from pypaimon.write.row_id_plan import capture_row_id_plan
     anchor_info = capture_row_id_plan(scan_table)
-    first_row_ids = anchor_info.first_row_ids
-    if not first_row_ids:
+    unique_group_count = anchor_info.bucket_count
+    if not unique_group_count:
         return [], 0, []
 
     if materialize_before_routing:
@@ -827,8 +823,6 @@ def distributed_delete_apply(
 
     precomputed_info_ref = ray.put(anchor_info)
 
-    bucket_owners = anchor_info.route_by_bucket(pa.array(first_row_ids, type=pa.int64()))
-    unique_group_count = len(set(bucket_owners.to_pylist()))
     group_col = "_DELETE_GROUP_KEY"
 
     def _assign_group(batch: pa.Table) -> pa.Table:

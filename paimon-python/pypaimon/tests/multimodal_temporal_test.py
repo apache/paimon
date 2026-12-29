@@ -302,6 +302,18 @@ class MultimodalTemporalTest(unittest.TestCase):
         self.assertEqual(metadata, pa.concat_tables([first] + remaining))
         self.assertEqual([True], closed)
 
+    @unittest.skipUnless(hasattr(pa, "uuid"), "requires Arrow UUID support")
+    def test_asof_preserves_extension_payload(self):
+        self._require_temporal_binding()
+        source = mock.Mock(_row_ids=pa.array([4]), payload_schema=pa.schema([("value", pa.uuid())]))
+        fetcher = mock.Mock()
+        values = pa.array([b"x" * 16], type=pa.uuid())
+        fetcher.fetch.return_value = pa.table({"value": values})
+        with mock.patch.object(native_temporal, "native_matches", return_value=(pa.array([0, -1]), None)):
+            result, = native_temporal.asof(source, None, fetcher)
+        self.assertEqual(pa.uuid(), result.type)
+        self.assertEqual([values[0].as_py(), None], result.to_pylist())
+
     def test_interpolation_gathers_shared_endpoints_once(self):
         self._require_temporal_binding()
         source = temporal._LinearInterpolationRight.__new__(temporal._LinearInterpolationRight)

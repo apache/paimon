@@ -16,7 +16,7 @@
 # under the License.
 
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -31,22 +31,71 @@ pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
     not native_runtime_available(), reason="Requires the Rust backend")]
 
 
-@pytest.fixture
-def table(tmp_path):
+def _write_table(tmp_path, data, **schema_options):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     catalog.create_database("db", True)
-    schema = pa.schema([("id", pa.int64())])
-    catalog.create_table("db.t", Schema.from_pyarrow_schema(schema), False)
+    catalog.create_table("db.t", Schema.from_pyarrow_schema(data.schema, **schema_options), False)
     table = catalog.get_table("db.t")
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        writer.write_arrow(pa.table({"id": [1]}, schema=schema))
+        writer.write_arrow(data)
         commit.commit(writer.prepare_commit())
     finally:
         writer.close()
         commit.close()
     return table
+
+
+@pytest.fixture
+def table(tmp_path):
+    return _write_table(tmp_path, pa.table({"id": [1]}))
+
+
+def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
+    data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
+    table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
+    snapshot = table.latest_snapshot()
+    manifest = table.manifest_list_reader().read_all(snapshot)[0]
+    reader = table.manifest_file_reader()
+    for read, source in ((reader.read, manifest.file_name), (reader.read_snapshot, snapshot)):
+        for drop_stats in (True, False):
+            stats = read(source, drop_stats=drop_stats)[0].file.key_stats
+            assert [field.name for field in stats.min_values.fields] == ["id"]
+            assert stats.min_values.get_field(0) == 10
+            assert stats.max_values.get_field(0) == 20
+            assert stats.null_counts == [0]
+
+
+def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
+    data = pa.table({"pt": ["a/b", "plain"], "id": [1, 2]})
+    table = _write_table(tmp_path, data, partition_keys=["pt"], options={"bucket": "-1"})
+    snapshot = table.latest_snapshot()
+    native = Mock(wraps=table._native_table())
+    with patch.object(table, "_native_table", return_value=native):
+        entries = table.manifest_file_reader().read_snapshot(snapshot)
+    native.data_file_paths.assert_called_once()
+    assert len(native.data_file_paths.call_args.args[0]) == len(entries) == 2
+    for entry in entries:
+        partition = entry.partition.values[0].replace("/", "%2F")
+        assert entry.file.file_path.endswith(f"/pt={partition}/bucket-0/{entry.file.file_name}")
+
+
+def test_manifest_stats_are_optional_on_both_entry_paths(table):
+    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+    from pypaimon.manifest.schema.simple_stats import SimpleStats
+
+    snapshot = table.snapshot_manager().get_latest_snapshot()
+    manifest = table.manifest_list_reader().read_all(snapshot)[0]
+    reader = table.manifest_file_reader()
+    for read, source in ((reader.read, manifest.file_name), (reader.read_snapshot, snapshot)):
+        with patch.object(DataFileMeta, 'copy_without_stats', side_effect=AssertionError('extra metadata copy')):
+            stripped = read(source)[0].file
+        assert stripped.value_stats is SimpleStats.empty_stats()
+        assert stripped.value_stats_cols == []
+        full = read(source, drop_stats=False)[0].file
+        assert full.file_name == stripped.file_name
+        assert [field.name for field in full.value_stats.min_values.fields] == ['id']
 
 
 def test_managers_share_native_storage(table):
@@ -122,3 +171,76 @@ def test_tag_manager_keeps_the_supplied_snapshot_across_branches(tmp_path):
     tags.create_tag(current, "replaced")
     tags.replace_tag(source, "replaced", time_retained="1d")
     assert tags.get("replaced").trim_to_snapshot() == source
+
+
+def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
+    import pickle
+
+    from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
+    from pypaimon.utils.range import Range
+
+    table = _write_table(tmp_path, pa.table({"id": [10, 20, 30]}), options={
+        "data-evolution.enabled": "true", "row-tracking.enabled": "true", "bucket": "-1"})
+    builder = table.new_read_builder()
+    plan = builder.new_scan().with_row_ranges([Range(0, 1)]).plan()
+    reader = builder.new_read()
+    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+               side_effect=AssertionError("materialized Python splits")):
+        restored = pickle.loads(pickle.dumps(plan))
+        assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]
+        with reader.to_arrow_batch_reader(restored) as batches:
+            assert next(batches)["id"].to_pylist() == [10, 20]
+    assert restored.stats() == plan.stats()
+    splits = restored.splits()
+    splits[0].row_ranges()[:] = [Range(1, 1)]
+    assert splits[0].row_count == 1
+    assert reader.to_arrow(splits)["id"].to_pylist() == [20]
+    assert reader.to_arrow(restored)["id"].to_pylist() == [20]
+    assert reader.to_arrow(pickle.loads(pickle.dumps(restored)))["id"].to_pylist() == [20]
+    assert NativeRowIdReadIndex(splits).take([0]) == [1]
+
+
+def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):
+    snapshot = table.latest_snapshot()
+    with patch('pypaimon.catalog.catalog_environment.CatalogEnvironment.snapshot_commit',
+               side_effect=AssertionError("Python publisher")):
+        with table.new_snapshot_commit() as publisher:
+            assert not publisher.commit(None, snapshot, [])
+    assert table.snapshot_manager().list_snapshots(limit=0) == []
+    assert [s.id for s in table.snapshot_manager().list_snapshots(limit=1)] == [1]
+    with pytest.raises(ValueError, match="pinned"):
+        table.copy_with_snapshot(snapshot).new_snapshot_commit()
+
+
+def test_blob_reads_keep_the_source_file_io(table, tmp_path):
+    from pypaimon.common.uri_reader import UriReader
+    from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobRef
+
+    path = tmp_path / "sample"
+    path.write_bytes(b'012345')
+    io = table.file_io
+    reader = io.uri_reader_factory.create(path.as_uri())
+    assert reader.file_io is io
+    blobs = [BlobRef(reader, BlobDescriptor(path.as_uri(), 2, 3)), None, BlobData(b'inline'),
+             BlobRef(reader, BlobDescriptor(path.as_uri(), 0, 2))]
+    with patch('pypaimon.execution.python.file_io.read_blobs_concurrent',
+               side_effect=AssertionError("Python BLOB scheduler")):
+        assert io.read_blobs_concurrent(blobs, 2) == [b'234', None, b'inline', b'01']
+
+    descriptor = BlobDescriptor("https://example.invalid/test", 2, 3)
+    with patch.object(io, '_read_blob_descriptors', return_value=[b'234']) as read:
+        assert io.read_blobs_concurrent([BlobRef(UriReader.from_http(), descriptor)], 2) == [b'234']
+    read.assert_called_once_with([descriptor.serialize()], 2)
+
+
+def test_catalog_translates_options_only_on_change(tmp_path):
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    loader = catalog.catalog_loader()
+    current = loader.native_catalog()
+    with patch.object(loader, '_translate_options', wraps=loader._translate_options) as translate:
+        for _ in range(3):
+            catalog.list_databases()
+        translate.assert_not_called()
+        loader.context().options.to_map()["warehouse"] = str(tmp_path / 'other')
+        assert loader.native_catalog() is not current
+        translate.assert_called_once()

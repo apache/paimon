@@ -206,7 +206,8 @@ def test_pinned_dynamic_configuration_survives_early_python_selection(tmp_path, 
     first.close()
     pinned_id = table.snapshot_manager().get_latest_snapshot().id
     from pypaimon.execution.python.write.builder import new_writer
-    writer = new_writer(table, 'pinned-python', restore_snapshot_id=pinned_id)
+    from pypaimon.tests.table_utils import python_table
+    writer = new_writer(python_table(table), 'pinned-python', restore_snapshot_id=pinned_id)
     try:
         later = table.new_batch_write_builder()
         second = later.new_write()

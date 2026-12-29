@@ -28,7 +28,7 @@ Match input rows to existing data-evolution rows using business keys. Choose ups
 
 | Operation | Matching behavior | Duplicate source keys |
 | --- | --- | --- |
-| `upsert_by_arrow_with_key` | Update matches; append new keys | Last input occurrence wins |
+| `upsert_by_key` | Update matches; append new keys | Last input occurrence wins |
 | `merge_into` | Evaluate matched and unmatched clauses | Multiple source rows matching one target row raise an error |
 
 The complete examples below use separate tables. Run each example with a fresh
@@ -39,10 +39,16 @@ and [Ray joins and merge](./ray-joins#merge-into) for distributed execution.
 ## Upsert By Key
 
 If you want to **upsert** (update-or-insert) rows by one or more business key columns — without manually providing
-`_ROW_ID` — use `upsert_by_arrow_with_key`. For each input row:
+`_ROW_ID` — use `upsert_by_key`. For each input row:
 
 - **Key matches** an existing row → update that row in place.
 - **No match** → append as a new row.
+
+`upsert_by_key(rows, upsert_keys)` accepts a PyArrow table or row objects.
+PyPaimon still supports `upsert_by_arrow_with_key(table, upsert_keys)` for
+backward compatibility. Both methods use the same implementation and retain
+their original keyword arguments (`rows=` and `table=`, respectively).
+The lower-level `TableUpsertByKey.upsert_rows()` method also remains available.
 
 **Requirements**
 
@@ -94,7 +100,7 @@ upsert_data = pa.Table.from_pydict(
     {'id': [1, 3], 'name': ['Alice_v2', 'Charlie'], 'age': [31, 28]},
     schema=pa_schema,
 )
-cmts = table_update.upsert_by_arrow_with_key(upsert_data, upsert_keys=['id'])
+cmts = table_update.upsert_by_key(upsert_data, upsert_keys=['id'])
 table_commit.commit(cmts)
 table_commit.close()
 
@@ -106,7 +112,7 @@ table_commit.close()
 
 **Example: partial-column upsert with `update_cols`**
 
-Combine `with_update_type` with `upsert_by_arrow_with_key` to update only specific columns for
+Combine `with_update_type` with `upsert_by_key` to update only specific columns for
 matched rows while still appending full rows for new keys:
 
 ```python
@@ -118,7 +124,7 @@ upsert_data = pa.Table.from_pydict(
     {'id': [1, 4], 'name': ['ignored', 'David'], 'age': [99, 22]},
     schema=pa_schema,
 )
-cmts = table_update.upsert_by_arrow_with_key(upsert_data, upsert_keys=['id'])
+cmts = table_update.upsert_by_key(upsert_data, upsert_keys=['id'])
 table_commit.commit(cmts)
 table_commit.close()
 
@@ -153,7 +159,7 @@ upsert_data = pa.Table.from_pydict(
     schema=partitioned_schema,
 )
 # upsert_keys=['id'] only; partition key 'region' is auto-stripped
-cmts = table_update.upsert_by_arrow_with_key(upsert_data, upsert_keys=['id'])
+cmts = table_update.upsert_by_key(upsert_data, upsert_keys=['id'])
 table_commit.commit(cmts)
 table_commit.close()
 ```

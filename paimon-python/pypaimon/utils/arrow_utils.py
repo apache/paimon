@@ -54,7 +54,7 @@ def clear_blob_data(batch):
         batch.columns, schema=pa.schema(fields, metadata=batch.schema.metadata))
 
 
-_FIX_MAP_CAST = int(pa.__version__.split('.')[0]) in (24, 25)
+_FIX_MAP_CAST = 20 <= int(pa.__version__.split('.')[0]) <= 25
 
 
 def _contains_map(dtype):
@@ -64,7 +64,7 @@ def _contains_map(dtype):
 
 def _prepare_map(array):
     dtype = array.type
-    # Arrow 24/25 can abort when a key cast produces an all-valid bitmap.
+    # A key cast can abort when the input carries an all-valid bitmap.
     original_keys, original_items = array.keys, array.items
     keys = original_keys.dictionary_decode() if pa.types.is_dictionary(original_keys.type) else original_keys
     if keys.null_count:

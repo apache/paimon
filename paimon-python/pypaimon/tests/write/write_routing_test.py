@@ -27,7 +27,7 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.rust_table import RustTable
-from pypaimon.api.api_response import AuthTableQueryResponse, ErrorResponse
+from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse, ErrorResponse
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.write.native_commit import create_native_write_table
@@ -107,7 +107,7 @@ def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
-    from pypaimon.catalog.rest.rest_token import RESTToken
+    from pypaimon.execution.python.rest.rest_token import RESTToken
     from pypaimon.execution.native.table import _catalog_options, _native_table
 
     uploads = {}
@@ -355,12 +355,12 @@ def test_standard_rest_query_auth_write_table_keeps_native_publication(rest_cata
 
 @pytest.mark.execution_defaults
 def test_read_based_updates_delegate_standard_rest_authorization_to_core(rest_catalog):
-    from pypaimon.execution.native.write.native_update import _native_row_id_table
+    from pypaimon.execution.native.write.native_update import create_native_update
 
     catalog, _ = rest_catalog
     table = _table(catalog, 'data-evolution', guarded=True)
     with patch('pypaimon.execution.native.write.native_update.create_native_write_table') as create:
-        assert _native_row_id_table(table) is create.return_value
+        create_native_update(table, 'test', ['value'])
     create.assert_called_once_with(table)
 
 

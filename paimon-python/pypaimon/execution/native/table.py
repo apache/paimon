@@ -97,12 +97,13 @@ def _resolved_schema_file_io_options(table) -> Optional[dict]:
     loader = environment.catalog_loader
     if loader is None:
         from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.execution.native.file_io import RustFileIO
         from pypaimon.filesystem.local_file_io import LocalFileIO
         from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
         from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
         # A custom environment or FileIO can supply metadata outside the path.
         if (type(environment) is not CatalogEnvironment
-                or type(table.file_io) not in (LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
+                or type(table.file_io) not in (RustFileIO, LocalFileIO, PyArrowFileIO, ResolvingFileIO)):
             return None
         return _options_to_native(table.file_io.properties.to_map())
     if _catalog_metastore(loader) != 'filesystem':
@@ -167,7 +168,7 @@ def _resolved_schema_json(table, *, for_write=False) -> str:
 
 def _validate_native_fuse_binding(table):
     """Find the catalog table whose construction reproduces the bound FileIO."""
-    from pypaimon.catalog.rest.fuse_support import FusePathResolver
+    from pypaimon.filesystem.fuse_support import FusePathResolver
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.caching_file_io import CachingFileIO
     from pypaimon.filesystem.local_file_io import FuseLocalFileIO, LocalFileIO
@@ -220,10 +221,10 @@ def _native_table(table, *, for_write=False):
         binding = _resolved_table_cache_binding(table.table_path, options)
         storage = None if binding is None else (options, binding)
     else:
-        if _catalog_metastore(loader) not in ('filesystem', 'rest'):
+        if _catalog_metastore(loader) is None:
             unsupported_native('this catalog or FileIO')
         # Catalog normalization and client lookup belong on the cache miss path.
-        storage = (loader, loader.metastore, loader.context().options.to_map().copy())
+        storage = (loader, loader.metastore)
 
     # Only noncanonical boolean spellings need a different schema for writing.
     schema = table.table_schema
@@ -243,7 +244,7 @@ def _native_table(table, *, for_write=False):
             base = table._native
         if base is not None and catalog is not None:
             base = base._with_catalog(catalog)
-        if base is None and _catalog_metastore(loader) == 'rest':
+        if base is None and _catalog_metastore(loader) in ('rest', 'hive'):
             # A manually constructed table can lack a native handle.
             base = catalog.get_table((identifier.get_database_name(), identifier.get_object_name()))
             if base.location() != table.table_path:
@@ -262,11 +263,11 @@ def _native_table(table, *, for_write=False):
     if storage is None:
         native = load()
     else:
-        # Options may be edited in place. Capture them independently of the schema object.
         key = (storage, table.table_path, table.identifier.get_full_name(), table.file_io,
-               identifier.get_full_name(), environment.uuid, table._native, schema, schema.options.copy())
+               identifier.get_full_name(), environment.uuid, table._native, schema)
+        mutable = (schema.options,) if loader is None else (schema.options, loader.context().options.to_map())
         writable_oss = for_write and str(table.table_path).startswith('oss://')
-        native = table._native_handle.get_or_create(key, load, variant=(normalize, writable_oss))
+        native = table._native_handle.get_or_create(key, load, variant=(normalize, writable_oss), options=mutable)
     if table.current_branch() != 'main' and native.branch() != table.current_branch():
         raise RuntimeError("Native table did not resolve the requested branch")
     return native

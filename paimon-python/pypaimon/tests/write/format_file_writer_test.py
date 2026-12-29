@@ -106,7 +106,7 @@ def test_python_format_closes_output_and_removes_failed_unpublished_file(tmp_pat
 ])
 @pytest.mark.parametrize('destination_scheme', ['file', 'oss'])
 def test_blob_descriptor_input_routes_by_source_uri(tmp_path, wrapper, destination_scheme):
-    from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+    from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
     from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
@@ -161,7 +161,7 @@ def test_blob_descriptor_input_routes_by_source_uri(tmp_path, wrapper, destinati
 def test_explicit_source_file_io_preserves_token_refresh_and_denial(tmp_path, denied):
     from unittest.mock import Mock
 
-    from pypaimon.catalog.rest.rest_token_file_io import RESTTokenFileIO
+    from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
     from pypaimon.common.uri_reader import UriReaderFactory
