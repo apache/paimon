@@ -43,34 +43,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: 7d1133b81fc549ca0fcaa490d12561a9e7d8ee0c  # paimon-rust #1979
+          ref: a24a328acfc9045758b75da73439eb9dc9d47489  # paimon-rust #1969
           persist-credentials: false
-      - name: Apply pending paimon-rust changes
-        shell: bash
-        run: |
-          commits=(
-            9172e53ec740c27ebbe9c2fa2abfba8134022301  # paimon-rust #1969
-            94b6a0e3a04fcf4f51ecf8d60a3b01b370eedbbe  # paimon-rust #1969
-            49e8ec0b7999a3d3125fe06f48fb3a29cdfb6b3b  # paimon-rust #1998
-            3507b71d4872980b9afa301b2a7fa47d9d95f7cd  # paimon-rust #1993
-            9d1604acef18dbb7187e48ca6ec956a3ac2cf51d  # paimon-rust #1994
-            2807c63fce4cbef14d507f29e64916d446115a48  # paimon-rust #1995
-            810b53d15ad056a416386b7ab98a8e7de5cd2a04  # paimon-rust #1996
-            131d1e4ffeb03fac28797bba60d9723b416446fe  # paimon-rust #1997
-            c725c05202a9da7b3d70edbd6ede5a42d6ad9636  # paimon-rust #1998
-            4133ca2a8f4d080f9a180cd2406a28be66550b0c  # paimon-rust #1993
-            44a4d595f2b851abc9c68708fbd164360bb3581f  # paimon-rust #1994
-            20680bdb9215020dcd471ab4ce3236c2f9f67c16  # paimon-rust #1995
-            6b33bc8d2fc4a963b6d934bb3b5535b0f6592605  # paimon-rust #1996
-            d1c6b0dbd0528bd61b4b6fb3756f048057b89007  # paimon-rust #1998
-            dc13e1e71a5eaa61ea211573bb821938c1c436d2  # paimon-rust #1995
-            d52c13e8e17ad5d2bcb8defb62366d8f18fdfc79  # paimon-rust #1996
-            dc808b257c44963b012eb1001aa51a4bb02198b5  # paimon-rust #1999
-            f61843a50bae1cf18c5e2ec9d2f4ed2833e360c5  # paimon-rust #1999
-            cf8568f21a5bfc390d6d5821d2700f3ac6c2d491  # paimon-rust #1999
-          )
-          git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
-          git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |

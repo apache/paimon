@@ -3376,7 +3376,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         path = plan.row_id_plan.groups[-1][2].files[0].file_path
         os.rename(path, path + '.missing')
         try:
-            with self.assertRaises(Exception):
+            with self.assertRaises(ray.exceptions.RayTaskError):
                 distributed_self_merge_update_apply(
                     plan,
                     num_partitions=_TEST_NUM_PARTITIONS,
