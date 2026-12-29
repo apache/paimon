@@ -25,6 +25,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.consumer.consumer import Consumer
 from pypaimon.consumer.consumer_manager import ConsumerManager
 from pypaimon.schema.table_schema import TableSchema
+from pypaimon.snapshot.snapshot_commit import SnapshotCommit
 from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_manager import SnapshotPaths
 from pypaimon.schema.schema_manager import SchemaPaths
@@ -48,7 +49,29 @@ def _schema(value):
     return None if value is None else TableSchema.from_json(value.to_json())
 
 
+class _SnapshotCommit(SnapshotCommit):
+    def __init__(self, native):
+        self._native = native
+
+    def commit(self, base_snapshot_uuid, snapshot, statistics):
+        from pypaimon.execution.native.catalog.rust_catalog import json_array
+        return self._native.commit_snapshot(base_snapshot_uuid, _native_snapshot(snapshot), json_array(statistics))
+
+    def close(self):
+        # The table owns the catalog and FileIO.
+        pass
+
+
 class RustTableMetadata(TableMetadataReader):
+    def load_system_table(self, name):
+        from pypaimon.execution.native.read.system_table import RustSystemTable
+        return RustSystemTable(self._table, name)
+
+    def new_snapshot_commit(self):
+        if self._table.is_snapshot_pinned():
+            raise ValueError("Cannot commit through a pinned snapshot")
+        return _SnapshotCommit(self._table._native_table())
+
     def bind_split_stats(self, splits, snapshot_id):
         """Bind retained stats by field ID without reading another manifest."""
         from pypaimon.execution.native.manifest import bind_file_stats
@@ -141,10 +164,9 @@ class RustSnapshotManager(SnapshotPaths):
         return {key: _snapshot(value) for key, value in zip(snapshot_ids, snapshots)}
 
     def list_snapshots(self, limit=None):
-        ids = self.list_snapshot_ids()
-        if limit is not None:
-            ids = ids[:max(0, limit)]
-        return [s for s in self.get_snapshots_batch(ids).values() if s is not None]
+        snapshots = self._table._native_table().list_snapshots(
+            branch=self.branch, ascending=True, limit=None if limit is None else max(0, limit))
+        return [_snapshot(s) for s in snapshots]
 
 
 def _native_snapshot(snapshot):

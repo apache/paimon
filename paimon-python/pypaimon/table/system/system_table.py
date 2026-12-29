@@ -52,10 +52,13 @@ class SystemTable(Table):
     The base table's execution backend reads the metadata.
     """
 
+    _schema = None
+
     def __init__(self, base_table: Table):
         self.base_table = base_table
         self.file_io = base_table.file_io
         self.table_path = base_table.location()
+        self._row_type = None
         self.fields = list(self.row_type().fields)
         self.field_names = [field.name for field in self.fields]
         self.primary_keys = _SystemPrimaryKeys(self._primary_keys())
@@ -72,15 +75,19 @@ class SystemTable(Table):
     def system_table_name(self) -> str:
         """Return the short name appearing after the ``$`` separator."""
 
-    @abstractmethod
     def row_type(self) -> RowType:
-        """Return the schema of this system table."""
+        if self._row_type is None:
+            self._row_type = self.base_table._read_builder_type.system_table_type(self)
+        return self._row_type
 
     def location(self) -> str:
         return self.table_path
 
+    def _with_base(self, base):
+        return type(self)(base)
+
     def copy(self, options: dict) -> "SystemTable":
-        result = type(self)(self.base_table.copy(options))
+        result = self._with_base(self.base_table.copy(options))
         # Preserve explicit selectors when serializing a system-table read.
         overrides = self.options()
         overrides.update(options)

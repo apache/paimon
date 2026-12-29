@@ -246,7 +246,7 @@ class BlobStore:
         if limit is not None and prefix is None:
             read_builder = read_builder.with_limit(limit)
         reader = read_builder.new_read()._to_managed_arrow_batch_reader(
-            read_builder.new_scan().plan().splits())
+            read_builder.new_scan().plan())
         objects = []
         try:
             for batch in reader:
@@ -369,7 +369,7 @@ class BlobStore:
         read_builder = read_builder.with_filter(self._keys_predicate(keys))
         scan = read_builder.new_scan()
         plan = scan.plan_all()
-        table = read_builder.new_read().to_arrow(plan.splits())
+        table = read_builder.new_read().to_arrow(plan)
 
         targets = {}
         duplicates = []
@@ -426,7 +426,7 @@ class BlobStore:
         if keys is not None:
             read_builder = read_builder.with_filter(self._keys_predicate(keys))
         plan = read_builder.new_scan().plan()
-        table = read_builder.new_read().to_arrow(plan.splits())
+        table = read_builder.new_read().to_arrow(plan)
         return table.to_pylist()
 
     def _projection(

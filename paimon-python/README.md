@@ -488,10 +488,17 @@ PyPaimon plans splits with `pypaimon-rust` by default on Python 3.10+.
 ```python
 builder = table.new_read_builder()
 plan = builder.new_scan().plan()
-rows = builder.new_read().to_arrow(plan.splits())
+rows = builder.new_read().to_arrow(plan)
 explanation = builder.explain()
 print(explanation.native_planned)
 ```
+
+For file-store tables, pass the plan directly to `to_arrow()` or
+`to_arrow_batch_reader()`. Native execution can then read and pickle the plan
+without building a Python object for each split. The existing
+`to_arrow(plan.splits())` and `to_arrow_batch_reader(plan.splits())` calls
+remain supported. If you change the returned list or narrow an indexed
+split's row ranges, subsequent reads use those selections.
 
 The catalog selects the planner. A native planning error propagates to the caller.
 Native plans preserve `plan.snapshot_id`
@@ -524,10 +531,11 @@ plan = builder.new_scan().plan()
 rows = builder.new_read().to_arrow(plan.splits())
 ```
 
-Native reads return PyArrow batches through the Arrow C Data interface. Native
-planner handles are used directly when available; splits refined by Python
-index or shuffle logic are serialized through the stable split contract and
-reconstructed by Rust. Nested projection and row-kind output are supported.
+Native reads return PyArrow batches through the Arrow C Data interface.
+Rust reconstructs splits refined by Python index or shuffle logic through
+the stable split contract. For Data Evolution tables with row tracking,
+map-style Torch datasets can use row-ID lookup with nested projections,
+aliases and row-kind output. The lookup preserves order and repeated indices.
 Public builders and table APIs delegate to implementations under
 `pypaimon.execution.python` and `pypaimon.execution.native`. Shared plans,
 splits, schemas and commit messages remain independent of either backend.

@@ -21,7 +21,7 @@ from pypaimon.read import split_serializer
 from pypaimon.utils.path import to_file_io_path
 
 
-def data_file(value, key_fields, bucket_path=None, *, drop_stats=False):
+def data_file(value, key_fields, bucket_path=None, *, file_path=None, drop_stats=False):
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -43,7 +43,9 @@ def data_file(value, key_fields, bucket_path=None, *, drop_stats=False):
         file_source=value.file_source, value_stats_cols=value.value_stats_cols,
         external_path=value.external_path, first_row_id=value.first_row_id,
         write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers)
-    if file.external_path:
+    if file_path is not None:
+        file.file_path = to_file_io_path(file_path)
+    elif file.external_path:
         file.file_path = file.physical_path()
     elif bucket_path is not None:
         file.file_path = to_file_io_path(bucket_path.rstrip('/') + '/' + file.file_name)

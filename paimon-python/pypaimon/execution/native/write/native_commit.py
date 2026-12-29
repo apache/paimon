@@ -260,12 +260,12 @@ def prepare_native_row_id_conflict_check(table, messages):
 
 def native_commit_callback(table, callbacks):
     """Translate the native notification into the existing Python context."""
-    from pypaimon.execution.native.read.file_scan import manifest_entry
+    from pypaimon.execution.native.read.file_scan import manifest_entries
     from pypaimon.snapshot.snapshot import Snapshot
     from pypaimon.write.commit_callback import CommitCallbackContext
 
     def notify(native_context):
-        entries = [manifest_entry(table, entry) for entry in native_context.commit_entries]
+        entries = manifest_entries(table, native_context.commit_entries)
         context = CommitCallbackContext(
             JSON.from_json(native_context._snapshot_json(), Snapshot), entries, native_context.identifier)
         for callback in callbacks:

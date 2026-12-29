@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING, Union
 
 import pandas
 import pyarrow
@@ -23,6 +23,7 @@ import pyarrow
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
+from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import output_schema
@@ -84,7 +85,7 @@ class TableRead(source.TableRead):
 
     def to_arrow_batch_reader(
             self,
-            splits: List[Split],
+            splits: Union[Plan, List[Split]],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None) -> pyarrow.ipc.RecordBatchReader:
         """Lazily read batches using bounded native split concurrency.
@@ -103,7 +104,7 @@ class TableRead(source.TableRead):
 
     def _to_managed_arrow_batch_reader(
             self,
-            splits: List[Split],
+            splits: Union[Plan, List[Split]],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
         """Return a closeable batch reader supporting context management.
@@ -114,12 +115,22 @@ class TableRead(source.TableRead):
         """
         return read_support.to_arrow_batch_reader(self, splits, blob_parallelism, parallelism, managed=True)
 
+    def _arrow_input(self, splits):
+        if isinstance(splits, Plan):
+            # Authorization masks can change field nullability.
+            if not self.table.options.query_auth_enabled:
+                captured = self._reader_type.plan_input(splits)
+                if captured is not None:
+                    return captured, self._arrow_schema(None)
+            splits = splits.splits()
+        return splits, self._arrow_schema(splits)
+
     def _new_arrow_batch_reader(
             self,
-            splits: List[Split],
+            splits: Union[Plan, List[Split]],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
-        schema = self._arrow_schema(splits)
+        splits, schema = self._arrow_input(splits)
         batches = self._reader_type(self).read_batches(
             splits, schema, parallelism=parallelism, blob_parallelism=blob_parallelism)
         iterator = iter(batches)
@@ -137,14 +148,14 @@ class TableRead(source.TableRead):
 
     def to_arrow(
         self,
-        splits: List[Split],
+        splits: Union[Plan, List[Split]],
         parallelism: Optional[int] = None,
         blob_parallelism: Optional[int] = None,
     ) -> pyarrow.Table:
         """Read ``splits`` into a single arrow ``Table``.
 
         Args:
-            splits: scan-plan splits returned from a ``TableScan``.
+            splits: a scan Plan or its list of splits.
             parallelism: optional runtime override of the
                 ``read.parallelism`` table option. ``None`` (default) falls
                 back to the table option; when that is also unset the read
@@ -171,8 +182,8 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        return self._reader_type(self)._materialize(
-            splits, self._arrow_schema(splits), parallelism, blob_parallelism)
+        splits, schema = self._arrow_input(splits)
+        return self._reader_type(self)._materialize(splits, schema, parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):
@@ -211,7 +222,7 @@ class TableRead(source.TableRead):
 
     def to_pandas(
         self,
-        splits: List[Split],
+        splits: Union[Plan, List[Split]],
         parallelism: Optional[int] = None,
     ) -> pandas.DataFrame:
         """Read ``splits`` into a pandas ``DataFrame``.
@@ -337,7 +348,7 @@ class TableRead(source.TableRead):
                 Other reads keep the Arrow reader default.
             cache_blob_descriptors: Preload projected scalars and one managed
                 BLOB location per row for repeated map-style position reads
-                on unfiltered Python Data Evolution splits.
+                on unfiltered Data Evolution splits.
             descriptor_cache_max_bytes: Limit on retained Arrow data and encoded
                 file paths when caching (default 64 MiB). Exceeding this
                 limit raises MemoryError during Dataset construction.

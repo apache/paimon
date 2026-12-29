@@ -38,7 +38,7 @@ class RustFileIO(FileIO):
 
     @cached_property
     def uri_reader_factory(self):
-        return UriReaderFactory(self.properties)
+        return UriReaderFactory.from_file_io(self)
 
     def to_filesystem_path(self, path):
         path = str(path)
@@ -55,6 +55,34 @@ class RustFileIO(FileIO):
 
     def _read_blob_descriptors(self, descriptors, parallelism):
         return self._io.read_blobs(descriptors, parallelism=parallelism)
+
+    def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
+        from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
+        from pypaimon.table.row.blob import BlobRef
+
+        results = [None] * len(blobs)
+        groups = {}
+        for index, blob in enumerate(blobs):
+            if blob is None:
+                continue
+            if type(blob) is BlobRef:
+                reader = blob.uri_reader
+                if type(reader) is HttpUriReader:
+                    source = self
+                elif type(reader) is FileUriReader and isinstance(reader.file_io, RustFileIO):
+                    source = reader.file_io
+                else:
+                    results[index] = blob.to_data()
+                    continue
+                groups.setdefault(source, []).append((index, blob.to_descriptor().serialize()))
+            else:
+                # Inline data and user-defined readers own their conversion.
+                results[index] = blob.to_data()
+        for source, items in groups.items():
+            values = source._read_blob_descriptors([descriptor for _, descriptor in items], parallelism)
+            for (index, _), value in zip(items, values):
+                results[index] = value
+        return results
 
     def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
         return [None if view is None else bytes(view)

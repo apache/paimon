@@ -120,22 +120,74 @@ class PythonTableRead:
         )
 
     @staticmethod
+    def plan_input(plan):
+        return None
+
+    @staticmethod
+    def supports_row_id_projection(read):
+        return not read.include_row_kind and not read.nested_name_paths
+
+    @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
         from pypaimon.execution.python.read.torch_blob_batch import preload_torch_descriptors
         return preload_torch_descriptors(dataset, max_bytes)
 
     @staticmethod
-    def read_torch_rows(dataset, splits, row_ids):
+    def read_cached_blobs(dataset, refs):
+        from pypaimon.common.file_io import FileIO
+
+        ranges = []
+        for ref in refs:
+            ranges.append(None if ref is None else (dataset._paths[ref['file']], ref['offset'], ref['length']))
+        session = dataset._range_session()
+        limit = session.capacity if session.auto_oss else min(session.capacity, dataset._blob_parallelism or 1)
+        fetch = dataset.table_read.table.file_io.read_ranges_coalesced
+        if getattr(fetch, '__func__', None) is FileIO.read_ranges_coalesced:
+            return fetch(ranges, limit, _session=session)
+        return fetch(ranges, limit)
+
+    @staticmethod
+    def read_torch_rows(dataset, row_ids):
         from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
+        from pypaimon.read.table_read import TableRead
+        from pypaimon.table.special_fields import SpecialFields
+
+        splits = dataset._row_id_index.select(row_ids)
         if isinstance(dataset._row_ids, _RowIdRangeIndex):
             from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
             rows = try_read_blob_batch(dataset, splits, row_ids)
             if rows is not None:
                 return rows
-        return dataset._read_selected_rows(splits, row_ids)
+        read_has_row_id = any(
+            field.name == SpecialFields.ROW_ID.name
+            for field in dataset.table_read.read_type
+        )
+        read_type = list(dataset.table_read.read_type)
+        if not read_has_row_id:
+            read_type.append(SpecialFields.ROW_ID)
+        batch_read = TableRead(
+            dataset.table_read.table,
+            dataset.table_read.predicate,
+            read_type,
+            include_row_kind=dataset.table_read.include_row_kind,
+        )
+        batch = dataset._read_batch(batch_read, splits)
+        # Capture physical row IDs before aliases can hide or overwrite them.
+        batch_row_ids = batch.column(SpecialFields.ROW_ID.name)
+        projection = dataset.table_read.output_projection
+        if projection is None:
+            batch = batch.select([field.name for field in dataset.table_read.read_type])
+        else:
+            batch = batch.select([path[0] for _, path in projection.columns])
+            batch = batch.rename_columns([alias for alias, _ in projection.columns])
+        positions = dataset._row_id_index.take_indices(batch_row_ids, row_ids)
+        return batch.take(positions).to_pylist()
 
     @staticmethod
     def requires_batch_iterator_cleanup(read, splits, parallelism):
+        from pypaimon.read.plan import Plan
+        if isinstance(splits, Plan):
+            splits = splits.splits()
         effective = read._resolve_parallelism(parallelism, len(splits))
         return (effective >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits)
 

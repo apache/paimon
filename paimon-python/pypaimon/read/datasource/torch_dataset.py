@@ -171,7 +171,7 @@ class TorchDataset(Dataset):
             if cache_blob_descriptors:
                 if self._row_ids is None:
                     raise ValueError("cache_blob_descriptors requires disjoint ranges without deletions")
-                self._data, self._paths, self._blob_name, self.descriptor_cache_bytes = (
+                self._data, self._blob_name, self.descriptor_cache_bytes = (
                     table_read._reader_type.preload_torch_descriptors(
                         self, descriptor_cache_max_bytes or 64 * 1024 * 1024))
             elif self._row_ids is None:
@@ -238,14 +238,7 @@ class TorchDataset(Dataset):
             return False
         if not self.table_read.table.options.data_evolution_enabled():
             return False
-        if self.table_read.include_row_kind:
-            return False
-        if self.table_read.nested_name_paths:
-            return False
-        # Whole-column reads can still have nested result paths.
-        projection = self.table_read.output_projection
-        if (projection is not None and projection.named
-                and any(len(path) > 1 for _, path in projection.columns)):
+        if not self.table_read._reader_type.supports_row_id_projection(self.table_read):
             return False
         if any(self._row_id_is_masked(split) for split in self.splits):
             return False
@@ -346,20 +339,9 @@ class TorchDataset(Dataset):
         return self._read_row_ids(row_ids)
 
     def _read_cached_positions(self, positions):
-        from pypaimon.common.file_io import FileIO
-
         rows = self._data.take(positions).to_pylist()
-        ranges = []
-        for row in rows:
-            ref = row[self._blob_name]
-            ranges.append(None if ref is None else (self._paths[ref['file']], ref['offset'], ref['length']))
-        session = self._range_session()
-        limit = session.capacity if session.auto_oss else min(session.capacity, self._blob_parallelism or 1)
-        fetch = self.table_read.table.file_io.read_ranges_coalesced
-        if getattr(fetch, '__func__', None) is FileIO.read_ranges_coalesced:
-            payloads = fetch(ranges, limit, _session=session)
-        else:
-            payloads = fetch(ranges, limit)
+        refs = [row[self._blob_name] for row in rows]
+        payloads = self.table_read._reader_type.read_cached_blobs(self, refs)
         for row, value in zip(rows, payloads):
             row[self._blob_name] = value
         return rows
@@ -395,8 +377,7 @@ class TorchDataset(Dataset):
 
     def _read_row_ids(self, row_ids):
         unique_ids = set(row_ids)
-        splits = self._row_id_index.select(row_ids)
-        rows = self.table_read._reader_type.read_torch_rows(self, splits, row_ids)
+        rows = self.table_read._reader_type.read_torch_rows(self, row_ids)
         # In-place transforms must not affect other occurrences of the same sample.
         if len(unique_ids) < len(row_ids):
             for i, row_id in enumerate(row_ids):
@@ -405,32 +386,6 @@ class TorchDataset(Dataset):
                 else:
                     rows[i] = deepcopy(rows[i])
         return rows
-
-    def _read_selected_rows(self, splits, row_ids):
-        read_has_row_id = any(
-            field.name == SpecialFields.ROW_ID.name
-            for field in self.table_read.read_type
-        )
-        read_type = list(self.table_read.read_type)
-        if not read_has_row_id:
-            read_type.append(SpecialFields.ROW_ID)
-        batch_read = TableRead(
-            self.table_read.table,
-            self.table_read.predicate,
-            read_type,
-            include_row_kind=self.table_read.include_row_kind,
-        )
-        batch = self._read_batch(batch_read, splits)
-        # Capture physical row IDs before aliases can hide or overwrite them.
-        batch_row_ids = batch.column(SpecialFields.ROW_ID.name)
-        projection = self.table_read.output_projection
-        if projection is None:
-            batch = batch.select([field.name for field in self.table_read.read_type])
-        else:
-            batch = batch.select([path[0] for _, path in projection.columns])
-            batch = batch.rename_columns([alias for alias, _ in projection.columns])
-        positions = self._row_id_index.take_indices(batch_row_ids, row_ids)
-        return batch.take(positions).to_pylist()
 
     def _normalize_index(self, index) -> int:
         index = operator.index(index)

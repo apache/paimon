@@ -220,7 +220,7 @@ def test_nested_predicate_alias_collisions(
     if mode == 'append' and partitioned and nested_filter:
         # A nested alias may equal a partition name. Filtering after chunk
         # generation would invalidate its declared merged row count.
-        with pytest.raises(ValueError, match='chunk_shuffle predicate must reference only partition keys'):
+        with pytest.raises(ValueError, match='chunk_shuffle.*partition (keys|predicates)'):
             builder.new_scan().with_chunk_shuffle(1, 2).plan()
     scan, read = builder.new_scan(), builder.new_read()
     with ExitStack() as stack:

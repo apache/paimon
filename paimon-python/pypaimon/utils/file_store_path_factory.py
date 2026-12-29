@@ -87,6 +87,76 @@ def canonical_data_file_path(table, partition, bucket, file_name):
 
 
 class FileStorePathFactory:
+    @classmethod
+    def from_table(cls, table):
+        from pypaimon.common.options.core_options import CoreOptions
+        options = table.options
+        return cls(
+            root=str(table.table_path),
+            partition_keys=table.partition_keys,
+            partition_types=[field.type for field in table.partition_keys_fields],
+            default_part_value=options.options.get(
+                CoreOptions.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__"),
+            format_identifier=options.file_format(),
+            data_file_prefix="data-",
+            changelog_file_prefix="changelog-",
+            legacy_partition_name=options.options.get(CoreOptions.PARTITION_GENERATE_LEGACY_NAME),
+            file_suffix_include_compression=False,
+            file_compression=options.file_compression(),
+            data_file_path_directory=options.data_file_path_directory(),
+            external_paths=cls.external_paths_for(options),
+            external_path_strategy=options.data_file_external_paths_strategy(),
+            external_path_weights=options.data_file_external_paths_weights(),
+            index_file_in_data_file_dir=options.index_file_in_data_file_dir(),
+            global_index_external_paths=options.global_index_external_paths(),
+        )
+
+    @staticmethod
+    def external_paths_for(options):
+        from urllib.parse import urlparse
+
+        from pypaimon.common.options.core_options import ExternalPathStrategy
+
+        external_paths_str = options.data_file_external_paths()
+        if not external_paths_str:
+            return []
+
+        strategy = options.data_file_external_paths_strategy()
+        if strategy == ExternalPathStrategy.NONE:
+            return []
+
+        specific_fs = options.data_file_external_paths_specific_fs()
+
+        paths = []
+        for path_string in external_paths_str:
+            if not path_string:
+                continue
+
+            # Parse and validate path
+            parsed = urlparse(path_string)
+            scheme = parsed.scheme
+            if not scheme:
+                raise ValueError(
+                    f"External path must have a scheme (e.g., oss://, s3://, file://): {path_string}"
+                )
+
+            # Filter by specific filesystem if strategy is specific-fs
+            if strategy == ExternalPathStrategy.SPECIFIC_FS:
+                if not specific_fs:
+                    raise ValueError(
+                        f"data-file.external-paths.specific-fs must be set when "
+                        f"strategy is {ExternalPathStrategy.SPECIFIC_FS}"
+                    )
+                if scheme.lower() != specific_fs.lower():
+                    continue  # Skip paths that don't match the specific filesystem
+
+            paths.append(path_string)
+
+        if not paths:
+            raise ValueError("No valid external paths found after filtering")
+
+        return paths
+
     MANIFEST_PATH = "manifest"
     MANIFEST_PREFIX = "manifest-"
     MANIFEST_LIST_PREFIX = "manifest-list-"

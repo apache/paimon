@@ -45,6 +45,14 @@ class PythonTableCommit:
         return self.file_store_commit.close()
 
 
+def snapshot_commit(environment, manager):
+    if environment.catalog_loader is not None and environment.supports_version_management:
+        from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+        return CatalogSnapshotCommit(environment.catalog_loader.load(), environment.identifier, environment.uuid)
+    from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+    return RenamingSnapshotCommit(manager)
+
+
 def create_python_commit(owner):
     """Allocate snapshot publication and conflict checks for Python execution."""
     from pypaimon.execution.python.write.file_store_commit import FileStoreCommit

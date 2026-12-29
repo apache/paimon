@@ -224,8 +224,9 @@ BLOBs. It stores each file path once and keeps the file number, offset and
 length for each sample in Arrow. Position reads fetch the selected payloads
 on demand. Row ID lookups still use the regular snapshot reader.
 
-This option requires the Python reader, unfiltered Data Evolution splits
-with disjoint row IDs, one managed BLOB column and optional scalar columns.
+Both the native and Python readers support this option. It requires unfiltered
+Data Evolution splits with disjoint row IDs, one managed BLOB column and
+optional scalar columns.
 It rejects deletions, query authorization, limits and streaming reads.
 The default cache budget is 64 MiB. Exceeding the budget raises `MemoryError`
 during construction. The limit counts Arrow data and encoded paths, excluding

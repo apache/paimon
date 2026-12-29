@@ -102,8 +102,7 @@ class RustCatalogLoader(CatalogLoader):
             self._bind(catalog)
 
     def _bind(self, catalog):
-        options = self.native_options()
-        self._handles.get_or_create(options, lambda: catalog, variant=tuple(sorted(options.items())))
+        self._handles.get_or_create(None, lambda: catalog, options=(self._context.options.to_map(),))
 
     def __getstate__(self):
         # Pickle shares the catalog with its tables, including across copies.
@@ -118,6 +117,11 @@ class RustCatalogLoader(CatalogLoader):
         return self._context
 
     def native_options(self):
+        # Table-specific storage overrides must never mutate the shared catalog options.
+        return self._handles.get_or_create(
+            None, self._translate_options, variant='options', options=(self._context.options.to_map(),)).copy()
+
+    def _translate_options(self):
         properties = self._context.options
         options = _options_to_native(properties.to_map())
         for flag in (FuseOptions.FUSE_ENABLED, CatalogOptions.DATA_TOKEN_ENABLED):
@@ -127,17 +131,20 @@ class RustCatalogLoader(CatalogLoader):
         return options
 
     def native_catalog(self, options=None):
-        properties = self.native_options()
-        effective = dict(properties if options is None else options, metastore=self.metastore)
-        if self.metastore == 'filesystem':
-            effective['warehouse'] = native_filesystem_path(effective['warehouse'])
+        properties = self._context.options.to_map()
+        # Different OSS clients are needed only for explicit table overrides.
+        variant = None
+        if options is not None and options != self.native_options():
+            variant = tuple(sorted(options.items()))
 
         def create():
             from pypaimon_rust.datafusion import PaimonCatalog
+            effective = self._translate_options() if options is None else dict(options, metastore=self.metastore)
+            if self.metastore == 'filesystem':
+                effective['warehouse'] = native_filesystem_path(effective['warehouse'])
             return PaimonCatalog(effective, config_required=False)
 
-        # Read-only and writable OSS implementations need distinct clients.
-        return self._handles.get_or_create(properties, create, variant=tuple(sorted(effective.items())))
+        return self._handles.get_or_create(None, create, variant=variant, options=(properties,))
 
     def load(self):
         return RustCatalog(self)

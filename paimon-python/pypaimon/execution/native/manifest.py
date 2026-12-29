@@ -19,7 +19,7 @@
 """Physical metadata readers backed by the table's native FileIO."""
 
 from pypaimon.execution.native.metadata import _native_snapshot
-from pypaimon.execution.native.read.file_scan import manifest_entry
+from pypaimon.execution.native.read.file_scan import manifest_entries
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
@@ -62,13 +62,13 @@ def bind_file_stats(table, files):
             by_name = {field.name: field for field in schema.fields}
             keys = [by_name[name] for name in schema.primary_keys if name not in schema.partition_keys]
             default = schema.data_file_fields(None)
-            layouts[file.schema_id] = schema, keys, default, {f.name: f for f in default + schema.fields}
+            layouts[file.schema_id] = keys, default, by_name, {f.name: f for f in default + schema.fields}
 
-        schema, keys, default, stats_fields = layouts[file.schema_id]
+        keys, default, by_name, stats_fields = layouts[file.schema_id]
         if file.value_stats_cols is not None:
             values = [stats_fields[name] for name in file.value_stats_cols]
         elif file.write_cols is not None:
-            values = schema.data_file_fields(file.write_cols)
+            values = [by_name[name] for name in file.write_cols if name in by_name]
         else:
             values = list(default)
         for stats, columns in ((file.key_stats, list(keys)), (file.value_stats, values)):
@@ -83,17 +83,19 @@ class Manifests(ManifestFileReader):
         self.manifest_path = table.table_path.rstrip('/') + '/manifest'
 
     def read(self, manifest_file_name, *, drop_stats=True):
-        values = self.table._native_table().read_manifest(manifest_file_name, drop_stats=drop_stats)
-        return self._entries(values, drop_stats)
+        native = self.table._native_table()
+        values = native.read_manifest(manifest_file_name, drop_stats=drop_stats)
+        return self._entries(native, values, drop_stats)
 
     def read_snapshot(self, snapshot, *, drop_stats=True):
         if snapshot is None:
             return []
-        entries = self.table._native_table().read_snapshot_entries(_native_snapshot(snapshot), drop_stats=drop_stats)
-        return self._entries(entries, drop_stats)
+        native = self.table._native_table()
+        entries = native.read_snapshot_entries(_native_snapshot(snapshot), drop_stats=drop_stats)
+        return self._entries(native, entries, drop_stats)
 
-    def _entries(self, values, drop_stats):
-        entries = [manifest_entry(self.table, value, drop_stats=drop_stats) for value in values]
+    def _entries(self, native, values, drop_stats):
+        entries = manifest_entries(self.table, values, native=native, drop_stats=drop_stats)
         if not drop_stats:
             bind_file_stats(self.table, (entry.file for entry in entries))
         return entries

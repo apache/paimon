@@ -51,6 +51,11 @@ class NativeReadBuilder(ReadBuilder):
         return indexed_lookup
 
     @staticmethod
+    def system_table_type(table):
+        from pypaimon.execution.native.read.system_table import system_table_type
+        return system_table_type(table)
+
+    @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.native.read.system_table import read_system_table
         return read_system_table(read, splits[0]) if splits else read._empty_table()
@@ -311,11 +316,9 @@ class RustTable(Table):
 
     def copy_with_snapshot(self, snapshot):
         self._require_file_store("snapshot pinning")
-        from pypaimon.execution.native.read.builder import _native_read_builder
         view = copy(self)
         view._read_snapshot = snapshot
         view._read_full_scan = False
-        _native_read_builder(view)  # Validate the original scan options before distribution.
         return view
 
     def _copy_read_state(self, view):
