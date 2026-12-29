@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.source.splitread;
 
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.operation.RawFileSplitRead;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.IncrementalSplit;
@@ -35,6 +36,8 @@ public class AppendTableRawFileSplitReadProvider extends RawFileSplitReadProvide
 
     @Override
     public boolean match(Split split, Context context) {
-        return split instanceof DataSplit || split instanceof IncrementalSplit;
+        return split instanceof DataSplit
+                || split instanceof IncrementalSplit
+                || split instanceof IndexedSplit;
     }
 }

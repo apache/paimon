@@ -135,6 +135,12 @@ under the License.
             <td>The minimum number of rows returned in a single batch, which used to create MinRowsReadLimit with read.stream.maxTriggerDelayMs together.</td>
         </tr>
         <tr>
+            <td><h5>read.target-rows-per-task</h5></td>
+            <td style="word-wrap: break-word;">0</td>
+            <td>Long</td>
+            <td>Target rows per task for a single Parquet file in an ordinary append table. Does not apply to Data Evolution tables. Set to zero to disable splitting.</td>
+        </tr>
+        <tr>
             <td><h5>requiredSparkConfsCheck.enabled</h5></td>
             <td style="word-wrap: break-word;">true</td>
             <td>Boolean</td>

@@ -115,7 +115,13 @@ public interface FileRecordIterator<T> extends RecordReader.RecordIterator<T> {
     }
 
     default FileRecordIterator<T> selection(RoaringBitmap32 selection) {
+        return selection(selection, () -> {});
+    }
+
+    /** Notify the reader when this batch reaches or passes the last selected file position. */
+    default FileRecordIterator<T> selection(RoaringBitmap32 selection, Runnable onExhausted) {
         FileRecordIterator<T> thisIterator = this;
+        long last = selection.isEmpty() ? -1 : Integer.toUnsignedLong(selection.last());
         return new FileRecordIterator<T>() {
             private long nextExpected = selection.nextValue(0);
 
@@ -160,11 +166,15 @@ public interface FileRecordIterator<T> extends RecordReader.RecordIterator<T> {
 
             private boolean isSelected() {
                 long position = returnedPosition();
+                if (position >= last) {
+                    nextExpected = -1;
+                    onExhausted.run();
+                    return position == last;
+                }
                 if (nextExpected < position) {
                     // A batch may start far into the file or skip entire pages. Seek to its
                     // position instead of walking the selection again from the file's start.
-                    nextExpected =
-                            position > 0xFFFFFFFFL ? -1 : selection.nextValue((int) position);
+                    nextExpected = selection.nextValue((int) position);
                 }
                 return nextExpected == position;
             }
