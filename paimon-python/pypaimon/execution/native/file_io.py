@@ -53,6 +53,11 @@ class RustFileIO(FileIO):
     def _open_video(self, descriptor, cache=None):
         return self._open_blob(descriptor)
 
+    @staticmethod
+    def _blob_codec():
+        from pypaimon_rust import data
+        return data
+
     def _read_blob_descriptors(self, descriptors, parallelism):
         return self._io.read_blobs(descriptors, parallelism=parallelism)
 

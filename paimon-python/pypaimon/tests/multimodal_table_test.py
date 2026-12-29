@@ -3626,6 +3626,15 @@ class MultimodalTableTest(unittest.TestCase):
                                          lambda scalar, blobs: scalar, {})
                 self.assertEqual(0, result.num_rows)
 
+    def test_map_with_blobs_preserves_untyped_null_containers(self):
+        from pypaimon.ray.ray_paimon import _map_blob_batch
+
+        batch = pa.table({"images": [None, None], "assets": [None, None]})
+        result = _map_blob_batch(
+            batch, None, batch.column_names, batch.column_names, 2, lambda scalar, blobs: blobs, {},
+            array_blob_cols=["images"], map_blob_cols=["assets"])
+        self.assertEqual(batch.to_pydict(), result)
+
     def test_map_with_blobs_restores_utf8_map_values(self):
         from unittest.mock import Mock
 

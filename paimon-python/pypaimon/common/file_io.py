@@ -277,6 +277,11 @@ class FileIO(ABC):
         from pypaimon.execution.python.video import open_video
         return open_video(self, descriptor, cache)
 
+    @staticmethod
+    def _blob_codec():
+        from pypaimon.execution.python.read import blob_batch
+        return blob_batch
+
     def _read_blob_descriptors(self, descriptors, parallelism):
         from pypaimon.execution.python.read.blob_batch import read_descriptors
         return read_descriptors(self, descriptors, parallelism)

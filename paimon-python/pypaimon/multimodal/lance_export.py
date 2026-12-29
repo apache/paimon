@@ -22,10 +22,8 @@ from copy import copy
 
 import pyarrow as pa
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
-from pypaimon.multimodal.blob_read import fetch_blob_bodies
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
 from pypaimon.read.read_support import close_read_source
 from pypaimon.schema.data_types import (
@@ -40,7 +38,7 @@ from pypaimon.schema.data_types import (
     is_blob_type,
     is_map_blob_type,
 )
-from pypaimon.table.row.blob import BlobDescriptorSerde, VideoFrameDescriptor
+from pypaimon.table.row.blob import VideoFrameDescriptor
 
 
 def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_parallelism):
@@ -66,7 +64,8 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
         # Predicates were bound before the read schema was refreshed.
         query._predicate = rewrite_predicate_indices(
             query._predicate, query._table.new_read_builder()._table_read_fields())
-    fields = query._configured_read_builder()._output_fields()
+    builder = query._configured_read_builder()
+    fields = builder._output_fields()
     names = [field.name for field in fields]
     if not names or len(names) != len(set(names)):
         raise ValueError("export_lance requires at least one column and unique output column names.")
@@ -88,21 +87,10 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
 
     map_blobs = [field.name for field in fields if is_map_blob_type(field.type)]
     array_blobs = [field.name for field in fields if is_array_blob_type(field.type)]
-    # Include predicate-only columns internally, then remove them before
-    # materializing payloads and writing the requested projection.
-    builder, read_table, _ = query._blob_descriptor_query_read_builder()
-    predicate_fields = query._predicate_fields()
-    payload_predicate = any(
-        field.name in predicate_fields and is_blob_file_type(field.type)
-        for field in query._table.fields)
-    payload_mode = not query._table.options.blob_as_descriptor()
-    read_payloads = payload_mode and payload_predicate
-    if read_payloads:
-        builder.table = builder.table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
+    # Read payloads directly when that is the query's mode. An explicit descriptor
+    # projection must keep its predicate and mask semantics until after the scan.
+    read_payloads = not query._table.options.blob_as_descriptor()
     splits = builder.new_scan().plan().splits()
-    if payload_mode and any(isinstance(split, QueryAuthSplit) for split in splits):
-        read_payloads = True
-        builder.table = builder.table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
     blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
         query._table, fields, splits, read_payloads)
     reader = builder.new_read()._to_managed_arrow_batch_reader(
@@ -122,7 +110,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
                 })
             export_fields.append(output_field)
         schema = pa.schema(export_fields, metadata=reader.schema.metadata)
-        batches = _export_batches(reader, names, schema, read_table, blob_columns,
+        batches = _export_batches(reader, names, schema, query._table, blob_columns,
                                   map_blobs, array_blobs, descriptor_columns, unresolved_views, blob_parallelism)
         # Use the validated format for native Blobs and nullable structures.
         return lance.write_dataset(
@@ -196,14 +184,12 @@ def _export_batches(reader, names, schema, read_table, blob_columns, map_blobs,
                 raise ValueError("export_lance does not support unresolved blob-view column %r." % column)
         bodies = {}
         if blob_columns:
-            data = batch.select(blob_columns).to_pydict()
             for column in descriptor_columns:
-                # Known descriptor fields also accept older wire versions
-                # without a magic header. Normalize only those fields so raw
-                # payloads that resemble legacy references remain unchanged.
-                data[column] = [_export_descriptor(value, column) for value in data[column]]
+                if contains_header(batch.column(column), VideoFrameDescriptor):
+                    raise ValueError("export_lance does not support video-frame column %r; project it out." % column)
             bodies = fetch_blob_bodies(
-                read_table.file_io, data, blob_columns, parallelism, map_blobs, array_blobs)
+                read_table.file_io, batch, blob_columns, parallelism, map_blobs, array_blobs,
+                descriptor_cols=descriptor_columns)
         arrays = []
         for index, field in enumerate(schema):
             if field.name in bodies:
@@ -214,15 +200,6 @@ def _export_batches(reader, names, schema, read_table, blob_columns, map_blobs,
                     array = pa.array(array.to_pylist(), type=field.type)
             arrays.append(array)
         yield pa.RecordBatch.from_arrays(arrays, schema=schema)
-
-
-def _export_descriptor(value, column):
-    if value is None:
-        return None
-    raw = bytes(value)
-    if VideoFrameDescriptor.is_video_frame_descriptor(raw):
-        raise ValueError("export_lance does not support video-frame column %r; project it out." % column)
-    return BlobDescriptorSerde.deserialize(raw).serialize()
 
 
 def _lance_arrow_type(data_type):

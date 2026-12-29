@@ -525,7 +525,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 if table.num_rows != len(indices):
                     raise ValueError("LeRobot source Frame range is incomplete.")
                 table = table.sort_by("index")
-                rows = table.to_pylist()
+                rows = table.drop_columns(image_keys).to_pylist()
                 if [row["index"] for row in rows] != indices \
                         or any(row["dataset_id"] != source["id"]
                                or row["episode_index"] != episode_index
@@ -535,7 +535,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     stats.update([row[name] for row in rows])
                 if image_keys:
                     images = fetch_blob_bodies(
-                        reader._table.file_io, {k: [row[k] for row in rows] for k in image_keys}, image_keys, 4)
+                        reader._table.file_io, table, image_keys, 4)
                 for position, row in enumerate(rows):
                     frame_timestamps.append(row["timestamp"])
                     del row["dataset_id"]

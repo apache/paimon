@@ -141,6 +141,27 @@ class BlobColumnToFileArrayTest(unittest.TestCase):
         self.assertFalse(converted[1].is_valid)
         self.assertEqual(converted[2].as_py(), [])
 
+    def test_sliced_nested_descriptors_preserve_only_visible_files(self):
+        from pypaimon.daft.daft_datasource import _convert_blob_columns
+        from pypaimon.table.row.blob import VideoFrameDescriptor
+
+        frame = VideoFrameDescriptor("file:///movie", 2, 18, 6).serialize()
+        items = pa.field("item", pa.binary(), metadata={b"type": b"blob"})
+        arrays = pa.LargeListArray.from_arrays(
+            [0, 1, 2, 4, 4], pa.array([b"hidden", b"hidden", frame, None]),
+            type=pa.large_list(items), mask=pa.array([False, True, False, False]))
+        maps = pa.array([[("x", b"hidden")], None, [("x", frame), ("x", None)], []],
+                        type=pa.map_(pa.string(), items, keys_sorted=True))
+        batch = pa.record_batch([arrays, maps], names=["pages", "assets"]).slice(1)
+        result = _convert_blob_columns(batch, set(), b"config", {"pages"}, {"assets"})
+        expected = {"url": "file:///movie", "io_config": b"config",
+                    file_range_position_field(): 2, file_range_size_field(): 18}
+        self.assertEqual(result["pages"].to_pylist(), [None, [expected, None], []])
+        self.assertEqual(result["assets"].to_pylist(), [None, [("x", expected), ("x", None)], []])
+        self.assertEqual(result["pages"].type.value_field.metadata, items.metadata)
+        self.assertTrue(result["assets"].type.keys_sorted)
+        self.assertEqual(result["assets"].type.item_field.metadata, maps.type.item_field.metadata)
+
     def test_malformed_blob_descriptor_raises_value_error(self):
         cases = [
             ("empty", b"", "too short"),

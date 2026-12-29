@@ -408,7 +408,7 @@ class ScanQuery:
         map_blob_cols, array_blob_cols = self._nested_blob_columns()
 
         def materialize(batch):
-            data = {name: batch.column(blob_indices[name]).to_pylist() for name in blob_cols}
+            data = {name: batch.column(blob_indices[name]) for name in blob_cols}
             bodies = fetch_blob_bodies(
                 read_table.file_io, data, blob_cols, parallelism, map_blob_cols, array_blob_cols)
             return _select_arrow_columns(batch, scalar_indices), bodies
