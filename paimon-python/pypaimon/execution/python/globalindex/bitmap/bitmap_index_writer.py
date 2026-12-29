@@ -17,6 +17,7 @@
 
 """Bitmap global index writer compatible with Java's bitmap format."""
 
+from contextlib import closing
 from dataclasses import dataclass
 import struct
 from typing import Dict, List
@@ -154,8 +155,8 @@ class BitmapIndexWriter:
         output = PositionOutput(
             self._file_io.new_output_stream(self._file_path()))
         try:
-            self._write(output)
-            output.close()
+            with closing(output):
+                self._write(output)
         except Exception:
             self._file_io.delete_quietly(self._file_path())
             raise

@@ -212,10 +212,15 @@ class BTreeIndexWriter:
         if self._first_key is None:
             self._first_key = key
 
+    def close(self) -> None:
+        """Release the stream even if a shard failed during write(), before finish()."""
+        if not self._closed:
+            self._closed = True
+            self._output.close()
+
     def finish(self) -> List[ResultEntry]:
         if self._closed:
             raise RuntimeError("BTreeIndexWriter is already closed.")
-        self._closed = True
 
         try:
             self._flush()
@@ -226,9 +231,12 @@ class BTreeIndexWriter:
             self._sst.write_slice(
                 _write_footer(
                     bloom_filter_handle, index_block_handle, null_bitmap_handle))
-            self._output.close()
+            self.close()
         except Exception:
-            self._file_io.delete_quietly(self._file_path())
+            try:
+                self.close()
+            finally:
+                self._file_io.delete_quietly(self._file_path())
             raise
 
         if self._first_key is None and self._null_bitmap is None:

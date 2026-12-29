@@ -83,6 +83,11 @@ added_files = table.create_global_index(
 )
 ```
 
+With the Python backend, set `global-index.build.parallelism` above its default of `1`
+to build independent BTree or Bitmap row-ID ranges concurrently. Each worker holds
+one range in memory for sorting. Builds with external index paths or query
+authorization stay serial to preserve path allocation order and caller context.
+
 </TabItem>
 
 </Tabs>
