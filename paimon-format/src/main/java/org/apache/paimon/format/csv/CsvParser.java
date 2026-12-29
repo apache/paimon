@@ -244,6 +244,9 @@ public class CsvParser {
             case BIGINT:
                 Long longVal = parseLong(field);
                 return Pair.of(longVal != null, longVal);
+            case DECIMAL:
+                Object decimal = parseByCastExecutor(field, dataType);
+                return Pair.of(decimal != null, decimal);
             case FLOAT:
                 return Pair.of(true, Float.parseFloat(field));
             case DOUBLE:
