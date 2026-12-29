@@ -330,8 +330,8 @@ Format Options:
 
 Limitations:
 1. Mosaic does not support `MULTISET`, `ROW` or `VARIANT` types, including when nested inside `ARRAY` or `MAP`.
-2. Mosaic does not support `BLOB`, `ARRAY<BLOB>` or `MAP<K, BLOB>` fields in primary-key tables, or `BLOB` fields stored inline in data files (`blob-descriptor-field` or `blob-view-field`). In append tables, other `BLOB`, `ARRAY<BLOB>` and `MAP<K, BLOB>` fields are written to dedicated blob files and are not affected.
-3. Mosaic does not support `VECTOR` in its data files, so primary-key tables using Mosaic cannot have `VECTOR` columns. In append tables, a `VECTOR` column requires `vector.file.format` and data evolution, which store it in dedicated vector files. See [Vector Storage](../../multimodal-table/vector.mdx).
+2. Mosaic does not support `BLOB`, `ARRAY<BLOB>` or `MAP<K, BLOB>` fields in primary-key tables, or `BLOB` fields stored inline in data files (`blob-descriptor-field` or `blob-view-field`). In append tables with Data Evolution enabled (`data-evolution.enabled=true`, `row-tracking.enabled=true` and `bucket=-1`), other `BLOB`, `ARRAY<BLOB>` and `MAP<K, BLOB>` fields are written to dedicated blob files and are not affected.
+3. Mosaic does not support `VECTOR` in its data files, so primary-key tables using Mosaic cannot have `VECTOR` columns. In append tables, a `VECTOR` column requires `vector.file.format` and Data Evolution (`data-evolution.enabled=true`, `row-tracking.enabled=true` and `bucket=-1`), which store it in dedicated vector files. See [Vector Storage](../../multimodal-table/vector.mdx).
 
 For more details, see the [Mosaic documentation](https://paimon.apache.org/docs/mosaic/).
 
