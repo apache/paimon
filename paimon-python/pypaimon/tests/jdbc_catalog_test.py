@@ -310,6 +310,32 @@ class JdbcCatalogTest(unittest.TestCase):
         catalog.rename_table("test_db.winner", "test_db.renamed_table")
         self.assertEqual(other.list_tables("test_db"), ["renamed_table"])
 
+    def test_rename_table_loser_does_not_restore_winner_directory(self):
+        fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
+        catalog = CatalogFactory.create(self.options)
+        other = CatalogFactory.create(self.options)
+        catalog.create_database("test_db", False)
+        catalog.create_table("test_db.test_table", Schema(fields=fields), False)
+        source_path = os.path.join(self.warehouse, "test_db.db", "test_table")
+        target_path = os.path.join(self.warehouse, "test_db.db", "renamed_table")
+
+        original_rename = catalog.file_io.rename
+
+        def rename_after_winner(src, dst):
+            # The competing client completes the same source -> target rename first.
+            other.rename_table("test_db.test_table", "test_db.renamed_table")
+            return original_rename(src, dst)
+
+        with patch.object(catalog.file_io, "rename", side_effect=rename_after_winner):
+            with self.assertRaisesRegex(RuntimeError, "Failed to rename table"):
+                catalog.rename_table("test_db.test_table", "test_db.renamed_table")
+
+        self.assertEqual(catalog.list_tables("test_db"), ["renamed_table"])
+        self.assertIsNotNone(catalog.get_table("test_db.renamed_table"))
+        self.assertIsNotNone(other.get_table("test_db.renamed_table"))
+        self.assertTrue(os.path.exists(target_path))
+        self.assertFalse(os.path.exists(source_path))
+
     def test_rename_table_rejects_missing_source_directory(self):
         fields = [DataField.from_dict({"id": 1, "name": "f0", "type": "INT"})]
         catalog = CatalogFactory.create(self.options)

@@ -518,13 +518,11 @@ class JdbcCatalog(PythonCatalog):
             raise RuntimeError(
                 f"Failed to rename table '{source_identifier.get_full_name()}' "
                 f"to '{target_identifier.get_full_name()}': target path already exists")
-        moved_path = False
+        if not self.file_io.rename(source_path, target_path):
+            raise RuntimeError(
+                f"Failed to rename table '{source_identifier.get_full_name()}' "
+                f"to '{target_identifier.get_full_name()}'")
         try:
-            if not self.file_io.rename(source_path, target_path):
-                raise RuntimeError(
-                    f"Failed to rename table '{source_identifier.get_full_name()}' "
-                    f"to '{target_identifier.get_full_name()}'")
-            moved_path = True
             self._verify_moved_directory(
                 source_path,
                 target_path,
@@ -533,10 +531,13 @@ class JdbcCatalog(PythonCatalog):
                 target_identifier
             )
         except Exception:
-            logger.debug(
-                "Recovering table directory after rename failure (moved=%s)", moved_path
+            self._recover_moved_directory(
+                source_identifier,
+                target_identifier,
+                source_path,
+                target_path,
+                source_schema_ids
             )
-            self._recover_moved_directory(source_path, target_path, source_schema_ids)
             raise
         renamed_path = True
         try:
@@ -622,7 +623,29 @@ class JdbcCatalog(PythonCatalog):
             f"to '{target_identifier.get_full_name()}': "
             f"moved directory does not contain the source schema files")
 
-    def _recover_moved_directory(self, source_path, target_path, source_schema_ids):
+    def _recover_moved_directory(self, source_identifier, target_identifier,
+                                 source_path, target_path, source_schema_ids):
+        try:
+            commit_state = self._query_rename_state(
+                self.connection, source_identifier, target_identifier
+            )
+        except Exception:
+            logger.warning(
+                "Not restoring table directory from %s to %s: failed to resolve the committed "
+                "catalog state",
+                target_path,
+                source_path,
+                exc_info=True
+            )
+            return
+        if commit_state != "not_committed":
+            logger.warning(
+                "Not restoring table directory from %s to %s: committed catalog state is %s",
+                target_path,
+                source_path,
+                commit_state
+            )
+            return
         nested_path = os.path.join(target_path, os.path.basename(source_path.rstrip("/")))
         try:
             if self.file_io.exists(source_path):
@@ -681,37 +704,40 @@ class JdbcCatalog(PythonCatalog):
                 exc_info=True
             )
 
+    def _query_rename_state(self, connection, source_identifier, target_identifier) -> str:
+        rows = connection.fetch_all(
+            "SELECT database_name, table_name FROM paimon_tables "
+            "WHERE catalog_key = ? AND ("
+            "(database_name = ? AND table_name = ?) OR "
+            "(database_name = ? AND table_name = ?))",
+            (
+                self.catalog_key,
+                source_identifier.get_database_name(),
+                source_identifier.get_table_name(),
+                target_identifier.get_database_name(),
+                target_identifier.get_table_name()
+            )
+        )
+        names = {(row[0], row[1]) for row in rows}
+        source_exists = (
+            source_identifier.get_database_name(),
+            source_identifier.get_table_name()
+        ) in names
+        target_exists = (
+            target_identifier.get_database_name(),
+            target_identifier.get_table_name()
+        ) in names
+        if target_exists and not source_exists:
+            return "committed"
+        if source_exists and not target_exists:
+            return "not_committed"
+        return "unknown"
+
     def _rename_commit_state(self, source_identifier, target_identifier) -> str:
         probe = None
         try:
             probe = _DbApiConnection(self.options)
-            rows = probe.fetch_all(
-                "SELECT database_name, table_name FROM paimon_tables "
-                "WHERE catalog_key = ? AND ("
-                "(database_name = ? AND table_name = ?) OR "
-                "(database_name = ? AND table_name = ?))",
-                (
-                    self.catalog_key,
-                    source_identifier.get_database_name(),
-                    source_identifier.get_table_name(),
-                    target_identifier.get_database_name(),
-                    target_identifier.get_table_name()
-                )
-            )
-            names = {(row[0], row[1]) for row in rows}
-            source_exists = (
-                source_identifier.get_database_name(),
-                source_identifier.get_table_name()
-            ) in names
-            target_exists = (
-                target_identifier.get_database_name(),
-                target_identifier.get_table_name()
-            ) in names
-            if target_exists and not source_exists:
-                return "committed"
-            if source_exists and not target_exists:
-                return "not_committed"
-            return "unknown"
+            return self._query_rename_state(probe, source_identifier, target_identifier)
         except Exception:
             return "unknown"
         finally:

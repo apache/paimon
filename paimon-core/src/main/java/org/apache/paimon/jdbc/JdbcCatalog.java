@@ -706,29 +706,24 @@ public class JdbcCatalog extends AbstractCatalog {
                                 + " to underlying files: destination already exists.");
             }
             // Rename the file system's table directory before updating catalog metadata, so a
-            // failed move leaves the catalog unchanged.
-            boolean movedPath = false;
+            // failed move leaves the catalog unchanged. Only a successful rename establishes
+            // ownership of the moved directory; a false return or an exception is treated as
+            // "not moved by us" and must not trigger any recovery that could undo another
+            // client's rename.
             try {
                 if (!fileIO.rename(fromPath, toPath)) {
-                    RuntimeException failure =
-                            new RuntimeException(
-                                    "Failed to rename changes of table "
-                                            + toTable.getFullName()
-                                            + " to underlying files.");
-                    recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, failure);
-                    throw failure;
+                    throw new RuntimeException(
+                            "Failed to rename changes of table "
+                                    + toTable.getFullName()
+                                    + " to underlying files.");
                 }
             } catch (IOException e) {
-                RuntimeException failure =
-                        new RuntimeException(
-                                "Failed to rename changes of table "
-                                        + toTable.getFullName()
-                                        + " to underlying files.",
-                                e);
-                recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, failure);
-                throw failure;
+                throw new RuntimeException(
+                        "Failed to rename changes of table "
+                                + toTable.getFullName()
+                                + " to underlying files.",
+                        e);
             }
-            movedPath = true;
             try {
                 verifyMovedDirectory(fromPath, toPath, sourceSchemaIds, toTable);
             } catch (IOException e) {
@@ -738,14 +733,11 @@ public class JdbcCatalog extends AbstractCatalog {
                                         + toTable.getFullName()
                                         + " to underlying files: post-move verification failed.",
                                 e);
-                if (movedPath) {
-                    recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, failure);
-                }
+                recoverMovedDirectory(
+                        fromPath, toPath, sourceSchemaIds, fromTable, toTable, failure);
                 throw failure;
             } catch (RuntimeException e) {
-                if (movedPath) {
-                    recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, e);
-                }
+                recoverMovedDirectory(fromPath, toPath, sourceSchemaIds, fromTable, toTable, e);
                 throw e;
             }
             renamedPath = true;
@@ -860,7 +852,32 @@ public class JdbcCatalog extends AbstractCatalog {
      * original failure is never masked.
      */
     private void recoverMovedDirectory(
-            Path fromPath, Path toPath, List<Long> sourceSchemaIds, Exception cause) {
+            Path fromPath,
+            Path toPath,
+            List<Long> sourceSchemaIds,
+            Identifier fromTable,
+            Identifier toTable,
+            Exception cause) {
+        JdbcUtils.RenameCommitState commitState;
+        try {
+            commitState = JdbcUtils.queryRenameState(connections, catalogKey, fromTable, toTable);
+        } catch (Exception stateError) {
+            cause.addSuppressed(stateError);
+            return;
+        }
+        if (commitState != JdbcUtils.RenameCommitState.NOT_COMMITTED) {
+            cause.addSuppressed(
+                    new IOException(
+                            "Not restoring table directory from "
+                                    + toPath
+                                    + " to "
+                                    + fromPath
+                                    + ": committed catalog state is "
+                                    + commitState
+                                    + "."));
+            return;
+        }
+
         Path nested = new Path(toPath, fromPath.getName());
         try {
             if (fileIO.exists(fromPath)) {

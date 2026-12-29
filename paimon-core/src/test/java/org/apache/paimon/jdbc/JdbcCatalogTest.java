@@ -1517,43 +1517,48 @@ public class JdbcCatalogTest extends CatalogTestBase {
     }
 
     @Test
-    public void testRenameTableRestoresDirectoryWhenRenameThrowsAfterMoving() throws Exception {
-        String database = "rename_throw_after_move_db";
+    public void testRenameTableLoserDoesNotRestoreWinnerDirectoryWithSameTarget() throws Exception {
+        String database = "rename_same_target_race_db";
         Identifier source = Identifier.create(database, "source_table");
         Identifier target = Identifier.create(database, "target_table");
         String uri = sharedMemoryUri();
         Map<String, String> props = Maps.newHashMap();
         props.put(JdbcCatalogOptions.LOCK_ENABLED.key(), "false");
-        JdbcCatalog base = initCatalog(props, uri);
-        base.createDatabase(database, false);
-        base.createTable(source, DEFAULT_TABLE_SCHEMA, false);
+        JdbcCatalog other = initCatalog(props, uri);
+        other.createDatabase(database, false);
+        other.createTable(source, DEFAULT_TABLE_SCHEMA, false);
 
-        Path sourcePath = base.getTableLocation(source);
-        Path targetPath = base.getTableLocation(target);
-        AtomicBoolean failed = new AtomicBoolean();
-        FileIO flakyFileIO =
+        Path sourcePath = other.getTableLocation(source);
+        Path targetPath = other.getTableLocation(target);
+        AtomicBoolean raced = new AtomicBoolean();
+        FileIO racingFileIO =
                 new TraceableFileIO() {
                     @Override
                     public boolean rename(Path src, Path dst) throws IOException {
-                        boolean result = super.rename(src, dst);
-                        if (result && failed.compareAndSet(false, true)) {
-                            throw new IOException("transient rename failure");
+                        if (raced.compareAndSet(false, true)) {
+                            // The competing client completes the same A -> B rename first.
+                            try {
+                                other.renameTable(source, target, false);
+                            } catch (Exception e) {
+                                throw new IOException("Competing rename failed", e);
+                            }
                         }
-                        return result;
+                        return super.rename(src, dst);
                     }
                 };
-        JdbcCatalog catalog = initCatalog(props, uri, flakyFileIO);
+        JdbcCatalog losing = initCatalog(props, uri, racingFileIO);
 
-        Throwable thrown = catchThrowable(() -> catalog.renameTable(source, target, false));
+        assertThatThrownBy(() -> losing.renameTable(source, target, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Failed to rename table");
 
-        assertThat(thrown).isInstanceOf(RuntimeException.class);
-        assertThat(rootMessage(thrown)).contains("transient rename failure");
-        assertThat(catalog.listTables(database)).containsExactly("source_table");
-        assertDoesNotThrow(() -> catalog.getTable(source));
-        assertThatThrownBy(() -> catalog.getTable(target))
+        assertThat(losing.listTables(database)).containsExactly("target_table");
+        assertDoesNotThrow(() -> losing.getTable(target));
+        assertDoesNotThrow(() -> other.getTable(target));
+        assertThatThrownBy(() -> losing.getTable(source))
                 .isInstanceOf(Catalog.TableNotExistException.class);
-        assertThat(fileIO.exists(sourcePath)).isTrue();
-        assertThat(fileIO.exists(targetPath)).isFalse();
+        assertThat(fileIO.exists(targetPath)).isTrue();
+        assertThat(fileIO.exists(sourcePath)).isFalse();
     }
 
     @Test
