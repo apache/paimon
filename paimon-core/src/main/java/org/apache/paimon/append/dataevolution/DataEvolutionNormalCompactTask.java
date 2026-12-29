@@ -42,6 +42,8 @@ import org.apache.paimon.utils.SetUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -114,6 +116,13 @@ public class DataEvolutionNormalCompactTask extends DataEvolutionCompactTask {
         return TaskType.NORMAL;
     }
 
+    /** Returns the number of files to write for the planned output row-ID ranges. */
+    public long plannedOutputFileCount(CoreOptions options) {
+        return shouldSplitLargeFiles(options)
+                ? planOutputRanges(options.targetFileSize(false), null)
+                : 1L;
+    }
+
     @Override
     public CommitMessage doCompact(FileStoreTable table, String commitUser) throws Exception {
         CoreOptions options = table.coreOptions();
@@ -123,8 +132,7 @@ public class DataEvolutionNormalCompactTask extends DataEvolutionCompactTask {
                 "Vector-store files are compacted by %s.",
                 DataEvolutionVectorCompactTask.class.getSimpleName());
 
-        boolean splitLargeFiles =
-                !partialRewrite && options.dataEvolutionCompactionSplitLargeFiles();
+        boolean splitLargeFiles = shouldSplitLargeFiles(options);
         Map<String, String> writeOptions = new HashMap<>(DYNAMIC_WRITE_OPTIONS);
         if (splitLargeFiles) {
             writeOptions.put(CoreOptions.TARGET_FILE_SIZE.key(), Long.MAX_VALUE + " b");
@@ -235,15 +243,39 @@ public class DataEvolutionNormalCompactTask extends DataEvolutionCompactTask {
         return project(normalType, fieldIds, nestedFieldEnabled);
     }
 
+    private boolean shouldSplitLargeFiles(CoreOptions options) {
+        return !partialRewrite && options.dataEvolutionCompactionSplitLargeFiles();
+    }
+
     @VisibleForTesting
     List<Range> planOutputRanges(long targetFileSize) {
+        List<Range> result = new ArrayList<>();
+        planOutputRanges(targetFileSize, result);
+        return result;
+    }
+
+    private long planOutputRanges(long targetFileSize, @Nullable List<Range> outputRanges) {
         Range inputRange = checkContiguousRowRange(compactBefore);
         double inputSize = compactBefore.stream().mapToDouble(DataFileMeta::fileSize).sum();
         long targetRows = Math.max(1L, (long) (inputRange.count() * (targetFileSize / inputSize)));
-        List<Range> result = new ArrayList<>();
         int protectedIndex = 0;
         long start = inputRange.from;
+        long fileCount = 0L;
         while (true) {
+            if (outputRanges == null) {
+                // Count complete ranges before the next protected range, leaving the final row
+                // for the boundary checks below.
+                long nextProtectedStart =
+                        protectedIndex < protectedRanges.size()
+                                ? protectedRanges.get(protectedIndex).from
+                                : inputRange.to;
+                long exclusiveEnd = Math.min(nextProtectedStart, inputRange.to);
+                if (exclusiveEnd > start) {
+                    long completeRanges = (exclusiveEnd - start) / targetRows;
+                    fileCount += completeRanges;
+                    start += completeRanges * targetRows;
+                }
+            }
             long end = start + Math.min(targetRows - 1, inputRange.to - start);
             while (protectedIndex < protectedRanges.size()
                     && protectedRanges.get(protectedIndex).to <= end) {
@@ -256,9 +288,12 @@ public class DataEvolutionNormalCompactTask extends DataEvolutionCompactTask {
             checkArgument(
                     end <= inputRange.to,
                     "Dedicated range must be contained in the normal compaction range.");
-            result.add(new Range(start, end));
+            fileCount++;
+            if (outputRanges != null) {
+                outputRanges.add(new Range(start, end));
+            }
             if (end == inputRange.to) {
-                return result;
+                return fileCount;
             }
             start = end + 1;
         }

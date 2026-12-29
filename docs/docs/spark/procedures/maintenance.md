@@ -80,9 +80,11 @@ CALL sys.compact(
 
 ## plan_compaction
 
-Preview one call to `sys.compact` for an ordinary bucket-unaware append table in Spark.
-The procedure reads table metadata and, when needed, deletion vector (DV) indexes. It returns
-one row per partition with candidate tasks and makes no changes to the table.
+Preview the first planning batch of `sys.compact` for a bucket-unaware append table in Spark.
+The procedure supports ordinary append tables and normal-column compaction on Data Evolution
+tables. It reads table metadata and, when needed for ordinary append estimates, deletion vector
+(DV) indexes. It returns one row per partition with candidate tasks and makes no changes to the
+table.
 
 **Arguments**
 
@@ -103,8 +105,8 @@ one row per partition with candidate tasks and makes no changes to the table.
 | `task_count` | `BIGINT` | Number of candidate compaction tasks. |
 | `input_file_count` | `BIGINT` | Number of candidate data files across those tasks. |
 | `input_bytes` | `BIGINT` | Total size in bytes of the candidate data files. |
-| `estimated_output_file_count` | `BIGINT` | Estimated number of data files written by the tasks. |
-| `estimated_output_bytes` | `BIGINT` | Estimated total size in bytes of the rewritten data files. |
+| `estimated_output_file_count` | `BIGINT` | Estimated number of output data files for ordinary append tables, or the number of planned normal output files for Data Evolution tables. |
+| `estimated_output_bytes` | `BIGINT` | Estimated total size in bytes of the rewritten data files for ordinary append tables. SQL `NULL` for Data Evolution tables. |
 | `partition_spec` | `MAP<STRING, STRING>` | Partition column names and values. Null partition values are SQL `NULL`. An unpartitioned table returns an empty map. |
 
 ```sql
@@ -132,33 +134,43 @@ partition in `sys.compact`. Use `IS NULL` for a null partition value.
 
 ### Limitations
 
-- **Supported tables.** The first version supports Spark SQL and ordinary append tables with
-  `bucket=-1`, no primary key, and both Data Evolution and incremental clustering disabled.
-  The procedure returns an unsupported error for other table types and for tables with
-  `query-auth.enabled=true`, since it reports raw partition values and file statistics.
+- **Supported tables.** The procedure supports Spark SQL append tables with `bucket=-1` and
+  incremental clustering disabled. For Data Evolution, it previews normal-column compaction
+  and requires both `blob-compaction.enabled` and `vector-compaction.enabled` to be false
+  after applying option overrides. It requires `query-auth.enabled=false` because it reports raw
+  partition values and file statistics.
 - **Branch selection.** Use the same branch-qualified table name in both calls, for example
   ``table => 'default.`events$branch_dev`'``. The branch determines the schema, table options,
   and query authorization settings used for planning. `sys.plan_compaction` rejects `branch`
   in `options_map`. Branch names follow the Spark catalog's resolution rules. A REST catalog
   may fail to resolve `events$branch_main`. To preview `main`, use the base table name
-  (`default.events`) in a session with no other branch selected.
-- **One batch.** `compaction.file-num-limit` limits the candidate coverage of each call. Zero rows
-  means the planner selected no tasks for this call or the table has no snapshot.
+  (`default.events`) in a session with no other branch selected. Data Evolution preview requires
+  the current branch head and rejects time travel options such as `scan.snapshot-id`.
+- **One batch.** For ordinary append tables, `compaction.file-num-limit` limits the candidate
+  coverage of each call. Data Evolution uses the coordinator's target of 100,000 candidate
+  files per batch. The planner keeps candidate row-ID ranges together, and legacy manifests
+  without row-ID bounds can also exceed that target. The preview returns only the first
+  planning batch, even when that batch is empty. Data Evolution `sys.compact` can process
+  later batches and replan on the snapshots it commits. Zero rows means no snapshot exists
+  or the first batch has no tasks after filtering.
 - **Snapshot freshness.** The result describes the returned `snapshot_id`. When `sys.compact`
   runs, it plans again. Writes or compaction between the calls can change the candidates.
   The preview checks `partition_idle_time` at the planning snapshot. Execution checks it after
   planning, so a new write during planning can cause `sys.compact` to skip a partition.
-- **Estimated output file count.** For each task with surviving rows, the procedure divides
-  its estimated output bytes by the effective `target-file-size` and rounds up to at least one
-  file. Tasks with no surviving rows contribute zero. The result sums those estimates per
-  partition. Actual file counts can vary with file rolling and compression.
-- **Estimated output bytes.** For each input file, the estimate is its size multiplied by the
-  fraction of rows that survive, using deletion counts from the planning snapshot. Files with no
-  surviving rows or zero rows contribute zero. The procedure rounds the partition total to a
-  whole byte. The model assumes that deleted and surviving rows have similar average byte sizes.
-  If no rows were deleted, a nonempty file contributes its full input size. This column measures
-  the estimated size of the rewritten data files. Actual storage reclamation depends on when
-  the old files cease to be referenced by retained snapshots and are cleaned up.
+- **Estimated output file count.** For ordinary append tasks with surviving rows, the procedure
+  divides estimated output bytes by the effective `target-file-size` and rounds up to at least one
+  file. Tasks with no surviving rows contribute zero. Actual file counts can vary with file
+  rolling and compression. Data Evolution normal tasks plan one output file per output row-ID
+  range, taking large-file splitting, dedicated-file ranges, and partial rewrites into account.
+  The result sums output file counts per partition.
+- **Estimated output bytes.** For each ordinary append input file, the estimate is its size
+  multiplied by the fraction of rows that survive, using deletion counts from the planning
+  snapshot. Files with no surviving rows or zero rows contribute zero. The procedure rounds the
+  partition total to a whole byte. The model assumes that deleted and surviving rows have
+  similar average byte sizes. If no rows were deleted, a nonempty file contributes its full
+  input size. Data Evolution normal compaction preserves row IDs and logical deletions, so
+  the byte estimate is SQL `NULL`. Actual storage reclamation depends on when the old files
+  cease to be referenced by retained snapshots and are cleaned up.
 
 ## sort_data_evolution
 
