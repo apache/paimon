@@ -80,4 +80,4 @@ class Plan:
         # Serialize process-local counters. Counting the selected files can wait
         # until stats() is called, including when a worker restores the splits.
         self._materialize_scan_stats()
-        return dict(self.__dict__, _splits=self.splits())
+        return vars(self).copy()

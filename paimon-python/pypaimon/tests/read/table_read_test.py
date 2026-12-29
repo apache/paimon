@@ -237,6 +237,7 @@ def test_read_propagates_native_fork_safety_error():
 
     module = ModuleType('pypaimon_rust')
     module.ForkSafetyError = ForkSafetyError
+    module.Plan = type('Plan', (), {})
     read = _table_read()
     split = _Split()
     split._native_split = object()

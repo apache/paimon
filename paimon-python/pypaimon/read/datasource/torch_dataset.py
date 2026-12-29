@@ -238,14 +238,7 @@ class TorchDataset(Dataset):
             return False
         if not self.table_read.table.options.data_evolution_enabled():
             return False
-        if self.table_read.include_row_kind:
-            return False
-        if self.table_read.nested_name_paths:
-            return False
-        # Whole-column reads can still have nested result paths.
-        projection = self.table_read.output_projection
-        if (projection is not None and projection.named
-                and any(len(path) > 1 for _, path in projection.columns)):
+        if not self.table_read._reader_type.supports_row_id_projection(self.table_read):
             return False
         if any(self._row_id_is_masked(split) for split in self.splits):
             return False
@@ -395,8 +388,7 @@ class TorchDataset(Dataset):
 
     def _read_row_ids(self, row_ids):
         unique_ids = set(row_ids)
-        splits = self._row_id_index.select(row_ids)
-        rows = self.table_read._reader_type.read_torch_rows(self, splits, row_ids)
+        rows = self.table_read._reader_type.read_torch_rows(self, row_ids)
         # In-place transforms must not affect other occurrences of the same sample.
         if len(unique_ids) < len(row_ids):
             for i, row_id in enumerate(row_ids):
@@ -405,32 +397,6 @@ class TorchDataset(Dataset):
                 else:
                     rows[i] = deepcopy(rows[i])
         return rows
-
-    def _read_selected_rows(self, splits, row_ids):
-        read_has_row_id = any(
-            field.name == SpecialFields.ROW_ID.name
-            for field in self.table_read.read_type
-        )
-        read_type = list(self.table_read.read_type)
-        if not read_has_row_id:
-            read_type.append(SpecialFields.ROW_ID)
-        batch_read = TableRead(
-            self.table_read.table,
-            self.table_read.predicate,
-            read_type,
-            include_row_kind=self.table_read.include_row_kind,
-        )
-        batch = self._read_batch(batch_read, splits)
-        # Capture physical row IDs before aliases can hide or overwrite them.
-        batch_row_ids = batch.column(SpecialFields.ROW_ID.name)
-        projection = self.table_read.output_projection
-        if projection is None:
-            batch = batch.select([field.name for field in self.table_read.read_type])
-        else:
-            batch = batch.select([path[0] for _, path in projection.columns])
-            batch = batch.rename_columns([alias for alias, _ in projection.columns])
-        positions = self._row_id_index.take_indices(batch_row_ids, row_ids)
-        return batch.take(positions).to_pylist()
 
     def _normalize_index(self, index) -> int:
         index = operator.index(index)

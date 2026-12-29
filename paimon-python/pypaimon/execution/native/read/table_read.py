@@ -62,12 +62,44 @@ class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
     @staticmethod
+    def plan_input(plan):
+        from pypaimon.execution.native.read.plan import captured_plan
+        return captured_plan(plan)
+
+    @staticmethod
+    def supports_row_id_projection(read):
+        return True
+
+    @staticmethod
     def preload_torch_descriptors(dataset, max_bytes):
         raise ValueError("cache_blob_descriptors requires the Python reader")
 
     @staticmethod
-    def read_torch_rows(dataset, splits, row_ids):
-        return dataset._read_selected_rows(splits, row_ids)
+    def read_torch_rows(dataset, row_ids):
+        from pypaimon.read.read_type import OutputProjection
+        from pypaimon.read.table_read import TableRead
+        from pypaimon.table.special_fields import SpecialFields
+
+        read = dataset.table_read
+        index = dataset._row_id_index
+        fields = list(read.read_type)
+        names = [field.name for field in fields]
+        row_id = SpecialFields.ROW_ID
+        if row_id.name not in names:
+            fields.append(row_id)
+        columns = ([(name, [name]) for name in names] if read.output_projection is None
+                   else list(read.output_projection.columns))
+        # Keep the physical ID separate even if a projection aliases another field to _ROW_ID.
+        hidden = row_id.name
+        aliases = {name for name, _ in columns}
+        while hidden in aliases:
+            hidden = '_' + hidden
+        columns.append((hidden, [row_id.name]))
+        selected = TableRead(read.table, read.predicate, fields, include_row_kind=read.include_row_kind,
+                             output_projection=OutputProjection(columns, named=True))
+        batch = selected.to_arrow(index.select(row_ids), blob_parallelism=dataset._blob_parallelism)
+        positions = index.take_indices(batch.column(-1), row_ids)
+        return batch.remove_column(batch.num_columns - 1).take(positions).to_pylist()
 
     @staticmethod
     def requires_batch_iterator_cleanup(read, splits, parallelism):
@@ -103,14 +135,16 @@ class NativeTableRead:
         if read.predicate is not None:
             names.update(predicate_field_names(read.predicate))
         validate_native_blob_view(read.table, names)
-        from pypaimon.execution.native.read.split_adapter import read_split
-        use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
-        rust_splits = [read_split(split, use_ids) for split in splits]
+        from pypaimon_rust import Plan
+        if not isinstance(splits, Plan):
+            from pypaimon.execution.native.read.split_adapter import read_split
+            use_ids = read.table.options.row_tracking_enabled() or read.table.options.data_evolution_enabled()
+            splits = [read_split(split, use_ids) for split in splits]
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         try:
             batches = native_read(
-                read, rust_splits, parallelism=parallelism,
+                read, splits, parallelism=parallelism,
                 ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)

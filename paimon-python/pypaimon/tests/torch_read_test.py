@@ -1145,14 +1145,14 @@ class TorchReadTest(unittest.TestCase):
     def test_map_blob_parallelism(self, name, lazy):
         table, rows = self._create_blob_table(name)
         splits = table.new_read_builder().new_scan().plan().splits()
-        # Row-kind projections use the materialized Dataset path.
+        from pypaimon.table.table_factory import is_rust_table
         read = TableRead(table, None, table.fields, include_row_kind=not lazy)
         original = TableRead.to_arrow
         for workers in (None, 1, 8):
             with self.subTest(workers=workers), patch.object(
                     TableRead, 'to_arrow', autospec=True, side_effect=original) as arrow:
                 dataset = read.to_torch(splits, blob_parallelism=workers)
-                self.assertEqual(0 if lazy else 1, arrow.call_count)
+                self.assertEqual(0 if lazy or is_rust_table(table) else 1, arrow.call_count)
                 positions = [-1, 0, -1]
                 result = dataset.__getitems__(positions)
                 self.assertEqual([rows[i] for i in positions],

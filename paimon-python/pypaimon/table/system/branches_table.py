@@ -35,8 +35,7 @@ class BranchesTable(SystemTable):
     def system_table_name(self) -> str:
         return "branches"
 
-    def row_type(self) -> RowType:
-        return TABLE_TYPE
+    _schema = TABLE_TYPE
 
     def _primary_keys(self) -> List[str]:
         return ["branch_name"]

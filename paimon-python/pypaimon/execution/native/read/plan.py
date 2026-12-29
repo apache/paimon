@@ -50,7 +50,11 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
         scan = scan.with_global_index_result(to_native_index_result(global_index_result))
     if request.chunk_shuffle is not None:
         seed, chunk_size = request.chunk_shuffle
-        scan = scan.with_chunk_shuffle(str(seed), chunk_size)
+        try:
+            scan = scan.with_chunk_shuffle(str(seed), chunk_size)
+        except NotImplementedError as error:
+            # Keep the public argument error while Core checks the scan configuration.
+            raise ValueError(str(error)) from error
     if request.idx_of_this_subtask is not None:
         shard = (request.idx_of_this_subtask, request.number_of_para_subtasks)
         if request.is_primary_key_table or request.chunk_shuffle is not None:
@@ -185,8 +189,6 @@ class NativeTableScan:
 
     def _request(self) -> ScanRequest:
         request = self._scan_request()
-        if request.chunk_shuffle is not None:
-            request.validate_chunk_shuffle_compat()
         if not self._native_global_index_result_supported(request):
             unsupported_native('this scan configuration')
         return request

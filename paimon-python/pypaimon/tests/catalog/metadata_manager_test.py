@@ -157,3 +157,76 @@ def test_tag_manager_keeps_the_supplied_snapshot_across_branches(tmp_path):
     tags.create_tag(current, "replaced")
     tags.replace_tag(source, "replaced", time_retained="1d")
     assert tags.get("replaced").trim_to_snapshot() == source
+
+
+def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
+    import pickle
+
+    from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
+    from pypaimon.utils.range import Range
+
+    table = _write_table(tmp_path, pa.table({"id": [10, 20, 30]}), options={
+        "data-evolution.enabled": "true", "row-tracking.enabled": "true", "bucket": "-1"})
+    builder = table.new_read_builder()
+    plan = builder.new_scan().with_row_ranges([Range(0, 1)]).plan()
+    reader = builder.new_read()
+    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+               side_effect=AssertionError("materialized Python splits")):
+        restored = pickle.loads(pickle.dumps(plan))
+        assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]
+        with reader.to_arrow_batch_reader(restored) as batches:
+            assert next(batches)["id"].to_pylist() == [10, 20]
+    assert restored.stats() == plan.stats()
+    splits = restored.splits()
+    splits[0].row_ranges()[:] = [Range(1, 1)]
+    assert splits[0].row_count == 1
+    assert reader.to_arrow(splits)["id"].to_pylist() == [20]
+    assert reader.to_arrow(restored)["id"].to_pylist() == [20]
+    assert reader.to_arrow(pickle.loads(pickle.dumps(restored)))["id"].to_pylist() == [20]
+    assert NativeRowIdReadIndex(splits).take([0]) == [1]
+
+
+def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):
+    snapshot = table.latest_snapshot()
+    with patch('pypaimon.catalog.catalog_environment.CatalogEnvironment.snapshot_commit',
+               side_effect=AssertionError("Python publisher")):
+        with table.new_snapshot_commit() as publisher:
+            assert not publisher.commit(None, snapshot, [])
+    assert table.snapshot_manager().list_snapshots(limit=0) == []
+    assert [s.id for s in table.snapshot_manager().list_snapshots(limit=1)] == [1]
+    with pytest.raises(ValueError, match="pinned"):
+        table.copy_with_snapshot(snapshot).new_snapshot_commit()
+
+
+def test_blob_reads_keep_the_source_file_io(table, tmp_path):
+    from pypaimon.common.uri_reader import UriReader
+    from pypaimon.table.row.blob import BlobData, BlobDescriptor, BlobRef
+
+    path = tmp_path / "sample"
+    path.write_bytes(b'012345')
+    io = table.file_io
+    reader = io.uri_reader_factory.create(path.as_uri())
+    assert reader.file_io is io
+    blobs = [BlobRef(reader, BlobDescriptor(path.as_uri(), 2, 3)), None, BlobData(b'inline'),
+             BlobRef(reader, BlobDescriptor(path.as_uri(), 0, 2))]
+    with patch('pypaimon.execution.python.file_io.read_blobs_concurrent',
+               side_effect=AssertionError("Python BLOB scheduler")):
+        assert io.read_blobs_concurrent(blobs, 2) == [b'234', None, b'inline', b'01']
+
+    descriptor = BlobDescriptor("https://example.invalid/test", 2, 3)
+    with patch.object(io, '_read_blob_descriptors', return_value=[b'234']) as read:
+        assert io.read_blobs_concurrent([BlobRef(UriReader.from_http(), descriptor)], 2) == [b'234']
+    read.assert_called_once_with([descriptor.serialize()], 2)
+
+
+def test_catalog_translates_options_only_on_change(tmp_path):
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    loader = catalog.catalog_loader()
+    current = loader.native_catalog()
+    with patch.object(loader, '_translate_options', wraps=loader._translate_options) as translate:
+        for _ in range(3):
+            catalog.list_databases()
+        translate.assert_not_called()
+        loader.context().options.to_map()["warehouse"] = str(tmp_path / 'other')
+        assert loader.native_catalog() is not current
+        translate.assert_called_once()

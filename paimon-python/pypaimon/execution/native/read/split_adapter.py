@@ -100,16 +100,43 @@ def _with_auth(split, native):
     return wrapped
 
 
+def _captured_split(split):
+    """Share the reuse check between reads and row ID routing."""
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.query_auth_split import QueryAuthSplit
+
+    native = getattr(split, '_native_split', None)
+    if native is None:
+        return None
+    if isinstance(split, QueryAuthSplit):
+        auth = native.auth_result()
+        if (auth is None or split.auth_result is None or split.auth_result.filter != auth.filter
+                or split.auth_result.column_masking != auth.column_masking):
+            return None
+        split = split.split
+    if isinstance(split, IndexedSplit):
+        if [(r.from_, r.to) for r in split.row_ranges()] != native.row_ranges() or split.scores() != native.scores():
+            return None
+        split = split.data_split()
+    if not isinstance(split, _DataSplit):
+        # Format, object and raw SDK splits have no Python DataSplit view.
+        return native
+    if (split._source is native
+            and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files'))
+            and split.snapshot_id == native.snapshot_id()
+            and split.bucket_path == native.bucket_path()
+            and split.total_buckets == native.total_buckets()
+            and split.is_streaming == native.is_streaming()
+            and split.raw_convertible == native.raw_convertible()):
+        return native
+    return None
+
+
 def plan_split(split, prepare=None):
     """Reuse an intact native split. Respect Python edits and outer selectors."""
-    if (isinstance(split, _DataSplit) and getattr(split, '_native_split', None) is split._source
-            and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files'))
-            and split.snapshot_id == split._source.snapshot_id()
-            and split.bucket_path == split._source.bucket_path()
-            and split.total_buckets == split._source.total_buckets()
-            and split.is_streaming == split._source.is_streaming()
-            and split.raw_convertible == split._source.raw_convertible()):
-        return split._source
+    native = _captured_split(split)
+    if native is not None:
+        return native
     from pypaimon_rust.datafusion import Split
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
@@ -170,7 +197,7 @@ def native_split_from_python(split, *, ranges_use_row_ids=None):
 
 
 def read_split(split, ranges_use_row_ids):
-    native = getattr(split, '_native_split', None)
+    native = _captured_split(split)
     if native is not None:
         return native
     from pypaimon_rust import Split

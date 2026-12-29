@@ -333,7 +333,7 @@ def _prepare_episodes(table, sources, batch_size, stack):
     builder.with_filter(builder.new_predicate_builder().is_in("dataset_id", list(ordinals)))
     try:
         with database, builder.new_read()._to_managed_arrow_batch_reader(
-                builder.new_scan().plan().splits(), parallelism=1) as batches:
+                builder.new_scan().plan(), parallelism=1) as batches:
             for batch in batches:
                 for offset in range(0, batch.num_rows, batch_size):
                     database.executemany("INSERT INTO episodes VALUES (?, ?, ?, ?, ?, ?)", (

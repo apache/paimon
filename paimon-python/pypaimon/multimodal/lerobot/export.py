@@ -335,7 +335,7 @@ def _read_source_episodes(table, dataset_id):
     predicate = builder.new_predicate_builder().equal("dataset_id", dataset_id)
     builder.with_filter(predicate)
     plan = builder.new_scan().plan()
-    rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
+    rows = builder.new_read().to_arrow(plan).to_pylist()
     schema = _target_schema(table)
     variant_groups = {
         field.name for field in schema

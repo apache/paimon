@@ -48,6 +48,10 @@ class PythonReadBuilder(ReadBuilder):
         return indexed_lookup
 
     @staticmethod
+    def system_table_type(table):
+        return table._schema
+
+    @staticmethod
     def read_system_table(read, splits):
         from pypaimon.execution.python.read.system.reader import read_system_table
         return read_system_table(read, splits)
@@ -630,6 +634,9 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
+    def new_snapshot_commit(self):
+        return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
+
     def bind_split_stats(self, splits, snapshot_id):
         """Return additional file statistics from the same snapshot as the scan."""
         import logging

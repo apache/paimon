@@ -43,20 +43,15 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: 88a5f18f9e22cac58457d25c1a2629104e6bb570  # paimon-rust #1919
+          ref: 76f47287c89fe4e911963e08bbcfcdd3f4e91e02  # paimon-rust #1930
           persist-credentials: false
       - name: Apply pending paimon-rust changes
         shell: bash
         run: |
           commits=(
-            5327bb38729ae0156b28599327dec4c19526f625  # paimon-rust #1928
-            240195ed9a63954bc80443d79b93ed38b8e95a1f  # paimon-rust #1928
-            73ebfc4327878c719b64a80877d7589f19cb9a8e  # paimon-rust #1929
-            fc43693b9cb2a18997d2d8c33ad70d736ed78316  # paimon-rust #1929
-            86cb0aae648723dc39e65e5dbcae6d3cacb6b76d  # paimon-rust #1930
-            d29012c8acb061495062b7b2aecc454b0ed5e11d  # paimon-rust #1930
-            0fa760a0540fe19c55cd0599744961cd1e282001  # paimon-rust #1932
-            003c3fa94acbe73468b87bc2e08e5e66b616738a  # paimon-rust #1932
+            89cef7229181bc6fd87314b097fc7bf7520b478b  # paimon-rust #1938
+            8c153e7b9dfe27ad56c74f0dfc2210d02426a10b  # paimon-rust #1939
+            5aa41fae7bde21948b8b57e9565cdb43117cabb6  # paimon-rust #1940
           )
           git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
           git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"
