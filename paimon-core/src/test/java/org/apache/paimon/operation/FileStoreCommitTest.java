@@ -61,7 +61,9 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.stats.StatsFileHandler;
@@ -1144,6 +1146,18 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         assertThat(readStats).isPresent();
         assertThat(readStats.get()).isEqualTo(fakeStats);
 
+        // Changes of any option and of the table comment keep the stats
+        FileSystemSchemaManager schemaManager =
+                new FileSystemSchemaManager(store.fileIO(), store.options().path());
+        schemaManager.commitChanges(SchemaChange.setOption("any.option", "value"));
+        schemaManager.commitChanges(SchemaChange.updateComment("table comment"));
+        store.commitData(generateDataList(10), gen::getPartition, kv -> 0);
+        assertThat(store.snapshotManager().latestSnapshot().schemaId())
+                .isGreaterThan(fakeStats.schemaId());
+        readStats = statsFileHandler.readStats();
+        assertThat(readStats).isPresent();
+        assertThat(readStats.get()).isEqualTo(fakeStats);
+
         // When table schema is modified, new snapshot will not inherit last snapshot's stats
         ArrayList<DataField> newFields =
                 new ArrayList<>(TestKeyValueGenerator.DEFAULT_ROW_TYPE.getFields());
@@ -1176,6 +1190,21 @@ public class FileStoreCommitTest extends FileStoreCommitTestBase {
         readStats = statsFileHandler.readStats();
         assertThat(readStats).isPresent();
         assertThat(readStats.get()).isEqualTo(fakeStats);
+
+        // The first commit after the primary key changes (e.g. REPLACE TABLE with the same
+        // fields) drops the stats
+        TableSchema current = schemaManager.latest().get();
+        Schema replaced =
+                new Schema(
+                        current.fields(),
+                        current.partitionKeys(),
+                        Arrays.asList("shopId", "dt", "hr"),
+                        current.options(),
+                        current.comment());
+        schemaManager.commit(TableSchema.create(current.id() + 1, replaced));
+        fileStoreCommit.ignoreEmptyCommit(false);
+        fileStoreCommit.commit(new ManifestCommittable(Long.MAX_VALUE), false);
+        assertThat(statsFileHandler.readStats()).isEmpty();
 
         fileStoreCommit.close();
     }
