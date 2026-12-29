@@ -98,16 +98,21 @@ def test_hive_uses_native_table_location_and_loader(tmp_path):
 
 
 def test_resolved_catalog_reuses_server_configuration(transport_server):  # noqa: F811
+    from pypaimon.catalog.catalog_context import CatalogContext
+
     catalog = transport_catalog(transport_server, **{'native.enabled': 'true'})
     assert catalog.context.options.to_map()['prefix'] == 'test'
     assert catalog.supports_version_management()
+    loaded = catalog.catalog_loader().load()
+    assert loaded._native is catalog._native
     restored = pickle.loads(pickle.dumps(catalog))
-    resolved = CatalogFactory.create_from_context(catalog.context, config_required=False)
-    for view in (catalog, restored, resolved):
+    context = CatalogContext.create_from_options(catalog.context.options.copy())
+    resolved = CatalogFactory.create_from_context(context, config_required=False)
+    for view in (catalog, loaded, restored, resolved):
         assert view.list_branches('db.t') == ['dev']
     paths = [path for _, path, _ in transport_server.requests]
     assert paths[0].startswith('/v1/config')
-    assert paths[1:] == ['/v1/test/databases/db/tables/t/branches'] * 3
+    assert paths[1:] == ['/v1/test/databases/db/tables/t/branches'] * 4
 
 
 def test_rest_alter_nested_fields_and_nullable_metadata_stays_native(rest_catalog):  # noqa: F811

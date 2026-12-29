@@ -87,9 +87,9 @@ class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
         self.file_io = RustFileIO(self._native, self.catalog_options)
 
     @staticmethod
-    def create(context, config_required=True):
+    def create(context, **catalog_args):
         from pypaimon_rust.datafusion import PaimonCatalog
-        native = PaimonCatalog(_options_to_native(context.options.to_map()), config_required=config_required)
+        native = PaimonCatalog(_options_to_native(context.options.to_map()), **catalog_args)
         return RustCatalogLoader(context.with_options(native.options()), native).load()
 
     def catalog_loader(self):

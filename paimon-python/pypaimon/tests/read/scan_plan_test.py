@@ -27,7 +27,7 @@ from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.execution.native.catalog.rust_catalog import RustCatalog, RustCatalogLoader, _options_to_native
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalogLoader, _options_to_native
 from pypaimon.catalog.jdbc_catalog_loader import JdbcCatalogLoader
 from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.options.options import Options
@@ -590,15 +590,17 @@ class PlanTest(unittest.TestCase):
         }), {'warehouse': '/tmp/warehouse', 'data-token.enabled': 'true', 'retry-count': '3'})
 
     def test_native_oss_uses_only_explicit_sdk_options(self):
+        from pypaimon import CatalogFactory
+
         for impl in (None, 'legacy', 'jindo', 'cpp'):
-            options = {'warehouse': 'oss://bucket/warehouse'}
+            options = {'warehouse': 'oss://bucket/warehouse', 'native.enabled': 'true'}
             if impl is not None:
                 options['fs.oss.impl'] = impl
             with patch('pypaimon.common.jindo.JINDO_AVAILABLE', True), \
                     patch('pypaimon_rust.datafusion.PaimonCatalog') as create:
                 create.return_value.options.return_value = options
-                RustCatalog.create(CatalogContext.create_from_options(options))
-            create.assert_called_once_with(options, config_required=True)
+                CatalogFactory.create(options)
+            create.assert_called_once_with(options)
 
     def test_cpp_options_survive_python_backend_selection(self):
         from pypaimon.filesystem.oss_file_io import OssFileIO
