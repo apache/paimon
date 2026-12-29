@@ -32,6 +32,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Pattern;
 
+import static org.apache.paimon.utils.StringUtils.toLowerCaseIfNeed;
+
 /**
  * Resolves the computed columns of a database synchronization against the fields of each source
  * table. The fields of a table are known only when a record of that table arrives, so the computed
@@ -146,7 +148,9 @@ public class ComputedColumnResolver implements Serializable {
         Map<String, DataField> known =
                 inputFields().computeIfAbsent(key, k -> new LinkedHashMap<>());
         for (DataField field : fields) {
-            known.put(field.name(), field);
+            // The known fields use the case policy of the resolution: an insensitive catalog
+            // treats NUM and num as one field, and the latest record defines its type.
+            known.put(toLowerCaseIfNeed(field.name(), caseSensitive), field);
         }
         return new ArrayList<>(known.values());
     }

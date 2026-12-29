@@ -278,6 +278,43 @@ class KafkaComputedColumnOnSourceFieldTest {
             "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
                     + "\"data\":[{\"id\":2}]}";
 
+    @Test
+    void testCaseInsensitiveFieldHistoryUsesTypeOfLatestRecord() {
+        AbstractRecordParser parser =
+                createParser(
+                        "canal-json",
+                        Collections.singletonList("prefix=truncate(num,2)"),
+                        null,
+                        false);
+
+        List<RichCdcMultiplexRecord> records = new ArrayList<>();
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                                + "\"mysqlType\":{\"NUM\":\"varchar(64)\"},"
+                                + "\"data\":[{\"NUM\":\"12345\"}]}"),
+                new ListCollector<>(records));
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                                + "\"mysqlType\":{\"num\":\"int\"},\"data\":[{\"num\":12345}]}"),
+                new ListCollector<>(records));
+        assertThat(records.get(1).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("prefix", "12344");
+
+        records.clear();
+        parser.flatMap(
+                recordFromJson(
+                        "{\"type\":\"INSERT\",\"database\":\"shop\",\"table\":\"orders\","
+                                + "\"mysqlType\":{\"NUM\":\"varchar(64)\"},"
+                                + "\"data\":[{\"NUM\":\"12345\"}]}"),
+                new ListCollector<>(records));
+
+        // NUM and num are one field: the latest record restores the VARCHAR type.
+        assertThat(records.get(0).toRichCdcRecord().toCdcRecord().data())
+                .containsEntry("prefix", "12");
+    }
+
     private static CdcSourceRecord recordFromJson(String value) {
         JsonNode json = JsonSerdeUtil.fromJson(value, JsonNode.class);
         return new CdcSourceRecord("test-topic", null, json);
