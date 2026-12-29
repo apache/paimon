@@ -279,11 +279,11 @@ class PlanTest(unittest.TestCase):
         fake_mod.GlobalIndexResult = type("GlobalIndexResult", (), {})
         fake_mod.datafusion = fake_df
         fake_mod.ForkSafetyError = type('ForkSafetyError', (RuntimeError,), {})
-        patcher = patch.dict(
-            sys.modules,
-            {'pypaimon_rust': fake_mod, 'pypaimon_rust.datafusion': fake_df})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # Keep modules lazily imported by the scan available to later tests.
+        self._modules = pytest.MonkeyPatch()
+        self.addCleanup(self._modules.undo)
+        self._modules.setitem(sys.modules, 'pypaimon_rust', fake_mod)
+        self._modules.setitem(sys.modules, 'pypaimon_rust.datafusion', fake_df)
 
     def test_resolved_schema_json_uses_canonical_nested_collection_types(self):
         schema = TableSchema(id=7, highest_field_id=3, time_millis=0, fields=[
@@ -622,7 +622,8 @@ class PlanTest(unittest.TestCase):
         module.ForkSafetyError = ForkSafetyError
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, file_scanner=fs)
-        with patch.dict(sys.modules, {'pypaimon_rust': module}), patch(
+        self._modules.setitem(sys.modules, 'pypaimon_rust', module)
+        with patch(
                 'pypaimon.execution.native.read.plan.native_plan',
                 side_effect=ForkSafetyError('cannot reuse Jindo after fork')):
             with self.assertRaises(ForkSafetyError):
@@ -901,9 +902,9 @@ class PlanTest(unittest.TestCase):
         native_table._with_catalog.return_value = native_table
         fake_module = ModuleType('pypaimon_rust')
         fake_module.datafusion = fake_df
-        with patch.dict(sys.modules, {'pypaimon_rust': fake_module,
-                                      'pypaimon_rust.datafusion': fake_df}), \
-                patch('pypaimon.execution.native.table._resolved_schema', return_value=json.loads(resolved)):
+        self._modules.setitem(sys.modules, 'pypaimon_rust', fake_module)
+        self._modules.setitem(sys.modules, 'pypaimon_rust.datafusion', fake_df)
+        with patch('pypaimon.execution.native.table._resolved_schema', return_value=json.loads(resolved)):
             for _ in range(3):
                 self.assertIs(_native_read_builder(table), native_table.new_read_builder.return_value)
             builder = native_table.new_read_builder.return_value
@@ -1273,9 +1274,9 @@ class PlanTest(unittest.TestCase):
         fake_df = ModuleType('pypaimon_rust.datafusion')
         fake_mod = ModuleType('pypaimon_rust')
         fake_mod.datafusion = fake_df
-        with patch.dict(sys.modules, {
-                'pypaimon_rust': fake_mod, 'pypaimon_rust.datafusion': fake_df}):
-            self.assertTrue(native_runtime_available())
+        self._modules.setitem(sys.modules, 'pypaimon_rust', fake_mod)
+        self._modules.setitem(sys.modules, 'pypaimon_rust.datafusion', fake_df)
+        self.assertTrue(native_runtime_available())
 
 
 if __name__ == '__main__':

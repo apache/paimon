@@ -24,6 +24,17 @@ an operation is unsupported, native execution raises an error. To use Python,
 reopen the catalog or table with `native.enabled=false`. PyPaimon never
 retries a failed native operation through the Python backend.
 
+Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
+and `table.branch_manager()` to share the table's backend and branch. The existing
+manager imports and direct constructors remain available for compatibility.
+Constructing a manager directly from a Python `FileIO` uses the Python implementation.
+
+Native writers and bucket routers accept chunked `pyarrow.Table` inputs directly.
+Existing `RecordBatch` inputs and custom `write_arrow_batch` hooks are supported.
+For row-ID updates, pass the scan plan directly to reuse the captured Rust splits.
+Calling `plan.splits()` still returns a mutable list and subsequent operations
+respect changes to that list.
+
 # Build
 
 Run from `paimon-python/` with pip supporting dependency groups.

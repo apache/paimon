@@ -153,6 +153,7 @@ def test_python_captured_routing_pickle_and_complete_group_scope(captured):
 @pytest.mark.parametrize('operation', ['route', 'route_by_bucket', 'select'])
 def test_routing_is_arrow_transport_and_never_replays_python(captured, operation):
     core = Mock()
+    core.snapshot_id.return_value = 7
     expected = (Plan([], 7) if operation == 'select' else pa.array([10, 20], type=pa.int64()))
     getattr(core, operation).return_value = expected
     with patch('pypaimon.execution.native.write.row_id_plan.create_native_row_id_plan', return_value=core):
@@ -160,8 +161,9 @@ def test_routing_is_arrow_transport_and_never_replays_python(captured, operation
     captured = replace(captured, _execution=execution)
     source = pa.chunked_array([pa.array([12], type=pa.int32()), pa.array([20], type=pa.int32())])
     with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')), \
-            patch('pypaimon.execution.native.read.plan._from_native_plan', return_value=expected) as decode:
+            patch('pypaimon.execution.native.read.plan._NativeSplits.__call__', return_value=[]) as decode:
         actual = getattr(captured, operation)(source)
+        decode.assert_not_called()
         if operation == 'select':
             assert actual == expected
             assert actual._scan_stats is not captured.plan._scan_stats

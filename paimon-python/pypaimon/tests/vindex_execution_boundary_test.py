@@ -78,8 +78,10 @@ assert not any(name.startswith(('pypaimon.execution.native', 'pypaimon.execution
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_missing_native_reader_does_not_open_python():
-    with patch.dict(sys.modules, {'pypaimon_rust.datafusion': None}), patch(_PYTHON_READER) as python:
+def test_missing_native_reader_does_not_open_python(monkeypatch):
+    # Restoring all of sys.modules would orphan the lazily imported reader on Python 3.10.
+    monkeypatch.setitem(sys.modules, 'pypaimon_rust.datafusion', None)
+    with patch(_PYTHON_READER) as python:
         with pytest.raises(ImportError, match='pypaimon_rust.datafusion'):
             _reader().vector_metric()
         python.assert_not_called()

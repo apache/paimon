@@ -84,21 +84,38 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
     return scan
 
 
+class _NativeSplits:
+    """Keep the captured SDK plan until the public, mutable splits are requested."""
+
+    def __init__(self, table, native):
+        self.table = table
+        self.native = native
+
+    def __call__(self):
+        from pypaimon_rust import TableType
+        from pypaimon.execution.native.read.split_adapter import from_native_split
+        table = self.table
+        splits = self.native.splits()
+        if table.table_type is TableType.FORMAT_TABLE:
+            from pypaimon.execution.native.file_table import format_split
+            return [format_split(table, split) for split in splits]
+        if table.table_type is TableType.OBJECT_TABLE:
+            from pypaimon.table.object.object_split import ObjectSplit
+            return [ObjectSplit(table.file_io, table.location(), split) for split in splits]
+        return [from_native_split(table, split) for split in splits]
+
+
 def _from_native_plan(table, rust_plan) -> Plan:
-    """Keep one split/metadata bridge for batch and streaming planning."""
-    from pypaimon_rust import TableType
-    rust_splits = rust_plan.splits()
-    if table.table_type is TableType.FORMAT_TABLE:
-        from pypaimon.execution.native.file_table import format_split
-        return Plan([format_split(table, split) for split in rust_splits], _native_stats=rust_plan.stats())
-    if table.table_type is TableType.OBJECT_TABLE:
-        from pypaimon.table.object.object_split import ObjectSplit
-        return Plan([ObjectSplit(table.file_io, table.location(), split) for split in rust_splits],
-                    _native_stats=rust_plan.stats())
-    from pypaimon.execution.native.read.split_adapter import from_native_split
-    splits = [from_native_split(table, split) for split in rust_splits]
-    snapshot_id = rust_plan.snapshot_id()
-    return Plan(splits, snapshot_id=snapshot_id, _native_stats=rust_plan.stats())
+    return Plan(_NativeSplits(table, rust_plan), snapshot_id=rust_plan.snapshot_id(),
+                _native_stats=rust_plan.stats())
+
+
+def captured_plan(plan):
+    # Once the list escapes, its current contents are authoritative.
+    splits = plan._splits if isinstance(plan, Plan) else None
+    if isinstance(splits, _NativeSplits) and splits.native.snapshot_id() == plan.snapshot_id:
+        return splits.native
+    return None
 
 
 class NativeTableScan:

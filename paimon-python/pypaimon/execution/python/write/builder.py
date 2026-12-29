@@ -160,8 +160,8 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
 
 
 def create_row_id_plan_execution(table, plan):
-    from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
-    return PythonRowIdPlan(plan)
+    from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan, _mutation_plan
+    return PythonRowIdPlan(_mutation_plan(plan))
 
 
 def plan_row_id_rewrite(table, messages, snapshot):

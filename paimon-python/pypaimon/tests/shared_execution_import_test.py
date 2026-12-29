@@ -196,6 +196,17 @@ sys.meta_path.insert(0, BlockExecution())
 from pypaimon.execution import native
 for module in pkgutil.walk_packages(native.__path__, native.__name__ + '.'):
     importlib.import_module(module.name)
+
+from unittest.mock import Mock
+from pypaimon.execution.native.metadata import RustChangelogManager, RustConsumerManager, RustTagManager
+from pypaimon.changelog import ChangelogManager
+from pypaimon.consumer import ConsumerManager
+from pypaimon.tag import TagManager
+table = Mock(table_path='/warehouse/db/t')
+table.current_branch.return_value = 'dev'
+assert isinstance(RustTagManager(table), TagManager)
+assert isinstance(RustConsumerManager(table), ConsumerManager)
+assert isinstance(RustChangelogManager(table), ChangelogManager)
 assert not any(name.startswith(('pypaimon.execution.python', 'pypaimon_rust')) for name in sys.modules)
 """
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
