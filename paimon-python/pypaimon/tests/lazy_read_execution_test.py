@@ -133,7 +133,10 @@ def test_read_never_initializes_or_replays_python_read(table, end):
                 'pypaimon.execution.python.read.table_read.MergeFileSplitRead',
                 'pypaimon.execution.python.read.table_read.DataEvolutionSplitRead'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
-        stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches()))
+        from pypaimon.read.read_support import _ClosableArrowBatchReader
+        iterator = batches()
+        source = _ClosableArrowBatchReader(pa.RecordBatchReader.from_batches(batch.schema, iterator), iterator)
+        stack.enter_context(patch('pypaimon.execution.native.read.table_read.native_read', return_value=source))
         reader = table.new_read_builder().new_read().to_arrow_batch_reader([split], parallelism=1)
         assert reader.read_next_batch().to_pydict() == {'id': [1]}
         if end == 'close':

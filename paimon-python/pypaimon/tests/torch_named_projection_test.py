@@ -45,7 +45,7 @@ from pypaimon.utils.range import Range
 def _check_reader(table):
     with ExitStack() as stack:
         if isinstance(table, RustTable):
-            for method in ('_materialize', 'read_batches', 'read_rows'):
+            for method in ('_materialize', 'arrow_batches', 'read_rows'):
                 stack.enter_context(patch.object(
                     PythonTableRead, method, side_effect=AssertionError('Python reader fallback')))
         yield table

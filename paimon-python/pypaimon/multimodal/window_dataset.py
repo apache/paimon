@@ -33,11 +33,11 @@ import torch
 from torch.utils.data import Dataset
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.read_support import read_row_ids, masked_columns
+from pypaimon.read.read_support import read_row_ids
 from pypaimon.multimodal.blob_read import fetch_blob_bodies
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
 from pypaimon.schema.data_types import (
     is_array_blob_type, is_blob_file_type, is_map_blob_type,
 )
@@ -353,7 +353,7 @@ class ContiguousWindowDataset(Dataset):
             snapshot = (self._table.resolve_snapshot()
                         if self.snapshot_id is not None else None)
             masks = sorted(set(
-                tuple(sorted((split.auth_result.column_masking or {}).items()))
+                tuple(sorted(column_masking(split).items()))
                 for split in self._splits if isinstance(split, QueryAuthSplit)))
             metadata = (
                 self._table.location(), self._table.identifier.get_branch_name_or_default(),
@@ -709,7 +709,7 @@ class _PinnedRowIdPlan:
 
 
 def _reject_masked_row_ids(splits):
-    if SpecialFields.ROW_ID.name in masked_columns(splits):
+    if any(SpecialFields.ROW_ID.name in column_masking(split) for split in splits):
         raise ValueError(
             "ContiguousWindowDataset requires readable Paimon row IDs, but "
             "query authorization masks %s for this table; read the rows "
@@ -718,8 +718,7 @@ def _reject_masked_row_ids(splits):
 
 
 def _reject_masked_index_keys(splits, group_key, order_key):
-    masked = masked_columns(splits)
-    keys = [name for name in (group_key, order_key) if name in masked]
+    keys = [name for name in (group_key, order_key) if any(name in column_masking(split) for split in splits)]
     if keys:
         raise ValueError(
             "ContiguousWindowDataset groups and orders rows by %s, but "

@@ -49,11 +49,11 @@ assert payload_reader() is ReadBuilder.new_read
 read = SimpleNamespace(
     include_row_kind=False,
     _read_parallelism=None,
-    _output_arrow_schema=lambda splits: schema,
     _resolve_parallelism=lambda value, count: 1,
     _resolve_blob_parallelism=lambda value: 1)
-with patch.object(NativeTableRead, 'read_batches', return_value=[batch]):
-    assert NativeTableRead(read)._materialize([object()], schema).to_pydict() == {'value': [7]}
+source = pa.RecordBatchReader.from_batches(schema, [batch])
+with patch.object(NativeTableRead, 'read_batches', return_value=source):
+    assert NativeTableRead(read)._materialize([object()]).to_pydict() == {'value': [7]}
 assert not hasattr(read, "_parquet_row_group_cache")
 loaded = [name for name in sys.modules if name.startswith('pypaimon.execution.python.')]
 assert not loaded, loaded

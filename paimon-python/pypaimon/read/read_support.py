@@ -29,12 +29,6 @@ from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 _RECORD_BATCH_READER_FROM_STREAM = getattr(pyarrow.ipc.RecordBatchReader, 'from_stream', None)
 
 
-def masked_columns(splits):
-    from pypaimon.read.query_auth_split import QueryAuthSplit
-    return {name for split in splits if isinstance(split, QueryAuthSplit) and split.auth_result is not None
-            for name in split.auth_result.column_masking or {}}
-
-
 def read_row_ids(read, index, row_ids, id_column, *, blob_parallelism=None):
     """Read the selected rows once and map their positions back to the request."""
     requested = pyarrow.array(row_ids, type=pyarrow.int64())
@@ -64,8 +58,9 @@ class _ClosableArrowBatchReader:
         self.close()
 
     def close(self):
+        iterator, self._batch_iterator = self._batch_iterator, None
         try:
-            close = getattr(self._batch_iterator, "close", None)
+            close = getattr(iterator, "close", None)
             if close is not None:
                 close()
         finally:

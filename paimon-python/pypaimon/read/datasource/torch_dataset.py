@@ -35,9 +35,9 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
 from pypaimon.read.read_support import (
-    _MAX_ARROW_OFFSET, _batch_offset_usage, close_read_source, masked_columns)
+    _MAX_ARROW_OFFSET, _batch_offset_usage, close_read_source)
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
@@ -216,12 +216,13 @@ class TorchDataset(Dataset):
             return False
         if not self.table_read._reader_type.supports_row_id_projection(self.table_read):
             return False
-        return (SpecialFields.ROW_ID.name not in masked_columns(self.splits)
-                and all(self._supports_indexed_split(split) for split in self.splits))
+        return all(self._supports_indexed_split(split) for split in self.splits)
 
     @staticmethod
     def _supports_indexed_split(split) -> bool:
         if isinstance(split, QueryAuthSplit):
+            if SpecialFields.ROW_ID.name in column_masking(split):
+                return False
             split = split.split
         if isinstance(split, IndexedSplit):
             return split.scores() is None

@@ -204,10 +204,10 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
         finally:
             closed.append(True)
 
-    def converted(native_read, splits, output_schema, **kwargs):
+    def converted(native_read, splits, **kwargs):
         assert native_read._read.include_row_kind
         assert kwargs == {'parallelism': 1, 'ordered': True}
-        return native_read.convert_batches(batches(), output_schema)
+        return batches()
 
     with patch.object(NativeTableRead, 'read_batches', autospec=True, side_effect=converted) as native, \
             patch.object(PythonTableRead, '_create_split_read', side_effect=AssertionError('Python fallback')):

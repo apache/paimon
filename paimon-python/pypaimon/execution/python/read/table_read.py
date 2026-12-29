@@ -43,7 +43,7 @@ from pypaimon.execution.python.read.reader.limited_record_reader import LimitedR
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import adapter_output_paths
-from pypaimon.read.read_support import _batches_to_arrow, close_read_source, masked_columns
+from pypaimon.read.read_support import _batches_to_arrow, close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
@@ -123,8 +123,6 @@ class PythonTableRead:
     @staticmethod
     def plan_input(plan):
         return plan.splits()
-
-    masked_columns = staticmethod(masked_columns)
 
     @staticmethod
     def supports_row_id_projection(read):
@@ -962,7 +960,13 @@ class PythonTableRead:
             names.update(extract_referenced_fields(filter_json))
         return names
 
-    def _materialize(self, splits, schema, parallelism=None, blob_parallelism=1):
+    def _arrow_schema(self):
+        read = self._read
+        schema = read._output_arrow_schema()
+        return read._add_row_kind_to_schema(schema) if read.include_row_kind else schema
+
+    def _materialize(self, splits, parallelism=None, blob_parallelism=1):
+        schema = self._arrow_schema()
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
@@ -973,13 +977,7 @@ class PythonTableRead:
         batches = self._arrow_batch_generator(splits, schema, blob_parallelism)
         return _batches_to_arrow(batches, schema)
 
-    def read_batches(
-            self,
-            splits: List[Split],
-            schema: pyarrow.Schema,
-            parallelism: Optional[int] = None,
-            blob_parallelism=1,
-            ordered: bool = False):
+    def arrow_batches(self, splits, parallelism=None, blob_parallelism=None, ordered=False):
         """Read lazily in split order."""
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
@@ -988,8 +986,8 @@ class PythonTableRead:
         if _should_run_parallel(read, splits, effective):
             blob_parallelism = read._cap_blob_parallelism(
                 min(effective, len(splits)), blob_parallelism)
-        return self._arrow_batch_generator(
-            splits, schema, blob_parallelism)
+        schema = self._arrow_schema()
+        return schema, self._arrow_batch_generator(splits, schema, blob_parallelism)
 
 
 def _effective_parallelism(
