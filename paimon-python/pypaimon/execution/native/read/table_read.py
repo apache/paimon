@@ -19,6 +19,7 @@
 
 from typing import List, Optional
 
+import pyarrow as pa
 
 from pypaimon.read.read_support import close_read_source, read_row_ids
 from pypaimon.execution.native import runtime
@@ -114,28 +115,27 @@ class NativeTableRead:
                                    blob_parallelism=dataset._blob_parallelism, exact=True)
         return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
 
-    @staticmethod
-    def requires_batch_iterator_cleanup(read, splits, parallelism):
-        # A serial Rust stream also needs to be closed when iteration stops early.
-        return True
-
     def __init__(self, read):
         self._read = read
 
     def _materialize(self, splits, parallelism=None, blob_parallelism=None):
-        from pypaimon.read.read_support import _batches_to_arrow
-        schema, batches = self.arrow_batches(splits, parallelism, blob_parallelism, ordered=True)
-        return _batches_to_arrow(batches, schema)
+        with self._arrow_reader(splits, parallelism, blob_parallelism, ordered=True) as reader:
+            return reader.read_all()
 
-    def arrow_batches(self, splits, parallelism=None, blob_parallelism=None, ordered=False):
+    def to_arrow_batch_reader(self, splits, parallelism=None, blob_parallelism=None):
+        return self._arrow_reader(splits, parallelism, blob_parallelism, ordered=False)
+
+    managed_arrow_batch_reader = to_arrow_batch_reader
+
+    def _arrow_reader(self, splits, parallelism, blob_parallelism, *, ordered):
         reader = self.read_batches(splits, parallelism=parallelism, blob_parallelism=blob_parallelism,
                                    ordered=ordered)
-        schema = reader.schema
-        if self._read.include_row_kind and schema.names[0] != self._read._row_kind_column:
+        if self._read.include_row_kind:
             # Row kind is positional, even when a projection repeats field names.
-            reader.rename_columns([self._read._row_kind_column, *schema.names[1:]])
-            schema = reader.schema
-        return schema, reader
+            names = reader.schema.names
+            if names[0] != self._read._row_kind_column:
+                reader.rename_columns([self._read._row_kind_column, *names[1:]])
+        return pa.RecordBatchReader.from_stream(reader)
 
     def read_batches(
             self,

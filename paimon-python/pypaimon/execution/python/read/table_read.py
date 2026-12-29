@@ -44,7 +44,8 @@ from pypaimon.execution.python.read.reader.limited_record_reader import LimitedR
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import adapter_output_paths
-from pypaimon.read.read_support import _batches_to_arrow, close_read_source
+from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+from pypaimon.read.read_support import close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
@@ -218,14 +219,6 @@ class PythonTableRead:
         batch = dataset._read_batch(dataset._row_id_read, splits)
         take = dataset._row_id_index.take_indices(batch.column(-1), row_ids)
         return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
-
-    @staticmethod
-    def requires_batch_iterator_cleanup(read, splits, parallelism):
-        from pypaimon.read.plan import Plan
-        if isinstance(splits, Plan):
-            splits = splits.splits()
-        effective = read._resolve_parallelism(parallelism, len(splits))
-        return (effective >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits)
 
     def __init__(self, read):
         from pypaimon.read.variant_read_type import has_variant_extractions
@@ -1028,30 +1021,45 @@ class PythonTableRead:
         blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
         validate_read(read)
-        effective = _effective_parallelism(read, parallelism, len(splits))
+        effective = _limit_parallelism(read, read._resolve_parallelism(parallelism, len(splits)))
         if _should_run_parallel(read, splits, effective):
             return self._to_arrow_parallel(splits, schema, effective, blob_parallelism)
 
         batches = self._arrow_batch_generator(splits, schema, blob_parallelism)
-        return _batches_to_arrow(batches, schema)
+        failure = None
+        try:
+            return pyarrow.Table.from_batches(batches, schema=schema)
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            close_read_source(batches, failure)
 
-    def arrow_batches(self, splits, parallelism=None, blob_parallelism=None, ordered=False):
+    def to_arrow_batch_reader(self, splits, parallelism=None, blob_parallelism=None):
+        return self._arrow_reader(splits, parallelism, blob_parallelism, managed=False)
+
+    def managed_arrow_batch_reader(self, splits, parallelism=None, blob_parallelism=None):
+        return self._arrow_reader(splits, parallelism, blob_parallelism, managed=True)
+
+    def _arrow_reader(self, splits, parallelism, blob_parallelism, *, managed):
         """Read lazily in split order."""
-        blob_parallelism = self._read._resolve_blob_parallelism(blob_parallelism)
         read = self._read
+        blob_parallelism = read._resolve_blob_parallelism(blob_parallelism)
         validate_read(read)
-        effective = _effective_parallelism(read, parallelism, len(splits))
+        workers = read._resolve_parallelism(parallelism, len(splits))
+        effective = _limit_parallelism(read, workers)
         if _should_run_parallel(read, splits, effective):
             blob_parallelism = read._cap_blob_parallelism(
                 min(effective, len(splits)), blob_parallelism)
         schema = self._arrow_schema()
-        return schema, self._arrow_batch_generator(splits, schema, blob_parallelism)
+        batches = self._arrow_batch_generator(splits, schema, blob_parallelism)
+        if managed or (workers >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits):
+            return _ClosableArrowBatchReader.from_batches(schema, batches)
+        return pyarrow.RecordBatchReader.from_batches(schema, batches)
 
 
-def _effective_parallelism(
-        read, runtime: Optional[int], num_splits: int) -> int:
-    """Resolve parallelism and bound speculative unfiltered LIMIT reads."""
-    effective = read._resolve_parallelism(runtime, num_splits)
+def _limit_parallelism(read, effective: int) -> int:
+    """Bound speculative unfiltered LIMIT reads."""
     if read.limit is None or (read.limit > 0 and read.predicate is not None):
         return effective
     return min(effective, max(1, read.limit))

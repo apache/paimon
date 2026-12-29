@@ -16,7 +16,6 @@
 # under the License.
 
 import sys
-import threading
 from types import ModuleType
 from unittest.mock import Mock, patch
 
@@ -138,7 +137,7 @@ def _read_projected(read, split, batch, columns):
         def rename(names):
             renamed = batch.rename_columns(names)
             projected.schema = renamed.schema
-            projected.__iter__ = Mock(return_value=iter([renamed]))
+            projected.__arrow_c_stream__ = _stream(renamed).__arrow_c_stream__
 
         projected.rename_columns.side_effect = rename
     else:
@@ -460,109 +459,64 @@ def test_read_bridge_transports_current_ordered_api(ordered):
     reader.read_arrow.assert_called_once_with(splits, parallelism=2, ordered=bool(ordered))
 
 
-def test_batch_reader_close_closes_batch_iterator():
+def test_python_batch_reader_closes_retained_batch_iterator():
+    from pypaimon.execution.python.read.table_read import PythonTableRead
+
     read = _table_read()
+    read._reader_type = PythonTableRead
     read._read_parallelism = 2
-    iterator_closed = threading.Event()
+    closed = []
 
     def batches():
         try:
             yield _id_batch([1])
             yield _id_batch([2])
         finally:
-            iterator_closed.set()
+            closed.append(True)
 
-    batch_iterator = batches()
-
-    class Reader:
-        def __init__(self):
-            self.closed = False
-
-        def read_next_batch(self):
-            return next(batch_iterator)
-
-        def close(self):
-            self.closed = True
-
-    reader = Reader()
-    with patch.object(read, '_new_arrow_batch_reader', return_value=(reader, batch_iterator)):
-        batch_reader = read.to_arrow_batch_reader([_Split(), _Split()])
-        assert batch_reader.read_next_batch().column('id').to_pylist() == [1]
-        batch_reader.close()
-    assert reader.closed
-    assert iterator_closed.wait(timeout=1)
+    iterator = batches()
+    with patch.object(PythonTableRead, '_arrow_batch_generator', return_value=iterator):
+        with read.to_arrow_batch_reader([_Split(), _Split()]) as reader:
+            assert reader.read_next_batch().column('id').to_pylist() == [1]
+    assert closed == [True]
 
 
 @pytest.mark.parametrize('method_name', ['to_arrow_batch_reader', '_to_managed_arrow_batch_reader'])
 @pytest.mark.parametrize('blob_limit', [False, True])
-def test_batch_reader_close_reaches_core_input(method_name, blob_limit):
+@pytest.mark.parametrize('split_count, parallelism', [(1, 1), (3, 1), (2, 4)])
+def test_native_batch_reader_closes_exported_stream(method_name, blob_limit, split_count, parallelism):
     read = _blob_table_read(limit=2) if blob_limit else _table_read()
     read.table.is_primary_key_table = blob_limit
-    splits = [_Split(), _Split()]
-    for index, split in enumerate(splits):
-        split._native_split = index
-        split.merged_row_count = Mock(return_value=None)
-    expected = b'payload' if blob_limit else 1
-    batch = (pa.record_batch([pa.array([expected], type=pa.large_binary())], names=['payload'])
-             if blob_limit else _id_batch([expected]))
-
-    class CloseTrackingReader:
-        schema = batch.schema
-        closed = False
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            return batch
-
-        def close(self):
-            self.closed = True
-
-    core_reader = CloseTrackingReader()
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=core_reader):
-        reader = getattr(read, method_name)(splits, parallelism=4)
-        assert reader.read_next_batch().column(0).to_pylist() == [expected]
-        assert not core_reader.closed
-        reader.close()
-        reader.close()
-    assert core_reader.closed
-
-
-@pytest.mark.parametrize('method_name', ['to_arrow_batch_reader', '_to_managed_arrow_batch_reader'])
-@pytest.mark.parametrize('split_count, parallelism', [(1, 1), (3, 1)])
-def test_serial_native_batch_reader_close_releases_suspended_core_stream(method_name, split_count, parallelism):
-    read = _table_read()
     splits = [_Split() for _ in range(split_count)]
     for index, split in enumerate(splits):
         split._native_split = index
+        split.merged_row_count = Mock(return_value=None)
+    batch = (pa.record_batch([pa.array([b'payload'], type=pa.large_binary())], names=['payload'])
+             if blob_limit else _id_batch([1]))
+    events = []
 
-    class CoreReader:
-        schema = _id_batch([]).schema
+    def batches():
+        try:
+            events.append('read')
+            yield batch
+            raise AssertionError('unexpected second read')
+        finally:
+            events.append('closed')
 
-        def __init__(self):
-            self.reads = 0
-            self.closes = 0
+    class Stream:
+        def __arrow_c_stream__(self, requested_schema=None):
+            events.append('export')
+            return pa.RecordBatchReader.from_batches(batch.schema, batches()).__arrow_c_stream__()
 
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            self.reads += 1
-            return _id_batch([self.reads])
-
-        def close(self):
-            self.closes += 1
-
-    core_reader = CoreReader()
-    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=core_reader):
+    with patch('pypaimon.execution.native.read.table_read.native_read', return_value=Stream()):
         reader = getattr(read, method_name)(splits, parallelism=parallelism)
-        assert reader.read_next_batch().column('id').to_pylist() == [1]
-        assert core_reader.closes == 0
+        assert isinstance(reader, pa.RecordBatchReader)
+        assert events == ['export']
+        assert reader.read_next_batch().equals(batch)
+        assert events == ['export', 'read']
         reader.close()
         reader.close()
-    assert core_reader.closes == 1
-    assert core_reader.reads == 1
+    assert events == ['export', 'read', 'closed']
 
 
 @pytest.mark.parametrize('method_name', ['to_arrow', 'to_arrow_batch_reader'])
@@ -756,7 +710,7 @@ def test_stream_error_closes_input_without_replaying_python(method_name):
     def batches():
         try:
             yield _id_batch([1])
-            raise RuntimeError('stream failed')
+            raise OSError('stream failed')
         finally:
             closed.append(True)
 
@@ -766,7 +720,7 @@ def test_stream_error_closes_input_without_replaying_python(method_name):
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python replay')
     ):
-        with pytest.raises(RuntimeError, match='stream failed'):
+        with pytest.raises(OSError, match='stream failed'):
             result = getattr(read, method_name)(splits)
             if method_name != 'to_arrow':
                 assert result.read_next_batch().column('id').to_pylist() == [1]

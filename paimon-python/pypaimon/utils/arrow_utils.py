@@ -19,6 +19,17 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 
+def reader_from_generator(schema, batches):
+    """Own a Python generator so that closing a multimodal reader releases its input."""
+    if not hasattr(pa.RecordBatchReader, 'from_stream'):
+        # Older PyArrow releases on Python 3.6 and 3.7 cannot import C streams.
+        from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
+        return _ClosableArrowBatchReader.from_batches(schema, batches)
+    # from_batches alone retains the generator after close(). Importing its
+    # C stream makes close() release the generator even if the reader is kept.
+    return pa.RecordBatchReader.from_stream(pa.RecordBatchReader.from_batches(schema, batches))
+
+
 def as_array(column):
     """Return one Arrow array, reusing the buffer when the column is already contiguous."""
     if isinstance(column, pa.ChunkedArray):

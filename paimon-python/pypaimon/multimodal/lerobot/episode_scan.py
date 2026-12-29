@@ -32,10 +32,10 @@ from pypaimon.multimodal.lerobot.episode_clips import (
 )
 from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validate_tag_name
 from pypaimon.read.query_auth_split import column_masking
-from pypaimon.read.read_support import _ClosableArrowBatchReader
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.utils.arrow_utils import reader_from_generator
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 if TYPE_CHECKING:
@@ -88,9 +88,7 @@ class LeRobotEpisodeScan:
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be positive.")
         plan = self._plan()
-        batches = plan.batches(batch_size)
-        reader = pa.RecordBatchReader.from_batches(plan.output_schema, batches)
-        return _ClosableArrowBatchReader(reader, batches)
+        return reader_from_generator(plan.output_schema, plan.batches(batch_size))
 
     def to_arrow(self) -> pa.Table:
         """Collect all selected Episodes as a single Arrow table."""
