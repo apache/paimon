@@ -247,6 +247,12 @@ class MultiVectorSearchTest extends PaimonSparkTestBase {
       assert(query(matrix, 1) == exact.take(1))
       assert(query("array(1f, 0f)", 3).map(_._1) == Seq(1, 3, 2))
       val table = loadTable("T")
+      val beforeCompaction = table.snapshotManager().latestSnapshot().id()
+      spark
+        .sql("""CALL sys.compact_global_index(table => 'test.T', index_column => 'chunks',
+               |index_type => 'ivf-flat')""".stripMargin)
+        .collect()
+      assert(table.snapshotManager().latestSnapshot().id() == beforeCompaction)
       val qs = Array(Array(1f, 0f), Array(0f, 1f))
       val predicate = new PredicateBuilder(table.rowType()).equal(0, Int.box(2))
       val filtered = table

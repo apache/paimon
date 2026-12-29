@@ -384,7 +384,7 @@ class GlobalIndexBuilderUtilsTest {
     }
 
     @Test
-    void testShardSplitsUsesStableGlobalRowIdWindows() {
+    void testShardSplitsByRowRange() {
         DataSplit split =
                 DataSplit.builder()
                         .withPartition(BinaryRow.EMPTY_ROW)
@@ -401,6 +401,15 @@ class GlobalIndexBuilderUtilsTest {
         assertThat(shards.keySet())
                 .containsExactly(new Range(5, 5), new Range(6, 11), new Range(12, 14));
         for (Map.Entry<Range, List<Split>> shard : shards.entrySet()) {
+            assertIndexedSplitRowRanges(shard.getValue(), shard.getKey());
+        }
+
+        Map<Range, List<Split>> compacted =
+                GlobalIndexBuilderUtils.shardPartitionSplitsByRowRange(
+                                Collections.singletonMap(BinaryRow.EMPTY_ROW, input), 6, false)
+                        .get(BinaryRow.EMPTY_ROW);
+        assertThat(compacted.keySet()).containsExactly(new Range(5, 10), new Range(11, 14));
+        for (Map.Entry<Range, List<Split>> shard : compacted.entrySet()) {
             assertIndexedSplitRowRanges(shard.getValue(), shard.getKey());
         }
     }

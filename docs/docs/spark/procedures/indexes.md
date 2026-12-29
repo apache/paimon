@@ -101,6 +101,29 @@ CALL sys.create_global_index(
 );
 ```
 
+## compact_global_index
+
+Merge small global index files for adjacent row-ID ranges in the same partition.
+See [Compact Small Index Files](../../multimodal-table/global-index/manage-indexes#compact-small-index-files)
+for supported index types and size limits.
+
+**Arguments**
+
+- `table` (`STRING`, required) identifies the target table.
+- `index_column` (`STRING`, required) names the indexed column. For a composite BTree index, list the columns in key order, separated by commas.
+- `index_type` (`STRING`, required) specifies the existing index type, such as `btree`, `bitmap`, or `fm`.
+- `partitions` (`STRING`, optional) limits compaction to the specified partitions. Omit it for all partitions.
+- `options` (`STRING`, optional) overrides table options for this call.
+
+```sql
+CALL sys.compact_global_index(
+  table => 'default.T',
+  index_column => 'name',
+  index_type => 'btree',
+  partitions => 'pt=p1'
+);
+```
+
 ## add_global_index_shards
 
 Index newly arrived rows in partitions that already have a [Centroid Vector index](../../multimodal-table/global-index/centroid-vector).

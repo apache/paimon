@@ -24,12 +24,10 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.flink.sink.Committable;
 import org.apache.paimon.flink.sink.CommittableTypeInfo;
-import org.apache.paimon.flink.sink.CommitterOperatorFactory;
-import org.apache.paimon.flink.sink.NoopCommittableStateManager;
-import org.apache.paimon.flink.sink.StoreCommitter;
 import org.apache.paimon.flink.utils.BoundedOneInputOperator;
 import org.apache.paimon.flink.utils.JavaTypeInfo;
 import org.apache.paimon.flink.utils.StreamExecutionEnvironmentUtils;
+import org.apache.paimon.globalindex.GlobalIndexCompaction;
 import org.apache.paimon.globalindex.GlobalIndexFileReadWrite;
 import org.apache.paimon.globalindex.GlobalIndexMultiColumnWriter;
 import org.apache.paimon.globalindex.GlobalIndexSingleColumnWriter;
@@ -40,7 +38,6 @@ import org.apache.paimon.globalindex.ScanResult;
 import org.apache.paimon.globalindex.generic.GenericGlobalIndexScanner;
 import org.apache.paimon.index.DataEvolutionIndexSourceMeta;
 import org.apache.paimon.index.IndexFileMeta;
-import org.apache.paimon.manifest.IndexManifestEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
@@ -51,6 +48,7 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.RowType;
@@ -60,7 +58,6 @@ import org.apache.paimon.utils.Range;
 
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -77,12 +74,12 @@ import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import static org.apache.paimon.flink.globalindex.GlobalIndexCommitter.createDeleteStream;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createGlobalIndexFileReadWrite;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createIndexWriter;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.createShardIndexedSplits;
 import static org.apache.paimon.globalindex.GlobalIndexBuilderUtils.toIndexFileMetas;
 import static org.apache.paimon.io.CompactIncrement.emptyIncrement;
-import static org.apache.paimon.io.DataIncrement.deleteIndexIncrement;
 import static org.apache.paimon.io.DataIncrement.indexIncrement;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -106,18 +103,26 @@ public class GenericIndexTopoBuilder {
             PartitionPredicate partitionPredicate,
             Options userOptions)
             throws Exception {
-        buildIndexAndExecuteInternal(
-                env, table, indexColumn, extraColumns, indexType, partitionPredicate, userOptions);
+        buildIndexAndExecute(
+                env,
+                table,
+                indexColumn,
+                extraColumns,
+                indexType,
+                partitionPredicate,
+                userOptions,
+                false);
     }
 
-    private static void buildIndexAndExecuteInternal(
+    public static void buildIndexAndExecute(
             StreamExecutionEnvironment env,
             FileStoreTable table,
             String indexColumn,
             List<String> extraColumns,
             String indexType,
             PartitionPredicate partitionPredicate,
-            Options userOptions)
+            Options userOptions,
+            boolean compact)
             throws Exception {
         boolean hasIndexToBuild =
                 buildIndexInternal(
@@ -128,9 +133,14 @@ public class GenericIndexTopoBuilder {
                         extraColumns,
                         indexType,
                         partitionPredicate,
-                        userOptions);
+                        userOptions,
+                        compact);
         if (hasIndexToBuild) {
-            env.execute("Create " + indexType + " global index for table: " + table.name());
+            env.execute(
+                    (compact ? "Compact " : "Create ")
+                            + indexType
+                            + " global index for table: "
+                            + table.name());
         } else {
             LOG.info("No index to build, nothing to do.");
         }
@@ -153,7 +163,8 @@ public class GenericIndexTopoBuilder {
                 Collections.emptyList(),
                 indexType,
                 partitionPredicate,
-                userOptions);
+                userOptions,
+                false);
     }
 
     private static boolean buildIndexInternal(
@@ -164,7 +175,8 @@ public class GenericIndexTopoBuilder {
             List<String> extraColumns,
             String indexType,
             PartitionPredicate partitionPredicate,
-            Options userOptions)
+            Options userOptions,
+            boolean compact)
             throws Exception {
         List<String> indexColumns = new ArrayList<>(1 + extraColumns.size());
         indexColumns.add(indexColumn);
@@ -176,28 +188,34 @@ public class GenericIndexTopoBuilder {
             indexBuilder.withPartitionPredicate(partitionPredicate);
         }
 
-        Optional<ScanResult<ManifestEntry>> optionalScanResult = indexBuilder.incrementalScan();
+        Optional<ScanResult<ManifestEntry>> optionalScanResult =
+                compact ? indexBuilder.compactionScan() : indexBuilder.incrementalScan();
         if (!optionalScanResult.isPresent()) {
             return false;
         }
 
-        return buildTopology(
-                env,
-                table,
-                indexColumn,
-                extraColumns,
-                indexType,
-                userOptions,
-                optionalScanResult.get());
+        Optional<DataStream<Committable>> written =
+                buildTopology(
+                        env,
+                        compact ? GlobalIndexCompaction.strictReadTable(table) : table,
+                        indexColumn,
+                        extraColumns,
+                        indexType,
+                        userOptions,
+                        optionalScanResult.get());
+        if (!written.isPresent()) {
+            return false;
+        }
+        String commitUser =
+                compact
+                        ? GlobalIndexCompaction.createCommitUser(userOptions)
+                        : "GenericIndexCommitter-" + indexType + "-" + UUID.randomUUID();
+        GlobalIndexCommitter.attach(table, written.get(), commitUser, compact);
+        return true;
     }
 
-    /**
-     * Builds the Flink topology for global index creation from pre-scanned entries. Supports both
-     * full builds and incremental builds where already indexed row ranges are skipped.
-     *
-     * @return {@code true} if a Flink topology was built, {@code false} if nothing to index
-     */
-    private static boolean buildTopology(
+    /** Builds index additions and deletions from pre-scanned entries. */
+    private static Optional<DataStream<Committable>> buildTopology(
             StreamExecutionEnvironment env,
             FileStoreTable table,
             String indexColumn,
@@ -240,20 +258,17 @@ public class GenericIndexTopoBuilder {
                 rowsPerShard > 0,
                 "Option 'global-index.row-count-per-shard' must be greater than 0.");
 
-        List<IndexManifestEntry> deletedIndexEntries = scanResult.deletedIndexEntries();
+        Optional<DataStream<Committable>> deletes =
+                createDeleteStream(env, scanResult.deletedIndexEntries());
         List<Range> rowRangesToBuild = scanResult.rowRangeIndex().ranges();
         LOG.info("Selected row ranges to build: {}.", rowRangesToBuild);
-        if (rowRangesToBuild.isEmpty()) {
-            LOG.info("No row ranges found, nothing to index.");
-            return commitDeleteOnly(env, table, indexType, deletedIndexEntries);
-        }
 
         // Compute shard tasks at file level from the provided entries
         List<IndexedSplit> shardTasks =
                 computeShardTasks(table, entries, rowsPerShard, rowRangesToBuild);
         if (shardTasks.isEmpty()) {
             LOG.info("No shard tasks generated, nothing to index.");
-            return commitDeleteOnly(env, table, indexType, deletedIndexEntries);
+            return deletes;
         }
         LOG.info("Generated {} shard tasks with rowsPerShard={}.", shardTasks.size(), rowsPerShard);
 
@@ -292,35 +307,7 @@ public class GenericIndexTopoBuilder {
                                         sourceMeta))
                         .setParallelism(parallelism);
 
-        if (!deletedIndexEntries.isEmpty()) {
-            built = built.union(createDeleteStream(env, deletedIndexEntries));
-        }
-
-        commit(table, indexType, built);
-        return true;
-    }
-
-    private static boolean commitDeleteOnly(
-            StreamExecutionEnvironment env,
-            FileStoreTable table,
-            String indexType,
-            List<IndexManifestEntry> deletedIndexEntries) {
-        if (deletedIndexEntries.isEmpty()) {
-            return false;
-        }
-        commit(table, indexType, createDeleteStream(env, deletedIndexEntries));
-        return true;
-    }
-
-    private static DataStream<Committable> createDeleteStream(
-            StreamExecutionEnvironment env, List<IndexManifestEntry> deletedIndexEntries) {
-        List<Committable> deleteCommittables = createDeleteCommittables(deletedIndexEntries);
-        return StreamExecutionEnvironmentUtils.fromData(
-                        env,
-                        new CommittableTypeInfo(),
-                        deleteCommittables.toArray(new Committable[0]))
-                .name("Index Delete Source")
-                .setParallelism(1);
+        return Optional.of(deletes.isPresent() ? built.union(deletes.get()) : built);
     }
 
     static List<IndexedSplit> computeShardTasks(
@@ -334,39 +321,6 @@ public class GenericIndexTopoBuilder {
             long rowsPerShard,
             @Nullable List<Range> rowRangesToBuild) {
         return createShardIndexedSplits(table, entries, rowsPerShard, rowRangesToBuild);
-    }
-
-    private static List<Committable> createDeleteCommittables(
-            List<IndexManifestEntry> deletedEntries) {
-        List<Committable> committables = new ArrayList<>();
-        for (IndexManifestEntry entry : deletedEntries) {
-            CommitMessage msg =
-                    new CommitMessageImpl(
-                            entry.partition(),
-                            entry.bucket(),
-                            null,
-                            deleteIndexIncrement(Collections.singletonList(entry.indexFile())),
-                            emptyIncrement());
-            committables.add(new Committable(BatchWriteBuilder.COMMIT_IDENTIFIER, msg));
-        }
-        return committables;
-    }
-
-    private static void commit(
-            FileStoreTable table, String indexType, DataStream<Committable> written) {
-        OneInputStreamOperatorFactory<Committable, Committable> committerOperator =
-                new CommitterOperatorFactory<>(
-                        false,
-                        true,
-                        "GenericIndexCommitter-" + indexType + "-" + UUID.randomUUID(),
-                        context ->
-                                new StoreCommitter(
-                                        table, table.newCommit(context.commitUser()), context),
-                        new NoopCommittableStateManager());
-
-        written.transform("COMMIT OPERATOR", new CommittableTypeInfo(), committerOperator)
-                .setParallelism(1)
-                .setMaxParallelism(1);
     }
 
     /**
@@ -467,7 +421,8 @@ public class GenericIndexTopoBuilder {
             try {
                 long rowsSeen = 0;
                 long lastRowId = Long.MIN_VALUE;
-                try (RecordReader<InternalRow> reader = tableRead.createReader(task.dataSplit());
+                Split split = table.coreOptions().dataEvolutionEnabled() ? task : task.dataSplit();
+                try (RecordReader<InternalRow> reader = tableRead.createReader(split);
                         CloseableIterator<InternalRow> iter = reader.toCloseableIterator()) {
                     while (iter.hasNext()) {
                         InternalRow row = iter.next();

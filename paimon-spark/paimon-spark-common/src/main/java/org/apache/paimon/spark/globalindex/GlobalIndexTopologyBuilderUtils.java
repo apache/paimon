@@ -26,12 +26,17 @@ import org.apache.paimon.spark.globalindex.sorted.SortedIndexTopoBuilder;
 public class GlobalIndexTopologyBuilderUtils {
 
     public static GlobalIndexTopologyBuilder createTopoBuilder(String indexType, Options options) {
-        if (CentroidVectorGlobalIndexer.centroidSharding(indexType, options)) {
+        return createTopoBuilder(indexType, options, false);
+    }
+
+    public static GlobalIndexTopologyBuilder createTopoBuilder(
+            String indexType, Options options, boolean compact) {
+        if (!compact && CentroidVectorGlobalIndexer.centroidSharding(indexType, options)) {
             return new CentroidGlobalIndexTopoBuilder();
         }
         if (SortedIndexTopoBuilder.supports(indexType)) {
-            return new SortedIndexTopoBuilder();
+            return new SortedIndexTopoBuilder(compact);
         }
-        return new DefaultGlobalIndexTopoBuilder();
+        return new DefaultGlobalIndexTopoBuilder(compact);
     }
 }
