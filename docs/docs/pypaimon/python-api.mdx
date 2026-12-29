@@ -174,7 +174,12 @@ reads, BLOB data, row sharding, and table version management.
 For primary-key tables, choose a [merge engine](../primary-key-table/merge-engine/)
 to control how rows with the same key are combined. See
 [sparse updates](./writing#sparse-updates-on-primary-key-tables) to update
-selected columns.
+selected columns. Primary-key reads support `deduplicate`, `first-row`, basic
+`partial-update`, and `aggregation` with supported built-in aggregators. Support
+depends on the engine configuration: for example, partial-update sequence groups
+and field aggregators are not supported, and some delete/retract options are
+rejected. Tables with `partial-update.preserve-delete-boundary` cannot be read or
+written. Do not assume that every Java merge-engine option is available in Python.
 
 For media and column updates, use [data-evolution tables](./data-evolution).
 For optional file formats and compute engines, see [Installation](./installation).

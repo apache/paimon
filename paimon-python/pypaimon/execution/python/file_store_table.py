@@ -566,6 +566,8 @@ class FileStoreTable(Table):
                 self.table_schema.options.get(remove_key)):
             raise ValueError(
                 f"Option '{remove_key}' cannot be changed by dynamic options, please use ALTER TABLE instead.")
+        from pypaimon.execution.common.preserve_delete_boundary import check_preserve_delete_boundary_override
+        check_preserve_delete_boundary_override(self.table_schema.options, options)
         new_options = dict(self.options.to_map())
         for k, v in options.items():
             if v is None:

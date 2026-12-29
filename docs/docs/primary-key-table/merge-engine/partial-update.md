@@ -306,4 +306,5 @@ once the table has snapshots, because existing files may contain ordinary `UPDAT
 It does not support `sequence.field`, `sequence.snapshot-ordering`, postpone bucket
 (`bucket = -2`), deletion vectors, lookup, `record-level.expire-time`, or a changelog producer
 other than `none`, local merge is disabled, and all clients of the table must be upgraded before
-using it, because older versions treat the marker as an ordinary partial update.
+using it, because older versions treat the marker as an ordinary partial update. PyPaimon does not
+support reading or writing such tables yet.

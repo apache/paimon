@@ -48,10 +48,12 @@ class FileStoreWrite:
         from pypaimon.execution.python.file_store_table import FileStoreTable
         from pypaimon.execution.python.common.table_options import MergeEngine
         from pypaimon.execution.python.read.merge_engine_support import check_sequence_field_supported
+        from pypaimon.execution.common.preserve_delete_boundary import check_preserve_delete_boundary_unsupported
 
         # TableWrite constructs this before the row-key extractor, whose
         # dynamic bucket index must not retain hashes for rejected writes.
         check_sequence_field_supported(table)
+        check_preserve_delete_boundary_unsupported(table)
         if table.is_primary_key_table and table.options.get(py_options.MERGE_ENGINE) == MergeEngine.AGGREGATE:
             from pypaimon.execution.python.read.merge_engine_support import (check_supported)
 
