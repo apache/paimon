@@ -733,6 +733,8 @@ class TorchReadTest(unittest.TestCase):
         from pypaimon.common.options import Options
         from pypaimon.filesystem.local_file_io import LocalFileIO
 
+        from pypaimon.execution.python.read.torch_blob_batch import _range_session
+
         # Simulate a legacy pickle. Both readers must observe the missing
         # session before either is allowed to finish its first lookup.
         ready = Event()
@@ -752,7 +754,7 @@ class TorchReadTest(unittest.TestCase):
         streams = {str(i): BytesIO(b'x') for i in range(128)}
 
         def read(dataset, offset):
-            session = dataset._range_session()
+            session = _range_session(dataset)
             ranges = [(str(i), 0, 1) for i in range(offset, offset + 64)]
             self.assertEqual([b'x'] * 64, io.read_ranges_coalesced(ranges, 1, _session=session))
             return session
@@ -768,22 +770,23 @@ class TorchReadTest(unittest.TestCase):
 
         # A new session must be able to retain all 64 streams again.
         fresh = [BytesIO(b'y') for _ in range(64)]
-        session = first._range_session()
+        session = _range_session(first)
         for i, stream in enumerate(fresh):
             session.release(str(i), stream)
         self.assertTrue(all(not stream.closed for stream in fresh))
 
     def test_pickle_preserves_subclass_slots_without_range_session(self):
         from copy import copy
+        from pypaimon.execution.python.read.torch_blob_batch import _range_session
 
         dataset = _LabeledDataset.__new__(_LabeledDataset)
         self.addCleanup(dataset.close)
         dataset.label = 'train'
-        session = dataset._range_session()
+        session = _range_session(dataset)
         for restored in (pickle.loads(pickle.dumps(dataset)), copy(dataset)):
             self.assertEqual('train', restored.label)
             self.assertIsNone(restored._io_session)
-        self.assertIs(session, dataset._range_session())
+        self.assertIs(session, _range_session(dataset))
 
     def _map_blob_source(self, identifier):
         from pypaimon.data.generic_variant import GenericVariant
@@ -825,8 +828,8 @@ class TorchReadTest(unittest.TestCase):
         expected = read.to_arrow(splits).to_pylist()
         self.assertEqual(b'', expected[3]['image'])
         self.assertIsNone(expected[7]['image'])
-        io = table.file_io
-        with patch.object(io, 'read_ranges_coalesced', wraps=io.read_ranges_coalesced) as fetch:
+        reader = read._reader_type
+        with patch.object(reader, 'read_cached_blobs', wraps=reader.read_cached_blobs) as fetch:
             dataset = read.to_torch(splits, cache_blob_descriptors=True, blob_parallelism=8)
             self.addCleanup(dataset.close)
             fetch.assert_not_called()
@@ -838,9 +841,12 @@ class TorchReadTest(unittest.TestCase):
             with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('unexpected scan')):
                 positions = [6, 7, 3, 6, -1]
                 loader = DataLoader(dataset, sampler=positions, batch_size=len(positions), collate_fn=list)
-                self.assertEqual([expected[i] for i in positions], next(iter(loader)))
-                self.assertEqual(1, fetch.call_count)
-                self.assertEqual(8, fetch.call_args[0][1])
+                rows = next(iter(loader))
+                self.assertEqual([expected[i] for i in positions], rows)
+                self.assertEqual(['image', 'id'], list(rows[0]))
+                fetch.assert_called_once()
+                self.assertIsInstance(fetch.call_args[0][1], pa.StructArray)
+                self.assertEqual(8, fetch.call_args[0][0]._blob_parallelism)
                 self.assertEqual(expected, dataset[:])
         append(10)
         self.assertEqual(expected, dataset[:])
@@ -985,7 +991,7 @@ class TorchReadTest(unittest.TestCase):
         self.assertEqual(expected[1], restored[1])
 
         # Exercise the OSS scheduling policy using the same local payloads.
-        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(io)), \
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(io)), \
                 patch('os.sched_getaffinity', return_value={0, 1}, create=True), \
                 patch.object(io, 'read_blobs_concurrent', wraps=io.read_blobs_concurrent) as fetch:
             auto = read.to_torch(splits)
@@ -1084,8 +1090,8 @@ class TorchReadTest(unittest.TestCase):
         restricted = [IndexedSplit(splits[0], [Range(1, 2), Range(4, 4)])]
         partial = read.to_torch(restricted)
         self.assertEqual([expected[i] for i in [2, 1, 2]], partial.__getitems__([1, 0, 1]))
-        from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
-        self.assertIsInstance(partial._scalar_cache, _ParquetRowGroupCacheRequest)
+        from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
+        self.assertIsInstance(partial._scalar_cache, _DecodedRowGroupCache)
         self.assertEqual([by_id[4], by_id[1]], partial.get_by_row_ids(iter([4, 1])))
         with self.assertRaises(KeyError):
             partial.get_by_row_ids([1, 3])
@@ -1133,7 +1139,7 @@ class TorchReadTest(unittest.TestCase):
             dataset.close()
 
         # Use the real local BLOBs with automatic OSS scheduling.
-        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(table.file_io)), \
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(table.file_io)), \
                 patch('os.sched_getaffinity', return_value={0, 1}, create=True):
             self.assertEqual(rows[1], dataset[1])
             parent_cache = dataset._scalar_cache

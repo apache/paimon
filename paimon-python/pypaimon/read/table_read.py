@@ -24,7 +24,6 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.data_types import DataField
@@ -117,28 +116,18 @@ class TableRead(source.TableRead):
 
     def _arrow_input(self, splits):
         if isinstance(splits, Plan):
-            # Authorization masks can change field nullability.
-            if not self.table.options.query_auth_enabled:
-                captured = self._reader_type.plan_input(splits)
-                if captured is not None:
-                    return captured, self._arrow_schema(None)
-            splits = splits.splits()
-        return splits, self._arrow_schema(splits)
+            splits = self._reader_type.plan_input(splits)
+        return splits
 
     def _new_arrow_batch_reader(
             self,
             splits: Union[Plan, List[Split]],
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
-        splits, schema = self._arrow_input(splits)
-        batches = self._reader_type(self).read_batches(
-            splits, schema, parallelism=parallelism, blob_parallelism=blob_parallelism)
+        schema, batches = self._reader_type(self).arrow_batches(
+            self._arrow_input(splits), parallelism=parallelism, blob_parallelism=blob_parallelism)
         iterator = iter(batches)
         return pyarrow.ipc.RecordBatchReader.from_batches(schema, iterator), iterator
-
-    def _arrow_schema(self, splits):
-        schema = self._output_arrow_schema(splits)
-        return self._add_row_kind_to_schema(schema) if self.include_row_kind else schema
 
     _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
 
@@ -182,8 +171,7 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        splits, schema = self._arrow_input(splits)
-        return self._reader_type(self)._materialize(splits, schema, parallelism, blob_parallelism)
+        return self._reader_type(self)._materialize(self._arrow_input(splits), parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):
@@ -192,29 +180,9 @@ class TableRead(source.TableRead):
         paths = [path for _, path in self.output_projection.columns]
         return paths if any(len(path) > 1 for path in paths) else None
 
-    def _output_arrow_schema(self, splits=None, *, schema=None):
-        """Apply authorization and projection to the supplied or default read schema."""
-        if schema is None:
-            schema = self._schema_for_read(self.read_type)
-        masks = set()
-        if splits:
-            for split in splits:
-                if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
-                    masks.update(split.auth_result.column_masking or {})
-        elif self.table.options.query_auth_enabled:
-            # Before a plan or for an empty plan, the grant is unknown. Masks
-            # may null any top-level column, including a declared NOT NULL one.
-            masks.update(schema.names)
-        if masks:
-            schema = pyarrow.schema([
-                field.with_nullable(True) if field.name in masks else field
-                for field in schema
-            ], metadata=schema.metadata)
-        return output_schema(schema, self.output_projection)
-
-    @staticmethod
-    def _apply_output_projection_to_schema(schema, projection):
-        return output_schema(schema, projection)
+    def _output_arrow_schema(self):
+        """Describe the logical projection without opening a reader."""
+        return output_schema(self._schema_for_read(self.read_type), self.output_projection)
 
     _resolve_parallelism = read_support._resolve_parallelism
     _resolve_blob_parallelism = staticmethod(read_support._resolve_blob_parallelism)
@@ -354,10 +322,10 @@ class TableRead(source.TableRead):
                 limit raises MemoryError during Dataset construction.
             batch_format: ``"row"``, ``"pyarrow"``, or ``"torch"``. Batch
                 formats require streaming. Map-style row format supports named
-                columns, nested paths and float32 VARIANT extractions. Named
-                nested paths and VARIANT extractions materialize through Arrow
-                with its existing read restrictions. VARIANT extractions require
-                native reading in both map-style and streaming row formats.
+                columns, nested paths and float32 VARIANT extractions. Native
+                reads on row-tracked Data Evolution tables can load these
+                projections on demand. VARIANT extraction requires native
+                reading in both map-style and streaming row formats.
             batch_size: Rows per batch; ``None`` preserves reader batches when
                 unshuffled, or emits shuffle blocks of at most buffer_size rows.
             to_tensor_fn: Optional RecordBatch converter for Torch batches.

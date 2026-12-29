@@ -68,14 +68,62 @@ def test_mixed_blob_positions_and_duplicate_descriptors(images, tmp_path):
                       "c": [[("k", b"bc"), ("k", b"ef")], None, []]}
 
 
+def test_arrow_batch_reads_visible_leaves_once(images, tmp_path):
+    path = tmp_path / "payloads"
+    path.write_bytes(b"012345")
+    first = BlobDescriptor(path.as_uri(), 2, 2).serialize()
+    last = VideoFrameDescriptor(path.as_uri(), 4, 2, 0).serialize()
+    bad = first[:-1]
+    arrays = pa.LargeListArray.from_arrays(
+        [0, 1, 2, 5, 5], pa.array([bad, bad, first, None, b"inline"]), mask=pa.array([False, True, False, False]))
+    maps = pa.array([[("x", bad)], [], [("k", last), ("k", first)], None], type=pa.map_(pa.string(), pa.binary()))
+    batch = pa.table({"a": arrays, "b": maps, "c": [bad, None, b"", first]}).slice(1)
+    source = images.raw_table.file_io
+    with patch.object(source._blob_codec(), "blob_locations", side_effect=AssertionError("intermediate locations")), \
+            patch.object(BlobDescriptorSerde, "is_descriptor", side_effect=AssertionError("row check")), \
+            patch.object(BlobDescriptorSerde, "deserialize", side_effect=AssertionError("row decode")), \
+            patch.object(source, "_read_blob_batch", wraps=source._read_blob_batch) as read:
+        bodies = fetch_blob_bodies(source, batch, ["a", "b", "c"], 2, ["b"], ["a"])
+    read.assert_called_once()
+    assert bodies == {"a": [None, [b"23", None, b"inline"], []],
+                      "b": [[], [("k", b"45"), ("k", b"23")], None],
+                      "c": [None, b"", b"23"]}
+
+
+@pytest.mark.parametrize("prefetch_bytes", [2, 32])
+def test_affinity_reuses_locations_between_prefetch_and_reads(images, tmp_path, prefetch_bytes):
+    from pypaimon.ray.ray_paimon import _append_blob_affinity_keys, _map_blob_affinity_block
+
+    path = tmp_path / "frames"
+    path.write_bytes(b"abcd")
+    left = BlobDescriptor(path.as_uri(), 0, 2).serialize()
+    right = BlobDescriptor(path.as_uri(), 2, 2).serialize()
+    batch = pa.table({"a": pa.chunked_array([[left], [None, b""]]), "b": [right, left, b"raw"]})
+    source = images.raw_table.file_io
+    codec = source._blob_codec()
+    with patch.object(BlobDescriptorSerde, "deserialize", side_effect=AssertionError("row decode")):
+        keyed = _append_blob_affinity_keys(batch, ["a", "b"], "key", "offset", source._blob_codec)
+        assert keyed["offset"].to_pylist() == [0, 0, -1]
+        assert keyed["key"][0] == keyed["key"][1]
+        with patch.object(codec, "blob_locations", wraps=codec.blob_locations) as decode:
+            outputs = list(_map_blob_affinity_block(
+                keyed, source, ["a", "b"], ["a", "b"], 2, lambda scalar, values: values, {},
+                fn_batch_size=1, prefetch_bytes=prefetch_bytes, affinity_cols=["key", "offset"]))
+            assert decode.call_count == 2
+    assert outputs == [{"a": [b"ab"], "b": [b"cd"]}, {"a": [None], "b": [b"ab"]}, {"a": [b""], "b": [b"raw"]}]
+
+
 def test_blob_column_order_and_duplicates(images):
     first = BlobDescriptor("memory:/first", 0, 1).serialize()
     second = BlobDescriptor("memory:/second", 0, 1).serialize()
     cells = {"a": [first, None], "b": [[second, b"raw"], []], "c": [[("k", first), ("k", second)], None]}
     with patch.object(images.raw_table.file_io, "_io") as handle:
-        handle.read_blobs.return_value = [b"A", b"B", b"A", b"B"]
+        handle.read_blobs.return_value = [b"A", None, b"B", b"raw", b"A", b"B"]
         values = fetch_blob_bodies(images.raw_table.file_io, cells, list(cells), 2, ["c"], ["b"])
-        handle.read_blobs.assert_called_once_with([first, second, first, second], parallelism=2)
+        handle.read_blobs.assert_called_once()
+        arrays = handle.read_blobs.call_args.args[0]
+        assert handle.read_blobs.call_args.kwargs == {"parallelism": 2}
+        assert [array.to_pylist() for array in arrays] == [[first, None], [second, b"raw"], [first, second]]
     assert values == {"a": [b"A", None], "b": [[b"B", b"raw"], []], "c": [[("k", b"A"), ("k", b"B")], None]}
 
 
@@ -89,7 +137,10 @@ def test_blob_column_failure_is_not_retried(images):
             source.file_io, "read_ranges_coalesced", side_effect=AssertionError("Python retry")):
         with pytest.raises(OSError, match="failed batch"):
             fetch_blob_bodies(source.file_io, cells, ["x"], 3)
-    native.read_blobs.assert_called_once_with([descriptor, descriptor], parallelism=3)
+    native.read_blobs.assert_called_once()
+    assert native.read_blobs.call_args.kwargs == {"parallelism": 3}
+    column, = native.read_blobs.call_args.args[0]
+    assert column.to_pylist() == cells["x"]
 
 
 def test_standalone_file_io_reads_blobs_in_order(images, tmp_path):

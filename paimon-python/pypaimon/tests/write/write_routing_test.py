@@ -89,7 +89,7 @@ def test_oss_writer_uses_writable_storage_without_changing_reads(tmp_path, impl,
     module.Table = Mock()
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}), \
             patch('pypaimon.execution.native.table._table_catalog', return_value=None), \
-            patch('pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True):
+            patch('pypaimon.common.jindo.JINDO_AVAILABLE', True):
         assert create_native_write_table(table) is module.Table.from_resolved_schema.return_value
         write_options = module.Table.from_resolved_schema.call_args[1]['options']
         assert write_options['fs.oss.impl'] == 'legacy'
@@ -129,7 +129,7 @@ def test_oss_write_and_commit_with_jindo_reads(rest_catalog, guarded):
     server.table_path_overrides[original.identifier.get_full_name()] = 'oss://127/segment'
     options = dict(catalog.context.options.to_map(), **{'data-token.enabled': 'true'})
     with ThreadingHTTPServer(('127.0.0.1', 0), Store) as store, \
-            patch('pypaimon.filesystem.jindo_file_system_handler.JINDO_AVAILABLE', True), \
+            patch('pypaimon.common.jindo.JINDO_AVAILABLE', True), \
             patch('pypaimon.execution.python.write.file_store_commit.FileStoreCommit.commit',
                   side_effect=AssertionError('Python commit')):
         server.set_table_token(original.identifier, RESTToken({

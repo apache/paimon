@@ -21,6 +21,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -34,11 +35,8 @@ import pyarrow.fs as pafs
 import numpy as np
 
 from pypaimon.catalog.catalog_utils import get_table_if_exists
-from pypaimon.common.file_io import create_temp_path
+from pypaimon.common.file_io import LegacyOssDirectoryListingError, create_temp_path
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.filesystem.caching_file_io import CachingFileIO
-from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.lerobot.aggregate import _merge_stats
 from pypaimon.multimodal.lerobot.dataset import _component_table, _read_arrow
 from pypaimon.multimodal.lerobot.loader import _VIDEO_TIMESTAMP_TOLERANCE
@@ -173,10 +171,8 @@ def export_to_lerobot(connection, table_name, *, output_table,
 
 
 def _upload_to_object_table(stage, prefix, file_io):
-    backend = file_io
-    while isinstance(backend, CachingFileIO):
-        backend = backend._delegate
-    is_fuse = isinstance(backend, FuseLocalFileIO)
+    # CachingFileIO forwards the mount path from its delegate.
+    is_fuse = isinstance(getattr(file_io, 'fuse_path', None), (str, os.PathLike))
     if _prefix_has_files(file_io, prefix):
         raise FileExistsError(prefix)
     info = stage / "meta/info.json"
@@ -525,7 +521,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                 if table.num_rows != len(indices):
                     raise ValueError("LeRobot source Frame range is incomplete.")
                 table = table.sort_by("index")
-                rows = table.to_pylist()
+                rows = table.drop_columns(image_keys).to_pylist()
                 if [row["index"] for row in rows] != indices \
                         or any(row["dataset_id"] != source["id"]
                                or row["episode_index"] != episode_index
@@ -535,7 +531,7 @@ def _write_dataset(stage, reader, source, info, episodes, episode_schema,
                     stats.update([row[name] for row in rows])
                 if image_keys:
                     images = fetch_blob_bodies(
-                        reader._table.file_io, {k: [row[k] for row in rows] for k in image_keys}, image_keys, 4)
+                        reader._table.file_io, table, image_keys, 4)
                 for position, row in enumerate(rows):
                     frame_timestamps.append(row["timestamp"])
                     del row["dataset_id"]

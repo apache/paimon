@@ -90,7 +90,13 @@ def _read(table, projection=None, predicate=None, limit=None):
                 side_effect=AssertionError('Native read fell back')
             ))
         plan = scan.plan()
-        return builder.new_read().to_arrow(plan.splits())
+        if isinstance(table, RustTable):
+            stack.enter_context(patch.object(
+                plan, 'splits', side_effect=AssertionError('Materialized authorized plan')))
+            stack.enter_context(patch(
+                'pypaimon.read.table_read.TableRead._output_arrow_schema',
+                side_effect=AssertionError('Python recomputed an authorized native schema')))
+        return builder.new_read().to_arrow(plan)
 
 
 @pytest.mark.parametrize('rule,expected', [

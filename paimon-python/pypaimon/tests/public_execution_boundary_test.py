@@ -41,7 +41,8 @@ for name in (
     'pypaimon.multimodal', 'pypaimon.catalog.metadata', 'pypaimon.table.table',
     'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
     'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
-    'pypaimon.filesystem.pyarrow_file_io', 'pypaimon.ray.merge_condition',
+    'pypaimon.filesystem.pyarrow_file_io', 'pypaimon.filesystem.resolving_file_io',
+    'pypaimon.common.file_io', 'pypaimon.common.uri_utils', 'pypaimon.ray.merge_condition',
     'pypaimon.ray.global_index_build',
 ):
     importlib.import_module(name)
@@ -140,3 +141,22 @@ assert not any(m.startswith('pypaimon.execution.python') for m in sys.modules)
 """, server.get_url()], check=True)
     finally:
         server.shutdown()
+
+
+@pytest.mark.parametrize('module, name', [
+    ('local_file_io', 'LocalFileIO'),
+    ('local_file_io', 'FuseLocalFileIO'),
+    ('pyarrow_file_io', 'PyArrowFileIO'),
+    ('resolving_file_io', 'ResolvingFileIO'),
+    ('caching_file_io', 'CachingFileIO'),
+])
+def test_old_filesystem_imports_and_pickles_resolve_to_the_same_class(module, name):
+    import importlib
+    import pickle
+
+    old_module = 'pypaimon.filesystem.' + module
+    implementation = importlib.import_module('pypaimon.execution.python.filesystem.' + module)
+    expected = getattr(implementation, name)
+    assert getattr(importlib.import_module(old_module), name) is expected
+    # Protocol 0 GLOBAL from workers that serialized the previous qualified name.
+    assert pickle.loads(f'c{old_module}\n{name}\n.'.encode('ascii')) is expected

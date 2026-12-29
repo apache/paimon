@@ -38,12 +38,12 @@ class RejectPythonWriters(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectPythonWriters())
 from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+from pypaimon.common.options import Options
+from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.table.rust_table import RustTable
 from pypaimon.execution.native.table import _resolved_schema_file_io_options
 
-file_io = LocalFileIO()
+file_io = RustFileIO(object(), Options({}))
 table = SimpleNamespace(file_io=file_io, catalog_environment=CatalogEnvironment.empty())
 assert _resolved_schema_file_io_options(table) == {}
 assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
@@ -51,6 +51,23 @@ assert RustTable.__module__ == 'pypaimon.execution.native.rust_table'
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_explicit_legacy_file_io_preserves_overrides():
+    from pypaimon.execution.native.catalog.rust_catalog import native_file_io_supported
+    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.filesystem.local_file_io import LocalFileIO
+
+    class CustomLocal(LocalFileIO):
+        pass
+
+    local = LocalFileIO()
+    cached = CachingFileIO(local, object())
+    assert native_file_io_supported(cached)
+    assert not native_file_io_supported(CustomLocal())
+    for target in (cached, local):
+        with patch.object(target, 'exists'):
+            assert not native_file_io_supported(cached)
 
 
 @pytest.mark.parametrize('link', ['direct', 'cause', 'context'])

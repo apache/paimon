@@ -33,10 +33,11 @@ import torch
 from torch.utils.data import Dataset
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.read.read_support import read_row_ids
 from pypaimon.multimodal.blob_read import fetch_blob_bodies
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
 from pypaimon.schema.data_types import (
     is_array_blob_type, is_blob_file_type, is_map_blob_type,
 )
@@ -352,7 +353,7 @@ class ContiguousWindowDataset(Dataset):
             snapshot = (self._table.resolve_snapshot()
                         if self.snapshot_id is not None else None)
             masks = sorted(set(
-                tuple(sorted((split.auth_result.column_masking or {}).items()))
+                tuple(sorted(column_masking(split).items()))
                 for split in self._splits if isinstance(split, QueryAuthSplit)))
             metadata = (
                 self._table.location(), self._table.identifier.get_branch_name_or_default(),
@@ -661,22 +662,22 @@ class _PinnedRowIdPlan:
             and is_array_blob_type(field.type)
         }
         blob_column_set = set(self._blob_columns)
-        self._projection = (
+        projection = (
             [name for name in columns if name not in blob_column_set]
             + [SpecialFields.ROW_ID.name]
             + self._blob_columns
         )
-        self._table = (
+        table = (
             table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
             if self._blob_columns else table
         )
+        self._read = table.new_read_builder().with_projection(projection).new_read()
         self._row_id_index = table._read_builder_type.row_id_index(splits)
 
     def read(self, row_ids):
         """Decode each selected body once, even when several windows share a row."""
-        splits = self._row_id_index.select(row_ids)
-        arrow = self._new_read_builder().new_read().to_arrow(splits)
-        take = self._row_id_index.take_indices(arrow.column(SpecialFields.ROW_ID.name), row_ids)
+        arrow, take = read_row_ids(
+            self._read, self._row_id_index, row_ids, SpecialFields.ROW_ID.name)
         selection = take.dictionary_encode()
         arrow = arrow.take(selection.dictionary)
         return self._decode(arrow), selection.indices.to_pylist()
@@ -686,8 +687,8 @@ class _PinnedRowIdPlan:
             return arrow.to_pylist()
 
         bodies = fetch_blob_bodies(
-            self._table.file_io,
-            arrow.select(self._body_blob_columns).to_pydict(),
+            self._read.table.file_io,
+            arrow,
             self._body_blob_columns,
             self._blob_parallelism,
             self._map_blob_columns,
@@ -706,38 +707,25 @@ class _PinnedRowIdPlan:
                 row[name] = value
         return rows
 
-    def _new_read_builder(self):
-        return self._table.new_read_builder().with_projection(self._projection)
-
-
-def _masked_columns(split):
-    if not isinstance(split, QueryAuthSplit):
-        return ()
-    masking = getattr(split.auth_result, "column_masking", None)
-    return tuple(masking) if masking else ()
-
 
 def _reject_masked_row_ids(splits):
-    for split in splits:
-        if SpecialFields.ROW_ID.name in _masked_columns(split):
-            raise ValueError(
-                "ContiguousWindowDataset requires readable Paimon row IDs, but "
-                "query authorization masks %s for this table; read the rows "
-                "with scan().to_arrow() instead."
-                % SpecialFields.ROW_ID.name)
+    if any(SpecialFields.ROW_ID.name in column_masking(split) for split in splits):
+        raise ValueError(
+            "ContiguousWindowDataset requires readable Paimon row IDs, but "
+            "query authorization masks %s for this table; read the rows "
+            "with scan().to_arrow() instead."
+            % SpecialFields.ROW_ID.name)
 
 
 def _reject_masked_index_keys(splits, group_key, order_key):
-    for split in splits:
-        masked = _masked_columns(split)
-        keys = [name for name in (group_key, order_key) if name in masked]
-        if keys:
-            raise ValueError(
-                "ContiguousWindowDataset groups and orders rows by %s, but "
-                "query authorization masks %s for this table; a mask can merge "
-                "distinct groups or break contiguity, so its windows would no "
-                "longer follow the stored rows."
-                % ([group_key, order_key], keys))
+    keys = [name for name in (group_key, order_key) if any(name in column_masking(split) for split in splits)]
+    if keys:
+        raise ValueError(
+            "ContiguousWindowDataset groups and orders rows by %s, but "
+            "query authorization masks %s for this table; a mask can merge "
+            "distinct groups or break contiguity, so its windows would no "
+            "longer follow the stored rows."
+            % ([group_key, order_key], keys))
 
 
 def _contiguous_array(column):

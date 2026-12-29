@@ -19,7 +19,6 @@
 
 import os
 import struct
-import threading
 from typing import List, Optional
 
 import pyarrow
@@ -30,20 +29,11 @@ from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
 _RECORD_BATCH_READER_FROM_STREAM = getattr(pyarrow.ipc.RecordBatchReader, 'from_stream', None)
 
 
-class _ParquetRowGroupCacheRequest:
-    """Share cache configuration until a Python reader needs decoded rows."""
-
-    def __init__(self, max_size):
-        self.max_size = max_size
-        self._cache = None
-        self._lock = threading.Lock()
-
-    def __getstate__(self):
-        # Decoded batches and locks belong to the process that reads them.
-        return {'max_size': self.max_size}
-
-    def __setstate__(self, state):
-        self.__init__(state['max_size'])
+def read_row_ids(read, index, row_ids, id_column, *, blob_parallelism=None):
+    """Read the selected rows once and map their positions back to the request."""
+    requested = pyarrow.array(row_ids, type=pyarrow.int64())
+    data = read.to_arrow(index.select(requested), blob_parallelism=blob_parallelism)
+    return data, index.take_indices(data.column(id_column), requested)
 
 
 class _ClosableArrowBatchReader:
@@ -68,8 +58,9 @@ class _ClosableArrowBatchReader:
         self.close()
 
     def close(self):
+        iterator, self._batch_iterator = self._batch_iterator, None
         try:
-            close = getattr(self._batch_iterator, "close", None)
+            close = getattr(iterator, "close", None)
             if close is not None:
                 close()
         finally:

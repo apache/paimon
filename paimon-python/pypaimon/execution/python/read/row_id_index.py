@@ -20,6 +20,8 @@
 import bisect
 from typing import List
 
+import pyarrow as pa
+
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
@@ -118,7 +120,6 @@ class PythonRowIdReadIndex:
 
     @staticmethod
     def take_indices(found, requested):
-        import pyarrow as pa
         import pyarrow.compute as pc
         if found.null_count:
             raise RuntimeError("Null row id in row selection")
@@ -132,7 +133,9 @@ class PythonRowIdReadIndex:
         return indices
 
     def select(self, row_ids):
-        ranges = Range.to_ranges([int(value) for value in row_ids])
+        # Older PyArrow scalars do not implement int().
+        ids = row_ids.to_pylist() if isinstance(row_ids, (pa.Array, pa.ChunkedArray)) else [int(i) for i in row_ids]
+        ranges = Range.to_ranges(ids)
         return select_indexed_splits(self.splits, self.ranges, self.index, ranges)
 
 

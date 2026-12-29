@@ -32,7 +32,7 @@ from pyarrow import RecordBatch
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.filesystem.pyarrow_file_io import _pyarrow_lt_7
+from pypaimon.execution.python.filesystem.pyarrow_file_io import _pyarrow_lt_7
 from pypaimon.data.map_shared_shredding import (
     is_map_selected_keys_field,
     is_shared_shredding,
@@ -308,7 +308,7 @@ def _file_format_metadata_cache_max_size(file_io: FileIO) -> int:
 
 
 def _uses_block_cache(file_io: FileIO, file_path: str) -> bool:
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
+    from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
     return isinstance(file_io, CachingFileIO) and file_io._is_cacheable(file_path)
 
 
@@ -336,7 +336,7 @@ def _file_format_dataset(file_io: FileIO, file_format: str, file_path: str,
         register_file_size(file_path_for_pyarrow, known_size)
 
     if _uses_block_cache(file_io, file_path):
-        from pypaimon.filesystem.caching_file_system import CachedFileSystemHandler
+        from pypaimon.execution.python.filesystem.caching_file_system import CachedFileSystemHandler
         import pyarrow.fs as pafs
         filesystem = pafs.PyFileSystem(CachedFileSystemHandler(file_io, file_path, known_size))
 
@@ -425,8 +425,8 @@ class FormatPyArrowReader(RecordBatchReader):
                  row_ranges: Optional[List[Tuple[int, int]]] = None,
                  row_group_cache: Optional[_DecodedRowGroupCache] = None,
                  file_size: Optional[int] = None):
-        from pypaimon.filesystem.caching_file_io import CachingFileIO
-        from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
+        from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+        from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
         if isinstance(file_io, ResolvingFileIO):
             file_io = file_io._get_fileio(file_path)
         elif isinstance(file_io, CachingFileIO):

@@ -29,7 +29,7 @@ import pyarrow as pa
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.execution.python.write.format_file_writer import write_vortex_file
-from pypaimon.filesystem import vortex_utils
+from pypaimon.execution.python.filesystem import vortex_utils
 
 
 class _FailingVortexOutput(io.BytesIO):

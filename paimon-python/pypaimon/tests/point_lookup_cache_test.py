@@ -65,7 +65,7 @@ class PointLookupCacheTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestC
 
         self.assertEqual([{'sample_id': 11, '_ROW_ID': 0}], scan([11]))
         self.assertFalse(hasattr(table, '_lookup_row_groups'))
-        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(table.file_io)), \
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(table.file_io)), \
                 patch.object(FormatPyArrowReader, '_read_parquet_row_group_batches', track):
             self.assertEqual([{'sample_id': 44, '_ROW_ID': 3}], scan([44]))
             with patch.object(format_pyarrow_reader, '_open_pyarrow_input_file',
@@ -100,7 +100,7 @@ class PointLookupCacheTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestC
         reader = self._reader(table)
         split = reader.split
         file = split.files[0]
-        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(table.file_io)):
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(table.file_io)):
             self.assertIsNotNone(PythonTableRead._lookup_cache(reader))
             for obj, key, value in [(reader, 'table', plain), (reader, 'read_fields', [table.fields[0]]),
                                     (reader, 'read_fields', [table.fields[1], SpecialFields.ROW_ID]),
@@ -123,7 +123,7 @@ class PointLookupCacheTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestC
             self.assertEqual(os.getpid(), child.pid)
             self.assertIsNone(child.get_all(['parent']))
 
-        with patch('pypaimon.filesystem.oss_file_io.OssFileIO', type(table.file_io)):
+        with patch('pypaimon.execution.python.filesystem.oss_file_io.OssFileIO', type(table.file_io)):
             cache = PythonTableRead._lookup_cache(reader)
             cache._cache.put('parent', [1], 1)
             process = multiprocessing.get_context('fork').Process(target=check_child)

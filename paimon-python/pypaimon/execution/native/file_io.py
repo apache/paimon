@@ -43,8 +43,8 @@ class RustFileIO(FileIO):
     def to_filesystem_path(self, path):
         path = str(path)
         if path.startswith('file:'):
-            from pypaimon.filesystem.local_file_io import LocalFileIO
-            return str(LocalFileIO._to_file(path))
+            from pypaimon.common.uri_utils import local_path
+            return str(local_path(path))
         return path
 
     def _open_blob(self, descriptor, table_root=None):
@@ -53,8 +53,13 @@ class RustFileIO(FileIO):
     def _open_video(self, descriptor, cache=None):
         return self._open_blob(descriptor)
 
-    def _read_blob_descriptors(self, descriptors, parallelism):
-        return self._io.read_blobs(descriptors, parallelism=parallelism)
+    @staticmethod
+    def _blob_codec():
+        from pypaimon_rust import data
+        return data
+
+    def _read_blob_batch(self, inputs, parallelism):
+        return self._io.read_blobs(inputs, parallelism=parallelism)
 
     def read_blobs_concurrent(self, blobs, parallelism, *, _session=None):
         from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
@@ -79,7 +84,7 @@ class RustFileIO(FileIO):
                 # Inline data and user-defined readers own their conversion.
                 results[index] = blob.to_data()
         for source, items in groups.items():
-            values = source._read_blob_descriptors([descriptor for _, descriptor in items], parallelism)
+            values = source._read_blob_batch([descriptor for _, descriptor in items], parallelism)
             for (index, _), value in zip(items, values):
                 results[index] = value
         return results

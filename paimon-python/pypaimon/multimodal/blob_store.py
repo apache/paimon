@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.filesystem.uri_utils import table_relative_path
+from pypaimon.common.uri_utils import table_relative_path
 from pypaimon.schema.data_types import is_blob_type
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow

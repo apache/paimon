@@ -26,7 +26,6 @@ import sys
 import threading
 import warnings
 from collections import deque
-from copy import deepcopy
 from typing import Any, Callable, Iterator, List, Optional
 
 import numpy as np
@@ -36,7 +35,7 @@ import torch
 from torch.utils.data import Dataset, IterableDataset
 
 from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
 from pypaimon.read.read_support import (
     _MAX_ARROW_OFFSET, _batch_offset_usage, close_read_source)
 from pypaimon.read.split import DataSplit, Split
@@ -190,29 +189,6 @@ class TorchDataset(Dataset):
         else:
             self._materialize()
 
-    def _range_session(self):
-        # Older pickles lack the field, and a fork can inherit the parent
-        # session without its threads. Only synchronize the first read.
-        session = getattr(self, '_io_session', None)
-        pid = os.getpid()
-        if session is not None and session.pid == pid:
-            return session
-
-        from pypaimon.common import range_read_session
-        with range_read_session.SESSION_INIT_LOCK:
-            session = getattr(self, '_io_session', None)
-            if session is None or session.pid != pid:
-                from pypaimon.filesystem.oss_file_io import OssFileIO
-                read = getattr(self, 'table_read', None)
-                auto_oss = (read is not None and self._blob_parallelism is None
-                            and isinstance(read.table.file_io, OssFileIO))
-                session = range_read_session.RangeReadSession(
-                    TableRead._MAX_TOTAL_BLOB_WORKERS, auto_oss=auto_oss)
-                # Publish the session only after discarding any inherited cache and in-flight loads.
-                self._scalar_cache = None
-                self._io_session = session
-            return session
-
     def __getstate__(self):
         # Keep pickle's (dict, slots) layout for subclasses, including inherited
         # and name-mangled slots. object.__getstate__ requires Python 3.11.
@@ -240,20 +216,13 @@ class TorchDataset(Dataset):
             return False
         if not self.table_read._reader_type.supports_row_id_projection(self.table_read):
             return False
-        if any(self._row_id_is_masked(split) for split in self.splits):
-            return False
         return all(self._supports_indexed_split(split) for split in self.splits)
-
-    @staticmethod
-    def _row_id_is_masked(split) -> bool:
-        if not isinstance(split, QueryAuthSplit):
-            return False
-        masking = getattr(split.auth_result, "column_masking", None)
-        return bool(masking and SpecialFields.ROW_ID.name in masking)
 
     @staticmethod
     def _supports_indexed_split(split) -> bool:
         if isinstance(split, QueryAuthSplit):
+            if SpecialFields.ROW_ID.name in column_masking(split):
+                return False
             split = split.split
         if isinstance(split, IndexedSplit):
             return split.scores() is None
@@ -331,20 +300,17 @@ class TorchDataset(Dataset):
 
         if self._data is not None:
             return self._read_cached_positions(normalized)
-        if not isinstance(self._row_ids, pa.Array):
-            row_ids = self._row_ids.take(normalized)
-        else:
-            row_ids = self._row_ids.take(pa.array(
-                normalized, type=pa.int64())).to_pylist()
-        return self._read_row_ids(row_ids)
+        return self._read_row_ids(self._row_ids.take(normalized))
 
     def _read_cached_positions(self, positions):
-        rows = self._data.take(positions).to_pylist()
-        refs = [row[self._blob_name] for row in rows]
-        payloads = self.table_read._reader_type.read_cached_blobs(self, refs)
-        for row, value in zip(rows, payloads):
-            row[self._blob_name] = value
-        return rows
+        data = self._data.take(positions)
+        names = data.column_names
+        columns = [
+            self.table_read._reader_type.read_cached_blobs(self, column.chunk(0))
+            if name == self._blob_name else column.to_pylist()
+            for name, column in zip(names, data.columns)
+        ]
+        return [dict(zip(names, row)) for row in zip(*columns)]
 
     def get_by_row_ids(self, row_ids) -> List[dict]:
         """Return rows by Paimon ``_ROW_ID``, preserving order and repeats.
@@ -375,17 +341,13 @@ class TorchDataset(Dataset):
             requested.append(row_id)
         return self._read_row_ids(requested) if requested else []
 
+    _row_id_read = None
+
     def _read_row_ids(self, row_ids):
-        unique_ids = set(row_ids)
-        rows = self.table_read._reader_type.read_torch_rows(self, row_ids)
-        # In-place transforms must not affect other occurrences of the same sample.
-        if len(unique_ids) < len(row_ids):
-            for i, row_id in enumerate(row_ids):
-                if row_id in unique_ids:
-                    unique_ids.remove(row_id)
-                else:
-                    rows[i] = deepcopy(rows[i])
-        return rows
+        if self._row_id_read is None:
+            from pypaimon.read.read_type import with_row_id
+            self._row_id_read = with_row_id(self.table_read)
+        return self.table_read._reader_type.read_torch_rows(self, row_ids)
 
     def _normalize_index(self, index) -> int:
         index = operator.index(index)

@@ -49,7 +49,8 @@ class MultimodalTemporalTest(unittest.TestCase):
 
     def test_row_id_fetch_keeps_exact_ranges(self):
         fetcher = self._row_id_fetcher([1, 2, 4, 5, 9])
-        fetcher.fetch([9, 1, 2, 4, 5, 1])
+        ids = pa.array([0, 9, 1, 2, 4, 5, 1], type=pa.int64()).slice(1)
+        self.assertEqual(fetcher.fetch(ids)["value"].to_pylist(), ids.to_pylist())
         from pypaimon.utils.range import Range
         fetcher._row_id_index.index.find.assert_called_once_with([
             Range(1, 2), Range(4, 5), Range(9, 9)])
@@ -71,7 +72,6 @@ class MultimodalTemporalTest(unittest.TestCase):
         fetcher = temporal._RowIdFetcher.__new__(temporal._RowIdFetcher)
         fetcher._schema = pa.schema([("value", pa.int64())])
         fetcher._row_id_name = temporal._ROW_ID
-        fetcher._name_paths = None
         from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
         fetcher._row_id_index = PythonRowIdReadIndex([])
         fetcher._row_id_index.index.find = mock.Mock(return_value=[])
@@ -318,7 +318,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         self._require_temporal_binding()
         source = temporal._LinearInterpolationRight.__new__(temporal._LinearInterpolationRight)
         source.by = ("group",)
-        source._time_keys = np.array([2 ** 60, 2 ** 60 + 2], dtype=np.int64)
+        source._time_keys = pa.array([2 ** 60, 2 ** 60 + 2], type=pa.int64())
         source._row_ids = pa.array([4, 10])
         source.allow_exact_matches = True
         source._tolerance_key = None
@@ -329,7 +329,7 @@ class MultimodalTemporalTest(unittest.TestCase):
         targets = pa.table({"group": [1, 1, 1], "time": [2 ** 60 + 1] * 3})
         keys = native_temporal.anchor_keys(targets, "time", source.by, pa.int64())
         arrays = native_temporal.interpolate(source, keys, fetcher)
-        self.assertEqual([4, 10], fetcher.fetch.call_args.args[0].tolist())
+        self.assertEqual([4, 10], fetcher.fetch.call_args.args[0].to_pylist())
         self.assertEqual([15.0] * 3, arrays[0].to_pylist())
 
     def test_anchor_keys_preserve_timestamp_precision(self):
@@ -358,7 +358,8 @@ class MultimodalTemporalTest(unittest.TestCase):
                 for tolerance in (None, 0, 3):
                     source = object.__new__(temporal._AsOfJoinRight)
                     source.by = ("episode_id",)
-                    source._time_keys = np.sort(rng.integers(-20, 20, size=40))
+                    times = pa.array(np.sort(rng.integers(-20, 20, size=40)))
+                    source._time_keys = native_temporal.time_keys(times, times.type)
                     source._row_ids = pa.array(range(40), type=pa.int64())
                     source._index = native_temporal.build_index(source, pa.table({"episode_id": [1] * 40}))
                     source.direction = direction
@@ -370,6 +371,7 @@ class MultimodalTemporalTest(unittest.TestCase):
                         metadata, "event_time", ("episode_id",), pa.int64())
                     first, _ = native_temporal.native_matches(source, native_keys, direction)
                     first = first.to_pylist()
+                    source._time_keys = python_temporal.time_keys(times, times.type)
                     source._index = {(1,): (0, 40)}
                     expected = [python_temporal.match_asof(source, row) for row in
                                 python_temporal.metadata_rows(metadata, "event_time", pa.int64())]

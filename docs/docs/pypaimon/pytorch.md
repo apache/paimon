@@ -152,11 +152,14 @@ sample = dataset[0]
 samples = dataset.__getitems__([2, 0, 2])
 ```
 
-Each sample uses the specified aliases in projection order. These requests
-materialize their Arrow result in memory when the dataset is constructed,
-including on Data Evolution tables. Indexing preserves the requested order
-and duplicate indices. Values and supported reads follow `to_arrow`, including
-its table, format, and authorization restrictions.
+Each sample uses the specified aliases in projection order. Indexing preserves
+the requested order and duplicate indices. Values and supported reads follow
+`to_arrow`, including its table, format, and authorization restrictions.
+
+For row-tracked Data Evolution tables, the native reader can load nested
+fields on demand using row IDs. Filters may require a scan of the matching
+IDs during construction. When the reader cannot address samples by row ID,
+the dataset materializes its Arrow result in memory at construction.
 
 Map-style row datasets also support the existing float32 `variant_get` and
 `try_variant_get` projections, including mixtures with ordinary columns and
@@ -173,12 +176,12 @@ sample = dataset[0]
 samples = dataset.__getitems__([2, 0, 2])
 ```
 
-VARIANT extractions require a compatible Native reader. These requests
-materialize through `to_arrow` when the dataset is constructed, including on
-Data Evolution tables; they do not use lazy row-ID reads. Aliases, output order,
-repeated sources, extracted values and nulls follow the same Arrow request.
-`variant_get` cast errors propagate during construction, while `try_variant_get`
-returns null for failed casts. Initialization retains the Arrow result in memory.
+VARIANT extraction requires the native reader and uses the same row ID
+lookup as other named projections. Aliases, output order, repeated sources,
+extracted values and nulls follow `to_arrow`. A failed `variant_get` cast raises
+an error when the reader loads the data. This can happen during indexing for
+a lazy dataset or during construction for a materialized dataset.
+`try_variant_get` returns null for failed casts.
 Batch formats (`"pyarrow"` and `"torch"`) still require `streaming=True`.
 
 ### Sampling by Paimon row ID
@@ -222,7 +225,8 @@ finally:
 Construction scans the projected scalar columns and the locations of the
 BLOBs. It stores each file path once and keeps the file number, offset and
 length for each sample in Arrow. Position reads fetch the selected payloads
-on demand. Row ID lookups still use the regular snapshot reader.
+on demand. The native reader passes the selected Arrow locations directly to
+the table's Rust FileIO. Row ID lookups still use the regular snapshot reader.
 
 Both the native and Python readers support this option. It requires unfiltered
 Data Evolution splits with disjoint row IDs, one managed BLOB column and

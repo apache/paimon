@@ -141,8 +141,8 @@ def test_reject_non_vector_ray_build(table):
 
 @contextmanager
 def _jindo_sdk_stub():
-    from pypaimon.filesystem import jindo_file_system_handler as jindo_module
-    from pypaimon.filesystem import pyarrow_file_io as arrow_module
+    from pypaimon.execution.python.filesystem import jindo_file_system_handler as jindo_module
+    from pypaimon.execution.python.filesystem import pyarrow_file_io as arrow_module
     from pypaimon.tests.jindo_file_system_test import _RecordingConfig
 
     def connect(root, user, config):

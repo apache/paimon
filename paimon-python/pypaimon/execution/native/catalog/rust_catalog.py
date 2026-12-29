@@ -563,8 +563,8 @@ def native_filesystem_path(path):
     # Python accepts encoded file URIs as warehouse/table roots. Rust FileIO
     # treats '%' literally to preserve partition values such as pt=a%2Fb.
     if path.startswith('file:') and ('%' in path or not path.startswith('file:/')):
-        from pypaimon.filesystem.local_file_io import LocalFileIO
-        return str(LocalFileIO._to_file(path))
+        from pypaimon.common.uri_utils import local_path
+        return str(local_path(path))
     return path
 
 
@@ -573,25 +573,19 @@ def relative_local_path(path):
 
 
 def native_file_io_supported(file_io, *, rest=False):
-    from pypaimon.filesystem.caching_file_io import CachingFileIO
-    from pypaimon.filesystem.local_file_io import LocalFileIO
-    from pypaimon.filesystem.oss_file_io import OssFileIO
-    from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
-    from pypaimon.filesystem.resolving_file_io import ResolvingFileIO
-
     # Respect Python FileIO extensions and per-instance hooks, including
     # overrides on the cache itself as well as its delegate.
     hooks = ('exists', 'list_status', 'rename', 'delete', 'delete_quietly', 'read_file_utf8',
              'overwrite_file_utf8', 'new_input_stream', 'new_output_stream', 'try_to_write_atomic', 'mkdirs')
-    if type(file_io) is CachingFileIO:
-        if any(name in vars(file_io) for name in hooks):
+    if type(file_io) is not RustFileIO:
+        from pypaimon.common.native_support import supports_catalog_file_io, uncached_file_io
+        delegate = uncached_file_io(file_io)
+        if type(delegate) is not RustFileIO and not supports_catalog_file_io(delegate, rest=rest):
             return False
-        file_io = file_io._delegate
-    types = (RustFileIO, LocalFileIO, PyArrowFileIO, ResolvingFileIO, OssFileIO)
-    if rest:
-        from pypaimon.filesystem.local_file_io import FuseLocalFileIO
-        types += (FuseLocalFileIO,)
-    return type(file_io) in types and not any(name in vars(file_io) for name in hooks)
+        if delegate is not file_io and any(name in vars(file_io) for name in hooks):
+            return False
+        file_io = delegate
+    return not any(name in vars(file_io) for name in hooks)
 
 
 def schema_json(schema):

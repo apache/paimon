@@ -19,9 +19,8 @@
 
 from typing import List, Optional
 
-import pyarrow
 
-from pypaimon.read.read_support import close_read_source
+from pypaimon.read.read_support import close_read_source, read_row_ids
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.table import validate_native_blob_view
 from pypaimon.execution.native.read import builder as native_builder
@@ -67,7 +66,8 @@ class NativeTableRead:
     @staticmethod
     def plan_input(plan):
         from pypaimon.execution.native.read.plan import captured_plan
-        return captured_plan(plan)
+        captured = captured_plan(plan)
+        return captured if captured is not None else plan.splits()
 
     @staticmethod
     def supports_row_id_projection(read):
@@ -90,36 +90,14 @@ class NativeTableRead:
 
     @staticmethod
     def read_cached_blobs(dataset, refs):
-        ranges = [None if ref is None else (ref['file'], ref['offset'], ref['length']) for ref in refs]
         limit = min(dataset.table_read._MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
-        return dataset.table_read.table.file_io.read_ranges_coalesced(ranges, limit)
+        return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
 
     @staticmethod
     def read_torch_rows(dataset, row_ids):
-        from pypaimon.read.read_type import OutputProjection
-        from pypaimon.read.table_read import TableRead
-        from pypaimon.table.special_fields import SpecialFields
-
-        read = dataset.table_read
-        index = dataset._row_id_index
-        fields = list(read.read_type)
-        names = [field.name for field in fields]
-        row_id = SpecialFields.ROW_ID
-        if row_id.name not in names:
-            fields.append(row_id)
-        columns = ([(name, [name]) for name in names] if read.output_projection is None
-                   else list(read.output_projection.columns))
-        # Keep the physical ID separate even if a projection aliases another field to _ROW_ID.
-        hidden = row_id.name
-        aliases = {name for name, _ in columns}
-        while hidden in aliases:
-            hidden = '_' + hidden
-        columns.append((hidden, [row_id.name]))
-        selected = TableRead(read.table, read.predicate, fields, include_row_kind=read.include_row_kind,
-                             output_projection=OutputProjection(columns, named=True))
-        batch = selected.to_arrow(index.select(row_ids), blob_parallelism=dataset._blob_parallelism)
-        positions = index.take_indices(batch.column(-1), row_ids)
-        return batch.remove_column(batch.num_columns - 1).take(positions).to_pylist()
+        batch, take = read_row_ids(dataset._row_id_read, dataset._row_id_index, row_ids, -1,
+                                   blob_parallelism=dataset._blob_parallelism)
+        return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
 
     @staticmethod
     def requires_batch_iterator_cleanup(read, splits, parallelism):
@@ -129,15 +107,33 @@ class NativeTableRead:
     def __init__(self, read):
         self._read = read
 
-    def _materialize(self, splits, schema, parallelism=None, blob_parallelism=None):
+    def _materialize(self, splits, parallelism=None, blob_parallelism=None):
         from pypaimon.read.read_support import _batches_to_arrow
-        return _batches_to_arrow(self.read_batches(
-            splits, schema, parallelism, blob_parallelism, ordered=True), schema)
+        schema, batches = self.arrow_batches(splits, parallelism, blob_parallelism, ordered=True)
+        return _batches_to_arrow(batches, schema)
+
+    def arrow_batches(self, splits, parallelism=None, blob_parallelism=None, ordered=False):
+        reader = self.read_batches(splits, parallelism=parallelism, blob_parallelism=blob_parallelism,
+                                   ordered=ordered)
+        schema = reader.schema
+        # The Python API calls the leading row-kind transport field _row_kind.
+        # Rename by position because output projections may repeat column names.
+        if self._read.include_row_kind and schema.names[0] != self._read._row_kind_column:
+            schema = schema.set(0, schema.field(0).with_name(self._read._row_kind_column))
+
+            def renamed():
+                try:
+                    for batch in reader:
+                        yield batch.rename_columns(schema.names)
+                finally:
+                    reader.close()
+
+            return schema, renamed()
+        return schema, reader
 
     def read_batches(
             self,
             splits: List[Split],
-            schema: pyarrow.Schema,
             parallelism: Optional[int] = None,
             blob_parallelism=1,
             ordered: bool = False):
@@ -148,8 +144,6 @@ class NativeTableRead:
         effective = read._resolve_parallelism(parallelism, len(splits))
         # Core sizes its worker pool by independent file groups, not just split count.
         parallelism = (os.cpu_count() or 1) if parallelism is None and read._read_parallelism is None else effective
-        if not splits:
-            return []
         from pypaimon.read.push_down_utils import predicate_field_names
         names = {field.name for field in read.read_type}
         if read.predicate is not None:
@@ -163,29 +157,12 @@ class NativeTableRead:
         # Python adapts the public configuration; Core owns split grouping,
         # bounded concurrency, the row quota and cancellation of every stream.
         try:
-            batches = native_read(
+            return native_read(
                 read, splits, parallelism=parallelism,
                 ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
             runtime._raise_if_native_fork_safety_error(error)
             raise
-        return self.convert_batches(batches, schema)
-
-    def convert_batches(self, batches, schema):
-        read = self._read
-        failure = None
-        try:
-            for batch in batches:
-                if batch.num_rows == 0:
-                    continue
-                if read.include_row_kind and batch.schema.field(0).name != read._row_kind_column:
-                    batch = batch.rename_columns([read._row_kind_column, *batch.schema.names[1:]])
-                yield read._try_to_pad_batch_by_schema(batch, schema)
-        except BaseException as error:
-            failure = error
-            raise
-        finally:
-            close_read_source(batches, failure)
 
     def read_rows(self, splits):
         read = self._read
@@ -197,9 +174,10 @@ class NativeTableRead:
         read = copy(read)
         read.include_row_kind = True
         read._row_kind_column = 'rowkind'
-        schema = read._add_row_kind_to_schema(read._output_arrow_schema(splits), read._row_kind_column)
         fields = output_fields(read.read_type, read.output_projection)
-        batches = NativeTableRead(read).read_batches(splits, schema, parallelism=1, ordered=True)
+        if not splits:
+            return iter(())
+        batches = NativeTableRead(read).read_batches(splits, parallelism=1, ordered=True)
 
         def rows():
             failure = None

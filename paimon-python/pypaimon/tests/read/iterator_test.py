@@ -191,10 +191,6 @@ def _planned_read(tmp_path, limit=None, projection=None):
     if limit is not None:
         builder.with_limit(limit)
     splits = builder.new_scan().plan().splits()
-    # Transport tests mock native_read itself; opaque retained split tokens
-    # keep their lifetime assertions independent of Native split construction.
-    for split in splits:
-        split._native_split = object()
     return builder.new_read(), splits
 
 
@@ -227,8 +223,8 @@ def test_iterator_closes_native_input_on_failure_without_replaying_python(tmp_pa
     if failure == 'read':
         bad = RuntimeError('native read failed')
     elif failure == 'schema':
-        bad = pa.record_batch([pa.array(['+I']), pa.array(['wrong type'])],
-                              names=['rowkind'] + read._output_arrow_schema().names)
+        # The native reader owns projection and reports invalid Arrow batches.
+        bad = pa.ArrowInvalid('incompatible projected column')
     else:
         bad = _batch(read, [2], ['invalid'])
     batches = _Batches([_batch(read, [1]), bad])

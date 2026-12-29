@@ -51,3 +51,38 @@ def propagate_fork_safety_error(error):
         if isinstance(current, error_type):
             raise current
         current = current.__cause__ or current.__context__
+
+
+# Older callers can pass an explicit Python FileIO to a native table. Inspect
+# these inputs only at that boundary. Custom subclasses cannot be reconstructed
+# from storage properties without losing their overrides.
+def is_local_file_io(file_io):
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+    return type(file_io) is LocalFileIO
+
+
+def supports_schema_file_io(file_io):
+    from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
+    from pypaimon.execution.python.filesystem.resolving_file_io import ResolvingFileIO
+    return is_local_file_io(file_io) or type(file_io) in (PyArrowFileIO, ResolvingFileIO)
+
+
+def uncached_file_io(file_io):
+    from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+    return file_io._delegate if type(file_io) is CachingFileIO else file_io
+
+
+def fuse_file_io(file_io):
+    from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
+    file_io = uncached_file_io(file_io)
+    if isinstance(file_io, FuseLocalFileIO):
+        if type(file_io) is not FuseLocalFileIO:
+            raise RuntimeError('Native reads cannot reconstruct custom FUSE FileIO')
+        return file_io
+
+
+def supports_catalog_file_io(file_io, *, rest):
+    from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
+    from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+    return (supports_schema_file_io(file_io) or type(file_io) is OssFileIO
+            or (rest and type(file_io) is FuseLocalFileIO))

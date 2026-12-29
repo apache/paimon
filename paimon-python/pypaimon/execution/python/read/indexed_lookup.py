@@ -71,7 +71,7 @@ class LookupIndex:
             is_supported_scalar_index,
         )
         from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+        from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
         from pypaimon.utils.file_type import FileType
 
         # Cache only this scanner's reads, including externally named index files.

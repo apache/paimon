@@ -32,10 +32,9 @@ import pyarrow.parquet as pq
 
 from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import FileUriReader
-from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+from pypaimon.common.file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.lerobot.schema import _video_feature_names
 from pypaimon.multimodal.source_utils import (
-    _SourceFileIO,
     _normalize_source_path,
     _qualified_status_path,
 )
@@ -85,7 +84,8 @@ def _resolved_source(source, source_options):
         return
 
     source_uri = _normalize_source_path(value).rstrip("/")
-    source_file_io = _SourceFileIO(Options(source_options))
+    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
+    source_file_io = SourceFileIO(Options(source_options))
     try:
         try:
             status = source_file_io.get_file_status(source_uri)
