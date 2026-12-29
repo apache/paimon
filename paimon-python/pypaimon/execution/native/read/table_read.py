@@ -21,7 +21,7 @@ from typing import List, Optional
 
 import pyarrow
 
-from pypaimon.read.read_support import close_read_source
+from pypaimon.read.read_support import close_read_source, read_row_ids
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.table import validate_native_blob_view
 from pypaimon.execution.native.read import builder as native_builder
@@ -67,7 +67,14 @@ class NativeTableRead:
     @staticmethod
     def plan_input(plan):
         from pypaimon.execution.native.read.plan import captured_plan
-        return captured_plan(plan)
+        captured = captured_plan(plan)
+        return captured if captured is not None else plan.splits()
+
+    @staticmethod
+    def masked_columns(splits):
+        from pypaimon_rust import Plan
+        from pypaimon.read.read_support import masked_columns
+        return splits.masked_columns() if isinstance(splits, Plan) else masked_columns(splits)
 
     @staticmethod
     def supports_row_id_projection(read):
@@ -90,36 +97,14 @@ class NativeTableRead:
 
     @staticmethod
     def read_cached_blobs(dataset, refs):
-        ranges = [None if ref is None else (ref['file'], ref['offset'], ref['length']) for ref in refs]
         limit = min(dataset.table_read._MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
-        return dataset.table_read.table.file_io.read_ranges_coalesced(ranges, limit)
+        return dataset.table_read.table.file_io._read_blob_descriptors(refs, limit)
 
     @staticmethod
     def read_torch_rows(dataset, row_ids):
-        from pypaimon.read.read_type import OutputProjection
-        from pypaimon.read.table_read import TableRead
-        from pypaimon.table.special_fields import SpecialFields
-
-        read = dataset.table_read
-        index = dataset._row_id_index
-        fields = list(read.read_type)
-        names = [field.name for field in fields]
-        row_id = SpecialFields.ROW_ID
-        if row_id.name not in names:
-            fields.append(row_id)
-        columns = ([(name, [name]) for name in names] if read.output_projection is None
-                   else list(read.output_projection.columns))
-        # Keep the physical ID separate even if a projection aliases another field to _ROW_ID.
-        hidden = row_id.name
-        aliases = {name for name, _ in columns}
-        while hidden in aliases:
-            hidden = '_' + hidden
-        columns.append((hidden, [row_id.name]))
-        selected = TableRead(read.table, read.predicate, fields, include_row_kind=read.include_row_kind,
-                             output_projection=OutputProjection(columns, named=True))
-        batch = selected.to_arrow(index.select(row_ids), blob_parallelism=dataset._blob_parallelism)
-        positions = index.take_indices(batch.column(-1), row_ids)
-        return batch.remove_column(batch.num_columns - 1).take(positions).to_pylist()
+        batch, take = read_row_ids(dataset._row_id_read, dataset._row_id_index, row_ids, -1,
+                                   blob_parallelism=dataset._blob_parallelism)
+        return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
 
     @staticmethod
     def requires_batch_iterator_cleanup(read, splits, parallelism):

@@ -24,7 +24,6 @@ from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan
-from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.data_types import DataField
@@ -117,12 +116,7 @@ class TableRead(source.TableRead):
 
     def _arrow_input(self, splits):
         if isinstance(splits, Plan):
-            # Authorization masks can change field nullability.
-            if not self.table.options.query_auth_enabled:
-                captured = self._reader_type.plan_input(splits)
-                if captured is not None:
-                    return captured, self._arrow_schema(None)
-            splits = splits.splits()
+            splits = self._reader_type.plan_input(splits)
         return splits, self._arrow_schema(splits)
 
     def _new_arrow_batch_reader(
@@ -196,12 +190,8 @@ class TableRead(source.TableRead):
         """Apply authorization and projection to the supplied or default read schema."""
         if schema is None:
             schema = self._schema_for_read(self.read_type)
-        masks = set()
-        if splits:
-            for split in splits:
-                if isinstance(split, QueryAuthSplit) and split.auth_result is not None:
-                    masks.update(split.auth_result.column_masking or {})
-        elif self.table.options.query_auth_enabled:
+        masks = self._reader_type.masked_columns(splits) if splits else set()
+        if not splits and self.table.options.query_auth_enabled:
             # Before a plan or for an empty plan, the grant is unknown. Masks
             # may null any top-level column, including a declared NOT NULL one.
             masks.update(schema.names)

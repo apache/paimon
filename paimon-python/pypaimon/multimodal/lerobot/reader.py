@@ -28,8 +28,7 @@ _MISSING_FRAME_INDEX = (
 class _PaimonTableFrameReader:
     """Read logical frame rows from one indexed Paimon table."""
 
-    def __init__(self, frames_table, *, columns, row_group_cache=None, require_index=False):
-        self._row_group_cache = row_group_cache
+    def __init__(self, frames_table, *, columns, require_index=False):
         self._require_index = require_index
         self._table, snapshot, splits = _indexed_read_table(frames_table, columns)
         self.snapshot_id = snapshot.id
@@ -64,25 +63,20 @@ class _PaimonTableFrameReader:
 
     def _read_predicate(self, predicate, columns):
         builder = self._table.new_read_builder().with_projection(columns)
-        if self._locator is None:
-            splits = builder.with_filter(predicate).new_scan().plan().splits()
-            if self._require_index:
-                from pypaimon.globalindex.indexed_split import IndexedSplit
-                if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
-                       for split in splits):
-                    raise RuntimeError(_MISSING_FRAME_INDEX)
-        else:
-            splits, needs_filter = self._locator.locate_predicate(predicate)
-            if needs_filter:
-                builder = builder.with_filter(predicate)
-        read = builder.new_read()
-        read._parquet_row_group_cache = self._row_group_cache
-        return read.to_arrow(splits)
+        if self._locator is not None:
+            return self._locator.read(builder, predicate, self._require_index)
+        builder = builder.with_filter(predicate)
+        plan = builder.new_scan().plan()
+        if self._require_index:
+            from pypaimon.globalindex.indexed_split import IndexedSplit
+            if any(not isinstance(split.split if isinstance(split, QueryAuthSplit) else split, IndexedSplit)
+                   for split in plan.splits()):
+                raise RuntimeError(_MISSING_FRAME_INDEX)
+        return builder.new_read().to_arrow(plan)
 
     def close(self):
         if self._locator is not None:
             self._locator.close()
-        self._row_group_cache = None
 
 
 def _indexed_read_table(raw_table, projection):

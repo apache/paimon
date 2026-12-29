@@ -31,6 +31,36 @@ from pypaimon.multimodal.temporal import (
 _TIME_KEY = object()
 
 
+def time_keys(values, time_type):
+    from pypaimon.multimodal.temporal import _time_search_keys
+    return _time_search_keys(values, time_type).to_numpy(zero_copy_only=False)
+
+
+def payload_reader():
+    """Share decoded groups across all payload reads in a temporal join."""
+    from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
+    from pypaimon.read.read_type import OutputProjection
+    from pypaimon.read.table_read import TableRead
+    cache = _DecodedRowGroupCache(64 * 1024 * 1024)
+
+    def new_read(builder):
+        paths = builder._output_name_paths()
+        if paths is None:
+            read = builder.new_read()
+        else:
+            # Python Data Evolution readers need the whole ROW. Extract the
+            # requested leaves with the regular output projection after masking.
+            columns = [(field.name, path) for field, path in zip(builder._output_fields(), paths)]
+            roots = list(dict.fromkeys(path[0] for path in paths))
+            fields = builder.table.new_read_builder().with_projection(roots).read_type()
+            read = TableRead(builder.table, builder._predicate, fields,
+                             output_projection=OutputProjection(columns, named=True))
+        read._parquet_row_group_cache = cache
+        return read
+
+    return new_read
+
+
 def metadata_rows(table, on, time_type):
     rows = _arrow_rows(table)
     if pa.types.is_timestamp(time_type):

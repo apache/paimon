@@ -151,8 +151,9 @@ def test_lazy_named_columns_preserve_output_projection(projected_table):
         assert all(isinstance(split, IndexedSplit) for split in selected)
         assert sum(r.count() for split in selected for r in split.row_ranges()) == 2
     else:
-        from pypaimon_rust import Split
-        assert all(isinstance(split, Split) for split in selected)
+        from pypaimon_rust import Plan
+        assert isinstance(selected, Plan)
+        selected = selected.splits()
         assert sum(end - start + 1 for split in selected for start, end in split.row_ranges()) == 2
 
 

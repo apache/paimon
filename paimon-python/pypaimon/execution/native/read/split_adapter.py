@@ -233,10 +233,8 @@ class NativeRowIdReadIndex:
         return read.preload_blob_descriptors(self._index, max_bytes)
 
     def take_indices(self, found, requested):
-        import pyarrow as pa
-        return self._index.take_indices(found.combine_chunks(), pa.array(requested, type=pa.int64()))
+        ids = found.chunk(0) if found.num_chunks == 1 else found.combine_chunks()
+        return self._index.take_indices(ids, requested)
 
     def select(self, row_ids):
-        import pyarrow as pa
-        selected = self._index.select(pa.array(row_ids, type=pa.int64()))
-        return [_with_auth(split, split) for split in selected]
+        return self._index.select(row_ids)

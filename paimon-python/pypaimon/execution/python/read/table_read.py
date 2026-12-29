@@ -43,7 +43,7 @@ from pypaimon.execution.python.read.reader.limited_record_reader import LimitedR
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import adapter_output_paths
-from pypaimon.read.read_support import _batches_to_arrow, close_read_source
+from pypaimon.read.read_support import _batches_to_arrow, close_read_source, masked_columns
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
@@ -121,7 +121,9 @@ class PythonTableRead:
 
     @staticmethod
     def plan_input(plan):
-        return None
+        return plan.splits()
+
+    masked_columns = staticmethod(masked_columns)
 
     @staticmethod
     def supports_row_id_projection(read):
@@ -135,11 +137,12 @@ class PythonTableRead:
     @staticmethod
     def read_cached_blobs(dataset, refs):
         from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.python.read.torch_blob_batch import _range_session
 
         ranges = []
-        for ref in refs:
+        for ref in refs.to_pylist():
             ranges.append(None if ref is None else (dataset._paths[ref['file']], ref['offset'], ref['length']))
-        session = dataset._range_session()
+        session = _range_session(dataset)
         limit = session.capacity if session.auto_oss else min(session.capacity, dataset._blob_parallelism or 1)
         fetch = dataset.table_read.table.file_io.read_ranges_coalesced
         if getattr(fetch, '__func__', None) is FileIO.read_ranges_coalesced:
@@ -149,39 +152,15 @@ class PythonTableRead:
     @staticmethod
     def read_torch_rows(dataset, row_ids):
         from pypaimon.execution.python.read.row_id_index import _RowIdRangeIndex
-        from pypaimon.read.table_read import TableRead
-        from pypaimon.table.special_fields import SpecialFields
-
         splits = dataset._row_id_index.select(row_ids)
         if isinstance(dataset._row_ids, _RowIdRangeIndex):
             from pypaimon.execution.python.read.torch_blob_batch import try_read_blob_batch
             rows = try_read_blob_batch(dataset, splits, row_ids)
             if rows is not None:
                 return rows
-        read_has_row_id = any(
-            field.name == SpecialFields.ROW_ID.name
-            for field in dataset.table_read.read_type
-        )
-        read_type = list(dataset.table_read.read_type)
-        if not read_has_row_id:
-            read_type.append(SpecialFields.ROW_ID)
-        batch_read = TableRead(
-            dataset.table_read.table,
-            dataset.table_read.predicate,
-            read_type,
-            include_row_kind=dataset.table_read.include_row_kind,
-        )
-        batch = dataset._read_batch(batch_read, splits)
-        # Capture physical row IDs before aliases can hide or overwrite them.
-        batch_row_ids = batch.column(SpecialFields.ROW_ID.name)
-        projection = dataset.table_read.output_projection
-        if projection is None:
-            batch = batch.select([field.name for field in dataset.table_read.read_type])
-        else:
-            batch = batch.select([path[0] for _, path in projection.columns])
-            batch = batch.rename_columns([alias for alias, _ in projection.columns])
-        positions = dataset._row_id_index.take_indices(batch_row_ids, row_ids)
-        return batch.take(positions).to_pylist()
+        batch = dataset._read_batch(dataset._row_id_read, splits)
+        take = dataset._row_id_index.take_indices(batch.column(-1), row_ids)
+        return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
 
     @staticmethod
     def requires_batch_iterator_cleanup(read, splits, parallelism):
@@ -196,18 +175,6 @@ class PythonTableRead:
         if has_variant_extractions(getattr(read, "read_type", ())):
             raise RuntimeError("Variant extraction requires a compatible native reader: native.enabled is false")
         self._read = read
-
-    @staticmethod
-    def _resolve_row_group_cache(request):
-        from pypaimon.read.read_support import _ParquetRowGroupCacheRequest
-
-        if not isinstance(request, _ParquetRowGroupCacheRequest):
-            return request
-        with request._lock:
-            if request._cache is None:
-                from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
-                request._cache = _DecodedRowGroupCache(request.max_size)
-            return request._cache
 
     @staticmethod
     def _emit_overflow_safe_batches(
@@ -561,7 +528,7 @@ class PythonTableRead:
             defer_blob_resolution,
         )
         sr._blob_parallelism = blob_parallelism
-        sr._parquet_row_group_cache = self._resolve_row_group_cache(read._parquet_row_group_cache)
+        sr._parquet_row_group_cache = read._parquet_row_group_cache
         if sr._parquet_row_group_cache is None and isinstance(sr, DataEvolutionSplitRead):
             sr._parquet_row_group_cache = self._lookup_cache(sr)
         return sr

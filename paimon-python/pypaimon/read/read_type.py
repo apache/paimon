@@ -38,6 +38,28 @@ class OutputProjection(NamedTuple):
     named: bool = False
 
 
+def with_row_id(read):
+    """Read the physical row ID last, independently of the user's visible columns."""
+    from pypaimon.read.table_read import TableRead
+    from pypaimon.table.special_fields import SpecialFields
+
+    fields = list(read.read_type)
+    names = [field.name for field in fields]
+    row_id = SpecialFields.ROW_ID
+    if row_id.name not in names:
+        fields.append(row_id)
+    columns = ([(name, [name]) for name in names] if read.output_projection is None
+               else list(read.output_projection.columns))
+    # Keep the physical ID separate even if a projection aliases another field to _ROW_ID.
+    hidden = row_id.name
+    aliases = {name for name, _ in columns}
+    while hidden in aliases:
+        hidden = '_' + hidden
+    columns.append((hidden, [row_id.name]))
+    return TableRead(read.table, read.predicate, fields, include_row_kind=read.include_row_kind,
+                     output_projection=OutputProjection(columns, named=True))
+
+
 def project_read_type(fields, paths):
     """Compile source paths once, with whole-column requests taking precedence."""
     result = []
