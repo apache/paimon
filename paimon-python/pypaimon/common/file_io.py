@@ -216,6 +216,13 @@ class FileIO(ABC):
         finally:
             stream.close()
 
+    def _read_arrow_ranges(self, ranges, parallelism):
+        import pyarrow as pa
+
+        items = [None if row is None else (row["file"], row["offset"], row["length"])
+                 for row in ranges.to_pylist()]
+        return pa.array(self.read_ranges_coalesced_views(items, parallelism), type=pa.binary())
+
     def read_ranges_coalesced(self, ranges, parallelism, *, _session=None):
         """Read ``ranges`` (each ``None`` or ``(path, offset, length)``), returning
         bytes in the same order. Same-file nearby ranges are merged into one read

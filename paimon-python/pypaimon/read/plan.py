@@ -36,6 +36,17 @@ class Plan:
             return NotImplemented
         return self.snapshot_id == other.snapshot_id and self.splits() == other.splits()
 
+    def _captured_plan(self):
+        """The public list takes precedence once the caller can mutate it."""
+        if callable(self._splits):
+            capture = getattr(self._splits, "captured_plan", None)
+            if capture is not None:
+                return capture(self.snapshot_id)
+
+    def _read_input(self):
+        captured = self._captured_plan()
+        return captured if captured is not None else self.splits()
+
     def _row_id_input(self, table):
         # A captured plan is usable until the mutable list escapes. Restricted
         # reads need the per-split grants to validate the requested index keys.

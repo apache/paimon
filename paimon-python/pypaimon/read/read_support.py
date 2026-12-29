@@ -25,13 +25,6 @@ import pyarrow
 from pypaimon.read.constants import ROW_KIND_COLUMN
 
 
-def read_row_ids(read, index, row_ids, id_column, *, blob_parallelism=None, exact=False):
-    """Read the selected rows once and map their positions back to the request."""
-    requested = pyarrow.array(row_ids, type=pyarrow.int64())
-    data = read.to_arrow(index.select(requested, exact=exact), blob_parallelism=blob_parallelism)
-    return data, index.take_indices(data.column(id_column), requested)
-
-
 def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
     """Prepend the row-kind transport column, normally named _row_kind."""
     row_kind_field = pyarrow.field(column_name, pyarrow.string())

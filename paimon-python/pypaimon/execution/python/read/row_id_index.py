@@ -118,6 +118,11 @@ class PythonRowIdReadIndex:
         if sum(r.count() for r in ranges) == sum(r.count() for r in merged):
             return _RowIdRangeIndex(ranges)
 
+    def read(self, read, row_ids, id_column, *, blob_parallelism=None, exact=False):
+        requested = pa.array(row_ids, type=pa.int64())
+        data = read.to_arrow(self.select(requested, exact=exact), blob_parallelism=blob_parallelism)
+        return data.take(self.take_indices(data.column(id_column), requested))
+
     @staticmethod
     def take_indices(found, requested):
         import pyarrow.compute as pc

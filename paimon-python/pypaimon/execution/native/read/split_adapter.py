@@ -23,7 +23,6 @@ from pypaimon.execution.native.file_metadata import data_file
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
-from pypaimon.utils.arrow_utils import as_array
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -215,14 +214,11 @@ class NativeRowIdReadIndex:
 
     def __init__(self, splits):
         from pypaimon.read.plan import Plan
-        from pypaimon.execution.native.read.plan import captured_plan
-        from pypaimon_rust import RowIdReadIndex
+        from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
 
-        plan = captured_plan(splits)
-        if plan is None:
-            if isinstance(splits, Plan):
-                splits = splits.splits()
-            plan = [read_split(split, True) for split in splits]
+        plan = splits._read_input() if isinstance(splits, Plan) else splits
+        if not isinstance(plan, NativePlan):
+            plan = [read_split(split, True) for split in plan]
         self._index = RowIdReadIndex(plan)
         self._count = self._index.position_count()
 
@@ -241,8 +237,12 @@ class NativeRowIdReadIndex:
     def preload_blob_descriptors(self, read, max_bytes):
         return read.preload_blob_descriptors(self._index, max_bytes)
 
-    def take_indices(self, found, requested):
-        return self._index.take_indices(as_array(found), requested)
+    def read(self, read, row_ids, id_column, *, blob_parallelism=None, exact=False):
+        import pyarrow as pa
+        from pypaimon.execution.native.read.table_read import _table_reader, arrow_reader, project_reader
 
-    def select(self, row_ids, *, exact=False):
-        return self._index.select(row_ids, exact=exact)
+        reader = _table_reader(read, blob_parallelism).read_row_ids(
+            self._index, pa.array(row_ids, type=pa.int64()), exact=exact,
+            parallelism=read._resolve_parallelism(None))
+        with arrow_reader(project_reader(reader, read), read) as batches:
+            return batches.read_all()

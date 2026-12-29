@@ -117,7 +117,7 @@ def read_paimon(
         for_merge=_for_merge,
     )
 
-    if not split_provider.splits():
+    if not split_provider.read_input():
         schema = split_provider.arrow_schema()
         import pyarrow
         empty_table = pyarrow.Table.from_arrays(

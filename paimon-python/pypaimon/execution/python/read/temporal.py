@@ -17,6 +17,7 @@
 
 """As-of, interpolation and window matching within a sorted group."""
 
+import json
 import math
 from bisect import bisect_left, bisect_right
 
@@ -24,8 +25,14 @@ import pyarrow as pa
 
 import pyarrow.compute as pc
 
+from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.common.transform_schema import effective_masked_schema as _effective_masked_schema
+from pypaimon.read.query_auth_split import QueryAuthSplit, resolve_auth_result
+from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.multimodal.temporal import (
-    _aggregate_output_type, _arrow_rows, _linear_output_type, _python_scalar)
+    _ROW_ID, _aggregate_output_type, _arrow_rows, _checked_plan, _linear_output_type,
+    _python_scalar, _table_schema)
 
 
 _TIME_KEY = object()
@@ -59,6 +66,235 @@ def payload_reader():
         return read
 
     return new_read
+
+
+def metadata_read(query, plan_builder, key_columns, output_columns):
+    table = plan_builder.table
+    splits, masking = _plan_with_internal_row_id(
+        plan_builder,
+        query._temporal_snapshot_id,
+        getattr(query, "_temporal_empty", False),
+    )
+    key_masking = {
+        name: masking[name] for name in key_columns if name in masking
+    }
+    dependencies = _mask_dependencies(
+        key_masking, key_columns, _table_schema(query))
+    if masking:
+        splits = _with_active_masking(splits, key_columns)
+    read_projection = list(dict.fromkeys(
+        output_columns + dependencies))
+    read_builder = table.new_read_builder().with_projection(read_projection)
+    if query._predicate is not None:
+        read_builder = read_builder.with_filter(query._predicate)
+    if query._limit is not None:
+        read_builder = read_builder.with_limit(query._limit)
+
+    physical_schema = PyarrowFieldParser.from_paimon_schema(
+        read_builder.read_type())
+    effective_schema = _effective_masked_schema(
+        physical_schema, key_masking)
+    for name in key_columns:
+        physical_type = physical_schema.field(name).type
+        effective_type = effective_schema.field(name).type
+        if effective_type != physical_type:
+            raise TypeError(
+                "Temporal key %r must preserve its type after column "
+                "masking; got %s instead of %s."
+                % (name, effective_type, physical_type)
+            )
+    return read_builder, splits
+
+
+def payload_read(query, plan_builder, read_projection, new_read, schema, visible_paths):
+    table = plan_builder.table
+    splits, masking = _plan_with_internal_row_id(
+        plan_builder,
+        query._temporal_snapshot_id,
+        getattr(query, "_temporal_empty", False),
+    )
+
+    projected_builder = table.new_read_builder().with_projection(
+        list(dict.fromkeys(read_projection + [_ROW_ID])))
+    projected_schema = PyarrowFieldParser.from_paimon_schema(
+        projected_builder._output_fields())
+    projected_paths = projected_builder._output_name_paths()
+    if projected_paths is not None:
+        table_names = set(_table_schema(query).names)
+        for field, path in zip(projected_schema, projected_paths):
+            if (field.name in masking and field.name != path[0]
+                    and field.name not in table_names):
+                raise ValueError(
+                    "Temporal alignment cannot safely apply column "
+                    "masking to nested projection %r."
+                    % ".".join(path)
+                )
+    if projected_paths is None:
+        active_targets = projected_schema.names
+    else:
+        active_targets = list(dict.fromkeys(
+            path[0] for path in projected_paths))
+    dependencies = _mask_dependencies(
+        masking, active_targets, _table_schema(query))
+    read_projection = list(dict.fromkeys(
+        read_projection + dependencies + [_ROW_ID]))
+    builder = table.new_read_builder().with_projection(read_projection)
+    row_id_name = _ROW_ID
+    paths = builder._output_name_paths()
+    if paths is not None:
+        row_id_name = next(
+            field.name for field, path in zip(builder._output_fields(), paths) if path == [_ROW_ID]
+        )
+    if query._predicate is not None:
+        builder = builder.with_filter(query._predicate)
+    read = new_read(builder)
+    physical_schema = PyarrowFieldParser.from_paimon_schema(
+        read.read_type)
+    effective_schema = _effective_masked_schema(
+        physical_schema, masking)
+    schema = _project_effective_schema(
+        schema, visible_paths, effective_schema, masking)
+    return read, splits, schema, row_id_name
+
+
+def _plan_with_internal_row_id(
+        builder, expected_snapshot_id, empty=False):
+    scan = builder.new_scan()
+    if empty:
+        auth_result = resolve_auth_result(
+            getattr(scan, "_query_auth_fn", None), scan._read_type)
+        masking = _masking_rules([auth_result])
+        if _ROW_ID in masking:
+            raise ValueError(
+                "Temporal alignment cannot use a query that masks _ROW_ID.")
+        return [], masking
+
+    auth_results = []
+    query_auth = getattr(scan, "_query_auth_fn", None)
+    if query_auth is not None:
+        def capture_auth(select):
+            result = query_auth(select)
+            auth_results.append(result)
+            return result
+
+        scan._query_auth_fn = capture_auth
+    plan = _checked_plan(scan, expected_snapshot_id)
+    splits = plan._row_id_input(builder.table)
+    auth_results.extend(
+        split.auth_result for split in splits
+        if isinstance(split, QueryAuthSplit)
+    )
+    masking = _masking_rules(auth_results)
+    if _ROW_ID in masking:
+        raise ValueError(
+            "Temporal alignment cannot use a query that masks _ROW_ID.")
+    return splits, masking
+
+
+def _masking_rules(auth_results):
+    masking = None
+    for auth_result in auth_results:
+        if auth_result is None:
+            continue
+        current = dict(
+            getattr(auth_result, "column_masking", None) or {})
+        if masking is None:
+            masking = current
+        elif current != masking:
+            raise RuntimeError(
+                "Column masking rules changed during query planning.")
+    parsed = {}
+    for name, rule in (masking or {}).items():
+        if not rule:
+            continue
+        transform = json.loads(rule)
+        if transform is not None:
+            parsed[name] = transform
+    return parsed
+
+
+def _with_active_masking(splits, targets):
+    active = set(targets)
+    result = []
+    for split in splits:
+        if not isinstance(split, QueryAuthSplit):
+            result.append(split)
+            continue
+        auth = split.auth_result
+        masking = getattr(auth, "column_masking", None) or {}
+        restricted = {
+            name: rule for name, rule in masking.items() if name in active
+        }
+        if restricted == masking:
+            result.append(split)
+            continue
+        auth = TableQueryAuthResult(
+            filter=getattr(auth, "filter", None),
+            column_masking=restricted or None,
+        )
+        result.append(
+            QueryAuthSplit(split.split, auth)
+            if auth.has_restrictions else split.split
+        )
+    return result
+
+
+def _mask_dependencies(masking, targets, table_schema):
+    dependencies = set()
+    ordered_targets = list(dict.fromkeys(targets))
+    readable = set(ordered_targets)
+    pending = list(ordered_targets)
+    while pending:
+        target = pending.pop(0)
+        transform = masking.get(target)
+        if transform is None:
+            continue
+        for name in _collect_all_field_refs_from_transform(transform):
+            if name not in table_schema.names:
+                raise ValueError(
+                    "Column masking for %r refers to unknown field %r."
+                    % (target, name)
+                )
+            if name not in readable:
+                readable.add(name)
+                dependencies.add(name)
+                pending.append(name)
+    return [
+        name for name in table_schema.names if name in dependencies
+    ]
+
+
+def _project_effective_schema(
+        schema, name_paths, effective_schema, masking):
+    if not masking:
+        return schema
+    paths = name_paths or [(field.name,) for field in schema]
+    fields = []
+    for field, path in zip(schema, paths):
+        target = path[0]
+        if not masking.get(target):
+            fields.append(field)
+            continue
+        masked_field = effective_schema.field(target)
+        masked_type = masked_field.type
+        for name in path[1:]:
+            if not pa.types.is_struct(masked_type):
+                raise TypeError(
+                    "Column masking for %r no longer produces the struct "
+                    "required by nested projection %r."
+                    % (target, ".".join(path))
+                )
+            index = masked_type.get_field_index(name)
+            if index < 0:
+                raise TypeError(
+                    "Column masking for %r does not produce nested field %r."
+                    % (target, name)
+                )
+            masked_type = masked_type[index].type
+        fields.append(pa.field(
+            field.name, masked_type, nullable=True,
+            metadata=field.metadata))
+    return pa.schema(fields, metadata=schema.metadata)
 
 
 def metadata_rows(table, on, time_type):

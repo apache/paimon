@@ -1176,8 +1176,14 @@ class TorchReadTest(unittest.TestCase):
                 result = dataset.__getitems__(positions)
                 self.assertEqual([rows[i] for i in positions],
                                  [{'id': row['id'], 'image': row['image']} for row in result])
-                self.assertEqual(1, arrow.call_count)
-                self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
+                if is_rust_table(table):
+                    arrow.assert_not_called()
+                    self.assertEqual(workers, dataset._blob_parallelism)
+                    if not lazy:
+                        self.assertIn(read._row_kind_column, result[0])
+                else:
+                    arrow.assert_called_once()
+                    self.assertEqual(workers, arrow.call_args.kwargs.get('blob_parallelism'))
         for invalid in (0, -1, True, 2.5):
             with self.assertRaisesRegex(ValueError, 'blob_parallelism'):
                 read.to_torch(splits, blob_parallelism=invalid)

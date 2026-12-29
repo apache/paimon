@@ -19,7 +19,6 @@
 Module to read a Paimon table into a Ray Dataset, by using the Ray Datasource API.
 """
 import heapq
-import itertools
 import logging
 from functools import partial
 from operator import itemgetter
@@ -57,6 +56,23 @@ def estimate_split_size(split: Split) -> int:
     return (file_size * selected + total - 1) // total
 
 
+def _chunk_metadata(splits):
+    if hasattr(splits, "estimated_size"):
+        return splits.merged_row_count(), splits.estimated_size(), splits.file_paths()
+
+    # Compatibility for callers supplying their own split list.
+    total_rows = 0
+    for split in splits:
+        count = getattr(split, "merged_row_count", None)
+        rows = count() if count is not None else None
+        if rows is None:
+            total_rows = None
+            break
+        total_rows += rows
+    return (total_rows, sum(estimate_split_size(split) for split in splits),
+            [path for split in splits for path in (getattr(split, "file_paths", None) or [])])
+
+
 class RayDatasource(Datasource):
     """Ray Data ``Datasource`` implementation for reading Paimon tables.
 
@@ -92,11 +108,12 @@ class RayDatasource(Datasource):
         return f"PaimonTable({self._split_provider.display_name()})"
 
     def estimate_inmemory_data_size(self) -> Optional[int]:
-        splits = self._split_provider.splits()
+        splits = self._split_provider.read_input()
         if not splits:
             return 0
 
-        total_size = sum(estimate_split_size(split) for split in splits)
+        total_size = (splits.estimated_size() if hasattr(splits, "estimated_size")
+                      else sum(estimate_split_size(split) for split in splits))
         return total_size if total_size > 0 else None
 
     @staticmethod
@@ -107,6 +124,8 @@ class RayDatasource(Datasource):
         Implement a greedy knapsack algorithm to distribute the splits across tasks,
         based on their file size, as evenly as possible.
         """
+        if hasattr(splits, "split_by_size"):
+            return splits.split_by_size(n_chunks)
         chunks = [list() for _ in range(n_chunks)]
         chunk_sizes = [(0, chunk_id) for chunk_id in range(n_chunks)]
         heapq.heapify(chunk_sizes)
@@ -138,7 +157,7 @@ class RayDatasource(Datasource):
         # provider-method dispatch over all chunks.
         table = self._split_provider.table()
         predicate = self._split_provider.predicate()
-        splits = self._split_provider.splits()
+        splits = self._split_provider.read_input()
         limit = self._split_provider.limit()
         if per_task_row_limit is not None:
             limit = per_task_row_limit if limit is None else min(limit, per_task_row_limit)
@@ -188,26 +207,7 @@ class RayDatasource(Datasource):
             if not chunk_splits:
                 continue
 
-            # Calculate metadata for this chunk
-            total_rows: Optional[int] = 0
-            total_size = 0
-
-            for split in chunk_splits:
-                if predicate is None and total_rows is not None:
-                    count = getattr(split, "merged_row_count", None)
-                    row_count = count() if count is not None else None
-                    if row_count is None:
-                        # Physical rows cannot replace unknown counts after filtering or merging.
-                        total_rows = None
-                    else:
-                        total_rows += row_count
-                total_size += estimate_split_size(split)
-
-            input_files = list(itertools.chain.from_iterable(
-                split.file_paths
-                for split in chunk_splits
-                if hasattr(split, 'file_paths') and split.file_paths
-            ))
+            total_rows, total_size, input_files = _chunk_metadata(chunk_splits)
 
             # For PrimaryKey tables, we can't accurately estimate num_rows before merge
             if table and table.is_primary_key_table:

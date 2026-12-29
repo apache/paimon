@@ -30,6 +30,7 @@ from copy import copy
 from functools import partial
 from typing import Dict, List, Optional, Union
 
+from pypaimon.read.plan import Plan
 from pypaimon.read.split import Split
 from pypaimon.table.table import Table
 
@@ -56,6 +57,9 @@ class SplitProvider(ABC):
     @abstractmethod
     def splits(self) -> List[Split]:
         """Return the planned splits."""
+
+    def read_input(self):
+        return self.splits()
 
     @abstractmethod
     def read_type(self):
@@ -198,7 +202,7 @@ class CatalogSplitProvider(SplitProvider):
         self._read_type_cached = rb.read_type()
         self._read_builder = rb
         plan = rb.plan_for_merge() if self._for_merge else rb.new_scan().plan()
-        self._splits_cached = plan.splits()
+        self._splits_cached = plan if isinstance(plan, Plan) else plan.splits()
 
     @property
     def table_identifier(self) -> str:
@@ -209,7 +213,13 @@ class CatalogSplitProvider(SplitProvider):
 
     def splits(self) -> List[Split]:
         self._ensure_planned()
-        return self._splits_cached
+        splits = self._splits_cached
+        return splits.splits() if isinstance(splits, Plan) else splits
+
+    def read_input(self):
+        self._ensure_planned()
+        splits = self._splits_cached
+        return splits._read_input() if isinstance(splits, Plan) else splits
 
     def read_type(self):
         self._ensure_planned()
@@ -264,7 +274,12 @@ class PreResolvedSplitProvider(SplitProvider):
         return self._table
 
     def splits(self) -> List[Split]:
-        return self._splits
+        splits = self._splits
+        return splits.splits() if isinstance(splits, Plan) else splits
+
+    def read_input(self):
+        splits = self._splits
+        return splits._read_input() if isinstance(splits, Plan) else splits
 
     def read_type(self):
         return self._read_type

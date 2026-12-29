@@ -103,6 +103,26 @@ def shard_update(table, projection, columns, commit_user, shard, count, plan):
                              splits=None if plan is None else plan.splits())
 
 
+def update_columns_by_row_id(operation, table, source, columns):
+    import pyarrow.compute as pc
+    from pypaimon.multimodal.columns import _InvalidRowId
+    from pypaimon.table.special_fields import SpecialFields
+
+    row_id = SpecialFields.ROW_ID.name
+    row_ids = source[row_id]
+    if len(pc.unique(row_ids)) != source.num_rows:
+        raise _InvalidRowId("Input data contains duplicate _ROW_ID values.")
+    if pc.min(row_ids).as_py() < 0:
+        raise _InvalidRowId("_ROW_ID values must be non-negative.")
+    read = table.new_read_builder().with_projection([row_id])
+    plan = read.new_scan().with_row_ranges(row_ids).plan_all()
+    visible = read.new_read().to_arrow(plan)[row_id]
+    missing = pc.is_null(pc.index_in(row_ids, value_set=visible))
+    if pc.any(missing).as_py():
+        raise ValueError("Row IDs not found or deleted: %s" % row_ids.filter(missing).to_pylist())
+    return operation.write_columns(table, source, columns)
+
+
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     _authorize_update(table)

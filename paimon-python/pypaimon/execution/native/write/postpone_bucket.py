@@ -54,22 +54,31 @@ class NativePostponeBucketPlanner:
     def __init__(self, table, known_num_buckets=None):
         self.table = table
         self._planner = None
-        # Preserve the attributes exposed by the existing public planner.
-        options = table.options
-        self.default_bucket_num = options.postpone_default_bucket_num()
-        self.target_row_num_per_bucket = None
-        self.target_size_per_bucket = None
-        if self.default_bucket_num is None:
-            self.max_num_buckets = options.postpone_batch_write_fixed_bucket_max_parallelism()
-            self.target_row_num_per_bucket = options.postpone_target_row_num_per_bucket()
-            if self.target_row_num_per_bucket is None:
-                self.target_size_per_bucket = options.postpone_target_size_per_bucket()
         native_table = _native_table(table)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table, native_table)
         self._plan = (known_num_buckets if isinstance(known_num_buckets, PostponeBucketPlan)
                       else PostponeBucketPlan(known_num_buckets))
         self._prepare(native_table)
+
+    # Legacy attributes are introspection only. Rust configures the planner.
+    @cached_property
+    def default_bucket_num(self):
+        return self.table.options.postpone_default_bucket_num()
+
+    @cached_property
+    def max_num_buckets(self):
+        return self.table.options.postpone_batch_write_fixed_bucket_max_parallelism()
+
+    @cached_property
+    def target_row_num_per_bucket(self):
+        if self.default_bucket_num is None:
+            return self.table.options.postpone_target_row_num_per_bucket()
+
+    @cached_property
+    def target_size_per_bucket(self):
+        if self.default_bucket_num is None and self.target_row_num_per_bucket is None:
+            return self.table.options.postpone_target_size_per_bucket()
 
     def _prepare(self, native_table=None):
         from pypaimon_rust.datafusion import PostponeBucketPlanner

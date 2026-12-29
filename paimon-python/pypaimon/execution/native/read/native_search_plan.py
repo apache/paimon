@@ -280,6 +280,9 @@ def to_native_index_result(result):
         return GlobalIndexResult.from_splits(result.snapshot_id, splits)
     if isinstance(result, ScoredGlobalIndexResult):
         return to_native_scored_result(result)
+    from pypaimon.globalindex.global_index_result import GlobalIndexResult as RowRangeResult
+    if not isinstance(result, RowRangeResult):
+        raise TypeError("Expected a global-index result")
     return GlobalIndexResult.from_row_ranges([
         (item.from_, item.to) for item in result.results().to_range_list()])
 

@@ -2700,6 +2700,11 @@ class MultimodalTableTest(unittest.TestCase):
             "docs", data=[{"id": i} for i in range(3)],
             schema=_schema({"id": pa.int32()}), options=_PARQUET_OPTIONS,
         )
+        from unittest.mock import patch
+        ids = pa.chunked_array([[2], [0, 2]], type=pa.int64())
+        with patch("pypaimon.multimodal.table._coerce_row_ids", side_effect=AssertionError("scalar conversion")):
+            assert docs.take_batch(ids, columns="id")["id"].to_pylist() == [2, 0, 2]
+
         empty = docs.take_batch([], columns=["id", "_ROW_ID"])
         self.assertEqual(
             pa.schema([pa.field("id", pa.int32()), pa.field("_ROW_ID", pa.int64())]),

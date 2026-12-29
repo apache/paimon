@@ -155,7 +155,7 @@ def test_check_preparation_errors_are_never_replayed(failure):
 
 
 @pytest.mark.parametrize('latest,baseline', [
-    (2, 0), (1, 2), (0, 1), (2, -1), (2, 2), (2.5, 1), (True, 1), (2, False), (1 << 63, 1)])
+    (2, 0), (1, 2), (0, 1), (2, -1), (2.5, 1), (True, 1), (2, False), (1 << 63, 1)])
 def test_check_rejects_invalid_baseline_before_authorization_or_io(latest, baseline):
     table = Mock()
     message = CommitMessage((), 0, [], check_from_snapshot=1)
@@ -165,13 +165,14 @@ def test_check_rejects_invalid_baseline_before_authorization_or_io(latest, basel
     table.snapshot_manager.assert_not_called()
 
 
-@pytest.mark.parametrize('baseline', [None, True, 1.0, '1', -1, 1 << 63])
+@pytest.mark.parametrize('baseline', [None, True, 1.0, '1', -1, 2, 1 << 63])
 def test_check_rejects_invalid_message_baseline_before_io(baseline):
     table = Mock()
+    from pypaimon.execution.python.write.commit import row_id_conflict
+    table._write = row_id_conflict
     message = CommitMessage((), 0, [], check_from_snapshot=baseline)
     with pytest.raises(ValueError):
         check_row_id_conflicts(table, [message], 2, 1)
-    table._write.check_row_id_conflicts.assert_not_called()
     table.snapshot_manager.assert_not_called()
 
 

@@ -75,6 +75,21 @@ def test_task_metadata_matches_limited_rows(catalog_options, limit, task_limit, 
     assert rows == expected
 
 
+@pytest.mark.execution_defaults
+def test_task_preserves_captured_plan_until_public_split_access(catalog_options):
+    provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))
+    source = RayDatasource(provider)
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized Python splits")):
+        assert source.estimate_inmemory_data_size() > 0
+        task, = source.get_read_tasks(1)
+        restored = ray.cloudpickle.loads(ray.cloudpickle.dumps(task))
+        assert [x for block in restored.read_fn() for x in block["id"].to_pylist()] == list(range(5))
+
+    provider.splits().clear()
+    assert source.get_read_tasks(1) == []
+
+
 def test_catalog_task_uses_the_system_tables_reader(catalog_options):
     provider = CatalogSplitProvider("default.data$snapshots", catalog_options, projection=["snapshot_id"])
     task, = RayDatasource(provider).get_read_tasks(1)
@@ -169,7 +184,7 @@ def test_read_task_aligns_map_after_take():
     data = pa.table({'m': values.take([0, 0, 1])})
     schema = pa.schema([('m', pa.map_(pa.string(), pa.string()))])
     provider = Mock()
-    provider.splits.return_value = [object()]
+    provider.read_input.return_value = [object()]
     provider.arrow_schema.return_value = schema
     read = Mock()
     read.to_arrow_batch_reader.return_value = data.to_reader()

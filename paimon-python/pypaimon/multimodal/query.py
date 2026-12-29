@@ -309,7 +309,7 @@ class ScanQuery:
         read_builder, read_table, visible_columns = self._blob_descriptor_query_read_builder()
         plan = read_builder.new_scan().plan()
         ds = read_builder.new_read().to_ray(
-            plan.splits(),
+            plan,
             ray_remote_args=ray_remote_args,
             concurrency=concurrency,
             override_num_blocks=override_num_blocks,

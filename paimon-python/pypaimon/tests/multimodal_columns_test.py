@@ -1119,13 +1119,9 @@ def test_update_columns_by_row_id_preserves_deletions_and_crosses_partitions(tmp
     (pa.array([2 ** 63], type=pa.uint64()), ValueError, "range"),
 ])
 def test_update_columns_by_row_id_rejects_invalid_ids_before_writing(frames, ids, error, message):
-    from pypaimon.write.table_update import BatchTableUpdate
-
     snapshot, files = _snapshot(frames), set(_files(frames))
-    with patch.object(BatchTableUpdate, "update_by_arrow_with_row_id",
-                      side_effect=AssertionError("must not write")):
-        with pytest.raises(error, match=message):
-            frames.update_columns_by_row_id(pa.table({"_ROW_ID": ids, "label": ["new"] * len(ids)}), columns=["label"])
+    with pytest.raises(error, match=message):
+        frames.update_columns_by_row_id(pa.table({"_ROW_ID": ids, "label": ["new"] * len(ids)}), columns=["label"])
     assert _snapshot(frames) == snapshot
     assert set(_files(frames)) == files
 
@@ -1212,19 +1208,15 @@ def test_update_columns_by_row_id_backfills_vectors_and_replaces_blobs(frames):
 
 @pytest.mark.parametrize("invalid, deleted", [(99, False), (1, True), (3, True)])
 def test_update_columns_by_row_id_rejects_all_targets_before_writing(frames, invalid, deleted):
-    from pypaimon.write.table_update import BatchTableUpdate
-
     if deleted:
         frames.delete("id = %s" % invalid)
         # Validate against a group that already has a partial-column version.
         frames.merge_columns(pa.table({"id": [2], "label": ["prior"]}), on="id")
     snapshot, files = _snapshot(frames), set(_files(frames))
     before = _rows(frames, ["id", "label"])
-    with patch.object(BatchTableUpdate, "update_by_arrow_with_row_id",
-                      side_effect=AssertionError("must not write")):
-        with pytest.raises(pmm.ColumnUpdateError) as failure:
-            frames.update_columns_by_row_id(
-                pa.table({"_ROW_ID": [0, invalid], "label": ["new", "bad"]}), columns=["label"])
+    with pytest.raises(pmm.ColumnUpdateError) as failure:
+        frames.update_columns_by_row_id(
+            pa.table({"_ROW_ID": [0, invalid], "label": ["new", "bad"]}), columns=["label"])
     assert failure.value.phase == "validate"
     assert failure.value.schema_changed is False
     assert failure.value.commit_outcome == "not_started"
@@ -1337,6 +1329,7 @@ def test_update_columns_by_row_id_late_write_failure_does_not_publish(frames):
 @pytest.mark.execution_defaults
 def test_update_columns_by_row_id_uses_native_update(frames):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
+    from pypaimon.read.table_read import TableRead
 
     frames.delete("id = 4")
     table = frames
@@ -1351,7 +1344,8 @@ def test_update_columns_by_row_id_uses_native_update(frames):
     assert "not found or deleted: [4]" in str(failure.value.__cause__)
     assert _snapshot(table) == snapshot
     with patch.object(PythonTableUpdate, "update_by_arrow_with_row_id",
-                      side_effect=AssertionError("must use native update")):
+                      side_effect=AssertionError("must use native update")), patch.object(
+            TableRead, "to_arrow", side_effect=AssertionError("must not scan IDs before writing")):
         result = table.update_columns_by_row_id(
             pa.table({"_ROW_ID": [3, 1], "label": ["three", "one"]}), columns=["label"])
     assert result.updated_rows == 2
@@ -1359,6 +1353,7 @@ def test_update_columns_by_row_id_uses_native_update(frames):
         {"id": i, "label": "one" if i == 1 else "three" if i == 3 else "old"} for i in range(4)]
 
 
+@pytest.mark.python_only
 def test_update_columns_by_row_id_validation_read_failure_never_writes(frames):
     from pypaimon.read.table_read import TableRead
     from pypaimon.write.table_update import BatchTableUpdate
