@@ -1130,8 +1130,23 @@ class _RowRunSlicer:
         batch_start = self._stream_offset
         batch_end = batch_start + batch.num_rows
         self._stream_offset = batch_end
-        position = batch_start
+        spans = self._clip_runs(batch_start, batch_end)
+        # A take copies values, so keep zero-copy slices for just a few runs,
+        # long contiguous spans and wide or variable-length projections.
+        min_runs = 8
+        if (len(self._runs) >= min_runs and batch.num_rows <= 4096 and 0 < batch.num_columns <= 4
+                and all(pa.types.is_integer(field.type) for field in batch.schema)):
+            spans = list(spans)
+            if len(spans) >= min_runs and sum(count for _, count in spans) <= 16 * len(spans):
+                indices = [i for start, count in spans for i in range(start, start + count)]
+                self._pending.append(batch.take(pa.array(indices, type=pa.int32())))
+                return
+        for offset, count in spans:
+            self._pending.append(batch.slice(offset, count))
 
+    def _clip_runs(self, batch_start: int, batch_end: int) -> Iterator[Tuple[int, int]]:
+        """Yield batch-local offsets and lengths for the requested file ranges."""
+        position = batch_start
         while position < batch_end:
             while (
                     self._segment_index < len(self._segments)
@@ -1161,8 +1176,7 @@ class _RowRunSlicer:
                 if lower < upper:
                     offset = (
                         position - batch_start + lower - local_start)
-                    self._pending.append(
-                        batch.slice(offset, upper - lower))
+                    yield offset, upper - lower
                 if run_end <= local_end:
                     run_index += 1
                 else:
