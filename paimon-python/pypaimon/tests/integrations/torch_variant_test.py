@@ -29,7 +29,6 @@ from torch.utils.data import DataLoader
 
 from pypaimon.execution.native.read.table_read import native_read
 from pypaimon.execution.native.runtime import native_runtime_available
-from pypaimon.read.datasource.torch_dataset import TorchDataset
 from pypaimon.read.table_read import TableRead
 from pypaimon.tests.read import variant_iterator_test
 
@@ -207,15 +206,22 @@ def test_streaming_variant_closes_native_streams(variant_builder, row_options, s
 def _assert_map_indexing(read, splits):
     arrow = read.to_arrow(splits, parallelism=1)
     expected = arrow.to_pylist()
-    with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch, \
-            patch.object(TorchDataset, '_compact_row_id_index', side_effect=AssertionError('Lazy row-ID read')):
+    lazy = read.table.options.data_evolution_enabled()
+    with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
         dataset = read.to_torch(splits, streaming=False, batch_format='row')
-    fetch.assert_called_once_with(read, splits)
-    assert dataset._data is not None and dataset._row_ids is None
-    assert len(dataset) == len(expected)
-    assert dataset._data.column_names == [alias for alias, _ in read.output_projection.columns]
-    assert dataset._data.schema == arrow.schema
-    with patch.object(TableRead, 'to_arrow', side_effect=AssertionError('Read after materialization')):
+        assert len(dataset) == len(expected)
+        if lazy:
+            assert dataset._data is None and dataset._row_ids is not None
+            if read.predicate is None:
+                fetch.assert_not_called()
+            else:
+                # Only the matching IDs are needed to establish Dataset positions.
+                fetch.assert_called_once()
+                assert [f.name for f in fetch.call_args[0][0].read_type] == ['_ROW_ID']
+        else:
+            assert dataset._row_ids is None
+            assert dataset._data.column_names == [alias for alias, _ in read.output_projection.columns]
+            assert dataset._data.schema == arrow.schema
         assert dataset.__getitems__([]) == []
         if expected:
             indices = [len(dataset) - 1, 0, -1, 0, -len(dataset)]
@@ -237,6 +243,8 @@ def _assert_map_indexing(read, splits):
             assert dataset[0] is None
             with pytest.raises(IndexError, match='TorchDataset index out of range'):
                 dataset.__getitems__([0])
+        if not lazy:
+            fetch.assert_called_once_with(read, splits)
     return expected
 
 
@@ -306,7 +314,7 @@ def test_map_variant_strict_cast_errors(variant_builder):
     with pytest.raises(Exception, match='Cannot cast Variant'):
         read.to_arrow(splits, parallelism=1)
     with pytest.raises(Exception, match='Cannot cast Variant'):
-        read.to_torch(splits, streaming=False, batch_format='row')
+        read.to_torch(splits, streaming=False, batch_format='row')[:]
 
 
 @pytest.mark.parametrize('failure', ['setup', 'unsupported_split'])
@@ -316,7 +324,7 @@ def test_map_variant_requires_native(variant_builder, failure):
     with variant_iterator_test.variant_read_failure(failure):
         message = 'Native setup failed' if failure == 'setup' else 'Unsupported native split'
         with pytest.raises(RuntimeError, match=message):
-            builder.new_read().to_torch(splits, streaming=False, batch_format='row')
+            builder.new_read().to_torch(splits, streaming=False, batch_format='row')[:]
 
 
 @pytest.mark.parametrize('batch_format', ['pyarrow', 'torch'])
