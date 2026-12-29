@@ -19,7 +19,7 @@ import json
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import pyarrow
 import pytest
@@ -833,7 +833,6 @@ class PlanTest(unittest.TestCase):
         table = RustTable(Mock(), identifier, 'oss://bucket/t', TableSchema(), environment)
         resolved = '{"id": 2, "options": {"blob-as-descriptor": "true"}}'
         native_table = Mock()
-        native_table.copy_with_resolved_schema.return_value = native_table
         native_table.branch.return_value = 'dev'
         fake_df = ModuleType('pypaimon_rust.datafusion')
         fake_df.Table = Mock()
@@ -859,9 +858,8 @@ class PlanTest(unittest.TestCase):
             loader._translate_options(), config_required=False)
         self.assertEqual(fake_df.PaimonCatalog.call_args[0][0]['fs.oss.impl'], 'cpp')
         catalog.get_table.assert_not_called()
-        native_table._with_catalog.assert_called_once_with(catalog)
-        self.assertEqual(native_table.copy_with_resolved_schema.call_args_list,
-                         [call(resolved, branch='dev')])
+        native_table._with_catalog.assert_called_once_with(catalog, branch='dev', schema_json=resolved)
+        native_table.copy_with_resolved_schema.assert_not_called()
         self.assertEqual(native_table.new_read_builder.call_count, 5)
 
     def test_process_local_handles_invalidation_and_serialization(self):

@@ -17,7 +17,6 @@
 
 """Native write/commit routing and failure ownership contracts."""
 
-import json
 from types import ModuleType
 from unittest.mock import Mock, patch
 
@@ -165,17 +164,13 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
     module = ModuleType('pypaimon_rust.datafusion')
     module.Table = Mock()
     module.PaimonCatalog = Mock()
-    source = Mock(spec=['copy', 'branch'])
-    source.branch.return_value = 'main'
-    target = Mock(spec=['location', 'uuid', 'branch', 'copy_with_resolved_schema'])
-    source.copy.return_value = target
+    target = Mock(spec=['location', 'uuid', 'branch'])
     target.location.return_value = table.table_path if invalid != 'target-path' else '/different'
     target.uuid.return_value = original.catalog_environment.uuid if invalid != 'source-uuid' else 'replacement'
     target.branch.return_value = 'dev' if invalid != 'target-branch' else 'main'
-    target.copy_with_resolved_schema.return_value = target
     table._native = Mock()
     table._native.uuid.return_value = original.catalog_environment.uuid
-    table._native._with_catalog.return_value = source
+    table._native._with_catalog.return_value = target
     with patch.dict('sys.modules', {'pypaimon_rust.datafusion': module}):
         if invalid == 'target-branch':
             with pytest.raises(RuntimeError, match='requested branch'):
@@ -187,10 +182,7 @@ def test_copied_fuse_write_uses_existing_copy_and_checks_identity(
         else:
             assert create_native_write_table(table) is target
     module.PaimonCatalog.return_value.get_table.assert_not_called()
-    source.copy.assert_called_once_with({'branch': 'dev'})
-    target.copy_with_resolved_schema.assert_called_once()
-    schema = json.loads(target.copy_with_resolved_schema.call_args[0][0])
-    assert schema['options']['branch'] == 'dev'
+    assert table._native._with_catalog.call_args.kwargs == {'branch': 'dev', 'schema_json': None}
 
 
 def test_copied_fuse_write_requires_original_table(tmp_path, rest_client):

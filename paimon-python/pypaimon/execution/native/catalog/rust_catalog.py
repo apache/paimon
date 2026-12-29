@@ -544,10 +544,14 @@ def _option_value_to_string(value, key='') -> str:
     return OptionsUtils.convert_to_string(value)
 
 
-def _options_to_native(options) -> dict:
-    """Encode all effective options for Rust; None represents an unset option."""
-    return {str(key): _option_value_to_string(value, str(key))
-            for key, value in options.items() if value is not None}
+def _options_to_native(options, *, overrides=False) -> dict:
+    """Preserve explicit removals only when applying dynamic options."""
+    result = {str(key): None if value is None else _option_value_to_string(value, str(key))
+              for key, value in options.items() if overrides or value is not None}
+    if overrides and result.get('query-auth.enabled') is not None:
+        from pypaimon.schema.schema_manager import _option_bool
+        result['query-auth.enabled'] = _option_value_to_string(_option_bool(options['query-auth.enabled']))
+    return result
 
 
 def native_filesystem_supported(path):
@@ -586,9 +590,13 @@ def native_file_io_supported(file_io, *, rest=False):
 
 
 def schema_json(schema):
-    data = json.loads(JSON.to_json(schema))
-    data['options'] = _options_to_native(schema.options)
-    return json.dumps(data)
+    data = JSON.to_dict(schema)
+    options = _options_to_native(schema.options)
+    if isinstance(schema, TableSchema) and 'query-auth.enabled' in options:
+        options['query-auth.enabled'] = _option_value_to_string(
+            OptionsUtils.convert_to_boolean(schema.options['query-auth.enabled']))
+    data['options'] = options
+    return json.dumps(data, ensure_ascii=False)
 
 
 def json_array(records):

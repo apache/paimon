@@ -216,7 +216,7 @@ def test_copy_keeps_resolved_table_across_serialization(catalog):
     _write(table, [{'id': 1}])
     _write(table, [{'id': 2}])
     view = table.copy({'scan.snapshot-id': '1'})
-    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')):
+    with patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt schema')):
         assert view._native is _native_table(view)
         assert _read(view) == [1]
         assert _native_table(view.copy({})) is _native_table(view)
@@ -241,8 +241,7 @@ def test_schema_copies_keep_native_handles_and_read_state(catalog):
     current = catalog.get_table('default.t')
     _write(current, [{'id': 2, 'extra': 'new'}])
     _native_table(current)
-    with patch.object(native, '_load_filesystem_table', side_effect=AssertionError('reopened files')), \
-            patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt from Python schema')):
+    with patch.object(native, '_resolved_schema_json', side_effect=AssertionError('rebuilt from Python schema')):
         _, previous = current.metadata_reader().snapshot_view(1)
         selected = current.copy({'scan.snapshot-id': '1'})
         for historical in (previous, selected):
@@ -305,7 +304,8 @@ def test_writer_and_reader_share_filesystem_table(tmp_path):
         copied = table.copy({})
         copied.table_schema.options.clear()
         copied.table_schema.options.update(reversed(list(table.table_schema.options.items())))
-        with patch('pypaimon.execution.native.table.json.dumps', side_effect=AssertionError('re-encoded schema')):
+        with patch('pypaimon.execution.native.table._resolved_schema_json',
+                   side_effect=AssertionError('re-encoded schema')):
             assert create_native_write_table(copied) is handle
             assert _native_table(copied) is handle
         copied.table_schema.options['read.batch-size'] = '23'

@@ -50,6 +50,7 @@ jobs:
         run: |
           commits=(
             a626031814ee377a8df2fe618a45daa0827a4be1  # paimon-rust #1966
+            49bf110ef53a0c9fc2b5b71a9f486f817e1f10d4  # paimon-rust #1966
           )
           git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
           git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"
