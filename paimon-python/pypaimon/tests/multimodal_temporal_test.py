@@ -654,6 +654,18 @@ class MultimodalTemporalTest(unittest.TestCase):
             {row["event_time"]: row["value"] for row in rows},
         )
 
+    def test_temporal_source_with_only_keys_preserves_anchor_rows(self):
+        fields = {"episode_id": pa.int32(), "event_time": pa.int64()}
+        anchors = self._table("anchors_keys_only", fields)
+        states = self._table("states_keys_only", fields)
+        rows = [{"episode_id": 1, "event_time": 5}, {"episode_id": 2, "event_time": 5}]
+        anchors.add(rows)
+        states.add([{"episode_id": 1, "event_time": 0}, {"episode_id": 1, "event_time": 10}])
+        for align in (pmm.join_asof, pmm.interpolate):
+            with self.subTest(operation=align.__name__):
+                result = align(anchors.scan(), states.scan(), on="event_time", by="episode_id", tolerance=5)
+                self.assertEqual(sorted(result.to_list(), key=lambda row: row["episode_id"]), rows)
+
     def test_linear_interpolation_stays_in_group_without_extrapolation(self):
         anchors = self._table("linear_anchors", {
             "episode_id": pa.int32(),

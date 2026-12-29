@@ -61,8 +61,6 @@ def _gather(source, fetcher, positions):
 
 
 def asof(source, keys, fetcher):
-    if not len(source.payload_schema):
-        return []
     first, _ = native_matches(source, keys, source.direction)
     gather, values = _gather(source, fetcher, [first])
     return gather.take(values).columns

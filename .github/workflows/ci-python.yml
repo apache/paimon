@@ -55,6 +55,7 @@ jobs:
             1ab3036a9735a144982ad1f3d43061de0cfa2d9d  # paimon-rust #1972
             01934e7d9f524ae8fca2a9f91432af7a19e21fba  # paimon-rust #1973
             48ae17187fcc1a9bb941d4a71e54bc3075d7a833  # paimon-rust #1974
+            04bbfebe9b839e4882c7e2c5ba46b1e5838a91c4  # paimon-rust #1974
             a16bd7df8a9a31b566c6f879d82be6d8ae298913  # paimon-rust #1979
           )
           git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"

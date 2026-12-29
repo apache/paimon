@@ -317,7 +317,8 @@ class TemporalAlignment:
             time_type = self._anchor_table_schema.field(self._on).type
             keys = backend.anchor_keys(anchor_rows, self._on, self._by, time_type)
             tasks.extend(partial(source.build_arrays, backend, keys, fetcher)
-                         for source, fetcher in zip(self._sources, source_fetchers))
+                         for source, fetcher in zip(self._sources, source_fetchers)
+                         if len(source.payload_schema))
         anchor, *source_arrays = _run_source_tasks(tasks, parallelism)
         anchor.validate()
         arrays = [anchor[name] for name in self._anchor_schema.names]
