@@ -3626,6 +3626,25 @@ class MultimodalTableTest(unittest.TestCase):
                                          lambda scalar, blobs: scalar, {})
                 self.assertEqual(0, result.num_rows)
 
+    def test_map_with_blobs_accepts_encoded_binary(self):
+        from pypaimon.ray.ray_paimon import _map_blob_batch
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        path = os.path.join(self.temp_dir, "payload.bin")
+        with open(path, "wb") as stream:
+            stream.write(b"payload")
+        ref = BlobDescriptor(path, 1, 3).serialize()
+        values = [ref, ref, None, ref]
+        columns = [pa.array(values).dictionary_encode(), pa.array(values, type=pa.binary(len(ref)))]
+        if hasattr(pa, "binary_view"):
+            columns.append(pa.array(values, type=pa.binary_view()))
+        for column in columns:
+            with self.subTest(arrow_type=column.type):
+                batch = pa.table({"image": column.slice(1)})
+                bodies = _map_blob_batch(
+                    batch, self.conn.catalog.file_io, ["image"], ["image"], 2, lambda scalar, blobs: blobs, {})
+                self.assertEqual({"image": [b"ayl", None, b"ayl"]}, bodies)
+
     def test_map_with_blobs_preserves_untyped_null_containers(self):
         from pypaimon.ray.ray_paimon import _map_blob_batch
 
@@ -3888,6 +3907,14 @@ class MultimodalTableTest(unittest.TestCase):
             "pages": [[b"234", None, b"", b"inline", b"234"], [], None],
             "assets": [[("cover", b"234"), ("missing", None)]],
         }, bodies)
+
+    def test_fetch_bodies_keeps_inline_batch_without_gathering(self):
+        from pypaimon.multimodal.blob_read import fetch_blob_bodies
+
+        column = pa.array([b"skip", b"raw", None, b""], type=pa.large_binary()).slice(1)
+        with patch("pyarrow.compute.indices_nonzero", side_effect=AssertionError("gathering an inline batch")):
+            result = fetch_blob_bodies(self.conn.catalog.file_io, {"image": column}, ["image"], 2)
+        self.assertEqual({"image": [b"raw", None, b""]}, result)
 
     def test_fetch_bodies_rejects_unresolved_blob_view(self):
         from pypaimon.multimodal.blob_read import fetch_blob_bodies

@@ -106,28 +106,42 @@ def _map_values(column):
 def binary_array(column):
     if not isinstance(column, pa.Array):
         return pa.array(column, type=pa.large_binary())
-    return column.cast(pa.large_binary()) if pa.types.is_null(column.type) else column
+    if pa.types.is_dictionary(column.type):
+        column = column.dictionary_decode()
+    if pa.types.is_null(column.type) or pa.types.is_fixed_size_binary(column.type):
+        return column.cast(pa.large_binary())
+    if hasattr(pa.types, "is_binary_view") and pa.types.is_binary_view(column.type):
+        try:
+            return column.cast(pa.large_binary())
+        except pa.ArrowNotImplementedError:
+            # PyArrow 16 can produce binary views but cannot cast them to binary.
+            return pa.array(column.to_pylist(), type=pa.large_binary())
+    return column
+
+
+def _inline_values(column):
+    from pypaimon.table.row.blob import BlobViewStruct
+
+    if contains_header(column, BlobViewStruct):
+        raise ValueError(
+            "read_blobs does not support unresolved blob-view columns; "
+            "read such a column on its own, or enable blob-view resolution.")
+    return column.to_pylist()
 
 
 def read_payloads(source, columns, locations, parallelism):
     """Coalesce across columns without deserializing addresses in Python."""
-    from pypaimon.table.row.blob import BlobViewStruct
+    batches = list(locations.values())
+    if not any(len(refs) > refs.null_count for refs in batches):
+        return {name: _inline_values(column) for name, column in columns.items()}
 
     inline = {}
     for name, column in columns.items():
         refs = locations[name]
         if refs.null_count > column.null_count:
             positions = pc.indices_nonzero(pc.and_(refs.is_null(), column.is_valid()))
-            raw = column.take(positions)
-            if contains_header(raw, BlobViewStruct):
-                raise ValueError(
-                    "read_blobs does not support unresolved blob-view columns; "
-                    "read such a column on its own, or enable blob-view resolution.")
-            inline[name] = zip(positions.to_pylist(), raw.to_pylist())
+            inline[name] = zip(positions.to_pylist(), _inline_values(column.take(positions)))
 
-    batches = list(locations.values())
-    if not any(len(refs) > refs.null_count for refs in batches):
-        return {name: column.to_pylist() for name, column in columns.items()}
     refs = batches[0] if len(batches) == 1 else pa.concat_arrays(batches)
     values = (source._read_blob_descriptors(refs, parallelism) if isinstance(source, FileIO)
               else FileIO._read_blob_descriptors(source, refs, parallelism))

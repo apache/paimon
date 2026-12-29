@@ -49,7 +49,8 @@ class MultimodalTemporalTest(unittest.TestCase):
 
     def test_row_id_fetch_keeps_exact_ranges(self):
         fetcher = self._row_id_fetcher([1, 2, 4, 5, 9])
-        fetcher.fetch([9, 1, 2, 4, 5, 1])
+        ids = pa.array([0, 9, 1, 2, 4, 5, 1], type=pa.int64()).slice(1)
+        self.assertEqual(fetcher.fetch(ids)["value"].to_pylist(), ids.to_pylist())
         from pypaimon.utils.range import Range
         fetcher._row_id_index.index.find.assert_called_once_with([
             Range(1, 2), Range(4, 5), Range(9, 9)])
