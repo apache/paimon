@@ -3368,12 +3368,12 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         )
         self.assertGreaterEqual(len(plan.row_id_plan), 2)
 
+        for data_file in plan.row_id_plan.groups[-1][2].files:
+            os.remove(table.file_io.to_filesystem_path(data_file.file_path))
+
         before = set()
         for root, _, files in os.walk(self.warehouse):
             before.update(os.path.join(root, name) for name in files)
-
-        for data_file in plan.row_id_plan.groups[-1][2].files:
-            data_file.file_path += '.missing'
 
         with self.assertRaises(Exception):
             distributed_self_merge_update_apply(

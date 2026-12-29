@@ -324,6 +324,7 @@ def test_incremental_does_not_evaluate_endpoint_global_indexes(catalog):
 
 def test_incremental_rejects_manifest_delete_before_reconciliation(catalog):
     from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+    from pypaimon.tests.table_utils import python_table
     table = _table(catalog, 'invalid_delta', True)
     _write(table, 100, [{'k': 1, 'v': 'old'}])
     _write(table, 200, [{'k': 1, 'v': 'new'}], overwrite=True)
@@ -335,7 +336,7 @@ def test_incremental_rejects_manifest_delete_before_reconciliation(catalog):
     table = table.copy({'incremental-between-timestamp': '0,200'})
     with pytest.raises(ValueError, match='only ADD'):
         table.new_read_builder().new_scan().plan()
-    scan = AsyncStreamingTableScan(table, prefetch_enabled=False)
+    scan = AsyncStreamingTableScan(python_table(table), prefetch_enabled=False)
     with pytest.raises(ValueError, match='only ADD'):
         scan._create_delta_plan(table.snapshot_manager().get_snapshot_by_id(2))
 
@@ -343,8 +344,9 @@ def test_incremental_rejects_manifest_delete_before_reconciliation(catalog):
 def test_incremental_reader_preserves_all_physical_row_kinds(catalog):
     import pyarrow.parquet as pq
     from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+    from pypaimon.tests.table_utils import python_table
     table = _table(catalog, 'row_kinds', True, {'bucket': '1'})
-    scan = AsyncStreamingTableScan(table, prefetch_enabled=False)
+    scan = AsyncStreamingTableScan(python_table(table), prefetch_enabled=False)
     expected = []
     for kind in range(4):
         # Write each physical kind through the public API so committed files

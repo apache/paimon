@@ -131,11 +131,12 @@ def test_copy_can_disable_persisted_merge_on_read(tmp_path, override):
 
 def test_first_row_streaming_and_overwrite_see_uncompacted_files(tmp_path):
     from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
+    from pypaimon.tests.table_utils import python_table
 
     table = _table(tmp_path, 'first-row', False, False)
     _write(table, [{'id': 1, 'v': 'before'}], 100)
     assert _read(table)[1] == []
-    stream = AsyncStreamingTableScan(table, prefetch_enabled=False)
+    stream = AsyncStreamingTableScan(python_table(table), prefetch_enabled=False)
     plan = stream._create_initial_plan(table.snapshot_manager().get_latest_snapshot())
     assert sum(len(split.files) for split in plan.splits()) == 1
     assert table.new_read_builder().new_read().to_arrow(plan.splits()).to_pylist() == [
