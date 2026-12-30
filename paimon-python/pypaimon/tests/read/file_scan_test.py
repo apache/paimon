@@ -74,8 +74,9 @@ def test_iterator_uses_the_plan_until_its_split_list_is_exposed(table):
 @pytest.mark.skipif(not native_runtime_available(), reason="native planner required")
 def test_native_partition_predicate_is_bound_by_rust(table):
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
-    builder = table.new_read_builder().with_projection(['id'])
+    builder = table.new_read_builder()
     selector = builder.new_predicate_builder().equal('pt', 'b')
+    builder = builder.with_projection(['id'])
     assert selector.index == 1
     with patch('pypaimon.read.push_down_utils.bind_predicate_indices',
                side_effect=AssertionError('bound partition indices in Python')):
