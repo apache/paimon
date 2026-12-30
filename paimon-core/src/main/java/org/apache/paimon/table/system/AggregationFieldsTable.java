@@ -18,6 +18,7 @@
 
 package org.apache.paimon.table.system;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
@@ -261,12 +262,22 @@ public class AggregationFieldsTable implements ReadonlyTable {
         }
     }
 
+    private static boolean isStatsOrMapStorageOption(String key) {
+        return key.endsWith("." + CoreOptions.STATS_MODE_SUFFIX)
+                || key.endsWith("." + CoreOptions.MAP_STORAGE_LAYOUT)
+                || key.endsWith("." + CoreOptions.MAP_SHARED_SHREDDING_MAX_COLUMNS)
+                || key.endsWith("." + CoreOptions.MAP_SHARED_SHREDDING_COLUMN_PLACEMENT_POLICY);
+    }
+
     protected static Multimap<String, String> extractFieldMultimap(
             Map<String, String> inputMap,
             Function<Map.Entry<String, String>, String> contentSelector) {
         Multimap<String, String> fieldMultimap = ArrayListMultimap.create();
 
         for (Map.Entry<String, String> entry : inputMap.entrySet()) {
+            if (isStatsOrMapStorageOption(entry.getKey())) {
+                continue;
+            }
             String[] keys = entry.getKey().split("\\.");
             if (keys.length > 2 && keys[0].equals("fields")) {
                 String fieldKey = keys[1];

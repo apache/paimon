@@ -93,6 +93,58 @@ public class AggregationFieldsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testExcludeStatsAndMapOptions() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .column(
+                                "attrs",
+                                DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT()))
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.price.aggregate-function", "max")
+                        .option("fields.price.stats-mode", "none")
+                        .option("fields.attrs.map.storage-layout", "shared-shredding")
+                        .option("fields.attrs.map.shared-shredding.max-columns", "32")
+                        .option("fields.attrs.map.shared-shredding.column-placement-policy", "lru")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).isEqualTo("[max]");
+        assertThat(rows.get(1).getString(3).toString())
+                .isEqualTo("[fields.price.aggregate-function]");
+        assertThat(rows.get(2).getString(2).toString()).isEqualTo("[]");
+        assertThat(rows.get(2).getString(3).toString()).isEqualTo("[]");
+    }
+
+    @Test
+    public void testExcludeOptionsForDottedColumns() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .column("price.usd", DataTypes.INT())
+                        .column(
+                                "price.attrs",
+                                DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT()))
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.price.usd.stats-mode", "none")
+                        .option("fields.price.attrs.map.storage-layout", "default")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows).hasSize(4);
+        for (InternalRow row : rows) {
+            assertThat(row.getString(2).toString()).isEqualTo("[]");
+            assertThat(row.getString(3).toString()).isEqualTo("[]");
+        }
+    }
+
+    @Test
     public void testBranchAggregationFieldsRecord() throws Exception {
         FileStoreTable table = (FileStoreTable) catalog.getTable(identifier(tableName));
         table.createBranch("b1");
