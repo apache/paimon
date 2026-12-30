@@ -43,24 +43,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: apache/paimon-rust
-          ref: c80629e2c8b8aa774b1c110ba2371e18b60c823d  # paimon-rust #2014
+          ref: 00e934611d3cdc3c09c17eff97c397fe2c06af93  # paimon-rust #2016
           persist-credentials: false
-      - name: Apply pending paimon-rust changes
-        shell: bash
-        run: |
-          commits=(
-            0ba52edfad98560f406ad632855f8e82ab411ee2  # paimon-rust #2016
-            3d966abcc89b15e3c6a213796c3b61d203317605  # paimon-rust #2016
-            12c1cc6f8238bc38e3dcfae4a75c55e819f2df23  # paimon-rust #2016
-            ebed34982455efacc3939047212e708bc7adea72  # paimon-rust #2016
-            269ad29ec8a205a467e72c06116c4605f7c682f7  # paimon-rust #2016
-            f60942d04e8378aed500334cd9217761eaad36e3  # paimon-rust #2016
-            8ea5edf9c35e4946f7886969ffab629ee540301b  # paimon-rust #2016
-            f4cec6ed7eb28caeef899cdd495d583639852750  # paimon-rust #2016
-            04f8d3c3f4194f1e2b0e6c80daa9cb109838b38e  # paimon-rust #2020
-          )
-          git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
-          git -c safe.directory="$PWD" -c user.name=ci -c user.email=ci@localhost cherry-pick "${commits[@]}"
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
