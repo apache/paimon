@@ -154,6 +154,13 @@ length, cast through `STRING` explicitly. For example, for `tags = [123, 456]`,
 `CHAR_LENGTH(CAST(tags AS VARCHAR(3)))` yields 10 in a generated column, while
 `CHAR_LENGTH(CAST(CAST(tags AS STRING) AS VARCHAR(3)))` yields 3.
 
+When reading older files after a type change, primary-key tables also preserve the full text
+of these casts in sequence fields and ordering fields in partial-update sequence groups.
+This also applies to nested keys in `nested_update` and `nested_partial_update`, nested sequence
+fields in `nested_update`, and the timestamp field in `merge_map_with_keytime`. Truncation or
+padding could otherwise merge distinct keys or change which record survives a read or
+compaction. Other fields, including siblings in the same row, use the declared length.
+
 Generated columns are physical fields; readers use the stored values without evaluating the
 expression. A cast from `TIMESTAMP WITHOUT TIME ZONE` to `DATE` uses the timestamp's calendar
 date, independently of the writer's default time zone.

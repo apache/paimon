@@ -35,8 +35,11 @@ import org.apache.paimon.predicate.PredicateReplaceVisitor;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeFamily;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.utils.InternalRowUtils;
 import org.apache.paimon.utils.ProjectedRow;
 
@@ -49,6 +52,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.paimon.utils.Preconditions.checkNotNull;
@@ -106,9 +110,15 @@ public class SchemaEvolutionUtil {
     /** Create index mapping from table fields to underlying data fields. */
     public static IndexCastMapping createIndexCastMapping(
             List<DataField> tableFields, List<DataField> dataFields) {
+        return createIndexCastMapping(tableFields, dataFields, Collections.emptySet());
+    }
+
+    /** Preserve merge keys and ordering when reading fields from older schemas. */
+    public static IndexCastMapping createIndexCastMapping(
+            List<DataField> tableFields, List<DataField> dataFields, Set<Integer> mergeFieldIds) {
         int[] indexMapping = createIndexMapping(tableFields, dataFields);
         CastFieldGetter[] castMapping =
-                createCastFieldGetterMapping(tableFields, dataFields, indexMapping);
+                createCastFieldGetterMapping(tableFields, dataFields, indexMapping, mergeFieldIds);
         return new IndexCastMapping() {
             @Nullable
             @Override
@@ -218,7 +228,10 @@ public class SchemaEvolutionUtil {
      * @return the getter and casting mapping
      */
     private static CastFieldGetter[] createCastFieldGetterMapping(
-            List<DataField> tableFields, List<DataField> dataFields, int[] indexMapping) {
+            List<DataField> tableFields,
+            List<DataField> dataFields,
+            int[] indexMapping,
+            Set<Integer> mergeFieldIds) {
         CastFieldGetter[] converterMapping = new CastFieldGetter[tableFields.size()];
         boolean castExist = false;
 
@@ -241,7 +254,11 @@ public class SchemaEvolutionUtil {
                 converterMapping[i] =
                         new CastFieldGetter(
                                 InternalRowUtils.createNullCheckingFieldGetter(dataField.type(), i),
-                                createCastExecutor(dataField.type(), tableField.type()),
+                                createCastExecutor(
+                                        dataField.type(),
+                                        tableField.type(),
+                                        tableField.id(),
+                                        mergeFieldIds),
                                 tableField.name());
             }
         }
@@ -249,16 +266,25 @@ public class SchemaEvolutionUtil {
         return castExist ? converterMapping : null;
     }
 
-    private static CastExecutor<?, ?> createCastExecutor(DataType inputType, DataType targetType) {
+    private static CastExecutor<?, ?> createCastExecutor(
+            DataType inputType, DataType targetType, int fieldId, Set<Integer> mergeFieldIds) {
         if (targetType.equalsIgnoreNullable(inputType)) {
             return CastExecutors.identityCastExecutor();
         } else if (inputType instanceof RowType && targetType instanceof RowType) {
-            return createRowCastExecutor((RowType) inputType, (RowType) targetType);
+            return createRowCastExecutor((RowType) inputType, (RowType) targetType, mergeFieldIds);
         } else if (inputType instanceof ArrayType && targetType instanceof ArrayType) {
-            return createArrayCastExecutor((ArrayType) inputType, (ArrayType) targetType);
+            return createArrayCastExecutor(
+                    (ArrayType) inputType, (ArrayType) targetType, fieldId, mergeFieldIds);
         } else if (inputType instanceof MapType && targetType instanceof MapType) {
-            return createMapCastExecutor((MapType) inputType, (MapType) targetType);
+            return createMapCastExecutor(
+                    (MapType) inputType, (MapType) targetType, fieldId, mergeFieldIds);
         } else {
+            // Truncation or padding could turn different merge keys or sequence values into a tie.
+            if (mergeFieldIds.contains(fieldId)
+                    && inputType.isAnyOf(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW)
+                    && targetType.is(DataTypeFamily.CHARACTER_STRING)) {
+                targetType = VarCharType.STRING_TYPE;
+            }
             return checkNotNull(
                     CastExecutors.resolve(inputType, targetType),
                     "Cannot cast from type %s to type %s",
@@ -268,11 +294,11 @@ public class SchemaEvolutionUtil {
     }
 
     private static CastExecutor<InternalRow, InternalRow> createRowCastExecutor(
-            RowType inputType, RowType targetType) {
+            RowType inputType, RowType targetType, Set<Integer> mergeFieldIds) {
         int[] indexMapping = createIndexMapping(targetType.getFields(), inputType.getFields());
         CastFieldGetter[] castFieldGetters =
                 createCastFieldGetterMapping(
-                        targetType.getFields(), inputType.getFields(), indexMapping);
+                        targetType.getFields(), inputType.getFields(), indexMapping, mergeFieldIds);
 
         ProjectedRow projectedRow = indexMapping == null ? null : ProjectedRow.from(indexMapping);
         CastedRow castedRow = castFieldGetters == null ? null : CastedRow.from(castFieldGetters);
@@ -288,19 +314,22 @@ public class SchemaEvolutionUtil {
     }
 
     private static CastExecutor<InternalArray, InternalArray> createArrayCastExecutor(
-            ArrayType inputType, ArrayType targetType) {
+            ArrayType inputType, ArrayType targetType, int fieldId, Set<Integer> mergeFieldIds) {
         CastElementGetter castElementGetter =
                 new CastElementGetter(
                         InternalArray.createElementGetter(inputType.getElementType()),
                         createCastExecutor(
-                                inputType.getElementType(), targetType.getElementType()));
+                                inputType.getElementType(),
+                                targetType.getElementType(),
+                                fieldId,
+                                mergeFieldIds));
 
         CastedArray castedArray = CastedArray.from(castElementGetter);
         return castedArray::replaceArray;
     }
 
     private static CastExecutor<InternalMap, InternalMap> createMapCastExecutor(
-            MapType inputType, MapType targetType) {
+            MapType inputType, MapType targetType, int fieldId, Set<Integer> mergeFieldIds) {
         checkState(
                 inputType.getKeyType().equals(targetType.getKeyType()),
                 "Cannot cast map type %s to map type %s, because they have different key types.",
@@ -309,7 +338,11 @@ public class SchemaEvolutionUtil {
         CastElementGetter castElementGetter =
                 new CastElementGetter(
                         InternalArray.createElementGetter(inputType.getValueType()),
-                        createCastExecutor(inputType.getValueType(), targetType.getValueType()));
+                        createCastExecutor(
+                                inputType.getValueType(),
+                                targetType.getValueType(),
+                                fieldId,
+                                mergeFieldIds));
 
         CastedMap castedMap = CastedMap.from(castElementGetter);
         return castedMap::replaceMap;
