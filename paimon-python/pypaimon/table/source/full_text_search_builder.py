@@ -99,8 +99,9 @@ class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
         return self._table._search.new_full_text_scan(self)
 
     def new_full_text_read(self) -> FullTextRead:
+        search = self._table._search
         self._validate_limit()
-        return self._table._search.new_full_text_read(self)
+        return search.new_full_text_read(self)
 
     def _text_columns(self):
         if self._query is None:

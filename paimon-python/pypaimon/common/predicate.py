@@ -272,5 +272,5 @@ def __getattr__(name):
 
 
 if sys.version_info < (3, 7):
-    from pypaimon.execution.python.read import predicate as _legacy
-    globals().update({name: obj for name, obj in vars(_legacy).items() if not name.startswith('__')})
+    from pypaimon import _LazyModule
+    sys.modules[__name__].__class__ = _LazyModule

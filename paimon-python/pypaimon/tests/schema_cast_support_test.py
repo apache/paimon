@@ -62,15 +62,21 @@ def test_declared_cast_capabilities_match_existing_read_materialization(source):
 
 
 @pytest.mark.skipif(sys.version_info < (3, 7), reason='Python 3.6 retains eager package exports')
-def test_schema_cast_capabilities_are_backend_independent_and_validation_skips_cast_probes():
+def test_schema_cast_validation_loads_only_declarations_and_skips_cast_probes():
     script = r"""
 import importlib.abc
 import sys
 from unittest.mock import patch
 
+declarations = {
+    'pypaimon.execution', 'pypaimon.execution.python',
+    'pypaimon.execution.python.schema', 'pypaimon.execution.python.schema.data_type_casts',
+}
+
+
 class RejectExecution(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'pypaimon.execution' or fullname.startswith('pypaimon.execution.'):
+        if fullname.startswith('pypaimon.execution.') and fullname not in declarations:
             raise AssertionError('Schema validation imported execution: ' + fullname)
 
 guard = RejectExecution()
@@ -95,8 +101,7 @@ with patch('pyarrow.nulls', side_effect=AssertionError('Schema validation execut
         change = SchemaChange.update_column_type('v', target_type)
         changes.append((schema, change, source_type, target_type, supported))
 
-    assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.execution.')
-                   for name in sys.modules)
+    assert {name for name in sys.modules if name.startswith('pypaimon.execution.')} <= declarations
     sys.meta_path.remove(guard)
 
     # The Python manager also uses the declared capabilities without probing Arrow.

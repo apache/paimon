@@ -41,5 +41,5 @@ def __getattr__(name):
 
 
 if sys.version_info < (3, 7):
-    for _name in __all__:
-        __getattr__(_name)
+    from pypaimon import _LazyModule
+    sys.modules[__name__].__class__ = _LazyModule

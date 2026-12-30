@@ -26,6 +26,13 @@ if sys.version_info[:2] < (3, 8):
 
 if sys.version_info[:2] < (3, 7):
     # Module-level __getattr__ is unavailable before Python 3.7.
+    from types import ModuleType
+
+    class _LazyModule(ModuleType):
+        """Resolve compatibility exports without importing partially initialized modules."""
+        def __getattr__(self, name):
+            return self.__dict__['__getattr__'](name)
+
     from pypaimon.catalog.catalog_factory import CatalogFactory
     from pypaimon.filesystem.pvfs import PaimonVirtualFileSystem
     from pypaimon.schema.schema import Schema
