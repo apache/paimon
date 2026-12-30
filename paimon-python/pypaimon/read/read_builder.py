@@ -108,6 +108,7 @@ class ReadBuilder(source.ReadBuilder):
         self._output_projection: Optional[OutputProjection] = None
         self._partition_filter: Optional[Union[Predicate, dict]] = None
         self._limit: Optional[int] = None
+        self._update_read = False
 
     def with_filter(self, predicate: Union[str, Predicate]) -> 'ReadBuilder':
         """Set the row filter from a Predicate or a SQL-like WHERE string.
@@ -179,12 +180,18 @@ class ReadBuilder(source.ReadBuilder):
         self._limit = limit
         return self
 
+    def for_update(self) -> 'ReadBuilder':
+        """Use the same update read semantics for planning and worker reads."""
+        self._update_read = True
+        return self
+
     def new_scan(self) -> TableScan:
         self._validate_map_key_filter()
         scan = TableScan(
             table=self.table,
             predicate=self._predicate,
             limit=self._limit,
+            update_read=self._update_read,
             partition_predicate=self._partition_filter,
         )
         scan._read_type = self._read_type
@@ -216,6 +223,7 @@ class ReadBuilder(source.ReadBuilder):
             output_projection=self._output_projection,
             include_row_kind=include_row_kind,
             limit=self._limit,
+            update_read=self._update_read,
         )
 
     def _nested_name_paths(self):

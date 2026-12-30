@@ -71,6 +71,7 @@ class ScanRequest:
     # None lets the planner choose each filter independently.
     skip_level0: Optional[bool] = None
     only_read_real_buckets: Optional[bool] = None
+    update_read: bool = False
 
     def with_shard(self, index, count):
         validate_shard_selection(index, count, self.start_pos_of_this_subtask)

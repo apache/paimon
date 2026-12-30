@@ -41,7 +41,7 @@ def read_builder(read):
                    all(isinstance(f.type, AtomicType) and f.type.nullable for f in read_type)):
         read_type = None
     return native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(read.table), read.predicate, read.limit,
+        native_builder._native_read_builder(read.table, update_read=read.update_read), read.predicate, read.limit,
         [field.name for field in read.read_type] if objects else None,
         read_type=read_type,
         include_row_kind=read.include_row_kind)
@@ -51,7 +51,7 @@ def _table_reader(read, blob_parallelism=None):
     builder = read_builder(read)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
-    return builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
+    return builder.new_read()
 
 
 def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):

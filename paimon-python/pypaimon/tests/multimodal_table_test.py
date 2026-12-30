@@ -2001,6 +2001,59 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual([20], [obj.key for obj in store.list_objects(prefix="2", limit=1)])
         self.assertEqual(4, len(store.list_objects(prefix="")))
 
+    @pytest.mark.execution_defaults
+    def test_blob_store_standard_inputs_use_storage_reader(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from pypaimon.table.row.blob import BlobDescriptor
+
+        table = self.conn.create_table(
+            "source_objects", schema=_schema({"key": pa.string(), "payload": pa.large_binary()}),
+            options=_PARQUET_OPTIONS)
+        store = table.blobs(column="payload")
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if len(requests) == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "8")
+                self.end_headers()
+                self.wfile.write(b"--data--")
+
+            def log_message(self, *args):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                uri = "http://127.0.0.1:%d/object" % server.server_port
+                with patch("pypaimon.execution.native.write.native_blob_rows._BlobRowReader.new_input_stream",
+                           side_effect=AssertionError("standard input opened in Python")):
+                    store.put_object("http", uri=uri, offset=2, length=4)
+                    store.put_object("open", uri=uri + "/open", offset=2)
+                    store.put_object("inline", body=b"bytes")
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(requests, ["/object", "/object", "/object/open"])
+        self.assertEqual(store.get_object("http").read(), b"data")
+        self.assertEqual(store.get_object("open").read(), b"data--")
+        self.assertEqual(store.get_object("inline").read(), b"bytes")
+        # A literal payload can begin with descriptor magic without referencing a file.
+        literal = BlobDescriptor("/must-not-open", 0, 4).serialize()
+        for version in (0, 1, 2):
+            key = "opaque-%d" % version
+            body = bytes([version]) + literal[1:]
+            store.put_object(key, body=body)
+            self.assertEqual(store.get_object(key).read(), body)
+
     def test_blob_store_put_object_accepts_blob_without_materializing(self):
         from pypaimon.table.row.blob import Blob, BlobDescriptor
 

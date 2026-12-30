@@ -45,13 +45,14 @@ class TableScan(source.TableScan):
         predicate: Optional[Predicate],
         limit: Optional[int],
         partition_predicate: Optional[Predicate] = None,
+        update_read: bool = False,
     ):
         self.table: "Table" = table
         self._read_type = None
         self._file_scanner = None
         self._scan_configuration = ScanRequest(
             read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate,
-            is_primary_key_table=table.is_primary_key_table)
+            update_read=update_read, is_primary_key_table=table.is_primary_key_table)
         self._execution = table._read_builder_type.create_scan(self)
 
     def __copy__(self):

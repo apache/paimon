@@ -54,11 +54,11 @@ def _predicate_to_native(predicate: Predicate) -> dict:
     return result
 
 
-def _native_read_builder(table):
+def _native_read_builder(table, *, update_read=False):
     builder = _with_snapshot(table, native_table._native_table(table).new_read_builder())
     if getattr(table, '_read_full_scan', False):
         builder.with_full_scan()
-    return builder
+    return builder.for_update() if update_read else builder
 
 
 def configure_search_filters(native, builder):

@@ -232,10 +232,7 @@ def _rewrite_group(
     )
     from pypaimon.ray.partitioning import _resolve_num_partitions
     from pypaimon.read.datasource.ray_datasource import RayDatasource
-    from pypaimon.read.datasource.split_provider import (
-        PreResolvedSplitProvider,
-    )
-
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
     from pypaimon.schema.data_types import PyarrowFieldParser
 
     read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]

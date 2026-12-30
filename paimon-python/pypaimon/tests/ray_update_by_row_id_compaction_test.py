@@ -39,6 +39,7 @@ pytestmark = pytest.mark.skipif(
     reason="Row-id update recovery requires Ray >= 2.50 with Dataset.join",
 )
 
+from pypaimon.read.split import split_files
 from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
@@ -508,7 +509,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 current = catalog.get_table('default.nested')
                 history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
                 self.assertTrue(any(
-                    file.write_cols == ['nest.a'] for split in history.splits() for file in split.files))
+                    file.write_cols == ['nest.a'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
                     if overlap:
                         with self.assertRaisesRegex(RuntimeError, "multiple 'MERGE INTO'"):
@@ -555,7 +556,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 current = catalog.get_table('default.nested')
                 history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
                 self.assertTrue(any(
-                    file.write_cols == ['nest.b'] for split in history.splits() for file in split.files))
+                    file.write_cols == ['nest.b'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
                     if update_row:
                         with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot expand ROW field'):

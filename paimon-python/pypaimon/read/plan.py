@@ -47,3 +47,10 @@ def row_id_input(splits, table):
     if is_native_plan(splits) and table.options.query_auth_enabled:
         return splits.splits()
     return resolve_read_input(splits)
+
+
+def policy_splits(plan, table):
+    """Inspect split policies only when authorization may restrict a native plan."""
+    if is_native_plan(plan) and not table.options.query_auth_enabled:
+        return ()
+    return plan.splits()
