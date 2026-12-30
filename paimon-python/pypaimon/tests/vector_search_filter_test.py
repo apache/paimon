@@ -565,6 +565,23 @@ class VectorReaderFactoryTest(unittest.TestCase):
 class VectorOptionsTest(unittest.TestCase):
     """VectorSearch options compatibility."""
 
+    def test_shard_filters_share_inclusive_offsets(self):
+        from pypaimon.globalindex.batch_vector_search import BatchVectorSearch
+        from pypaimon.globalindex.full_text_search import FullTextSearch
+
+        first = (1 << 32) - 2
+        include = RoaringBitmap64()
+        include.add_range(first - 1, first + 4)
+        for query in (VectorSearch([1., 2.], 1, "v"),
+                      BatchVectorSearch([[1., 2.], [3., 4.]], 1, "v"),
+                      FullTextSearch("text", "term", 1)):
+            self.assertIs(query.offset_range(first, first + 2), query)
+            filtered = query.with_include_row_ids(include)
+            self.assertEqual(filtered.offset_range(first, first + 2).include_row_ids.to_list(), [0, 1, 2])
+            self.assertTrue(filtered.offset_range(0, 1).include_row_ids.is_empty())
+            self.assertIs(filtered.include_row_ids, include)
+        self.assertEqual(include.cardinality(), 6)
+
     def test_offset_range_preserves_options(self):
         search = VectorSearch(
             vector=[1.0, 0.0],

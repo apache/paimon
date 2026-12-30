@@ -31,7 +31,6 @@ class FileScanner:
     _partition_predicate = scan_option('partition_filter')
     skip_level0 = scan_option('skip_level0')
     only_read_real_buckets = scan_option('only_read_real_buckets')
-    data_evolution = scan_option('data_evolution')
     idx_of_this_subtask = scan_option('idx_of_this_subtask')
     number_of_para_subtasks = scan_option('number_of_para_subtasks')
     start_pos_of_this_subtask = scan_option('start_pos_of_this_subtask')
@@ -46,6 +45,7 @@ class FileScanner:
     def __init__(self, scan):
         self._scan = scan
         self.table = scan.table
+        self.data_evolution = self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
         self.deletion_vectors_enabled = self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
         self._set_row_ranges(scan._scan_configuration.row_ranges)
 

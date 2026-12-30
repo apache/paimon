@@ -20,6 +20,7 @@
 import asyncio
 from typing import AsyncGenerator, Callable, Iterator, Optional
 
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import ScanPlan
 

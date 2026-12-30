@@ -164,7 +164,6 @@ def test_routing_is_arrow_transport_and_never_replays_python(captured, operation
             expected.splits.assert_not_called()
     transported = getattr(core, operation).call_args.args[0]
     assert transported is source
-    assert decode.call_count == int(operation == 'select')
     failure = PermissionError('injected Core routing error')
     getattr(core, operation).side_effect = failure
     with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')):

@@ -25,24 +25,11 @@ tracking.
 from typing import List, Optional
 
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split import Split
+from pypaimon.read.split import Split, _SelectedSplit
 from pypaimon.utils.range import Range
 
 
-def scores_for_ranges(score_getter, row_ranges):
-    """Scores follow row-id order, as in Java IndexedSplit, not relevance order."""
-    scores = []
-    for row_range in row_ranges:
-        for row_id in range(row_range.from_, row_range.to + 1):
-            score = score_getter(row_id)
-            if score is None:
-                raise ValueError("Missing score for selected row id %s" % row_id)
-            scores.append(score)
-    return scores
-
-
-class IndexedSplit(Split):
+class IndexedSplit(_SelectedSplit):
 
     def __init__(
         self,
@@ -50,13 +37,9 @@ class IndexedSplit(Split):
         row_ranges: List['Range'],
         scores: Optional[List[float]] = None,
     ):
-        self._data_split = data_split
+        super().__init__(data_split)
         self._row_ranges = row_ranges
         self._scores = scores
-
-    def data_split(self) -> 'Split':
-        """Return the underlying data split."""
-        return self._data_split
 
     def row_ranges(self) -> List['Range']:
         """Return ranges in the coordinate system of the read path."""
@@ -66,79 +49,22 @@ class IndexedSplit(Split):
         """Return the scores for each row ID, or None if not available."""
         return self._scores
 
-    # Implement SplitBase abstract methods
-
-    @property
-    def files(self) -> List['DataFileMeta']:
-        """Delegate to data_split."""
-        return self._data_split.files
-
-    @property
-    def partition(self) -> 'GenericRow':
-        """Delegate to data_split."""
-        return self._data_split.partition
-
-    @property
-    def bucket(self) -> int:
-        """Delegate to data_split."""
-        return self._data_split.bucket
-
     @property
     def row_count(self) -> int:
-        """
-        Return the total row count based on row_ranges.
-
-        Following Java's IndexedSplit.rowCount():
-        rowRanges.stream().mapToLong(r -> r.to - r.from + 1).sum()
-        """
         return sum(r.count() for r in self._row_ranges)
 
     def merged_row_count(self):
-        # A file slice and an index can use different coordinates.
-        if isinstance(self._data_split, SlicedSplit):
+        # Nested selections need the table to resolve their intersection.
+        if isinstance(self._data_split, (_SelectedSplit, QueryAuthSplit)):
             return None
         # The selected ranges can overlap deletions. Their intersection is unknown.
         if any(file is not None for file in self.data_deletion_files or ()):
             return None
         return self.row_count
 
-    # Delegate other properties to data_split
-
-    @property
-    def file_paths(self):
-        """Delegate to data_split."""
-        return self._data_split.file_paths
-
-    @property
-    def file_size(self):
-        """Delegate to data_split."""
-        return self._data_split.file_size
-
-    @property
-    def is_streaming(self):
-        return getattr(self._data_split, 'is_streaming', False)
-
-    @property
-    def raw_convertible(self):
-        """Delegate to data_split."""
-        return self._data_split.raw_convertible
-
-    @property
-    def data_deletion_files(self):
-        """Delegate to data_split."""
-        return self._data_split.data_deletion_files
-
-    @property
-    def snapshot_id(self):
-        """Delegate to data_split."""
-        return self._data_split.snapshot_id
-
     def contains_row_id(self, row_id: int) -> bool:
         """Check if the given row ID is in the row ranges."""
-        for r in self._row_ranges:
-            if r.contains(row_id):
-                return True
-        return False
+        return any(r.contains(row_id) for r in self._row_ranges)
 
     def get_score(self, row_id: int) -> Optional[float]:
         """
@@ -180,39 +106,22 @@ class IndexedSplit(Split):
                 f"row_ranges={self._row_ranges}, scores={self._scores})")
 
 
-def has_indexed_slice(split):
-    """Does this read need to intersect file-local slices and index ranges?"""
+def has_nested_selection(split):
     if isinstance(split, QueryAuthSplit):
         split = split.split
-    return ((isinstance(split, SlicedSplit) and isinstance(split.data_split(), IndexedSplit))
-            or (isinstance(split, IndexedSplit) and isinstance(split.data_split(), SlicedSplit)))
+    return isinstance(split, _SelectedSplit) and isinstance(split.data_split(), (_SelectedSplit, QueryAuthSplit))
 
 
-def normalize_file_slices(split, ranges_use_row_ids=None, *, table=None):
-    """Intersect file slices and index ranges for physical reads and row counts.
+def split_selections(split):
+    """Separate selectors from the physical split, keeping authorization on the latter."""
+    selectors = []
 
-    Scores belong to the original index result. Readers only need its ranges.
-    """
-    def select_rows(base, ranges):
-        if isinstance(base, QueryAuthSplit):
-            return QueryAuthSplit(select_rows(base.split, ranges), base.auth_result)
-        if isinstance(base, IndexedSplit):
-            return select_rows(base.data_split(), Range.and_(base.row_ranges(), ranges))
-        return IndexedSplit(base, ranges)
+    def physical(value):
+        while isinstance(value, _SelectedSplit):
+            selectors.append(value)
+            value = value.data_split()
+        if isinstance(value, QueryAuthSplit):
+            return QueryAuthSplit(physical(value.split), value.auth_result)
+        return value
 
-    if isinstance(split, QueryAuthSplit):
-        base = normalize_file_slices(split.split, ranges_use_row_ids, table=table)
-        return split if base is split.split else QueryAuthSplit(base, split.auth_result)
-    if isinstance(split, IndexedSplit):
-        base = normalize_file_slices(split.data_split(), ranges_use_row_ids, table=table)
-        return split if base is split.data_split() else select_rows(base, split.row_ranges())
-    if not isinstance(split, SlicedSplit):
-        return split
-    if ranges_use_row_ids is None and table is not None:
-        from pypaimon.common.options.core_options import CoreOptions
-        ranges_use_row_ids = (table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
-                              or table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
-    if ranges_use_row_ids is None:
-        raise ValueError('File-slice conversion requires the reader row-tracking mode')
-    return select_rows(normalize_file_slices(split.data_split(), ranges_use_row_ids),
-                       split.to_row_ranges(ranges_use_row_ids))
+    return physical(split), selectors

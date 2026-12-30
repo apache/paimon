@@ -97,19 +97,19 @@ def _must_not_fallback(commit, method='commit'):
 
 @requires_native
 def test_bulk_filter_keeps_original_messages_and_respects_overrides(tmp_path):
-    from pypaimon.execution.native.write.native_commit import _PreparedMessage, to_native_commit_messages
+    from pypaimon.execution.native.write.native_commit import to_native_commit_messages
     from pypaimon.write.table_commit import messages_for_commit
 
     table = _table(tmp_path)
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
-    native, = to_native_commit_messages(table, [CommitMessage(message.partition, 0, [])])
-    empty = _PreparedMessage.from_native(table, native)
-    with patch.object(_PreparedMessage, 'is_empty', side_effect=AssertionError('per-message call')):
+    empty, = to_native_commit_messages(table, [CommitMessage(('a',), 0, [])])
+    with patch.object(type(message), 'is_empty', side_effect=AssertionError('per-message call')):
         filtered = messages_for_commit(table, [empty, message])
         assert len(filtered) == 1 and filtered[0] is message
         assert messages_for_commit(table, filtered) is filtered
-    with patch.object(message, 'is_empty', return_value=True) as overridden:
-        assert messages_for_commit(table, [message, empty]) == []
+    edited = python_message(message)
+    with patch.object(edited, 'is_empty', return_value=True) as overridden:
+        assert messages_for_commit(table, [empty, edited]) == []
         overridden.assert_called_once_with()
 
 
@@ -309,6 +309,7 @@ def test_native_commit_rebuilds_python_and_edited_messages_with_java_v14(tmp_pat
 
     table = _table(tmp_path, 'unpartitioned')
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
+    message = python_message(message)
     file, = message.new_files
     message.deleted_files = [file]
     message.changelog_files = [file]

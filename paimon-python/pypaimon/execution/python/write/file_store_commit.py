@@ -39,7 +39,7 @@ from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
                                                SnapshotCommit)
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,

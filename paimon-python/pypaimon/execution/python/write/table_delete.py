@@ -36,7 +36,7 @@ from pypaimon.execution.python.read.scanner.data_evolution_split_generator impor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 

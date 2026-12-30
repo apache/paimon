@@ -33,16 +33,17 @@ def _render_value(value, data_type=None) -> str:
         return "null"
     if data_type is not None:
         from pypaimon.utils.row_to_string import cast_value_to_string
-        from pypaimon.utils.numeric_utils import java_floating_string
+        from pypaimon.execution.python.utils.numeric_utils import java_floating_string
         type_name = str(getattr(data_type, 'type', data_type)).upper()
         if type_name in ('FLOAT', 'REAL', 'DOUBLE'):
             return java_floating_string(value, type_name != 'DOUBLE')
         if type_name in ('BYTES', 'BINARY', 'VARBINARY') or type_name.startswith(('BINARY(', 'VARBINARY(')):
-            from pypaimon.utils.file_store_path_factory import _decode_java_utf8
+            from pypaimon.execution.python.utils.file_store_path_factory import _decode_java_utf8
             return _decode_java_utf8(value)
         if 'TIMESTAMP_LTZ' in type_name or 'WITH LOCAL TIME ZONE' in type_name:
             from pypaimon.utils.temporal_string import format_timestamp_parts
-            from pypaimon.utils.temporal_utils import _epoch_day_to_date, _local_offset
+            from pypaimon.utils.temporal_utils import _local_offset
+            from pypaimon.execution.python.utils.temporal_utils import _epoch_day_to_date
             from pypaimon.table.row.generic_row import (
                 _datetime_to_millis_and_nanos, _normalize_ltz, _parse_type_precision_scale)
             # BinaryRow timestamps need not fit Arrow's i64 nanosecond range.

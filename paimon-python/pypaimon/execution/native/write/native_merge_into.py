@@ -51,7 +51,7 @@ def create_native_merge_into(table, source, on, matched, not_matched, commit_use
                if commit_identifier == BATCH_COMMIT_IDENTIFIER else
                native_table.new_stream_write_builder().with_commit_user(commit_user))
     writer = _with_snapshot(table, builder.new_update())
-    return NativeTableMergeInto(writer, native_source if native_source is not None else source,
+    return NativeTableMergeInto(writer, source,
                                 list(zip(target_keys, source_keys)),
                                 encoded_matched, encoded_not_matched, commit_identifier)
 

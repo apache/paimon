@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.split_utils import split_rows
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.write.row_id_plan import capture_row_id_plan
 
@@ -67,11 +68,11 @@ def test_integer_chunks_route_and_select_against_one_snapshot(tmp_path, native):
     assert plan.route(ids).to_pylist() == [2, 0, 0, 0]
     assert plan.first_row_ids == [0, 2]
     assert plan.for_split(plan.groups[1][2]).first_row_ids == [2]
-    assert [s.row_count for s in plan.group_plan(0, 2).splits()] == [2, 1]
+    assert [split_rows(s) for s in plan.group_plan(0, 2).splits()] == [2, 1]
     with pytest.raises(IndexError):
         plan.group_plan(0, 3)
     assert plan.route_by_bucket(ids).to_pylist() == [0, 0, 0, 0]
-    assert [split.row_count for split in plan.select(ids).splits()] == [2, 1]
+    assert [split_rows(split) for split in plan.select(ids).splits()] == [2, 1]
     for execute in (plan.route, plan.route_by_bucket, plan.select):
         with pytest.raises(TypeError):
             execute(pa.chunked_array([], type=pa.float64()))
@@ -127,7 +128,7 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         routing = capture_row_id_plan(table, plan)
         assert routing.first_row_ids == [0, 2]
         shard = pickle.loads(pickle.dumps(routing.group_plan(1, 2)))
-        assert shard.snapshot_id == 2
+        assert shard.snapshot_id() == 2
         assert table.new_read_builder().new_read().to_arrow(shard)['id'].to_pylist() == [3]
         workers = pickle.loads(pickle.dumps(list(routing.iter_groups())))
         assert [table.new_read_builder().new_read().to_arrow(worker.plan)['id'].to_pylist()
@@ -317,7 +318,7 @@ def test_planned_native_factory_applies_plan_before_creating_writer(table):
         operation = create_native_update_by_row_id(table, 'user', (1 << 63) - 1, captured)
     update.with_plan.assert_called_once()
     wire, = update.with_plan.call_args.args
-    assert isinstance(wire, type(captured.plan))
+    assert wire is captured._execution
     assert wire.snapshot_id() == captured.snapshot_id
     update.new_update_by_row_id.assert_called_once_with()
     assert operation.writer is update.new_update_by_row_id.return_value

@@ -30,7 +30,7 @@ class TableDeleteByRowId:
 
     def delete(self, row_ids: RowIdInput) -> List[BatchCommitMessage]:
         """Delete sequence or integer Arrow IDs; duplicate IDs are idempotent."""
-        return self._execution.delete(row_ids)
+        return self._delete(row_ids)
 
 
 def create_row_id_delete_execution(table, precomputed=None):

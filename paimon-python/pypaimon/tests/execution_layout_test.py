@@ -79,12 +79,11 @@ for name in modules:
 
 from pypaimon.table.table_factory import is_rust_table
 assert not is_rust_table(object())
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
-factory = FileStorePathFactory(
-    '/warehouse', ['p'], '__DEFAULT_PARTITION__', False)
+from pypaimon.utils.file_store_path_factory import TablePaths
+factory = TablePaths('/warehouse', ['p'], '__DEFAULT_PARTITION__', None, False)
 indexes = factory.global_index_path_factory()
 assert indexes.to_path('existing') == factory.index_path() + '/existing'
-assert factory.relative_bucket_path(('x',), 0, canonical_partition=True) == 'p=x/bucket-0'
+assert factory.relative_bucket_path(('x',), 0) == 'p=x/bucket-0'
 assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.execution.')
                for name in sys.modules)
 """
@@ -99,7 +98,7 @@ def test_python_writers_allocate_external_paths():
 
     from pypaimon.common.options import CoreOptions
     from pypaimon.execution.python.common.external_path_provider import ExternalPathProvider, IndexPathProvider
-    from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+    from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 
     factory = FileStorePathFactory(
         '/warehouse', ['p'], '__DEFAULT_PARTITION__', False)

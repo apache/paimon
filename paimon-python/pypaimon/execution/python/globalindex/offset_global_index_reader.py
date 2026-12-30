@@ -20,7 +20,8 @@
 from concurrent.futures import Future
 from typing import List, Optional
 
-from pypaimon.globalindex.global_index_reader import FieldRef, GlobalIndexReader, _map_future
+from pypaimon.globalindex.global_index_reader import FieldRef, GlobalIndexReader
+from pypaimon.execution.python.globalindex.futures import map_future
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 
 
@@ -41,7 +42,7 @@ class OffsetGlobalIndexReader(GlobalIndexReader):
             if result is not None:
                 return result.offset(self._offset)
             return None
-        return _map_future(source, transform)
+        return map_future(source, transform)
 
     def visit_vector_search(self, vector_search) -> 'Future[Optional[GlobalIndexResult]]':
         return self._apply_offset_future(
@@ -57,7 +58,7 @@ class OffsetGlobalIndexReader(GlobalIndexReader):
             return [r.offset(self._offset) if r is not None else None
                     for r in results]
 
-        return _map_future(source, transform)
+        return map_future(source, transform)
 
     def visit_full_text_search(self, full_text_search) -> 'Future[Optional[GlobalIndexResult]]':
         return self._apply_offset_future(

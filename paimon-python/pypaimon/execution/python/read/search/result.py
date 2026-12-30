@@ -17,16 +17,29 @@
 
 """Combine search hits and match scores to the rows returned by a Python scan."""
 
+import math
+from typing import Optional, Tuple
+
 import pyarrow as pa
 
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
 
+def vector_score_order(row: Tuple[int, Optional[float]]) -> Tuple[bool, float, int]:
+    """Best first: higher scores, then smaller row IDs. NaNs follow all numbers."""
+    row_id, score = row
+    if score is None:
+        score = 0.0  # Same missing-score fallback as ScoredGlobalIndexResult.top_k.
+    if math.isnan(score):
+        return True, 0.0, row_id
+    return False, -score, row_id
+
+
 def union_row_ids(results):
     row_ids = RoaringBitmap64()
     for result in results:
-        row_ids = RoaringBitmap64.or_(row_ids, result.results())
+        row_ids.or_inplace(result.results())
     return GlobalIndexResult.create(row_ids)
 
 
@@ -52,8 +65,6 @@ def score_rows(result, ids, *, sort_by_score, vector):
         return None, pa.array(scores, type=pa.float64())
 
     if vector:
-        from pypaimon.globalindex.vector_search_result import vector_score_order
-
         order = sorted(range(len(row_ids)), key=lambda i: vector_score_order((row_ids[i], scores[i])))
     else:
         order = sorted(range(len(row_ids)), key=lambda i: (-scores[i], row_ids[i]))

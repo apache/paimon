@@ -214,7 +214,15 @@ class SplitSerializerTest(unittest.TestCase):
         data[-2] = 1
         split = deserialize_split_v1(bytes(data), self._partition_fields())
         self.assertTrue(split.is_streaming)
-        selected = split.filter_file(lambda file: file.file_name == 'file-b')
+        seen = []
+
+        def keep(file):
+            seen.append(file.file_name)
+            return file.file_name == 'file-b'
+
+        selected = split.filter_file(keep)
+        self.assertEqual(seen, ['file-a', 'file-b'])
+        self.assertEqual(selected.data_deletion_files, [split.data_deletion_files[1]])
         self.assertTrue(selected.is_streaming)
         self.assertEqual(selected.snapshot_id, split.snapshot_id)
         indexed = IndexedSplit(selected, [])

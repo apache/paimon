@@ -614,9 +614,13 @@ def _typed_native_sdk():
             return self.values[2]
 
     class RawVectorSplit:
-        def __init__(self, ranges, scalar=(), index_type=None):
+        def __init__(self, ranges, scalar=(), index_type=None, *, scalar_only_ranges=()):
             assert all(isinstance(value, tuple) and len(value) == 2 for value in ranges)
             self.values = list(ranges), list(scalar), index_type
+            self.scalar = list(scalar_only_ranges)
+
+        def scalar_only_ranges(self):
+            return self.scalar
 
         def row_ranges(self):
             return self.values[0]
@@ -660,8 +664,7 @@ def _typed_native_sdk():
         pass
 
     class Plan:
-        def __init__(self, splits, snapshot=None, *, scalar_prefilter_ranges=()):
-            self.scalar_prefilter_ranges = lambda: scalar_prefilter_ranges
+        def __init__(self, splits, snapshot=None):
             assert isinstance(splits, (list, tuple))
             assert snapshot is None or isinstance(snapshot, NativeSnapshot)
             assert all(type(split) in self.split_types for split in splits)

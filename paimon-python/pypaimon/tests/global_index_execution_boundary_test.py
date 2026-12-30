@@ -121,12 +121,12 @@ class RustReader:
             raise failure
         return 'inner_product'
 
-    def search(self, vectors, limit, filter_bytes=None, options=None):
+    def search_scored(self, vectors, limit, filter_bytes=None, options=None):
         assert limit == 2 and filter_bytes is None
         assert options == dict(query_options, **{'ivf.nprobe': '3'})
         if self.failure_phase == 'search':
             raise failure
-        return [{7: .5} for _ in vectors]
+        return [SimpleNamespace(row_ids=lambda: {7: .5}) for _ in vectors]
 
     def close(self):
         pass

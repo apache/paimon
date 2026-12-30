@@ -29,6 +29,7 @@ from ray.util.annotations import DeveloperAPI
 from ray.data.block import Block
 from ray.data._internal.execution.interfaces import TaskContext
 
+from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.ray.write import write_paimon_dataset
 from pypaimon.ray.write_task import DatasinkTasks, commit_results, write_blocks
 from pypaimon.ray.write_task import _TaskCommitMessages  # noqa: F401 - unpickle existing worker results

@@ -15,17 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from datetime import date, timezone
-from pathlib import Path
-from typing import List, Optional, Tuple
+"""Paths shared by table metadata readers. Each backend owns typed partition layout."""
 
-from pypaimon.utils import path_options
-from pypaimon.utils.numeric_utils import java_floating_string
-from pypaimon.utils.row_to_string import cast_value_to_string, _format_timestamp, _is_unsupported
-from pypaimon.utils.path import resolve_path, to_file_io_path
-from pypaimon.schema.data_types import DataType
+from typing import Tuple
+
 from pypaimon.table.bucket_mode import BucketMode
-from pypaimon.table.row.generic_row import _is_ltz_type, _normalize_ltz, _parse_type_precision_scale
+from pypaimon.utils.path import resolve_path, to_file_io_path
 
 
 def _is_null_or_whitespace_only(value) -> bool:
@@ -38,98 +33,21 @@ def _is_null_or_whitespace_only(value) -> bool:
                '\u2008\u2009\u200a\u2028\u2029\u205f\u3000' for char in s)
 
 
-def _decode_java_utf8(value: bytes) -> str:
-    """BinaryString.toString replaces a malformed surrogate as one sequence."""
-    value = bytes(value)
-    parts = []
-    while value:
-        try:
-            parts.append(value.decode('utf-8'))
-            break
-        except UnicodeDecodeError as error:
-            parts.append(value[:error.start].decode('utf-8'))
-            value = value[error.start:]
-            length = error.end - error.start
-            if len(value) >= 2 and value[0] == 0xed and 0xa0 <= value[1] <= 0xbf:
-                length = 3 if len(value) >= 3 and value[2] & 0xc0 == 0x80 else 2
-            parts.append('\ufffd')
-            value = value[length:]
-    return ''.join(parts)
-
-
-def _escape_partition_component(value: str) -> str:
-    # Java PartitionPathUtils.CHAR_TO_ESCAPE (spaces and Unicode stay as-is).
-    escape_chars = "\"#%'*/:=?\\{}[]^"
-    return ''.join('%{:02X}'.format(ord(char))
-                   if ord(char) < 32 or ord(char) == 127 or char in escape_chars else char
-                   for char in value)
-
-
-def canonical_data_file_path(table, partition, bucket, file_name):
-    """Locate a file in Java's escaped partition directory."""
-    factory = table.path_factory()
-    bucket_path = factory.bucket_path(
-        tuple(partition), bucket, canonical_partition=True)
-    path = f"{bucket_path.rstrip('/')}/{file_name}"
-    data_root = factory.data_file_path()
-    root = resolve_path(data_root, '.').rstrip('/')
-    if not root.startswith('file:') or not path.startswith(root + '/'):
-        return path
-    relative_path = path[len(root) + 1:]
-    if any(char in relative_path for char in '%?#'):
-        # Resolve the original URI through the table's FileIO to honor FUSE mounts.
-        # Append the literal suffix afterwards so URI parsing cannot decode %2F
-        # or truncate a file name at '?' or '#'.
-        return str(Path(table.file_io.to_filesystem_path(data_root)) / relative_path)
-    return path
-
-
-class FileStorePathFactory:
-    @classmethod
-    def from_table(cls, table):
-        options = table.options
-        return cls(
-            root=str(table.table_path),
-            partition_keys=table.partition_keys,
-            partition_types=[field.type for field in table.partition_keys_fields],
-            default_part_value=options.get(path_options.PARTITION_DEFAULT_NAME),
-            legacy_partition_name=options.get(path_options.PARTITION_GENERATE_LEGACY_NAME),
-            data_file_path_directory=options.get(path_options.DATA_FILE_PATH_DIRECTORY),
-            index_file_in_data_file_dir=options.get(path_options.INDEX_FILE_IN_DATA_FILE_DIR),
-        )
-
+class TablePaths:
     MANIFEST_PATH = "manifest"
-    MANIFEST_PREFIX = "manifest-"
-    MANIFEST_LIST_PREFIX = "manifest-list-"
-    INDEX_MANIFEST_PREFIX = "index-manifest-"
-
     INDEX_PATH = "index"
-    INDEX_PREFIX = "index-"
-
     STATISTICS_PATH = "statistics"
-    STATISTICS_PREFIX = "stat-"
-
     BUCKET_PATH_PREFIX = "bucket-"
 
-    def __init__(
-        self,
-        root: str,
-        partition_keys: List[str],
-        default_part_value: str,
-        legacy_partition_name: bool,
-        data_file_path_directory: Optional[str] = None,
-        index_file_in_data_file_dir: bool = False,
-        partition_types: Optional[List[DataType]] = None,
-    ):
+    def __init__(self, root, partition_keys, default_part_value, data_file_path_directory,
+                 index_file_in_data_file_dir):
         self._root = root.rstrip('/')
         self.partition_keys = partition_keys
-        self.partition_types = partition_types
         self.default_part_value = default_part_value
         if data_file_path_directory == '':
             raise ValueError('data-file.path-directory must not be empty')
         self.data_file_path_directory = data_file_path_directory
         self.index_file_in_data_file_dir = index_file_in_data_file_dir
-        self.legacy_partition_name = legacy_partition_name
         self._global_index_path_factory = IndexPathFactory(self.index_path())
 
     def root(self) -> str:
@@ -149,81 +67,21 @@ class FileStorePathFactory:
         return to_file_io_path(path) if self.data_file_path_directory is not None else path
 
     def relative_bucket_path(self, partition: Tuple, bucket: int, canonical_partition: bool = False) -> str:
-        if canonical_partition and partition:
-            partition = self._canonical_partition(partition)
-        return self._relative_bucket_path(partition, bucket, canonical_partition)
-
-    def _canonical_partition(self, partition: Tuple) -> Tuple[str, ...]:
-        values = []
-        for i, value in enumerate(partition):
-            data_type = self.partition_types[i] if self.partition_types is not None else None
-            type_name = str(data_type).split('(', 1)[0].split()[0]
-            if value is not None and type_name in ('BINARY', 'VARBINARY', 'BYTES'):
-                value = _decode_java_utf8(value)
-            if value is not None and _is_ltz_type(str(data_type).upper()):
-                # Legacy Timestamp.toString() uses UTC fields. Java's non-legacy
-                # cast uses TimeZone.getDefault(); neither includes an offset.
-                value = _normalize_ltz(value)
-                if not self.legacy_partition_name:
-                    value = value.replace(tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
+        if canonical_partition:
+            return self._canonical_relative_bucket_path(partition, bucket)
+        parts = []
+        for key, value in zip(self.partition_keys, partition):
             if _is_null_or_whitespace_only(value):
-                text = self.default_part_value
-            elif type_name in ('FLOAT', 'REAL', 'DOUBLE'):
-                text = java_floating_string(value, type_name != 'DOUBLE')
-            elif self.legacy_partition_name and type_name == 'DATE':
-                text = str((value - date(1970, 1, 1)).days)
-            elif self.legacy_partition_name and type_name.startswith('TIMESTAMP'):
-                text = value.isoformat(timespec='minutes')
-                nanos = getattr(value, 'nanosecond', 0)
-                if nanos:
-                    text = '{}.{:09d}'.format(
-                        value.isoformat(timespec='seconds'), value.microsecond * 1000 + nanos)
-                elif value.second or value.microsecond:
-                    text = value.isoformat(timespec='microseconds' if value.microsecond else 'seconds')
-                    if value.microsecond and value.microsecond % 1000 == 0:
-                        text = text[:-3]
-            elif type_name.startswith('TIMESTAMP'):
-                precision, _ = _parse_type_precision_scale(data_type)
-                text = _format_timestamp(value, precision)
-            elif self.legacy_partition_name and type_name.startswith('TIME'):
-                text = str(((value.hour * 60 + value.minute) * 60 + value.second) * 1000
-                           + value.microsecond // 1000)
-            elif type_name in ('BINARY', 'VARBINARY', 'BYTES'):
-                # Java uses the binary-to-string cast even in legacy mode:
-                # byte[].toString contains a fresh allocation identity.
-                text = value
-            elif data_type is not None and not _is_unsupported(data_type):
-                text = cast_value_to_string(value, data_type)
-            else:
-                text = str(value).lower() if isinstance(value, bool) else str(value)
-            values.append(text)
-        return tuple(values)
+                value = self.default_part_value
+            parts.append(f"{key}={value}")
+        return self._relative_bucket_path(parts, bucket)
 
-    def _relative_bucket_path(self, partition: Tuple, bucket: int, canonical_partition: bool) -> str:
-        bucket_name = str(bucket)
-        if bucket == BucketMode.POSTPONE_BUCKET.value:
-            bucket_name = "postpone"
+    def _canonical_relative_bucket_path(self, partition, bucket):
+        raise NotImplementedError
 
-        relative_parts = [f"{self.BUCKET_PATH_PREFIX}{bucket_name}"]
-
-        # Add partition path
-        if partition:
-            partition_parts = []
-            for i, field_name in enumerate(self.partition_keys):
-                val = partition[i]
-                if _is_null_or_whitespace_only(val):
-                    val = self.default_part_value
-                else:
-                    val = str(val).lower() if canonical_partition and isinstance(val, bool) else str(val)
-                if canonical_partition:
-                    field_name = _escape_partition_component(field_name)
-                    val = _escape_partition_component(val)
-                partition_parts.append(f"{field_name}={val}")
-            if partition_parts:
-                relative_parts = partition_parts + relative_parts
-
-        # Add data file path directory if specified
-        relative = "/".join(relative_parts)
+    def _relative_bucket_path(self, parts, bucket):
+        name = "postpone" if bucket == BucketMode.POSTPONE_BUCKET.value else str(bucket)
+        relative = "/".join(parts + [self.BUCKET_PATH_PREFIX + name])
         # Legacy Python timestamp partitions contain literal colons. Prefix a
         # relative path so URI resolution cannot mistake the first field for a scheme.
         if ':' in relative.split('/', 1)[0]:

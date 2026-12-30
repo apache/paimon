@@ -249,18 +249,14 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
     batches = _Batches([_batch(read, [1, 2]), _batch(read, [3])])
     with patch('pypaimon.execution.native.read.table_read.native_read', return_value=batches) as native, \
             patch(
-                'pypaimon.execution.native.read.split_adapter.native_split_from_python',
-                side_effect=lambda split, **kwargs: split), \
-            patch(
                 'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                 side_effect=AssertionError('Python fallback')
     ):
         result = _rows(read, splits + splits)
     assert result == [((value,), RowKind.INSERT) for value in [1, 2, 3]]
     native.assert_called_once()
-    transported = splits + splits
     config, received = native.call_args.args
-    assert config.table is read.table and received == transported
+    assert config.table is read.table and received == splits + splits
     assert config.limit == 3
     assert native.call_args.kwargs['parallelism'] == 1
     assert native.call_args.kwargs['ordered'] is True

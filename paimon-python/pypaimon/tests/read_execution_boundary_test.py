@@ -192,7 +192,6 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
 
     read = TableRead.__new__(TableRead)
     read.table = SimpleNamespace(options=SimpleNamespace())
-    read._read_parallelism = 1
     read.limit = None
     read.include_row_kind = False
     read.predicate = None
@@ -266,10 +265,9 @@ def test_python_materialization_closes_a_retained_batch_source(outcome, close_er
     source = Source()
     read = TableRead.__new__(TableRead)
     read.table = SimpleNamespace()
-    read._read_parallelism = 1
     read.include_row_kind = False
     read.output_projection = None
-    read._execution = SimpleNamespace(request=read, limit=None)
+    read._execution = SimpleNamespace(request=read, table=read.table, limit=None, _read_parallelism=1)
     read.limit = None
     from pypaimon.execution.python.read.table_read import PythonTableRead
 

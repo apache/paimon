@@ -346,14 +346,9 @@ def test_java_legacy_bucket_dv_without_external_path(tmp_path, planner, value, p
     datetime(2026, 9, 16, 4, 0, 0, 120000, tzinfo=timezone(timedelta(hours=8))),
 ])
 @pytest.mark.parametrize('legacy', [False, True])
-def test_ltz_canonical_partition_normalizes_timezone(tmp_path, monkeypatch, local_zone, type_name, value, legacy):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    catalog.create_database('db', True)
-    catalog.create_table('db.t', Schema.from_pyarrow_schema(
-        pa.schema([('p', pa.timestamp('ms', tz='UTC'))]), partition_keys=['p'],
-        options={'partition.legacy-name': str(legacy).lower()}), False)
-    factory = catalog.get_table('db.t').path_factory()
-    factory.partition_types = [AtomicType(type_name)]
+def test_ltz_canonical_partition_normalizes_timezone(monkeypatch, local_zone, type_name, value, legacy):
+    from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
+    factory = FileStorePathFactory('/table', ['p'], 'default', legacy, partition_types=[AtomicType(type_name)])
     # Naive LTZ values represent UTC, just as GenericRow serialization does.
     with monkeypatch.context() as context:
         context.setenv('TZ', local_zone)
@@ -406,6 +401,7 @@ _check_java_bucket_dv(
 
 def _check_java_bucket_dv(tmp_path, planner, value, partition_type, canonical_name, legacy_partition_name):
     table = _table(tmp_path, 'bucket', value, partition_type, legacy_partition_name)
+    assert table.path_factory().relative_bucket_path((value,), 2, True) == 'p=' + canonical_name + '/bucket-2'
     _delete(table, [0])
     old = _entries(table, 2)[0]
     canonical_path = str(Path(table.table_path) / ('p=' + canonical_name) / ('bucket-' + str(old.bucket)) /

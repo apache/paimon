@@ -17,27 +17,43 @@
 
 """Publish native messages and import explicitly constructed Python messages."""
 
+from functools import cached_property
+
+from pypaimon.write.commit_callback import CommitCallbackContext
+from pypaimon.execution.common.commit import conflict_baseline
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
-from pypaimon.write.commit_message_serializer import serialize_commit_message
+from pypaimon.utils.path import to_file_io_path
+from pypaimon.write.commit_message_serializer import VERSION, serialize_commit_message
+
+
+def _check_compaction(message):
+    if (message.compact_before or message.compact_after
+            or message.compact_changelog_files
+            or message.compact_index_adds or message.compact_index_deletes):
+        unsupported_native("compaction commit messages")
+
+
+def _validate_file_paths(message, bucket_path):
+    parent = None
+    for file in message.new_files + message.changelog_files:
+        if file.external_path or not file.file_path:
+            continue
+        if parent is None:
+            parent = bucket_path()
+        if str(file.file_path) != to_file_io_path(parent + "/" + file.file_name):
+            unsupported_native("non-canonical data file path")
 
 
 def validate_file_store_messages(table, messages):
+    from pypaimon_rust import CommitMessage as NativeCommitMessage
     for message in messages:
-        if (message.compact_before or message.compact_after
-                or message.compact_changelog_files
-                or message.compact_index_adds or message.compact_index_deletes):
-            unsupported_native("compaction commit messages")
-        partition = tuple(message.partition)
-        for file in message.new_files + message.changelog_files:
-            if file.external_path:
-                continue
-            expected = canonical_data_file_path(
-                table, partition, message.bucket, file.file_name)
-            if file.file_path and str(file.file_path) != expected:
-                unsupported_native("non-canonical data file path")
+        if isinstance(message, NativeCommitMessage):
+            continue
+        _check_compaction(message)
+        _validate_file_paths(message, lambda: table.path_factory().bucket_path(
+            message.partition, message.bucket, canonical_partition=True))
 
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
@@ -51,7 +67,7 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
 
 
-def to_native_commit_messages(table, messages):
+def to_native_commit_messages(table, messages, *, conflict_check=False):
     from pypaimon_rust import CommitMessage as NativeCommitMessage, TableType
 
     if table.table_type is TableType.FORMAT_TABLE:
@@ -61,9 +77,11 @@ def to_native_commit_messages(table, messages):
     def convert(message):
         if isinstance(message, NativeCommitMessage):
             return message
+        if conflict_check:
+            conflict_baseline(message)
         validate_file_store_messages(table, [message])
         payload = serialize_commit_message(message, table.partition_keys_fields)
-        return NativeCommitMessage.deserialize(payload, version=14)
+        return NativeCommitMessage.deserialize(payload, version=VERSION)
 
     return [convert(message) for message in messages]
 
@@ -89,28 +107,37 @@ def prepare_native_row_id_conflict_check(table, messages):
     """Prepare a check without creating Python publication or conflict state."""
     from pypaimon.execution.native.write.commit import NativeTableCommit
 
+    converted = to_native_commit_messages(table, messages, conflict_check=True)
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
-    try:
-        converted = to_native_commit_messages(table, messages)
-    except BaseException:
-        try:
-            native.close()
-        except BaseException:
-            pass
-        raise
     return NativeTableCommit(native, is_batch=True), converted
 
 
-def native_commit_callback(table, callbacks):
-    """Translate the native notification into the existing Python context."""
-    from pypaimon.execution.native.read.file_scan import manifest_entries
-    from pypaimon.snapshot.snapshot import Snapshot
-    from pypaimon.write.commit_callback import CommitCallbackContext
+class _NativeCommitContext(CommitCallbackContext):
+    """All listeners share the same lazily converted notification."""
 
+    def __init__(self, table, context):
+        self._table = table
+        self._context = context
+        self.identifier = context.identifier
+
+    @property
+    def snapshot_id(self):
+        return self._context.snapshot_id
+
+    @cached_property
+    def snapshot(self):
+        from pypaimon.snapshot.snapshot import Snapshot
+        return JSON.from_json(self._context._snapshot_json(), Snapshot)
+
+    @cached_property
+    def commit_entries(self):
+        from pypaimon.execution.native.read.file_scan import manifest_entries
+        return manifest_entries(self._table, self._context.commit_entries)
+
+
+def native_commit_callback(table, callbacks):
     def notify(native_context):
-        entries = manifest_entries(table, native_context.commit_entries)
-        context = CommitCallbackContext(
-            JSON.from_json(native_context._snapshot_json(), Snapshot), entries, native_context.identifier)
+        context = _NativeCommitContext(table, native_context)
         for callback in callbacks:
             callback.call(context)
 

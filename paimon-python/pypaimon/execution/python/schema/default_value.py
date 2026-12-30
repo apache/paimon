@@ -31,7 +31,8 @@ from decimal import Context, Decimal, ROUND_HALF_UP
 from typing import Optional
 
 from pypaimon.schema.data_types import AtomicType
-from pypaimon.utils.temporal_utils import _date_to_epoch_day, _local_to_utc_seconds, _signed
+from pypaimon.utils.temporal_utils import _local_to_utc_seconds
+from pypaimon.execution.python.utils.temporal_utils import _date_to_epoch_day, _signed
 
 _TRUE = {"t", "true", "y", "yes", "1"}
 _FALSE = {"f", "false", "n", "no", "0"}

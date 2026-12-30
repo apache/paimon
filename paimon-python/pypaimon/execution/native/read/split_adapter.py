@@ -17,7 +17,7 @@
 
 """Pass native splits through and transport explicitly supplied Python splits."""
 
-from pypaimon.globalindex.indexed_split import normalize_file_slices
+from pypaimon.globalindex.indexed_split import split_selections
 from pypaimon.read import split_serializer
 from pypaimon.read.split import is_native_split
 
@@ -29,36 +29,42 @@ def plan_split(split):
     return Split.deserialize(split_serializer.serialize_split_v1(split))
 
 
-def native_split_from_python(split, *, ranges_use_row_ids=None, table=None):
-    """Convert a Python-planned split for the Rust reader.
-
-    Vector scores intentionally stay on the Python IndexedSplit. Rust needs
-    only its row ranges to perform the physical read. File slices need the
-    reader's tracking mode to map their local offsets to those ranges.
-    """
-    data = split_serializer.serialize_split_v1(
-        normalize_file_slices(split, ranges_use_row_ids, table=table), include_scores=False)
-    from pypaimon_rust.datafusion import Split as NativeSplit
-    return NativeSplit.deserialize(data)
-
-
-def read_split(split, ranges_use_row_ids=None, *, table=None):
+def read_split(table, split):
+    """Return a native Split with all selectors applied in the table's coordinates."""
     if is_native_split(split):
         return split
-    return native_split_from_python(split, ranges_use_row_ids=ranges_use_row_ids, table=table)
+
+    from pypaimon.read.sliced_split import SlicedSplit
+    base, selectors = split_selections(split)
+    native = plan_split(base)
+    if not selectors:
+        return native
+    select = table._native_table().select_split
+    for selector in selectors:
+        if isinstance(selector, SlicedSplit):
+            native = select(native, file_slices=selector.shard_file_idx_map())
+        else:
+            native = select(native, row_ranges=[(r.from_, r.to) for r in selector.row_ranges()])
+    return native
+
+
+def read_splits(table, splits):
+    """Pass captured plans through and adapt explicit split lists once per read."""
+    from pypaimon_rust import Plan
+    from pypaimon.read.plan import resolve_read_input
+
+    splits = resolve_read_input(splits)
+    if isinstance(splits, Plan):
+        return splits
+    return [read_split(table, split) for split in splits]
 
 
 class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
     def __init__(self, splits):
-        from pypaimon.read.plan import resolve_read_input
-        from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
-
-        plan = resolve_read_input(splits)
-        if not isinstance(plan, NativePlan):
-            plan = [read_split(split, True) for split in plan]
-        self._index = RowIdReadIndex(plan)
+        from pypaimon_rust import RowIdReadIndex
+        self._index = RowIdReadIndex(splits)
         self._count = self._index.position_count()
 
     @staticmethod

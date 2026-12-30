@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write.format_file_writer import parquet_write_data, parquet_write_schema
-from pypaimon.utils.numeric_utils import java_floating_sort_key
+from pypaimon.execution.python.utils.numeric_utils import java_floating_sort_key
 
 
 class SingleFileWriter:

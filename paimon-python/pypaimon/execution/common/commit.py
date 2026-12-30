@@ -60,10 +60,8 @@ def messages_for_commit(table, messages):
         messages = list(messages)
     if len(messages) > 1:
         bulk = getattr(type(messages[0]), '_non_empty_mask', None)
-        if bulk is not None:
-            mask = bulk(messages)
-            if mask is not None:
-                return _NonEmptyIncrements(compress(messages, mask))
+        if bulk is not None and all(type(m) is type(messages[0]) for m in messages):
+            return _NonEmptyIncrements(compress(messages, bulk(messages)))
     return _NonEmptyIncrements(message for message in messages if not message.is_empty())
 
 

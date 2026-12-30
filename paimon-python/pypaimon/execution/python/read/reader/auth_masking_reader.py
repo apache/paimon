@@ -27,7 +27,7 @@ from pypaimon.execution.python.read.reader.iface.record_batch_reader import Reco
 from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
 from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 class RecordReaderToBatchAdapter(RecordBatchReader):

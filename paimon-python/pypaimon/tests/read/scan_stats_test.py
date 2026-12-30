@@ -33,7 +33,7 @@ from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.tests.read import query_auth_test
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 
 guarded_table = query_auth_test.guarded_table
 pytestmark = [pytest.mark.execution_defaults, pytest.mark.skipif(
@@ -161,7 +161,7 @@ def test_statistics_follow_distributed_limit(rest_catalog, selection, limit):
         scan.with_slice(0 if selection == 'whole_slice' else 1, 3)
     with patch('pypaimon.execution.python.read.scanner.file_scanner.apply_push_down_limit',
                side_effect=AssertionError('Python reapplied the distributed LIMIT')), \
-            patch('pypaimon.execution.native.read.plan.NativeScanStats',
+            patch('pypaimon.read.scan_stats.ScanStats.from_native',
                   side_effect=AssertionError('planning eagerly converted Native statistics')):
         plan = scan.plan()
     counters = plan.stats().to_dict()
@@ -288,7 +288,7 @@ def test_stats_are_readonly_and_normal_planning_stays_lightweight(rest_catalog):
     assert plan.snapshot_id() == 1
     with pytest.raises(AttributeError):
         stats.manifest_entries_read = 100
-    with patch('pypaimon.execution.native.read.plan.NativeScanStats',
+    with patch('pypaimon.read.scan_stats.ScanStats.from_native',
                side_effect=AssertionError('ordinary plan requested statistics')):
         ordinary = table.new_read_builder().new_scan().plan()
         assert ordinary.snapshot_id() == 1

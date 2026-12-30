@@ -196,5 +196,5 @@ def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
 
 def test_scan_request_does_not_parse_table_options():
     table = SimpleNamespace(is_primary_key_table=False,
-                            _read_builder_type=SimpleNamespace(configure_scan=lambda scan: None))
+                            _read_builder_type=SimpleNamespace(create_scan=lambda scan: None))
     assert TableScan(table, None, None)._scan_request() == ScanRequest()

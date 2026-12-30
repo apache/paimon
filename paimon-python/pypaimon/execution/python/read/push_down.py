@@ -101,60 +101,19 @@ def predicate_supports_arrow_filter(predicate: Optional[Predicate]) -> bool:
 
 
 def remove_row_id_filter(predicate: Predicate) -> Optional[Predicate]:
+    """Drop conjuncts covered by row ranges. Keep mixed disjunctions intact."""
     from pypaimon.table.special_fields import SpecialFields
 
-    if not predicate:
-        return None
-    if predicate.field == SpecialFields.ROW_ID.name:
-        return None
-    if predicate.method == "and":
-        parts = _split_and(predicate)
-        non_row_id = [
-            p for p in parts
-            if predicate_field_names(p) != {SpecialFields.ROW_ID.name}
-        ]
-        if not non_row_id:
-            return None
-        filtered = []
-        for p in non_row_id:
-            r = remove_row_id_filter(p)
-            if r is None:
-                return None
-            filtered.append(r)
-        return PredicateBuilder.and_predicates(filtered)
-    if predicate.method == "or":
-        fields = predicate_field_names(predicate)
-        if (
-            SpecialFields.ROW_ID.name in fields
-            and fields != {SpecialFields.ROW_ID.name}
-        ):
-            return predicate
-        new_children = []
-        for c in predicate.literals or []:
-            r = remove_row_id_filter(c)
-            if r is not None:
-                new_children.append(r)
-        if not new_children:
-            return None
-        if len(new_children) == 1:
-            return new_children[0]
-        return PredicateBuilder.or_predicates(new_children)
-    return predicate
+    return PredicateBuilder.and_predicates([
+        part for part in _split_and(predicate)
+        if predicate_field_names(part) != {SpecialFields.ROW_ID.name}
+    ])
 
 
 def exclude_predicate_with_fields(predicate: Optional[Predicate], fields: Set[str]) -> Optional[Predicate]:
-    """Drop predicate parts referencing any of ``fields`` (mirrors Java
-    PredicateBuilder.excludePredicateWithFields)."""
+    """A disjunction touching an excluded column cannot be used for pruning."""
     if not predicate or not fields:
         return predicate
-    if predicate.method == "and":
-        kept = []
-        for p in _split_and(predicate):
-            r = exclude_predicate_with_fields(p, fields)
-            if r is not None:
-                kept.append(r)
-        return PredicateBuilder.and_predicates(kept) if kept else None
-    # leaf or OR: drop the whole thing if it touches any field (OR isn't split apart)
-    if predicate_field_names(predicate) & fields:
-        return None
-    return predicate
+    return PredicateBuilder.and_predicates([
+        part for part in _split_and(predicate) if predicate_field_names(part).isdisjoint(fields)
+    ])

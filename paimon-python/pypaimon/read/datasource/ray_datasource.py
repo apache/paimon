@@ -180,13 +180,7 @@ class RayDatasource(Datasource):
 
             total_rows, total_size, input_files = _chunk_metadata(chunk_splits, table)
 
-            # For PrimaryKey tables, we can't accurately estimate num_rows before merge
-            if table and table.is_primary_key_table:
-                num_rows = None  # Let Ray calculate actual row count after merge
-            elif predicate is not None:
-                num_rows = None  # Can't estimate with predicate filtering
-            else:
-                num_rows = total_rows
+            num_rows = total_rows if predicate is None else None
             if num_rows is not None and limit is not None:
                 num_rows = min(num_rows, limit)
             size_bytes = total_size if total_size > 0 else None
