@@ -54,7 +54,7 @@ pypaimon/
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
-  write/                        Public write/update/commit APIs and shared inputs
+  write/                        Public write/update/commit APIs and compatibility imports
     input_adapter.py            Distributed bucket routing factories
     merge_transform.py          Output schemas and standalone Arrow entry points
     ray_datasink.py             Public Ray sink, serialization and lifecycle hooks
@@ -234,7 +234,8 @@ stay in `data`. Table MERGE action selection belongs to the selected backend.
 Python execution evaluates standalone Arrow assignments and SQL conditions.
 Native MERGE passes a table source's read builder directly to Rust, which resolves
 its schema and metadata columns on the selected snapshot. Both executors use
-`execution/common/merge_arrow.py` for in-memory sources and callback views.
+`execution/common/merge_inputs.py` for clause normalization and
+`execution/common/merge_arrow.py` for in-memory sources, schemas and callback views.
 
 Dynamic bucket HASH index publication and writer-owned pending state belong
 to the Python writer. The shared input bucket assigner remains in `index`:
@@ -382,8 +383,12 @@ persisted explicitly or after the caller resumes a yielded plan. Cancelling a
 yielded plan preserves its unacknowledged consumer position. Snapshot gaps must
 preserve the configured changelog sequence.
 
-For Pandas inputs the selected writer determines the routing columns and
-required fields. Native obtains this layout once from the Rust table.
+Row and Pandas inputs use the selected writer's routing columns and required
+fields. Native obtains this layout once from the Rust table. Projected rows
+read only selected and routing values. Python passes the same values through
+bucket assignment and dedicated column writers. Shared adapters in
+`execution/common/row_input.py` preserve one-shot upsert inputs until dispatch.
+Rust accepts iterators of batches or named rows directly.
 Incremental row-ID updates share the same captured file groups and overlap
 checks across Arrow and row inputs. Row updates read only the selected values.
 Python upserts reuse named values for both updates and appends.
@@ -394,14 +399,18 @@ Arrow inputs for deletes, routing and file group selection reach Rust with
 their original integer types and chunks. The Rust plan visits chunks in order
 and groups selections across chunk boundaries. Rust returns group anchors or
 worker plans directly, retaining the snapshot and captured grants. Python
-execution prepares its own integer arrays for lookup.
+execution prepares its own integer arrays for lookup. Rust update, delete
+and shard writers reuse the sorted groups in a captured plan. Workers check
+authorization and snapshot ownership again before using those groups.
 
 Both shard updaters expose `arrow_reader()`, `update_by_arrow_batch(data)`,
 `prepare_commit()` and `close()`. They track actual visible row IDs, require a
 complete read/update cycle before preparation and preserve prepared files when
 closed. This matters when deletion vectors hide physical rows. The selected
 executor owns the reader, writer, pending batches and read/update cycle state;
-the public facade only delegates these operations.
+the public facade only delegates these operations. Native passes simple column
+names to Rust. Nested paths, aliases and computed projections retain the
+read builder's output mapping.
 
 Python executors bind an explicit public context and retain its instance hooks;
 Native adapters own Rust handles. The context is not copied or hidden behind a

@@ -32,8 +32,7 @@ from pypaimon.execution.python.write.merge_assignment import (
 from pypaimon.execution.python.write.merge_condition import (
     _load_datafusion, extract_columns, filter_batch, has_subquery, rewrite_condition,
 )
-from pypaimon.execution.common.merge_arrow import restore_join_keys
-from pypaimon.write.merge_transform import build_delete_schema, build_update_schema
+from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
 from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef
 
 

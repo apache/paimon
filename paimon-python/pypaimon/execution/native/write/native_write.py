@@ -28,7 +28,7 @@ from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_file_field
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
-from pypaimon.write.row_utils import row_to_named_values, validate_write_columns
+from pypaimon.execution.common.row_input import row_to_named_values, validate_write_columns
 
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
@@ -72,6 +72,7 @@ class NativeTableWrite:
             self._table_schema = PyarrowFieldParser.from_paimon_schema(table.table_schema.fields)
         self._schema = self._table_schema
         self._write_cols = None
+        self._row_columns = None
         self._blob_rows = None
         self._defer_blob_input = False
         self._blob_fields = [field.name for field in table.table_schema.fields if is_blob_file_field(field)]
@@ -91,6 +92,7 @@ class NativeTableWrite:
         self._native_writer.with_write_type(names)
         self._schema = pa.schema([self._table_schema.field(name) for name in names])
         self._write_cols = names
+        self._row_columns = None
         return self
 
     def with_blob_consumer(self, blob_consumer):
@@ -136,13 +138,13 @@ class NativeTableWrite:
         self._native_writer.write_arrow(data, bucket)
 
     @cached_property
-    def _pandas_layout(self):
+    def _input_layout(self):
         table = self._native_table if self._native_table is not None else _native_table(self.table)
-        return table._pandas_write_layout()
+        return table._write_input_layout()
 
     def write_pandas(self, dataframe, *, write_batch=None):
         from pypaimon.execution.common.pandas_input import pandas_write_batch
-        batch = pandas_write_batch(dataframe, self._schema, self._table_schema, *self._pandas_layout)
+        batch = pandas_write_batch(dataframe, self._schema, self._table_schema, *self._input_layout)
         return (write_batch or self.write_arrow_batch)(batch)
 
     def write_ray(self, dataset, overwrite=False, concurrency=None, ray_remote_args=None,
@@ -162,7 +164,9 @@ class NativeTableWrite:
         # actual video boundary, independently of a caller's group estimates.
 
     def write_row(self, row):
-        values = row_to_named_values(row, self.table.table_schema.fields)
+        if self._write_cols is not None and self._row_columns is None:
+            self._row_columns = set(self._write_cols).union(self._input_layout[0])
+        values = row_to_named_values(row, self.table.table_schema.fields, self._row_columns)
         for name in self._blob_fields:
             if values.get(name) is not None:
                 values[name] = self._blob_rows.column(self.table, name, values[name])

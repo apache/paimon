@@ -18,7 +18,7 @@
 
 """Arrow sources and callback inputs shared by the MERGE executors."""
 
-from typing import Any
+from typing import Any, Sequence
 
 import pyarrow as pa
 
@@ -36,6 +36,21 @@ def _normalize_memory_source(source: Any) -> pa.Table:
         "source must be a pyarrow.Table, a pandas.DataFrame, or a "
         "Paimon table; got {}.".format(type(source).__name__)
     )
+
+
+def build_update_schema(
+    target_pa_schema: pa.Schema,
+    update_cols: Sequence[str],
+    row_id_name: str,
+) -> pa.Schema:
+    return pa.schema(
+        [pa.field(row_id_name, pa.int64(), nullable=False)]
+        + [target_pa_schema.field(col) for col in update_cols]
+    )
+
+
+def build_delete_schema(row_id_name: str) -> pa.Schema:
+    return pa.schema([pa.field(row_id_name, pa.int64(), nullable=False)])
 
 
 def restore_join_keys(batch: pa.Table, on_pairs):

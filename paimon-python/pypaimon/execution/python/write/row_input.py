@@ -21,7 +21,7 @@ import pyarrow as pa
 
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
+from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
 
 
 def normalize_inline_blob_row(table, row, values, columns, descriptors, views):

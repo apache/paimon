@@ -23,13 +23,12 @@ import pyarrow as pa
 
 from pypaimon.execution.native.read.builder import _with_snapshot
 from pypaimon.schema.arrow_schema import runtime_read_type
-from pypaimon.schema.data_types import RowType, is_blob_file_field
+from pypaimon.schema.data_types import AtomicType, RowType, is_blob_file_field
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
-from pypaimon.write.row_input import normalize_row_ids, row_update_values
-from pypaimon.write.row_utils import row_to_named_values
+from pypaimon.execution.common.row_input import normalize_row_ids, row_to_named_values, row_update_values, upsert_input
 
 
 def _new_update(table, commit_user, columns=None, *, stream=False, plan=None):
@@ -41,11 +40,8 @@ def _new_update(table, commit_user, columns=None, *, stream=False, plan=None):
         update.with_update_type(columns)
     if plan is None:
         return _with_snapshot(table, update)
-    from pypaimon.execution.native.write.row_id_plan import native_plan
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    if isinstance(plan, CapturedRowIdPlan):
-        table, plan = plan.table, plan.plan
-    update.with_plan(native_plan(table, plan))
+    from pypaimon.execution.native.write.row_id_plan import mutation_plan
+    update.with_plan(mutation_plan(table, plan))
     return update
 
 
@@ -62,10 +58,25 @@ def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=N
     return NativeTableUpdateByRowId(table, commit_user, commit_identifier, writer)
 
 
+def _simple_projection(table, names):
+    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
+        return False
+    if len(set(names)) != len(names):
+        return False
+    return all(name in ('_ROW_ID', '_SEQUENCE_NUMBER') or
+               (name in table.field_dict and isinstance(table.field_dict[name].type, AtomicType))
+               for name in names)
+
+
 def create_native_shard_updator(table, commit_user, projection, columns, shard, shard_count,
                                 stream=False, plan=None):
     """Core owns whole-file sharding, the captured reader and positional updates."""
     update = _new_update(table, commit_user, columns, stream=stream, plan=plan)
+    names = table.field_names if projection is None else projection
+    if _simple_projection(table, names):
+        writer = update.new_shard_updator(shard, shard_count, projection=names)
+        return NativeShardTableUpdator(table, None, writer)
+
     read_builder = table.new_read_builder()
     if projection is not None:
         read_builder.with_projection(projection)
@@ -85,8 +96,10 @@ class NativeShardTableUpdator:
         self._read = read
 
     def arrow_reader(self):
-        from pypaimon.execution.native.read.table_read import project_reader
-        reader = project_reader(self._writer.arrow_reader(), self._read)
+        reader = self._writer.arrow_reader()
+        if self._read is not None:
+            from pypaimon.execution.native.read.table_read import project_reader
+            reader = project_reader(reader, self._read)
         return pa.RecordBatchReader.from_stream(reader)
 
     def update_by_arrow_batch(self, data):
@@ -100,7 +113,8 @@ class NativeShardTableUpdator:
 
 
 def create_native_upsert(table, commit_user, data, keys, columns):
-    return NativeTableUpsert(table, _new_update(table, commit_user, columns), keys, data)
+    first, data = upsert_input(data, columns)
+    return NativeTableUpsert(table, _new_update(table, commit_user, columns), keys, data, first)
 
 
 def create_native_predicate_update(table, commit_user, predicate):
@@ -183,7 +197,8 @@ class NativeTableUpdateByRowId(TableUpdateByRowId):
 class NativeTableUpsert:
     """Submit Arrow tables or row-shape batches to the core Rust upsert writer."""
 
-    def __init__(self, table, writer, keys, data):
+    def __init__(self, table, writer, keys, data, first):
+        self.first = first
         self.table = table
         self.writer = writer
         self.keys = keys
@@ -194,13 +209,14 @@ class NativeTableUpsert:
         from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
         data = self.data
         blobs = None
-        if not isinstance(data, pa.Table) and not isinstance(data[0], pa.RecordBatch):
+        if not isinstance(self.first, (pa.Table, pa.RecordBatch)):
             fields = [f for f in self.table.fields if is_blob_file_field(f) and f.name not in self.keys]
-            if not isinstance(data[0], dict):
-                data = [row_to_named_values(row, self.table.fields) for row in data]
+            if not isinstance(self.first, dict):
+                data = (row_to_named_values(row, self.table.fields) for row in data)
             elif fields:
-                data = [row.copy() for row in data]
+                data = (row.copy() for row in data)
             if fields:
+                data = list(data)
                 blobs = NativeBlobRows()
                 blobs.encode_rows(self.table, data, fields)
                 self.writer.with_blob_uri_reader_factory(blobs)

@@ -25,7 +25,7 @@ import pyarrow as pa
 
 from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, is_blob_file_field
 from pypaimon.table.row.blob import Blob, BlobDescriptor
-from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
+from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
 
 
 class _BlobRowReader:

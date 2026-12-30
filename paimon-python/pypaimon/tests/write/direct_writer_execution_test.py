@@ -70,7 +70,7 @@ def _prepare(writer):
 def _native_backend(forbid_python=True):
     """Use the real thin Native adapter without loading or building the SDK."""
     native_table, builder, core = Mock(), Mock(), Mock()
-    native_table._pandas_write_layout.return_value = ([], None)
+    native_table._write_input_layout.return_value = ([], None)
     for name in ('new_batch_write_builder', 'new_stream_write_builder',
                  'new_postpone_fixed_bucket_write_builder'):
         getattr(native_table, name).return_value = builder
@@ -228,7 +228,7 @@ def test_pandas_reuses_native_layout_across_batches(tmp_path):
             writer.write_pandas(data)
             writer.write_pandas(data)
             create.assert_called_once_with(table)
-            create.return_value._pandas_write_layout.assert_called_once_with()
+            create.return_value._write_input_layout.assert_called_once_with()
             assert core.write_arrow.call_count == 2
         finally:
             writer.close()

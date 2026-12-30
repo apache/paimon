@@ -43,8 +43,8 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_input import row_update_values
-from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
+from pypaimon.execution.common.row_input import row_update_values
+from pypaimon.execution.common.row_input import inline_blob_value, value_for_arrow
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.writer.blob_writer import BlobWriter

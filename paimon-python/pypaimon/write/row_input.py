@@ -19,42 +19,15 @@ from typing import Sequence, Union
 
 import pyarrow as pa
 
-from pypaimon.write.row_utils import require_columns, row_to_named_values
-
 
 RowIdInput = Union[Sequence[int], pa.Array, pa.ChunkedArray]
 
 
 def normalize_row_ids(row_ids: RowIdInput):
-    """Validate IDs without turning Arrow buffers into Python objects.
-
-    Keep chunk boundaries for Arrow consumers. Only integer Arrow layouts
-    have a row-ID identity; floating, Boolean and untyped NULL arrays must not
-    be silently converted. Existing sequence callers retain integer coercion.
-    """
-    if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-        if not pa.types.is_integer(row_ids.type):
-            raise TypeError('_ROW_ID input must be an integer Arrow array')
-        if row_ids.null_count:
-            raise ValueError('_ROW_ID value must not be null.')
-        return row_ids.cast(pa.int64(), safe=True)
-    values = []
-    for row_id in row_ids:
-        if row_id is None:
-            raise ValueError('_ROW_ID value must not be null.')
-        values.append(int(row_id))
-    return values
+    from pypaimon.execution.common.row_input import normalize_row_ids as normalize
+    return normalize(row_ids)
 
 
 def row_update_values(table, rows, row_ids_by_row, column_names):
-    """Keep one named value map per source row, independent of its target count."""
-    if not column_names:
-        raise ValueError("column_names cannot be empty")
-    if len(rows) != len(row_ids_by_row):
-        raise ValueError(
-            f"rows and row_ids_by_row must have the same length: {len(rows)} != {len(row_ids_by_row)}")
-    selected = set(column_names)
-    values = [row_to_named_values(row, table.fields, selected) for row in rows]
-    for row in values:
-        require_columns(row, column_names, "update_rows_columns")
-    return values
+    from pypaimon.execution.common.row_input import row_update_values as values
+    return values(table, rows, row_ids_by_row, column_names)

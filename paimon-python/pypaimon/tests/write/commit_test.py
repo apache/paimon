@@ -91,6 +91,25 @@ def _must_not_fallback(commit, method='commit'):
 
 
 @requires_native
+def test_bulk_filter_keeps_original_messages_and_respects_overrides(tmp_path):
+    from pypaimon.execution.native.write.native_commit import _PreparedMessage
+    from pypaimon.write.table_commit import messages_for_commit
+    from pypaimon_rust.datafusion import CommitMessage as NativeMessage
+
+    table = _table(tmp_path)
+    message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
+    empty = _PreparedMessage.from_native(table, NativeMessage._from_file_rows(
+        message._native.partition(), 0, ([], [], []), ([], []), total_buckets=1, check_from_snapshot=None))
+    with patch.object(_PreparedMessage, 'is_empty', side_effect=AssertionError('per-message call')):
+        filtered = messages_for_commit(table, [empty, message])
+        assert len(filtered) == 1 and filtered[0] is message
+        assert messages_for_commit(table, filtered) is filtered
+    with patch.object(message, 'is_empty', return_value=True) as overridden:
+        assert messages_for_commit(table, [message, empty]) == []
+        overridden.assert_called_once_with()
+
+
+@requires_native
 def test_commit_keeps_prepared_messages_until_access(tmp_path):
     import pickle
     from pypaimon.execution.native.write import native_commit

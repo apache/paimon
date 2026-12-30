@@ -33,7 +33,7 @@ from pypaimon.schema.data_types import AtomicType
 from pypaimon.table.row.blob import Blob
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_utils import require_columns
+from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.builder import create_row_id_update, create_write_execution
 
 # Composite key is represented as a tuple of values

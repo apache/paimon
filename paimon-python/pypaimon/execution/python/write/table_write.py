@@ -24,7 +24,7 @@ from pypaimon.schema.arrow_schema import (
     arrow_schemas_compatible, normalize_arrow_strings, normalize_arrow_write_nullability, project_arrow_batch)
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobConsumer
-from pypaimon.write.row_utils import (
+from pypaimon.execution.common.row_input import (
     require_columns,
     row_to_named_values,
     validate_write_columns,
@@ -168,7 +168,7 @@ class PythonTableWrite:
                             "write_row")
         else:
             require_columns(values_by_name, self.table.partition_keys, "write_row")
-            if set(values_by_name) != set(self.table.field_names):
+            if write_cols is None and set(values_by_name) != set(self.table.field_names):
                 write_cols = list(values_by_name)
         from pypaimon.execution.python.write.row_kind import skip_write_row
         if skip_write_row(self.table, values_by_name, row.get_row_kind(), write_cols):
@@ -183,9 +183,11 @@ class PythonTableWrite:
     def _row_input_values(self, row):
         fields = self.table.table_schema.fields
         selected = self.file_store_write.write_cols
-        if self._sparse_update() and selected is not None:
-            fields = [self.table.field_dict[name] for name in selected]
-        return row_to_named_values(row, fields)
+        if selected is not None:
+            if self._sparse_update():
+                fields = [self.table.field_dict[name] for name in selected]
+            selected = set(selected) | self._write_routing_columns(single_bucket=False)
+        return row_to_named_values(row, fields, selected)
 
     def _write_partition_bucket_row(
         self, partition, bucket, row, values_by_name

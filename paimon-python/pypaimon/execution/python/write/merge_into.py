@@ -37,7 +37,7 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.common.merge_arrow import _normalize_memory_source
 from pypaimon.execution.python.write.builder import create_write_execution
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.write.merge_inputs import (
+from pypaimon.execution.common.merge_inputs import (
     _is_self_merge,
     _is_table_like,
     _normalize_on,

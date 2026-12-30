@@ -81,19 +81,14 @@ def cast_to_schema(batch: pa.Table, schema: pa.Schema) -> pa.Table:
     return execute(batch, schema)
 
 
-def build_update_schema(
-    target_pa_schema: pa.Schema,
-    update_cols: Sequence[str],
-    row_id_name: str,
-) -> pa.Schema:
-    return pa.schema(
-        [pa.field(row_id_name, pa.int64(), nullable=False)]
-        + [target_pa_schema.field(col) for col in update_cols]
-    )
+def build_update_schema(target_pa_schema: pa.Schema, update_cols: Sequence[str], row_id_name: str) -> pa.Schema:
+    from pypaimon.execution.common.merge_arrow import build_update_schema as build
+    return build(target_pa_schema, update_cols, row_id_name)
 
 
 def build_delete_schema(row_id_name: str) -> pa.Schema:
-    return pa.schema([pa.field(row_id_name, pa.int64(), nullable=False)])
+    from pypaimon.execution.common.merge_arrow import build_delete_schema as build
+    return build(row_id_name)
 
 
 def restore_join_keys(batch: pa.Table, on_pairs):

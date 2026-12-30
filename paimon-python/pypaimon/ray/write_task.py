@@ -18,6 +18,7 @@
 """Ray worker and driver callbacks for the public Paimon datasink."""
 
 import logging
+from typing import Any
 
 from ray.data.block import BlockAccessor
 
@@ -45,6 +46,61 @@ class _TaskCommitMessages(list):
     def __init__(self, messages=(), row_count=0):
         super().__init__(messages)
         self.row_count = row_count
+
+
+class DatasinkTasks:
+    """Reconstruct Ray workers and normalize results across Ray versions."""
+
+    def _is_overwrite(self) -> bool:
+        return self.overwrite or self.static_partition is not None
+
+    def __getstate__(self) -> dict:
+        return self.__dict__.copy()
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        writer_builder = getattr(self, '_writer_builder', None)
+        if writer_builder is not None and not hasattr(writer_builder, 'table'):
+            self._writer_builder = None
+        if not hasattr(self, '_table_name'):
+            self._table_name = self.table.identifier.get_full_name()
+        if not hasattr(self, 'static_partition'):
+            self.static_partition = None
+        if not hasattr(self, '_postpone_bucket_plan'):
+            self._postpone_bucket_plan = None
+
+    def _new_builder(self, schema=None, bucket_plan=None):
+        if bucket_plan is None:
+            builder = self.table.new_batch_write_builder()
+        else:
+            builder = self.table.new_postpone_fixed_bucket_write_builder()
+            builder.with_bucket_plan(bucket_plan)
+        if schema is not None:
+            builder.validate_input_columns(schema.names)
+        return builder.overwrite(self.static_partition) if self._is_overwrite() else builder
+
+    @staticmethod
+    def _extract_write_returns(write_result: Any):
+        """Normalize WriteResult.write_returns (Ray 2.44+) vs list of returns
+        (older Ray) into a list of per-task commit-message lists."""
+        if hasattr(write_result, "write_returns"):
+            return write_result.write_returns
+        if isinstance(write_result, list):
+            return write_result
+        raise TypeError(
+            f"Unexpected write_result type {type(write_result).__name__}: "
+            "expected object with .write_returns or list of commit message "
+            "lists. Refusing to proceed to avoid silent data loss."
+        )
+
+    @staticmethod
+    def _extract_row_count(write_result: Any, write_returns) -> int:
+        if hasattr(write_result, "num_rows"):
+            return int(write_result.num_rows)
+        return sum(
+            int(getattr(messages, "row_count", 0))
+            for messages in write_returns
+        )
 
 
 def write_blocks(table, builder, blocks):

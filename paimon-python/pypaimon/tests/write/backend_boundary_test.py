@@ -37,6 +37,108 @@ def _table(tmp_path, options=None, *, native=False):
     return catalog.get_table('default.data')
 
 
+@pytest.mark.parametrize('as_iterator', [True, False])
+def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as_iterator):
+    from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+    from pypaimon.write.table_upsert_by_key import TableUpsertByKey
+
+    table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
+    batches = pa.table({'id': [1, 2], 'value': ['a', 'b']}).to_batches(max_chunksize=1)
+    consumed = []
+
+    def source():
+        for batch in batches:
+            consumed.append(batch)
+            yield batch
+
+    def receive(data, keys):
+        if as_iterator:
+            assert consumed == batches[:1]
+        else:
+            assert data is batches
+        assert list(data) == batches
+        return []
+
+    with patch('pypaimon.execution.native.write.native_update._new_update') as create:
+        create.return_value.upsert_by_key.side_effect = receive
+        operation = TableUpsertByKey(table, 'user', BATCH_COMMIT_IDENTIFIER)
+        assert operation.upsert(source() if as_iterator else batches, ['id']) == []
+        create.return_value.upsert_by_key.assert_called_once()
+
+
+def test_native_simple_shard_projects_in_core(tmp_path):
+    table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.table({'id': pa.array([7], pa.int32()), 'value': ['a']}))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    update = builder.new_update()
+    update.with_update_type(['value'])
+    update.with_read_projection(['_ROW_ID', 'id'])
+    with patch.object(table, 'new_read_builder', side_effect=AssertionError('Python projection')):
+        shard = update.new_shard_updator(0, 1)
+        try:
+            assert shard.arrow_reader().read_all().to_pydict() == {'_ROW_ID': [0], 'id': [7]}
+        finally:
+            shard.close()
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('evolution', [False, True])
+def test_projected_row_does_not_fetch_unused_values(tmp_path, native, evolution):
+    from pypaimon.table.row.generic_row import GenericRow
+
+    class ProjectedRow(GenericRow):
+        def get_field(self, pos):
+            assert self.fields[pos].name == 'value'
+            return super().get_field(pos)
+
+    options = {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'} if evolution else {}
+    table = _table(tmp_path, options, native=native)
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.with_write_type(['value'])
+        writer.write_row(ProjectedRow(['saved', 7], list(reversed(table.fields))))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    read = table.new_read_builder()
+    assert read.new_read().to_arrow(read.new_scan().plan_all().splits()).to_pylist() == [
+        {'id': None, 'value': 'saved'}]
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_dedicated_writer_reuses_row_values(tmp_path, native):
+    from pypaimon.schema.data_types import AtomicType, DataField
+    from pypaimon.table.row.generic_row import GenericRow
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema(
+        fields=[DataField(0, 'id', AtomicType('INT')), DataField(1, 'payload', AtomicType('BLOB'))],
+        options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}), False)
+    table = catalog.get_table('default.t')
+    reads = []
+
+    class CountedRow(GenericRow):
+        def get_field(self, pos):
+            reads.append(pos)
+            return super().get_field(pos)
+
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_row(CountedRow([1, b'payload'], table.fields))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    assert reads == [0, 1]
+
+
 @pytest.mark.parametrize('native', [False, True])
 @pytest.mark.parametrize('input_method', ['write_arrow', 'write_pandas'])
 @pytest.mark.parametrize('override', ['subclass', 'instance'])

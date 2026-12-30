@@ -50,7 +50,7 @@ from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.update_validation import predicate_fields
+from pypaimon.common.predicate import predicate_fields
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
@@ -562,11 +562,6 @@ class ShardTableUpdator:
         self._failed = False
         self._closed = False
         self._messages = None
-
-    @staticmethod
-    def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
-        ranges = [file.row_id_range() for file in files]
-        return Range.sort_and_merge_overlap(ranges, True, False)
 
     def arrow_reader(self) -> pyarrow.ipc.RecordBatchReader:
         self._ensure_active()

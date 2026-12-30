@@ -150,16 +150,6 @@ class StreamTableCommit(TableCommit):
             snapshot_properties=snapshot_properties)
 
 
-class _NonEmptyIncrements(list):
-    """File-store increments already filtered by a coordinator such as Ray."""
-
-
 def messages_for_commit(table, messages):
-    # Format committers must validate even empty messages before an overwrite
-    # can clear a partition.
-    from pypaimon.table.table import Table
-    if table._table_type_name == Table.FORMAT_TABLE:
-        return list(messages)
-    if isinstance(messages, _NonEmptyIncrements):
-        return messages
-    return _NonEmptyIncrements(msg for msg in messages if not msg.is_empty())
+    from pypaimon.execution.common.commit_rows import messages_for_commit as prepare
+    return prepare(table, messages)

@@ -177,6 +177,17 @@ class _PreparedMessage(CommitMessage):
             state["_native"] = NativeCommitMessage.deserialize(state["_native"])
         vars(self).update(state)
 
+    @staticmethod
+    def _non_empty_mask(messages):
+        # Edited messages and custom hooks must observe their current Python fields.
+        native = []
+        for message in messages:
+            if type(message) is not _PreparedMessage or message._native is None or 'is_empty' in vars(message):
+                return None
+            native.append(message._native)
+        from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
+        return NativeCommitMessage._non_empty_mask(native)
+
     def is_empty(self):
         if self._native is None:
             return super().is_empty()

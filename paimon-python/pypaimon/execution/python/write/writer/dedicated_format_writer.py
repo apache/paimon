@@ -34,7 +34,7 @@ from pypaimon.table.row.blob import (
     BlobConsumer,
     video_payload_descriptor,
 )
-from pypaimon.write.row_utils import inline_blob_value, require_columns, row_to_named_values
+from pypaimon.execution.common.row_input import inline_blob_value, require_columns, row_to_named_values
 from pypaimon.execution.python.write.row_input import row_values_to_arrow_table
 from pypaimon.execution.python.write.writer.composite_data_writer import CompositeDataWriter
 from pypaimon.execution.python.write.writer.video_group import VideoGroupRollingPolicy
@@ -252,10 +252,11 @@ class DedicatedFormatWriter(CompositeDataWriter):
             self._roll_or_defer_for_video_group()
 
     def write_row(self, row):
+        self.write_named_row(row_to_named_values(row, self.table.table_schema.fields))
+
+    def write_named_row(self, values_by_name):
         self._require_finished_flush()
         try:
-            values_by_name = row_to_named_values(
-                row, self.table.table_schema.fields)
             required_columns = (
                 list(self.normal_column_names)
                 + list(self.blob_file_column_names)

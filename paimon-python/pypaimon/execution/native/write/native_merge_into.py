@@ -27,7 +27,7 @@ from pypaimon.execution.native.write.merge_transform import encode_merge_clause
 
 def create_native_merge_into(table, source, on, matched, not_matched, commit_user, commit_identifier):
     from pypaimon.execution.common.merge_arrow import _normalize_memory_source
-    from pypaimon.write.merge_inputs import (
+    from pypaimon.execution.common.merge_inputs import (
         _is_self_merge, _is_table_like, _normalize_on, _prepare_clauses, _validate_source_columns,
     )
 

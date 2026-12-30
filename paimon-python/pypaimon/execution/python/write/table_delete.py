@@ -104,7 +104,7 @@ class PythonTableDeleteByRowId:
 
     @staticmethod
     def _deduplicate_row_ids(row_ids: Sequence[int]) -> List[int]:
-        from pypaimon.write.row_input import normalize_row_ids
+        from pypaimon.execution.common.row_input import normalize_row_ids
         row_ids = normalize_row_ids(row_ids)
         if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
             row_ids = row_ids.to_pylist()

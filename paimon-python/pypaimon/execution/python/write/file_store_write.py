@@ -25,7 +25,7 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_utils import require_columns
+from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.row_input import normalize_inline_blob_row, row_values_to_arrow_table
 from pypaimon.schema.arrow_schema import project_arrow_batch
 from pypaimon.execution.python.write.writer.append_only_data_writer import AppendOnlyDataWriter
@@ -159,12 +159,12 @@ class FileStoreWrite:
         if writer is None:
             self._new_bucket_writer(partition, bucket)
         writer = self.data_writers[key]
-        if hasattr(writer, 'write_row'):
+        if isinstance(writer, DedicatedFormatWriter):
+            writer.write_named_row(values_by_name)
+        elif hasattr(writer, 'write_row'):
             writer.write_row(row)
-            self._written_buckets.add(key)
-            return
-
-        writer.write(data.to_batches()[0])
+        else:
+            writer.write(data.to_batches()[0])
         self._written_buckets.add(key)
 
     def roll_before_group_if_needed(self, row_count: int):
