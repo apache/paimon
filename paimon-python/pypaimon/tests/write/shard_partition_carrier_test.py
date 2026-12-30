@@ -25,10 +25,12 @@ import pyarrow.compute as pc
 import pytest
 
 from pypaimon import Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.tests.commit_utils import message_files
+from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.execution.native.write.native_update import NativeShardTableUpdator
+from pypaimon_rust import ShardTableUpdator as RustShardTableUpdator
 
 
 def _append(table, data):
@@ -74,14 +76,14 @@ def test_shards_keep_unchanged_partition_carriers(
     builder = target.new_stream_write_builder() if stream else target.new_batch_write_builder()
     with ExitStack() as stack:
         if isinstance(rest_client, RustCatalog):
-            stack.enter_context(patch('pypaimon.write.table_update.ShardTableUpdator',
+            stack.enter_context(patch('pypaimon.execution.python.write.table_update.ShardTableUpdator',
                                       side_effect=AssertionError('Python shard fallback')))
         update = builder.new_update()
         if partition_only:
             update.with_update_type(['p'])
         shard = update.new_shard_updator(0, 1)
         if isinstance(rest_client, RustCatalog):
-            assert isinstance(shard, NativeShardTableUpdator)
+            assert isinstance(shard, RustShardTableUpdator)
         try:
             with shard.arrow_reader() as reader:
                 batches = list(reader)
@@ -98,10 +100,10 @@ def test_shards_keep_unchanged_partition_carriers(
             if isinstance(rest_client, RustCatalog):
                 shard.close()
     assert len(messages) == 2
-    assert all(message.check_from_snapshot == 1 for message in messages)
+    assert all(message_snapshot(message) == 1 for message in messages)
     assert all(file.schema_id == target.table_schema.id and file.row_count == 1
-               and file.first_row_id is not None for message in messages for file in message.new_files)
-    assert sorted(file.first_row_id for message in messages for file in message.new_files) == [0, 1]
+               and file.first_row_id is not None for message in messages for file in message_files(message))
+    assert sorted(file.first_row_id for message in messages for file in message_files(message)) == [0, 1]
     publisher = latest.new_stream_write_builder() if stream else latest.new_batch_write_builder()
     commit = publisher.new_commit()
     try:

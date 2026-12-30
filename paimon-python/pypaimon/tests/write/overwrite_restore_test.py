@@ -24,9 +24,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.index.index_file_handler import IndexFileHandler
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_messages
+from pypaimon.execution.native.rust_table import RustTable
 
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('op', pa.string()), ('value', pa.int32())])
@@ -43,7 +42,7 @@ def _table(catalog, dynamic):
 def _write(builder, data, overwrite=False):
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(commit.table, RustTable)
+        assert is_native_writer(writer) == isinstance(commit.table, RustTable)
         writer.write_arrow(pa.Table.from_pylist(data, schema=_SCHEMA))
         messages = writer.prepare_commit()
         with ExitStack() as guards:
@@ -66,7 +65,7 @@ def _rows(table):
 def _hash_counts(table):
     snapshot = table.snapshot_manager().get_latest_snapshot()
     counts = {}
-    for entry in IndexFileHandler(table).scan(snapshot):
+    for entry in table.metadata_reader().index_entries(snapshot):
         if entry.index_file.index_type == 'HASH':
             counts.setdefault(tuple(entry.partition.values), []).append(entry.index_file.row_count)
     return {partition: sorted(values) for partition, values in counts.items()}
@@ -80,7 +79,7 @@ def test_overwrite_replaces_sequence_and_index_state_without_restoring_old_data(
     seed = _write(table.new_batch_write_builder(), [
         dict(id=1, pt='a', op='+I', value=value) for value in (10, 11, 12)
     ] + [dict(id=2, pt='b', op='+I', value=20)])
-    assert max(file.max_sequence_number for message in seed if message.partition == ('a',)
+    assert max(file.max_sequence_number for message in python_messages(seed) if message.partition == ('a',)
                for file in message.new_files) == 2
     builder = table.new_batch_write_builder().overwrite({'pt': 'a'})
     if restore is not None:
@@ -90,8 +89,8 @@ def test_overwrite_replaces_sequence_and_index_state_without_restoring_old_data(
         dict(id=4, pt='a', op='-D', value=999),
         dict(id=5, pt='a', op='-U', value=999),
     ], overwrite=True)
-    assert all(not message.changelog_files for message in overwritten)
-    files = [file for message in overwritten for file in message.new_files]
+    assert all(not message.changelog_files for message in python_messages(overwritten))
+    files = [file for message in overwritten for file in message_files(message)]
     assert len(files) == 1
     assert (files[0].min_sequence_number, files[0].max_sequence_number) == (0, 0)
     assert _rows(table) == [dict(id=2, pt='b', op='+I', value=20), dict(id=3, pt='a', op='+I', value=99)]
@@ -103,7 +102,7 @@ def test_overwrite_replaces_sequence_and_index_state_without_restoring_old_data(
     appended = _write(table.new_batch_write_builder(), [
         dict(id=3, pt='a', op='+I', value=100), dict(id=6, pt='a', op='+I', value=60),
     ])
-    same_bucket = [file for message in appended if message.bucket == 0 for file in message.new_files]
+    same_bucket = [file for message in python_messages(appended) if message.bucket == 0 for file in message.new_files]
     assert min(file.min_sequence_number for file in same_bucket) == 1
     assert _rows(table) == [dict(id=2, pt='b', op='+I', value=20),
                             dict(id=3, pt='a', op='+I', value=100), dict(id=6, pt='a', op='+I', value=60)]

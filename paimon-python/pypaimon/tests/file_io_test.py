@@ -17,6 +17,7 @@
 
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,10 +28,12 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO, create_temp_path
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions, OssOptions
-from pypaimon.filesystem.local_file_io import LocalFileIO, _file_uri_path
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO, _pyarrow_lt_7
+from pypaimon.execution.python.common.options import CatalogOptions, OssOptions
+from pypaimon.execution.python.file_io import _pyarrow_lt_7
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, _file_uri_path
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
 
 class FileIOFactoryTest(unittest.TestCase):
@@ -108,6 +111,15 @@ class FileIOTest(unittest.TestCase):
         self.assertEqual(
             create_temp_path(r"C:\table\snapshot\snapshot-1"),
             r"C:\table\snapshot\.snapshot-1.test-uuid.tmp")
+
+    def test_parse_location_for_arrow_backed_filesystems(self):
+        for path, expected in (
+                ("data.orc", ("file", "", os.path.abspath("data.orc"))),
+                ("s3://bucket/path", ("s3", "bucket", "bucket/path")),
+                ("hdfs://host:9000/path", ("hdfs", "host:9000", "/path")),
+                ("viewfs://cluster/path", ("viewfs", "cluster", "/path"))):
+            with self.subTest(path=path):
+                self.assertEqual(PyArrowFileIO.parse_location(path), expected)
 
     def test_filesystem_path_conversion(self):
         """Test S3FileSystem path conversion with various formats."""
@@ -333,6 +345,108 @@ class FileIOTest(unittest.TestCase):
             self.assertEqual((target / "data.txt").read_text(encoding="utf-8"), "content")
             self.assertEqual([entry.name for entry in target.iterdir()], ["data.txt"])
 
+    def test_copy_files_to_local_uri_with_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target"
+            source.mkdir()
+            names = ["tag-t", "tag-t#1", "tag-t#2", "tag-t%20"]
+            for name in names:
+                (source / name).write_bytes(name.encode())
+            file_io = CachingFileIO(LocalFileIO.create(), MagicMock())
+            file_io.copy_files(source.as_uri(), target.as_uri(), overwrite=True)
+            self.assertEqual({p.name: p.read_bytes() for p in target.iterdir()},
+                             {name: name.encode() for name in names})
+
+    def test_cached_copy_files_to_local_uri_preserves_directory_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target"
+            source.mkdir()
+            (source / "tag").write_bytes(b"new")
+            (target / "tag").mkdir(parents=True)
+            child = target / "tag" / "tag"
+            child.write_bytes(b"old")
+            file_io = CachingFileIO(LocalFileIO.create(), None)
+            with self.assertRaises(OSError):
+                file_io.copy_files(source.as_uri(), target.as_uri(), overwrite=True)
+            self.assertEqual(child.read_bytes(), b"old")
+
+    def test_copy_files_to_local_uri(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target # %20"
+            source.mkdir()
+            (source / "nested").mkdir()
+            names = ["episode#1.jpg", "note%20draft.txt", "plain file.txt"]
+            for name in names:
+                (source / name).write_bytes(name.encode())
+            LocalFileIO.create().copy_files(source.as_uri(), target.as_uri())
+            self.assertEqual(sorted(p.name for p in target.iterdir()), sorted(names))
+            for name in names:
+                self.assertEqual((target / name).read_bytes(), name.encode())
+
+    def test_copy_files_to_local_uri_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target"
+            source.mkdir()
+            target.mkdir()
+            (source / "episode#1").write_bytes(b"old")
+            (target / "episode").write_bytes(b"other")
+            file_io = LocalFileIO.create()
+            file_io.copy_files(str(source), target.as_uri())
+            self.assertEqual((target / "episode#1").read_bytes(), b"old")
+            (source / "episode#1").write_bytes(b"new")
+            with self.assertRaises(FileExistsError):
+                file_io.copy_files(str(source), target.as_uri())
+            self.assertEqual((target / "episode#1").read_bytes(), b"old")
+            file_io.copy_files(str(source), target.as_uri(), overwrite=True)
+            self.assertEqual((target / "episode#1").read_bytes(), b"new")
+            self.assertEqual((target / "episode").read_bytes(), b"other")
+
+    def test_copy_files_to_local_uri_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "plain.txt").touch()
+            file_io = LocalFileIO.create()
+            for root, expected in [
+                ("file://C:/", "file://C:/plain.txt"),
+                ("file://C:", "file://C:/plain.txt"),
+                ("file://localhost", "file://localhost/plain.txt"),
+                ("file://", "file:/plain.txt"),
+                ("file:", "file:/plain.txt"),
+            ]:
+                with self.subTest(root=root), patch.object(file_io, "copy_file") as copy_file:
+                    file_io.copy_files(directory, root)
+                    copy_file.assert_called_once()
+                    target = copy_file.call_args[0][1]
+                    self.assertEqual(file_io.to_filesystem_path(target), file_io.to_filesystem_path(expected))
+
+    def test_copy_files_to_local_uri_with_query_or_fragment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "data.txt"
+            source.write_bytes(b"content")
+            for suffix in ("?query", "#fragment"):
+                target = Path(directory) / suffix[1:]
+                LocalFileIO.create().copy_files(str(source), target.as_uri() + suffix)
+                self.assertEqual((target / source.name).read_bytes(), b"content")
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires non-UTF-8 filenames")
+    def test_copy_files_to_local_uri_with_raw_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            target = Path(directory) / "target"
+            source.mkdir()
+            name = os.fsdecode(b"raw\xff\t\r\n?%20")
+            (source / name).write_bytes(b"content")
+            LocalFileIO.create().copy_files(str(source), target.as_uri())
+            self.assertEqual((target / name).read_bytes(), b"content")
+
+    def test_copy_files_to_local_uri_with_empty_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # With no files to copy, even an invalid target URI is never resolved.
+            LocalFileIO.create().copy_files(directory, "file://[")
+
     def test_local_directory_listing_propagates_permission_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             file_io = LocalFileIO(directory, Options({}))
@@ -417,11 +531,9 @@ class FileIOTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     file_io.copy_file("file:///src", "file:///dst", overwrite=False)
 
-            with patch.object(file_io, 'exists', return_value=True):
-                with patch.object(file_io, 'read_file_utf8', side_effect=OSError("Read error")):
-                    with self.assertRaises(OSError) as context:
-                        file_io.read_overwritten_file_utf8("file:///some/path")
-                    self.assertIn("Read error", str(context.exception))
+            with patch.object(file_io, 'new_input_stream', side_effect=OSError("Read error")):
+                with self.assertRaisesRegex(OSError, "Read error"):
+                    file_io.read_file_utf8("file:///some/path")
 
             # rename() catches OSError and returns False (consistent with Java implementation)
             mock_src_path = MagicMock(spec=Path)
@@ -589,7 +701,7 @@ class FileIOTest(unittest.TestCase):
             target_dir = os.path.join(temp_dir, "target_dir")
             normal_file = os.path.join(temp_dir, "normal_file.txt")
             
-            from pypaimon.filesystem.local_file_io import LocalFileIO
+            from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
             local_file_io = LocalFileIO(f"file://{temp_dir}", Options({}))
             os.makedirs(target_dir)
             self.assertFalse(
@@ -775,7 +887,7 @@ class GCSFileIOPathTest(unittest.TestCase):
 @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='64')
 class RangeReadSessionTest(unittest.TestCase):
     def test_automatic_oss_range_budget(self):
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         def capacity(limit, auto=True):
             session = RangeReadSession(limit, auto_oss=auto)
@@ -796,7 +908,7 @@ class RangeReadSessionTest(unittest.TestCase):
     @patch.dict(os.environ, PYPAIMON_TORCH_MAX_IDLE_STREAMS='1')
     def test_lower_idle_limit_is_shared_across_sessions(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         first, second = RangeReadSession(2), RangeReadSession(2)
         self.addCleanup(first.close)
@@ -811,7 +923,7 @@ class RangeReadSessionTest(unittest.TestCase):
     def test_low_fd_limit_leaves_room_for_active_reads(self):
         import resource
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         for limit, retained in ((64, 0), (128, 0), (130, 2)):
             with self.subTest(limit=limit), patch.object(resource, 'getrlimit', return_value=(limit, limit)):
@@ -825,10 +937,10 @@ class RangeReadSessionTest(unittest.TestCase):
                 session.close()
 
     @unittest.skipUnless(hasattr(os, 'fork'), 'requires fork')
-    @patch('pypaimon.common.range_read_session._idle_limit', lambda capacity: 64)
+    @patch('pypaimon.execution.python.common.range_read_session._idle_limit', lambda capacity: 64)
     def test_fork_drops_idle_files_from_other_sessions(self):
         import multiprocessing
-        from pypaimon.common import range_read_session
+        from pypaimon.execution.python.common import range_read_session
 
         parent = range_read_session.RangeReadSession(64)
         self.addCleanup(parent.close)
@@ -861,8 +973,8 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_small_batch_spans(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.options import FileIOOptions
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         mib = 1 << 20
         data = b''.join(bytes([i]) * (mib // 4) for i in range(36))
@@ -903,7 +1015,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_exclusive_checkout_eviction_and_close(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = MagicMock()
         io.new_input_stream.side_effect = lambda path: BytesIO(b'abc')
@@ -923,8 +1035,8 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_gap_uses_positive_payload_lengths(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.options import FileIOOptions
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
         data = bytes(range(100))
@@ -956,7 +1068,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_parallel_batches_reuse_streams_and_preserve_order(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
         session = RangeReadSession(2)
@@ -972,7 +1084,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_idle_stream_budget_is_shared_across_datasets(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         sessions = [RangeReadSession(64) for _ in range(4)]
         for session in sessions:
@@ -990,7 +1102,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_incomplete_span_is_not_reused(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
         session = RangeReadSession(2)
@@ -1004,8 +1116,8 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_hot_file_shares_batch_lanes(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.options import FileIOOptions
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({FileIOOptions.READ_COALESCE_MAX_GAP.key(): '0 b'}))
         hot = [('hot', 2 * i, 1) for i in range(32)]
@@ -1031,7 +1143,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_reuse_and_discard_failed_stream(self):
         from io import BytesIO
-        from pypaimon.common.range_read_session import RangeReadSession
+        from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
         session = RangeReadSession(2)

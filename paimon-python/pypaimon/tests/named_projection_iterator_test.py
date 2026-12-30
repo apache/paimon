@@ -23,10 +23,11 @@ import pytest
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.execution.native.read.table_read import NativeTableRead
+from pypaimon.execution.native.read import table_read as native_read_api
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.row.internal_row import InternalRow
+from pypaimon.common.read_projection import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -190,7 +191,7 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
     # The SDK has already resolved aliases and repeated columns. The user
     # column named rowkind shares a name with the transport column.
-    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
     cities = ['Hangzhou', None, None, 'Beijing']
     ids = [1, 2, 3, 4]
     batch = pa.record_batch([['+I', '-U', '+U', '-D'], cities, ids, ['web', None, None, 'api'],
@@ -205,11 +206,11 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
             closed.append(True)
 
     def converted(native_read, splits, **kwargs):
-        assert native_read._read.include_row_kind
-        assert kwargs == {'parallelism': 1, 'ordered': True}
+        assert native_read is read
+        assert kwargs == {'parallelism': 1, 'ordered': True, 'internal_rows': True}
         return batches()
 
-    with patch.object(NativeTableRead, 'read_batches', autospec=True, side_effect=converted) as native, \
+    with patch.object(native_read_api, 'read_batches', autospec=True, side_effect=converted) as native, \
             patch.object(PythonTableRead, '_create_split_read', side_effect=AssertionError('Python fallback')):
         iterator = read.to_iterator(splits)
         native.assert_not_called()
@@ -275,8 +276,8 @@ def test_variant_iterator_and_torch_rows_require_native(tmp_path, function, nest
     if mixed:
         projection['user_id'] = 'id'
     read = catalog.get_table('db.t').new_read_builder().with_projection(projection).new_read()
-    with patch.object(NativeTableRead, 'read_rows') as native, \
-            patch.object(PythonTableRead, 'read_rows', side_effect=AssertionError('Python Variant execution')):
+    with patch.object(native_read_api, 'read_rows') as native, \
+            patch.object(PythonTableRead, '_rows', side_effect=AssertionError('Python Variant execution')):
         with pytest.raises(RuntimeError, match='Variant extraction requires a compatible native reader'):
             list(read.to_iterator([]))
         native.assert_not_called()

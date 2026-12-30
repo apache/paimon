@@ -68,13 +68,15 @@ CALL sys.reset_consumer(
 
 ## clear_consumers
 
-To reset or delete consumer. Arguments:
+Delete stored progress for the consumer IDs selected by two regular expressions.
+Stop the affected readers first. Deleting a consumer removes its protection against
+[snapshot expiration](../consumer-id#clear-consumers).
 
-- `table`: the target table identifier. Cannot be empty.
-
-- `including_consumers`: consumers to be cleared.
-
-- `excluding_consumers`: consumers which not to be cleared.
+- `table` identifies the target table.
+- `including_consumers` matches the entire consumer ID. An omitted, empty or
+  whitespace-only pattern includes every ID.
+- `excluding_consumers` keeps matching IDs even when the inclusion pattern matches.
+  An omitted, empty or whitespace-only pattern excludes nothing.
 
 **Syntax**
 
@@ -99,19 +101,27 @@ CALL [catalog.]sys.clear_consumers('identifier', 'includingConsumers', 'excludin
 
 **Example**
 
+Inspect the stored positions before clearing any progress. Suppose the table has
+three consumers named `test_a`, `test_keep` and `prod`. The following filter removes
+only `test_a`. The exclusion protects `test_keep` and `prod` does not match the
+inclusion pattern.
+
 ```sql
-CALL sys.clear_consumers(`table` => 'default.T');
+SELECT consumer_id, next_snapshot_id FROM `default`.`T$consumers`;
 
-CALL sys.clear_consumers(`table` => 'default.T', including_consumers => 'myid.*');
-
-CALL sys.clear_consumers(table => 'default.T', including_consumers => '', excluding_consumers => 'myid1.*');
-
+-- Flink 1.19 and later
 CALL sys.clear_consumers(
-    table => 'default.T',
-    including_consumers => 'myid.*',
-    excluding_consumers => 'myid1.*'
+    `table` => 'default.T',
+    including_consumers => 'test_.*',
+    excluding_consumers => 'test_keep'
 );
+
+-- Equivalent positional call for Flink 1.18
+CALL sys.clear_consumers('default.T', 'test_.*', 'test_keep');
 ```
+
+Run the query again to verify which IDs remain. To change the next snapshot for
+one consumer, use [`reset_consumer`](#reset_consumer) with `next_snapshot_id`.
 
 ## query_service
 

@@ -15,6 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import split_bucket, split_deletions, split_rows, split_snapshot, split_streaming
+from pypaimon.table.source.split import is_native_split, split_files, split_partition
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
@@ -84,19 +87,19 @@ def _create_chunk_table(kind, tmp_path):
         for split in plan.splits():
             # Delete the first physical row in every main file. Sidecar files
             # inherit the anchor's DV through their aligned row-id group.
-            for file in split.files:
+            for file in split_files(split):
                 if not file.file_name.endswith('.parquet'):
                     continue
-                from pypaimon.read.split import DataSplit
-                one = DataSplit(files=[file], partition=split.partition, bucket=split.bucket,
+                from pypaimon.table.source.split import DataSplit
+                one = DataSplit(files=[file], partition=split_partition(split), bucket=split_bucket(split),
                                 raw_convertible=not de)
                 row = builder.with_projection(['id']).new_read().to_arrow([one]).to_pylist()[0]
                 expected = [candidate for candidate in expected if candidate['id'] != row['id']]
                 vector = BitmapDeletionVector()
                 vector.delete(0)
-                index_adds.append((tuple(split.partition.values), split.bucket,
+                index_adds.append((tuple(split_partition(split).values), split_bucket(split),
                                    PythonTableDeleteByRowId(table)._write_deletion_vector_index(
-                                       split.partition, split.bucket, {file.file_name: vector})))
+                                       split_partition(split), split_bucket(split), {file.file_name: vector})))
         commit = table.new_batch_write_builder().new_commit()
         try:
             commit.commit([CommitMessage(partition=partition, bucket=bucket, new_files=[],
@@ -143,14 +146,13 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
     if projection is not None:
         read_builder.with_projection(projection)
     assert all(
-        split.snapshot_id == plan.snapshot_id for split in plan.splits())
+        split_snapshot(split) == plan_snapshot_id(plan) for split in plan.splits())
     chunks = []
     for split in plan.splits():
-        if table.options.options.contains_key('incremental-between-timestamp'):
-            assert split.is_streaming
+        if table.options.contains_key('incremental-between-timestamp'):
+            assert split_streaming(split)
         if native:
-            assert getattr(split, '_native_split', None) is not None
-        if native:
+            assert is_native_split(split)
             with patch(
                     'pypaimon.execution.python.read.table_read.PythonTableRead._create_split_read',
                     side_effect=AssertionError('Python reader was used')):
@@ -158,11 +160,17 @@ def _chunks(table, seed, chunk_size=3, shard=None, predicate=None, projection=No
         else:
             rows = read_builder.new_read().to_arrow([split]).to_pylist()
         assert 0 < len(rows) <= chunk_size
-        assert split.merged_row_count() == len(rows)
+        # Chunk planning selects live positions. IndexedSplit, like Java,
+        # cannot infer the overlap of arbitrary ranges with an attached DV.
+        if any(file is not None for file in split_deletions(split) or ()):
+            assert split_rows(split) == len(rows)
+            assert split.merged_row_count() is None
+        else:
+            assert split.merged_row_count() == len(rows)
         if rows and 'p' in rows[0]:
             assert len({row['p'] for row in rows}) == 1
         chunks.append(sorted(rows, key=lambda row: row['id']))
-    return plan.snapshot_id, chunks
+    return plan_snapshot_id(plan), chunks
 
 
 def test_row_tracking_append_chunks(row_tracking_append_table):

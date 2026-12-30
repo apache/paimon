@@ -26,24 +26,25 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.table.source.plan import is_native_plan, plan_snapshot_id
+from pypaimon.write import commit_options
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup
-from pypaimon.write.commit_message import CommitMessage
+from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup, message_snapshot
+from pypaimon.table.sink import BatchCommitMessage
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class _RewriteResult:
-    update_messages: List[CommitMessage]
+    update_messages: List[BatchCommitMessage]
     rewritten_file_count: int
 
 
 def commit_updates_with_compaction_retry(
         table,
-        update_messages: Sequence[CommitMessage],
-        other_messages: Sequence[CommitMessage],
+        update_messages: Sequence[BatchCommitMessage],
+        other_messages: Sequence[BatchCommitMessage],
         *,
         num_partitions: Optional[int],
         ray_remote_args=None,
@@ -52,14 +53,14 @@ def commit_updates_with_compaction_retry(
     current_updates = list(update_messages)
     other_messages = list(other_messages)
     retry_count = 0
-    timeout_millis = table.options.commit_timeout()
+    timeout_millis = commit_options.commit_timeout(table.options)
     deadline = time.monotonic() + timeout_millis / 1000.0
     rewritten = False
-    rewrite_enabled = table.options.data_evolution_row_id_conflict_rewrite_max_size() > 0
+    rewrite_enabled = commit_options.rewrite_max_size(table.options) > 0
 
     # Ray performs the rebase below without the local driver's size limit.
     commit_table = table.copy_without_time_travel({
-        CoreOptions.DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE.key():
+        commit_options.DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE.key():
             "0 B",
     })
     base_snapshot_ids = _base_snapshot_ids(current_updates)
@@ -106,7 +107,7 @@ def commit_updates_with_compaction_retry(
                     # Share the budget without reverting the refreshed write
                     # schema to the schema of a historical scan snapshot.
                     current_table = current_table.copy_without_time_travel({
-                        CoreOptions.COMMIT_TIMEOUT.key(): '{} ms'.format(remaining_millis)})
+                        commit_options.COMMIT_TIMEOUT.key(): '{} ms'.format(remaining_millis)})
             if current_table is not commit_table:
                 commit_table = current_table
                 write_builder = commit_table.new_batch_write_builder().with_commit_user(
@@ -139,7 +140,7 @@ def commit_updates_with_compaction_retry(
 
         if (
                 time.monotonic() > deadline
-                or retry_count >= table.options.commit_max_retries()
+                or retry_count >= table.options.get(commit_options.COMMIT_MAX_RETRIES)
         ):
             raise conflict
 
@@ -182,7 +183,7 @@ def commit_updates_with_compaction_retry(
 
 def _rewrite_updates(
         table,
-        update_messages: List[CommitMessage],
+        update_messages: List[BatchCommitMessage],
         latest_snapshot,
         *,
         num_partitions: Optional[int],
@@ -204,13 +205,9 @@ def _rewrite_updates(
     return _RewriteResult(messages, plan.rewritten_file_count)
 
 
-def _base_snapshot_ids(update_messages: Sequence[CommitMessage]):
-    return {
-        message.check_from_snapshot
-        for message in update_messages
-        if message.check_from_snapshot is not None
-        and message.check_from_snapshot >= 0
-    }
+def _base_snapshot_ids(update_messages: Sequence[BatchCommitMessage]):
+    return {snapshot for snapshot in map(message_snapshot, update_messages)
+            if snapshot is not None and snapshot >= 0}
 
 
 def _check_commit_deadline(deadline):
@@ -227,28 +224,26 @@ def _rewrite_group(
         *,
         num_partitions: Optional[int],
         ray_remote_args=None,
-) -> List[CommitMessage]:
+) -> List[BatchCommitMessage]:
     import ray
 
     from pypaimon.ray.data_evolution_merge_join import (
         distributed_update_apply,
     )
     from pypaimon.ray.partitioning import _resolve_num_partitions
-    from pypaimon.read.datasource.ray_datasource import RayDatasource
-    from pypaimon.read.datasource.split_provider import (
-        PreResolvedSplitProvider,
-    )
+    from pypaimon.ray.datasource import RayDatasource
+    from pypaimon.ray.split_provider import PreResolvedSplitProvider
 
-    # Match the column order of the shuffle sentinel in distributed_update_apply.
-    splits = group.staged.splits()
     read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
-    provider = PreResolvedSplitProvider(
-        table,
-        splits,
-        read_type,
-    )
-    estimated_size_bytes = sum(split.file_size for split in splits)
-    estimated_num_rows = sum(split.row_count for split in splits)
+    provider = PreResolvedSplitProvider(table, group.staged, read_type)
+    splits = provider.read_input()
+    if is_native_plan(splits):
+        summary = splits.summary()
+        estimated_size_bytes = summary.total_file_size
+        estimated_num_rows = summary.estimated_row_count
+    else:
+        estimated_size_bytes = sum(s.file_size for s in splits)
+        estimated_num_rows = sum(s.row_count for s in splits)
     parallelism = max(1, min(
         _resolve_num_partitions(num_partitions, estimated_size_bytes), len(splits)))
     staged_updates = ray.data.read_datasource(
@@ -260,10 +255,10 @@ def _rewrite_group(
     messages, rewritten_rows, _ = distributed_update_apply(
         staged_updates,
         table,
-        group.columns,
+        provider.arrow_schema(),
         num_partitions=num_partitions,
         ray_remote_args=ray_remote_args,
-        base_snapshot_id=group.current.snapshot_id,
+        base_snapshot_id=plan_snapshot_id(group.current),
         estimated_size_bytes=estimated_size_bytes,
         estimated_num_rows=estimated_num_rows,
         scan_plan=group.current,
@@ -291,8 +286,8 @@ def _find_row_id_conflict(error) -> Optional[RowIdExistenceConflict]:
 
 def _retry_wait(table, retry_count: int) -> None:
     wait_millis = min(
-        table.options.commit_min_retry_wait() * (2 ** retry_count),
-        table.options.commit_max_retry_wait(),
+        commit_options.min_retry_wait(table.options) * (2 ** retry_count),
+        commit_options.max_retry_wait(table.options),
     )
     jitter = random.randint(0, max(1, int(wait_millis * 0.2)))
     time.sleep((wait_millis + jitter) / 1000.0)

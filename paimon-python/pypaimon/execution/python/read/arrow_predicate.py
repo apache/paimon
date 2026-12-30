@@ -25,7 +25,7 @@ from typing import Callable
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from pypaimon.common.transform_schema import _paimon_type_to_arrow
+from pypaimon.execution.python.common.transform_schema import _paimon_type_to_arrow
 
 # utf8_slice_codeunits needs an explicit integer stop on pyarrow 6
 _MAX_STOP = 2 ** 31 - 1
@@ -77,8 +77,23 @@ _DATE_EXTRACT = {
 }
 
 
+def compile_row_filter(rules):
+    if not rules:
+        return None
+    if len(rules) == 1:
+        return parse_predicate_to_batch_filter(rules[0])
+    # Java PredicateBuilder.and evaluates entries in their original order.
+    return _compile_batch_filter({
+        'kind': 'COMPOUND', 'function': 'AND',
+        'children': [json.loads(rule) for rule in rules],
+    })
+
+
 def parse_predicate_to_batch_filter(json_str: str) -> Callable[[pa.RecordBatch], pa.Array]:
-    data = json.loads(json_str)
+    return _compile_batch_filter(json.loads(json_str))
+
+
+def _compile_batch_filter(data):
     execute = _build_filter(data)
     validate = _build_filter(data, short_circuit=False)
     validated_schema = None
@@ -289,7 +304,7 @@ def _date_extract(name: str, field_ref: dict, batch: pa.RecordBatch) -> pa.Array
     that representation directly, including DATE32 values which cannot be
     cast to an Arrow microsecond timestamp or a Python datetime.
     """
-    from pypaimon.utils.temporal_utils import _signed
+    from pypaimon.execution.python.utils.temporal_utils import _signed
     stored = field_ref.get('type')
     if not isinstance(stored, str):
         raise ValueError("Calendar transform field needs a DATE or TIMESTAMP type")
@@ -337,7 +352,7 @@ def _date_extract(name: str, field_ref: dict, batch: pa.RecordBatch) -> pa.Array
 
 
 def _calendar_field(name, day, millis):
-    from pypaimon.utils.temporal_utils import _epoch_day_to_date
+    from pypaimon.execution.python.utils.temporal_utils import _epoch_day_to_date
     year, month, date = _epoch_day_to_date(day)
     weekday = (day + 3) % 7
     if name == 'YEAR':
@@ -823,7 +838,7 @@ def _apply_leaf_function(function: str, value_array: pa.Array, literals: list, b
         raw = literals[0]
         if raw is None:
             return pa.array([False] * batch_len, type=pa.bool_())
-        from pypaimon.common.predicate import Like
+        from pypaimon.execution.python.read.predicate import Like
         pattern = Like._sql_like_to_regex(raw)
         return _null_as_false(
             pc.match_substring_regex(value_array, f"^{pattern}$"))

@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.tests.commit_utils import python_commit
+from pypaimon.table.source.split import split_files
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 import datetime
 import glob
 import os
@@ -38,6 +40,7 @@ from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.write.postpone_bucket import PostponeBucketPlan, PostponeBucketPlanner
 from pypaimon.write.table_write import TableWrite
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.row_key_extractor import create_row_key_extractor
@@ -542,7 +545,7 @@ class TableWriteTest(unittest.TestCase):
 
         self.assertEqual([{'id': 1, 'value': 3}], self._read_sorted(table, 'id').to_pylist())
         splits = table.new_read_builder().new_scan().plan().splits()
-        self.assertEqual(3, max(file.max_sequence_number for split in splits for file in split.files))
+        self.assertEqual(3, max(file.max_sequence_number for split in splits for file in split_files(split)))
         self.assertEqual(value, selected.table_schema.options[selector])
 
     def test_write_row_append_only_partitioned_table(self):
@@ -917,11 +920,10 @@ class TableWriteTest(unittest.TestCase):
             PostponeFixedBucketBatchTableWrite,
             PostponeFixedBucketWriteBuilder,
         )
-        from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
         self.assertIsInstance(
             write_builder, PostponeFixedBucketWriteBuilder)
         self.assertIsInstance(
-            table_write, (PostponeFixedBucketBatchTableWrite, NativePostponeFixedBucketTableWrite))
+            table_write, PostponeFixedBucketBatchTableWrite)
         table_commit = write_builder.new_commit()
         table_write.write_arrow(expect)
         commit_messages = table_write.prepare_commit()
@@ -933,7 +935,7 @@ class TableWriteTest(unittest.TestCase):
         self.assertTrue(os.path.exists(self.warehouse + "/default.db/test_postpone/snapshot/snapshot-1"))
         self.assertTrue(os.path.exists(self.warehouse + "/default.db/test_postpone/manifest"))
         self.assertEqual(len(glob.glob(self.warehouse + "/default.db/test_postpone/manifest/*")), 3)
-        self.assertEqual({2}, {message.total_buckets for message in commit_messages})
+        self.assertEqual({2}, {message.total_buckets for message in python_messages(commit_messages)})
         self.assertEqual(
             1,
             len(glob.glob(
@@ -1036,8 +1038,8 @@ class TableWriteTest(unittest.TestCase):
         }, schema=self.pk_pa_schema)
 
         messages = self._commit_arrow(table, expected)
-        self.assertEqual({-2}, {message.bucket for message in messages})
-        files = [file for message in messages for file in message.new_files]
+        self.assertEqual({-2}, {message.bucket for message in python_messages(messages)})
+        files = [file for message in messages for file in message_files(message)]
         self.assertEqual(1, len(files))
         self.assertIn('/bucket-postpone/', files[0].file_path)
         self.assertTrue(table.file_io.exists(files[0].file_path))
@@ -1066,7 +1068,7 @@ class TableWriteTest(unittest.TestCase):
             messages = write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(1, total_buckets[('small',)])
             self.assertEqual(3, total_buckets[('large',)])
@@ -1077,8 +1079,6 @@ class TableWriteTest(unittest.TestCase):
         )
 
     def test_postpone_size_inference_matches_java_binary_row(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         pa_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             pa.field('key', pa.string(), nullable=False),
@@ -1101,13 +1101,14 @@ class TableWriteTest(unittest.TestCase):
 
         planner = PostponeBucketPlanner(
             table, known_num_buckets={})
-        stats = planner.input_partition_stats(data)
-        self.assertEqual((1000, 32000), stats[()])
-        self.assertEqual(2, planner.plan(stats).num_buckets(()))
+        stats = planner.input_statistics(data)
+        self.assertEqual({'row_count': [1000], 'data_size': [32000]}, stats.to_pydict())
+        plan = planner.plan(stats)
+        self.assertEqual(2, PostponeBucketPlan(plan).num_buckets(()))
+        writer = table.new_postpone_fixed_bucket_write_builder().with_bucket_plan(plan).new_write()
+        writer.close()
 
     def test_postpone_stats_skip_known_partitions(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         table = self._create_postpone_table(
             'default.test_postpone_skip_known_stats',
             pa_schema=self.postpone_pa_schema,
@@ -1124,12 +1125,10 @@ class TableWriteTest(unittest.TestCase):
             known_num_buckets={('known',): 2}
         )
 
-        self.assertEqual(
-            {('new',)}, set(planner.input_partition_stats(data)))
+        self.assertEqual(['new'], planner.input_statistics(data).column(0).to_pylist())
 
     def test_postpone_size_inference_supports_java_type_surface(self):
         from pypaimon.data.generic_variant import GenericVariant
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
 
         variant = GenericVariant.from_python(None)
         variant_type = pa.struct([
@@ -1164,11 +1163,10 @@ class TableWriteTest(unittest.TestCase):
 
         planner = PostponeBucketPlanner(
             table, known_num_buckets={})
-        self.assertEqual((1, 176), planner.input_partition_stats(data)[()])
+        stats = planner.input_statistics(data)
+        self.assertEqual({'row_count': [1], 'data_size': [176]}, stats.to_pydict())
 
     def test_postpone_size_inference_supports_nested_vector(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
-
         pa_schema = pa.schema([
             pa.field('id', pa.int32(), nullable=False),
             ('embeddings', pa.list_(pa.list_(pa.float32(), 2))),
@@ -1185,10 +1183,10 @@ class TableWriteTest(unittest.TestCase):
 
         planner = PostponeBucketPlanner(
             table, known_num_buckets={})
-        self.assertEqual((1, 80), planner.input_partition_stats(data)[()])
+        stats = planner.input_statistics(data)
+        self.assertEqual({'row_count': [1], 'data_size': [80]}, stats.to_pydict())
 
     def test_postpone_default_bucket_function_matches_java(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
         from pypaimon.execution.python.write.row_key_extractor import (
             PostponeFixedBucketRowKeyExtractor,
         )
@@ -1329,7 +1327,7 @@ class TableWriteTest(unittest.TestCase):
                 'value': ['x' * 500],
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({3}, {message.total_buckets for message in messages})
+            self.assertEqual({3}, {message.total_buckets for message in python_messages(messages)})
             commit.commit(messages)
 
         self.assertEqual(
@@ -1356,7 +1354,7 @@ class TableWriteTest(unittest.TestCase):
                 'value': ['x'] * 8,
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({8}, {message.total_buckets for message in messages})
+            self.assertEqual({8}, {message.total_buckets for message in python_messages(messages)})
             commit.commit(messages)
 
         self.assertEqual(
@@ -1394,7 +1392,7 @@ class TableWriteTest(unittest.TestCase):
             messages = write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(8, total_buckets[('rows',)])
             self.assertEqual(8, total_buckets[('mixed',)])
@@ -1403,10 +1401,6 @@ class TableWriteTest(unittest.TestCase):
         self.assertEqual(16, self._read_sorted(table, 'id').num_rows)
 
     def test_postpone_target_row_num_uses_only_new_input(self):
-        from pypaimon.write.postpone_bucket import (
-            PostponeBucketPlanner,
-        )
-
         table = self._create_postpone_table(
             'default.test_postpone_existing_row_count',
             partition_keys=['dt'],
@@ -1421,19 +1415,12 @@ class TableWriteTest(unittest.TestCase):
             self.pk_expected.schema.get_field_index('dt'), self.pk_expected.schema.field('dt'),
             pa.array(['p'] * self.pk_expected.num_rows))
         pending = self._commit_arrow(table, staged)
-        self.assertEqual({-2}, {message.bucket for message in pending})
-        append_planner = PostponeBucketPlanner(table)
-        append_plan = append_planner.plan({('p',): (1, 10)})
-        self.assertEqual(1, append_plan.num_buckets(('p',)))
-
-        overwrite_planner = PostponeBucketPlanner(
-            table,
-            known_num_buckets={}
-        )
-        overwrite_plan = overwrite_planner.plan(
-            {('p',): (1, 10)}
-        )
-        self.assertEqual(1, overwrite_plan.num_buckets(('p',)))
+        self.assertEqual({-2}, {message.bucket for message in python_messages(pending)})
+        batch = staged.slice(0, 1).to_batches()[0]
+        for known in (None, {}):
+            planner = PostponeBucketPlanner(table, known_num_buckets=known)
+            plan = planner.plan(planner.input_statistics(batch))
+            self.assertEqual(1, PostponeBucketPlan(plan).num_buckets(('p',)))
 
     def test_postpone_worker_bucket_plan_mismatch_fails_commit(self):
         table = self._create_postpone_table(
@@ -1460,8 +1447,8 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.postpone_pa_schema))
             small_messages = small_write.prepare_commit()
             large_messages = large_write.prepare_commit()
-            self.assertEqual({1}, {m.total_buckets for m in small_messages})
-            self.assertEqual({3}, {m.total_buckets for m in large_messages})
+            self.assertEqual({1}, {m.total_buckets for m in python_messages(small_messages)})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(large_messages)})
             with self.assertRaisesRegex(RuntimeError, 'Total buckets'):
                 commit.commit(small_messages + large_messages)
         finally:
@@ -1496,11 +1483,11 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.postpone_pa_schema))
             messages = (
                 small_write.prepare_commit() + large_write.prepare_commit())
-            self.assertEqual({1, 3}, {m.total_buckets for m in messages})
+            self.assertEqual({1, 3}, {m.total_buckets for m in python_messages(messages)})
             paths = [
                 file.external_path or file.file_path
                 for message in messages
-                for file in message.new_files
+                for file in message_files(message)
             ]
 
             with self.assertRaisesRegex(RuntimeError, 'Total buckets'):
@@ -1513,8 +1500,6 @@ class TableWriteTest(unittest.TestCase):
             commit.close()
 
     def test_postpone_overwrite_allows_bucket_rescale(self):
-        from pypaimon.write.postpone_bucket import PostponeBucketPlan
-
         table = self._create_postpone_table(
             'default.test_postpone_overwrite_rescale',
             pa_schema=self.postpone_pa_schema,
@@ -1539,7 +1524,7 @@ class TableWriteTest(unittest.TestCase):
                 'id': [2], 'dt': ['p'], 'value': ['new'],
             }, schema=self.postpone_pa_schema))
             messages = write.prepare_commit()
-            self.assertEqual({3}, {m.total_buckets for m in messages})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(messages)})
             commit.commit(messages)
         finally:
             write.close()
@@ -1572,7 +1557,6 @@ class TableWriteTest(unittest.TestCase):
         copied_table = table.copy({
             'postpone.batch-write-fixed-bucket.max-parallelism': 3,
         })
-        from pypaimon.write.postpone_bucket import PostponeBucketPlanner
 
         planner = PostponeBucketPlanner(copied_table)
         plan = planner.plan({('p2',): (1, 10)})
@@ -1626,7 +1610,7 @@ class TableWriteTest(unittest.TestCase):
             messages = second_write.prepare_commit()
             total_buckets = {
                 tuple(message.partition): message.total_buckets
-                for message in messages
+                for message in python_messages(messages)
             }
             self.assertEqual(2, total_buckets[(7, day)])
             self.assertEqual(3, total_buckets[(8, day)])
@@ -1664,7 +1648,7 @@ class TableWriteTest(unittest.TestCase):
             }, schema=self.pk_pa_schema))
             messages = fixed_write.prepare_commit()
             # Legacy -2 files do not define a real bucket count.
-            self.assertEqual({2}, {m.total_buckets for m in messages})
+            self.assertEqual({2}, {m.total_buckets for m in python_messages(messages)})
             fixed_commit.commit(messages)
 
         scanner = PythonTableScan(fixed.new_read_builder().new_scan())._file_scanner()
@@ -1766,13 +1750,13 @@ class TableWriteTest(unittest.TestCase):
 
             messages_two = write_two.prepare_commit()
             messages_three = write_three.prepare_commit()
-            self.assertEqual({2}, {m.total_buckets for m in messages_two})
-            self.assertEqual({3}, {m.total_buckets for m in messages_three})
+            self.assertEqual({2}, {m.total_buckets for m in python_messages(messages_two)})
+            self.assertEqual({3}, {m.total_buckets for m in python_messages(messages_three)})
 
             losing_paths = [
                 file.external_path or file.file_path
                 for message in messages_three
-                for file in message.new_files
+                for file in message_files(message)
             ]
             self.assertTrue(all(
                 table_three_buckets.file_io.exists(path)
@@ -1821,7 +1805,7 @@ class TableWriteTest(unittest.TestCase):
             data_paths = [
                 file.external_path or file.file_path
                 for message in messages
-                for file in message.new_files
+                for file in message_files(message)
             ]
             uncertain_error = TimeoutError('lost commit response')
             file_store_commit = python_commit(commit).file_store_commit
@@ -2210,8 +2194,8 @@ class TableWriteTest(unittest.TestCase):
         # Set target just above single chunk nbytes so best_split=1 every time
         target = sample.nbytes + 1
 
-        options = CoreOptions.copy(table.options)
-        options.set(CoreOptions.TARGET_FILE_SIZE, str(target))
+        options = CoreOptions(table.options.copy())
+        options.set(py_options.TARGET_FILE_SIZE, str(target))
         writer = AppendOnlyDataWriter(
             table=table, partition=(), bucket=0,
             max_seq_number=0, options=options,

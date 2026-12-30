@@ -23,7 +23,8 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.python.read.scanner.data_evolution_split_generator import (DataEvolutionSplitGenerator)
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.common.options import CoreOptions
+from pypaimon.execution.python.table_paths import PythonTablePaths
 from pypaimon.utils.range import Range
 
 
@@ -118,22 +119,14 @@ class SplitByRowIdEquivalenceTest(unittest.TestCase):
 
 
 class SplitOrderTest(unittest.TestCase):
-    class _Options:
-        options = {}
-
-        def data_file_path_directory(self, default=None):
-            return default
-
     class _Table:
         table_path = '/table'
-        options = None
+        options = CoreOptions.from_dict({})
+
+        partition_keys_fields = []
 
         def path_factory(self):
-            return FileStorePathFactory(
-                self.table_path, [], '__DEFAULT_PARTITION__', 'parquet',
-                'data-', 'changelog-', False, False, 'zstd')
-
-    _Table.options = _Options()
+            return PythonTablePaths(self)
 
     @staticmethod
     def _entry(name, sequence, first_row_id=0, external_path=None):

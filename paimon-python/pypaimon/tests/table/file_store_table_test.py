@@ -71,7 +71,7 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_raises_error_when_changing_bucket(self):
         """Test copy method raises ValueError when trying to change bucket number."""
         # Get current bucket value
-        current_bucket = self.table.options.bucket()
+        current_bucket = self.table.options.get(CoreOptions.BUCKET)
 
         # Try to change bucket number to a different value
         new_bucket_value = current_bucket + 1
@@ -108,7 +108,7 @@ class FileStoreTableTest(unittest.TestCase):
     def test_copy_without_time_travel_preserves_resolved_schema(self):
         current_schema = self.table.table_schema
         with mock.patch(
-                "pypaimon.table.file_store_table.FileStoreTable._try_time_travel",
+                "pypaimon.execution.python.file_store_table.FileStoreTable._try_time_travel",
                 side_effect=AssertionError("must not resolve time travel again")):
             copied_table = self.table.copy_without_time_travel({
                 CoreOptions.SCAN_MODE.key(): "from-snapshot",
@@ -257,9 +257,9 @@ class FileStoreTableTest(unittest.TestCase):
         self.assertIn("pure numeric", str(context.exception))
 
     def test_branch_manager_with_catalog_loader(self):
-        from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
+        from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         env = CatalogEnvironment(identifier=self.table.identifier, catalog_loader=mock.Mock(),
                                  supports_version_management=True)

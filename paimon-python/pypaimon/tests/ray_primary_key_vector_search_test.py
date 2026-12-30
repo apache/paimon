@@ -25,6 +25,7 @@ import pytest
 
 ray = pytest.importorskip("ray")
 
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.catalog.catalog_factory import CatalogFactory
 from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
 from pypaimon.execution.python.read.search.primary_key_batch_vector_read import BatchPrimaryKeyVectorRead
@@ -274,7 +275,7 @@ def _append_vector(table, key, level=0):
     with closing(write_builder.new_write()) as writer, closing(write_builder.new_commit()) as commit:
         writer.write_arrow(pa.table({"id": pa.array([key], type=pa.int32()),
                                      "embedding": pa.array([QUERIES[0]], type=pa.list_(pa.float32(), 4))}))
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         if level > 0:
             # A metadata-only upgrade keeps the file's APPEND source.
             for message in messages:
@@ -626,7 +627,7 @@ def test_mixed_index_and_raw_buckets_share_persisted_metric(table, ray_cluster, 
 
 
 def _retry_at_snapshot(context, item):
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
     operation, original_item, marker, snapshot_id = item
     assert TimeTravelUtil.resolve_snapshot(context[0]).id == snapshot_id
@@ -641,7 +642,7 @@ def _retry_at_snapshot(context, item):
 @pytest.mark.parametrize("batch", [False, True])
 def test_task_retry_does_not_resolve_latest_snapshot(table, ray_cluster, tmp_path, batch):
     from contextlib import closing
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
     request = (batch_builder if batch else builder)(table, options={"ivf.refine_factor": "2"})
     plan = request.new_vector_search_scan().scan()
@@ -681,7 +682,7 @@ def batch_builder(table, queries=None, limit=2, options=None):
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("raw", [False, True])
 def test_unified_index_options_match_legacy_search(table, ray_cluster, batch, raw):
-    overrides = {key: None for key in table.options.options.to_map()
+    overrides = {key: None for key in table.options.to_map()
                  if key.startswith("pk-vector.") or ".pk-vector." in key}
     overrides.update({"global-index.ivf-flat.index-columns": "embedding",
                       "fields.embedding.index-options": '{"refine_factor":2,"metric":"l2"}'})
@@ -798,7 +799,8 @@ def test_batch_refinement_reads_candidate_union_once(table):
 
 
 def test_batch_keeps_each_query_global_refinement_budget(table):
-    from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition, _partition_bytes
+    from pypaimon.execution.python.read.search.primary_key_splits import _partition_bytes
+    from pypaimon.table.source.primary_key_scored_result import PrimaryKeySearchPosition
 
     plan = two_bucket_plan(table)
     reader = batch_builder(table, queries=QUERIES[:2], limit=1,
@@ -993,7 +995,7 @@ def test_ray_dataset_matches_arrow_lookup(table, ray_cluster, execution, batch, 
 
 def test_ray_dataset_defers_pk_lookup_to_workers(table, ray_cluster, tmp_path):
     pytest.importorskip("paimon_vindex")
-    from pypaimon.filesystem.local_file_io import LocalFileIO
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 
     marker = tmp_path / "lookup-pids"
 

@@ -17,6 +17,9 @@
 
 """Deletion-vector locations must survive writes, further deletes and time travel."""
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.tests.split_utils import split_deletions
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import os
 import subprocess
@@ -103,9 +106,38 @@ def _read(table, planner, snapshot_id, expected):
     builder = table.new_read_builder()
     # Direct invocation makes a native planning error fail rather than fall back.
     plan = native_plan(table) if planner == 'native' else builder.new_scan().plan()
-    assert plan.snapshot_id == snapshot_id
+    assert plan_snapshot_id(plan) == snapshot_id
     assert sorted(builder.new_read().to_arrow(plan.splits()).column('k').to_pylist()) == expected
     return plan
+
+
+@pytest.mark.python_only
+@pytest.mark.parametrize('redirect_data', [False, True])
+def test_table_index_preserves_encoded_warehouse_uri(tmp_path, redirect_data):
+    catalog = CatalogFactory.create({
+        'warehouse': (tmp_path / 'warehouse space').as_uri(), 'native.enabled': False})
+    catalog.create_database('db', True)
+    schema = pa.schema([('k', pa.int64())])
+    options = {
+        'bucket': '-1', 'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+        'deletion-vectors.enabled': 'true', 'index-file-in-data-file-dir': 'false'}
+    if redirect_data:
+        options['data-file.path-directory'] = str(tmp_path / 'data')
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(schema, options=options), False)
+    table = catalog.get_table('db.t')
+    builder = table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.table({'k': [0, 1]}, schema=schema))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    _delete(table, [0])
+    _read(table, 'python', 2, [1])
+    _delete(table, [1])
+    _read(table, 'python', 3, [])
+    _read(table, 'python', 2, [1])
 
 
 @pytest.mark.parametrize('planner', _PLANNERS)
@@ -141,7 +173,7 @@ def test_delete_paths_preserve_repeated_deletes_and_historical_reads(tmp_path, p
             decoy.write_bytes(b'not an external deletion vector')
     plan = _read(table, planner, 2, [1, 3])
     assert all(table.file_io.exists(dv.dv_index_path) for split in plan.splits()
-               for dv in split.data_deletion_files if dv is not None)
+               for dv in split_deletions(split) if dv is not None)
     _delete(table, [1])
     _read(table, planner, 3, [3])
     _read(table, planner, 2, [1, 3])
@@ -160,7 +192,7 @@ def test_bucket_dv_requires_java_directory(tmp_path, planner, wrong_directory):
     partition = tuple(entry.partition.values)
     path = factory.bucket_index_path(partition, entry.bucket, file)
     wrong_parent = (factory.index_path() if wrong_directory == 'table-index'
-                    else factory.bucket_path(partition, entry.bucket))
+                    else f"{factory.root()}/p=a/b/bucket-{entry.bucket}")
     wrong_path = wrong_parent + '/' + file.file_name
     with table.file_io.new_input_stream(path) as stream:
         data = stream.read()
@@ -192,7 +224,8 @@ def test_floating_bucket_dv_does_not_search_python_directory(tmp_path, file_uri,
     partition = tuple(entry.partition.values)
     file = replace(entry.index_file, external_path=None)
     canonical = factory.bucket_index_path(partition, entry.bucket, file)
-    python_path = factory.bucket_path(partition, entry.bucket) + '/' + file.file_name
+    python_path = f"{factory.root()}/p={partition[0]}/bucket-{entry.bucket}/{file.file_name}"
+    assert python_path != canonical
     with table.file_io.new_input_stream(canonical) as stream:
         data = stream.read()
     table.file_io.delete_quietly(canonical)
@@ -211,7 +244,7 @@ def test_explicit_abort_removes_uncommitted_dv_from_its_actual_directory(tmp_pat
     _delete(table, [0])
     builder = table.new_batch_write_builder()
     messages = builder.new_update().delete_by_row_id([1])
-    uncommitted = [entry for message in messages for entry in message.index_adds]
+    uncommitted = [entry for message in python_messages(messages) for entry in message.index_adds]
     assert uncommitted
     files_before = set(tmp_path.rglob('index-*'))
     builder.new_commit().abort(messages)
@@ -343,14 +376,14 @@ def test_java_legacy_bucket_dv_without_external_path(tmp_path, planner, value, p
     datetime(2026, 9, 16, 4, 0, 0, 120000, tzinfo=timezone(timedelta(hours=8))),
 ])
 @pytest.mark.parametrize('legacy', [False, True])
-def test_ltz_canonical_partition_normalizes_timezone(tmp_path, monkeypatch, local_zone, type_name, value, legacy):
-    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
-    catalog.create_database('db', True)
-    catalog.create_table('db.t', Schema.from_pyarrow_schema(
-        pa.schema([('p', pa.timestamp('ms', tz='UTC'))]), partition_keys=['p'],
-        options={'partition.legacy-name': str(legacy).lower()}), False)
-    factory = catalog.get_table('db.t').path_factory()
-    factory.partition_types = [AtomicType(type_name)]
+def test_ltz_canonical_partition_normalizes_timezone(monkeypatch, local_zone, type_name, value, legacy):
+    from pypaimon.execution.python.table_paths import PythonTablePaths
+    from pypaimon.common.options import CoreOptions
+    from pypaimon.schema.data_types import DataField
+    options = CoreOptions.from_dict({'partition.legacy-name': str(legacy).lower()})
+    from types import SimpleNamespace
+    factory = PythonTablePaths(SimpleNamespace(
+        table_path='/table', options=options, partition_keys_fields=[DataField(0, 'p', AtomicType(type_name))]))
     # Naive LTZ values represent UTC, just as GenericRow serialization does.
     with monkeypatch.context() as context:
         context.setenv('TZ', local_zone)
@@ -362,7 +395,7 @@ def test_ltz_canonical_partition_normalizes_timezone(tmp_path, monkeypatch, loca
                 expected = '2026-09-15 20%3A00%3A00.120'
             else:
                 expected = '2026-09-16 04%3A00%3A00.120'
-            assert factory.relative_bucket_path((value,), 2, True) == 'p=' + expected + '/bucket-2'
+            assert factory.relative_bucket_path((value,), 2) == 'p=' + expected + '/bucket-2'
         finally:
             context.undo()
             system_time.tzset()
@@ -403,6 +436,7 @@ _check_java_bucket_dv(
 
 def _check_java_bucket_dv(tmp_path, planner, value, partition_type, canonical_name, legacy_partition_name):
     table = _table(tmp_path, 'bucket', value, partition_type, legacy_partition_name)
+    assert table.path_factory().relative_bucket_path((value,), 2) == 'p=' + canonical_name + '/bucket-2'
     _delete(table, [0])
     old = _entries(table, 2)[0]
     canonical_path = str(Path(table.table_path) / ('p=' + canonical_name) / ('bucket-' + str(old.bucket)) /
@@ -435,7 +469,7 @@ def _check_java_bucket_dv(tmp_path, planner, value, partition_type, canonical_na
             stream.write(b'not the requested floating partition')
     plan = _read(table, planner, 3, [1, 2, 3])
     paths = [dv.dv_index_path for split in plan.splits()
-             for dv in split.data_deletion_files or [] if dv is not None]
+             for dv in split_deletions(split) or [] if dv is not None]
     assert paths == [canonical_path]
     _delete(table, [1])
     _read(table, planner, 4, [2, 3])
@@ -458,7 +492,7 @@ def test_typed_partition_paths_follow_partition_key_order(tmp_path, legacy_parti
         options={'partition.legacy-name': str(legacy_partition_name).lower()}), False)
     factory = catalog.get_table('db.t').path_factory()
     partition = (0.1, datetime(2026, 9, 15, 12), date(1970, 1, 2), time(12, 34, 56, 120000), Decimal('0E-9'))
-    assert factory.relative_bucket_path(partition, 2, True) == (
+    assert factory.relative_bucket_path(partition, 2) == (
         'p%2Fq=0.1/' + expected + '/d=0.000000000/bucket-2')
 
 

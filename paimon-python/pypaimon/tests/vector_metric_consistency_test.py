@@ -30,7 +30,7 @@ from pypaimon.execution.python.read.search.vector_search_read import (
     DataEvolutionVectorRead,
     _raw_search_metric,
 )
-from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon.tests.vector_search_filter_test import (
     _StubTable, _entry, _field, _install_raw_vector_read_builder)
 from pypaimon.table.source.vector_search_split import IndexVectorSearchSplit, RawVectorSearchSplit
@@ -41,6 +41,59 @@ from pypaimon.tests.data_evolution_test_helpers import BatchModeMixin, DataEvolu
 def _scores(result):
     getter = result.score_getter()
     return {row_id: getter(row_id) for row_id in result.results()}
+
+
+@pytest.mark.execution_defaults
+@pytest.mark.parametrize('family', ['ivf-flat', 'lumina', 'lumina-vector-ann'])
+@pytest.mark.parametrize('batch', [False, True])
+def test_partition_pruning_keeps_metric_from_scan_snapshot(tmp_path, family, batch):
+    from pypaimon import CatalogFactory
+    from pypaimon.execution.python.globalindex.lumina.lumina_index_meta import LuminaIndexMeta
+    from pypaimon.globalindex import GlobalIndexBuilder
+    from pypaimon.tests.index import sorted_index_build_test as indexes
+    from pypaimon.tests.search_task_execution_test import MapExecutor
+
+    vindex = pytest.importorskip('paimon_vindex')
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('pt', pa.int32()), ('embedding', pa.list_(pa.float32(), 2))])
+    table = indexes._create(catalog, schema=schema, partitioned=True, options={'vector-index.search-mode': 'full'})
+    indexes._append(table, [{'id': 0, 'pt': 0, 'embedding': [1., 0.]}], schema)
+    messages = GlobalIndexBuilder(table, 'embedding', 'ivf-flat', options={
+        'ivf-flat.nlist': '1', 'ivf-flat.distance.metric': 'cosine'}).build()
+    if family != 'ivf-flat':
+        # Only the serialized Lumina metadata is needed. The ANN payload must never be searched.
+        for file in indexes._message_files(messages):
+            file.index_type = family
+            file.global_index_meta.index_meta = LuminaIndexMeta(
+                {'distance.metric': 'cosine', 'index.dimension': '2'}).serialize()
+    indexes._commit(table, messages)
+    indexes._append(table, [
+        {'id': 1, 'pt': 1, 'embedding': [0.2, 0.]},
+        {'id': 2, 'pt': 1, 'embedding': [1., 0.2]},
+    ], schema)
+    predicate = table.new_read_builder().new_predicate_builder().equal('pt', 1)
+    builder = (table.new_batch_vector_search_builder().with_query_vectors([[1., 0.]] * 2) if batch else
+               table.new_vector_search_builder().with_query_vector([1., 0.]))
+    builder = builder.with_vector_column('embedding').with_limit(1).with_filter(predicate)
+    plan = builder.new_vector_search_scan().scan()
+    split, = plan.splits()
+    assert isinstance(split, RawVectorSearchSplit)
+    assert split.index_type == family
+    assert table.drop_global_index('embedding', family) == 1
+
+    def run_tasks(tasks, ordered=False):
+        for ordinal, task in enumerate(tasks):
+            yield ordinal, task.execute()
+
+    with patch.object(vindex.VectorIndexReader, 'optimize_for_search', side_effect=AssertionError('ANN search')):
+        for executor in (None, MapExecutor(run_tasks)):
+            if batch:
+                results = builder.new_batch_vector_search_read().read_batch_plan(plan, executor)
+            else:
+                results = [builder.new_vector_search_read().read_plan(plan, executor)]
+            # Both L2 and inner product would rank row 2 first.
+            assert [_scores(result) for result in results] == [{1: 1.0}] * (2 if batch else 1)
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -292,9 +345,9 @@ class VectorMetricResolutionTest(unittest.TestCase):
                         options = {'pk-vector.index.columns': 'embedding',
                                    'fields.embedding.pk-vector.index.type': 'ivf-flat',
                                    'fields.embedding.pk-vector.index.options': json.dumps({key: 'COSINE'})}
-                        self.table.options.options.to_map().clear()
+                        self.table.options.to_map().clear()
                         if scope == 'table':
-                            self.table.options.options.to_map().update(options)
+                            self.table.options.to_map().update(options)
                         reader = self._reader(options if scope == 'query' else {}, batch)
                         results = reader.read_batch([split]) if batch else [reader.read([split])]
                         self.assertEqual([{0: 1.0}], [_scores(result) for result in results])
@@ -314,7 +367,7 @@ class VectorMetricResolutionTest(unittest.TestCase):
         from pypaimon.execution.python.read.search.primary_key_vector_read import PrimaryKeyVectorRead
         from pypaimon.table.row.generic_row import GenericRow
 
-        self.table.options.options.to_map().update({
+        self.table.options.to_map().update({
             'pk-vector.index.columns': 'embedding',
             'fields.embedding.pk-vector.index.type': 'ivf-flat',
             'fields.embedding.pk-vector.index.options': '{"metric":"cosine"}',
@@ -342,7 +395,7 @@ class VectorMetricResolutionTest(unittest.TestCase):
     def test_known_families_ignore_other_columns_metric(self):
         for kind in ('ivf-flat', 'lumina', 'lumina-vector-ann'):
             with self.subTest(index_type=kind):
-                self.table.options.options.to_map()['fields.other.metric'] = 'l2'
+                self.table.options.to_map()['fields.other.metric'] = 'l2'
                 self.assertEqual('inner_product', _raw_search_metric(
                     self.table, self.column, {'fields.other.metric': 'cosine'}, kind))
                 self.assertEqual('cosine', _raw_search_metric(
@@ -388,6 +441,22 @@ class VectorMetricResolutionTest(unittest.TestCase):
         native.optimize_for_search.assert_not_called()
         native.close.assert_called_once_with()
         self.table.file_io.new_input_stream.return_value.close.assert_called_once_with()
+
+    def test_filtered_lumina_search_uses_persisted_l2_without_opening_the_index(self):
+        _install_raw_vector_read_builder(self.table, 'embedding', {0: [1.0], 1: [3.0]})
+        self.table.file_io = Mock()
+        for kind in ('lumina', 'lumina-vector-ann'):
+            entry = _entry(None, 1, kind, 'vectors.index', 0, 1)
+            entry.index_file.global_index_meta.index_meta = b'{"index.dimension":"1","distance.metric":"l2"}'
+            split = IndexVectorSearchSplit(0, 1, [entry.index_file])
+            for batch in (False, True):
+                with self.subTest(kind=kind, batch=batch):
+                    reader = self._reader(batch=batch)
+                    reader._filter = Mock()
+                    with patch.object(reader, '_scalar_index_result', return_value=None):
+                        results = reader.read_batch([split]) if batch else [reader.read([split])]
+                    self.assertEqual([[0]], [list(result.results()) for result in results])
+        self.table.file_io.new_input_stream.assert_not_called()
 
     def test_lumina_open_closes_stream_on_interrupt(self):
         from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta

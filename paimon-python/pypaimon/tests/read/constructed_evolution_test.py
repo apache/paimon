@@ -62,7 +62,7 @@ def test_large_list_constructed_strings_use_native_read(
     # only the logical type and preserving the old physical data files.
     original = catalog.get_table('default.t')
     original_plan = original.new_read_builder().new_scan().plan()
-    assert sum(file.row_count for split in original_plan.splits() for file in split.files) == len(values)
+    assert sum(file.row_count for split in original_plan.splits() for file in split.data_files()) == len(values)
     catalog.alter_table('default.t', [SchemaChange.update_column_type(path, AtomicType(target))], False)
     table = catalog.get_table('default.t')
     planning = python_table(table)

@@ -81,7 +81,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
 
         self.assertEqual(
             GlobalIndexColumnUpdateAction.DROP_PARTITION_INDEX,
-            options.global_index_column_update_action(),
+            options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION),
         )
 
     def test_column_update_action_round_trips_python_enum(self):
@@ -93,13 +93,13 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
 
         self.assertEqual(
             "DROP_PARTITION_INDEX",
-            options.options.to_map()[
+            options.to_map()[
                 CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION.key()
             ],
         )
         self.assertEqual(
             GlobalIndexColumnUpdateAction.DROP_PARTITION_INDEX,
-            options.global_index_column_update_action(),
+            options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION),
         )
 
     def test_default_action_rejects_updates_to_global_index_columns(self):
@@ -111,7 +111,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
                 "scan_global_index_entries",
                 return_value=entries):
             with self.assertRaisesRegex(RuntimeError, "Conflicted columns"):
-                apply_global_index_update_action(table, object(), ["name"], {()})
+                apply_global_index_update_action(table, object(), {(): {1}})
 
     def test_default_action_rejects_extra_global_index_columns(self):
         table = _Table(CoreOptions.from_dict({}))
@@ -122,7 +122,7 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
                 "scan_global_index_entries",
                 return_value=entries):
             with self.assertRaises(RuntimeError) as ctx:
-                apply_global_index_update_action(table, object(), ["age"], {()})
+                apply_global_index_update_action(table, object(), {(): {2}})
 
         self.assertIn("'age'", str(ctx.exception))
         self.assertIn("Conflicted columns: ['age']", str(ctx.exception))
@@ -142,11 +142,11 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
                 "pypaimon.execution.python.write.global_index_update_checker.scan_global_index_entries",
                 return_value=[entry]):
             self.assertEqual([], apply_global_index_update_action(
-                table, object(), ["name"], {("p0",)}, [deleted]))
+                table, object(), {("p0",): {1}}, [deleted]))
             for name, other in variants.items():
                 with self.subTest(identity=name):
                     with self.assertRaisesRegex(RuntimeError, "Conflicted columns"):
-                        apply_global_index_update_action(table, object(), ["name"], {("p0",)}, [other])
+                        apply_global_index_update_action(table, object(), {("p0",): {1}}, [other])
 
     def test_ignore_action_skips_global_index_handling(self):
         options = CoreOptions.from_dict({
@@ -157,14 +157,13 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
         with mock.patch(
                 "pypaimon.execution.python.write.global_index_update_checker."
                 "scan_global_index_entries") as scan:
-            messages = apply_global_index_update_action(
+            deletes = apply_global_index_update_action(
                 table,
                 object(),
-                ["name"],
-                {()},
+                {(): {1}},
             )
 
-        self.assertEqual([], messages)
+        self.assertEqual([], deletes)
         scan.assert_not_called()
 
     def test_drop_partition_index_builds_deletes_for_affected_partition(self):
@@ -182,20 +181,13 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
                 "pypaimon.execution.python.write.global_index_update_checker."
                 "scan_global_index_entries",
                 return_value=entries):
-            messages = apply_global_index_update_action(
+            deletes = apply_global_index_update_action(
                 table,
                 object(),
-                ["name"],
-                {("2026-06-17",)},
+                {("2026-06-17",): {1}},
             )
 
-        self.assertEqual(1, len(messages))
-        self.assertEqual(("2026-06-17",), messages[0].partition)
-        self.assertEqual(
-            ["idx-name-p0"],
-            [d.index_file.file_name for d in messages[0].index_deletes],
-        )
-        self.assertEqual([1], [d.kind for d in messages[0].index_deletes])
+        self.assertEqual([replace(entries[0], kind=1)], deletes)
 
     def test_drop_partition_index_builds_deletes_for_extra_column_update(self):
         options = CoreOptions.from_dict({
@@ -215,17 +207,13 @@ class GlobalIndexUpdateActionTest(unittest.TestCase):
                 "pypaimon.execution.python.write.global_index_update_checker."
                 "scan_global_index_entries",
                 return_value=entries):
-            messages = apply_global_index_update_action(
+            deletes = apply_global_index_update_action(
                 table,
                 object(),
-                ["age"],
-                {("2026-06-17",)},
+                {("2026-06-17",): {2}},
             )
 
-        self.assertEqual(
-            ["idx-name-age-p0"],
-            [d.index_file.file_name for d in messages[0].index_deletes],
-        )
+        self.assertEqual([replace(entries[0], kind=1)], deletes)
 
 
 if __name__ == "__main__":

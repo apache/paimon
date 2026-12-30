@@ -22,11 +22,14 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, List, Optional
 
-from pypaimon.build_info import full_version as build_full_version
+from pypaimon.write import commit_options
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.build_info import full_version as build_full_version
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.file_entry import FileEntry
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
@@ -36,7 +39,6 @@ from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
                                                SnapshotCommit)
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
@@ -51,7 +53,7 @@ from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_callback import CommitCallback, CommitCallbackContext
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.python.write.commit.row_id_fields import validate_row_id_update_fields
-from pypaimon.execution.python.write.partition_spec import _UNREPRESENTABLE_PARTITION_VALUE, _partition_spec_value
+from pypaimon.execution.python.partition_spec import partition_spec_filter
 
 logger = logging.getLogger(__name__)
 
@@ -155,20 +157,20 @@ class FileStoreCommit:
         self.manifest_file_manager = ManifestFileManager(table)
         self.manifest_list_manager = ManifestListManager(table)
 
-        self.manifest_target_size = table.options.manifest_target_size()
+        self.manifest_target_size = table.options.get(py_options.MANIFEST_TARGET_FILE_SIZE).get_bytes()
 
-        self.commit_max_retries = table.options.commit_max_retries()
-        self.commit_timeout = table.options.commit_timeout()
-        self.commit_min_retry_wait = table.options.commit_min_retry_wait()
-        self.commit_max_retry_wait = table.options.commit_max_retry_wait()
+        self.commit_max_retries = table.options.get(commit_options.COMMIT_MAX_RETRIES)
+        self.commit_timeout = commit_options.commit_timeout(table.options)
+        self.commit_min_retry_wait = commit_options.min_retry_wait(table.options)
+        self.commit_max_retry_wait = commit_options.max_retry_wait(table.options)
         self.row_id_conflict_rewrite_max_size = (
-            table.options.data_evolution_row_id_conflict_rewrite_max_size()
+            commit_options.rewrite_max_size(table.options)
         )
 
         self.commit_scanner = CommitScanner(table, self.manifest_list_manager)
 
         self.conflict_detection = ConflictDetection(
-            data_evolution_enabled=table.options.data_evolution_enabled(),
+            data_evolution_enabled=table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED),
             snapshot_manager=self.snapshot_manager,
             manifest_list_manager=self.manifest_list_manager,
             table=table,
@@ -187,9 +189,11 @@ class FileStoreCommit:
             self,
             commit_messages: List[CommitMessage],
             commit_identifier: int,
-            snapshot_properties: Optional[Dict[str, str]] = None):
+            snapshot_properties: Optional[Dict[str, str]] = None,
+            *, allow_empty_commit: bool = False):
         """Commit the given commit messages in normal append mode."""
-        ignore_empty_commit = self.table.options.snapshot_ignore_empty_commit()
+        ignore_empty_commit = not allow_empty_commit and self.table.options.get(
+            commit_options.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)
         if not commit_messages and ignore_empty_commit:
             return
 
@@ -215,17 +219,8 @@ class FileStoreCommit:
         for msg in commit_messages:
             index_deletes.extend(msg.index_deletes)
             index_adds.extend(msg.index_adds)
-        from pypaimon.execution.python.write.global_index_update_checker import (
-            _updated_columns_for_commit, apply_global_index_update_action,
-        )
-        updated_cols, written_partitions = _updated_columns_for_commit(self.table, commit_messages)
-        if updated_cols:
-            snapshot = self.snapshot_manager.get_latest_snapshot()
-            index_msgs = apply_global_index_update_action(
-                self.table, snapshot, list(updated_cols), written_partitions, index_deletes,
-            )
-            for m in index_msgs:
-                index_deletes.extend(m.index_deletes)
+        from pypaimon.execution.python.write.global_index_update_checker import _updated_columns_for_commit
+        updated_columns = _updated_columns_for_commit(self.table, commit_messages)
 
         commit_kind = "APPEND"
         detect_conflicts = False
@@ -248,6 +243,7 @@ class FileStoreCommit:
         self._try_commit(commit_kind=commit_kind,
                          commit_identifier=commit_identifier,
                          commit_entries_plan=lambda snapshot: commit_entries,
+                         updated_columns=updated_columns,
                          changelog_entries=changelog_entries,
                          detect_conflicts=detect_conflicts,
                          index_deletes=index_deletes,
@@ -275,7 +271,7 @@ class FileStoreCommit:
         partition_filter = None
 
         # Partition filter is built from dynamic or static partition according to options.
-        if len(self.table.partition_keys) > 0 and self.table.options.dynamic_partition_overwrite():
+        if len(self.table.partition_keys) > 0 and self.table.options.get(py_options.DYNAMIC_PARTITION_OVERWRITE):
             data_messages = [message for message in commit_messages
                              if message.new_files or message.deleted_files]
             if not data_messages:
@@ -346,19 +342,19 @@ class FileStoreCommit:
                     detect_conflicts=False, index_deletes=None,
                     index_adds=None, changelog_entries=None,
                     snapshot_properties: Optional[Dict[str, str]] = None,
-                    allow_empty_commit=False):
+                    allow_empty_commit=False, updated_columns=None):
 
         retry_count = 0
         retry_result = None
         commit_result_may_be_uncertain = False
         uncertain_commit_exception = None
         rewritten_commit_entries = None
-        acquire_on_retry = self.table.options.rest_commit_retry_acquire_lock() is True
+        acquire_on_retry = self.table.options.get(py_options.REST_COMMIT_RETRY_ACQUIRE_LOCK) is True
         if acquire_on_retry:
-            if not self.table.options.rest_commit_lock_enabled():
+            if not self.table.options.get(py_options.REST_COMMIT_LOCK_ENABLED):
                 raise ValueError("rest.commit.retry-acquire-lock requires rest.commit.lock-enabled on the table.")
             from pypaimon.execution.python.rest.commit_lease import RESTCommitLease
-            from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+            from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
             if not isinstance(self.snapshot_commit, CatalogSnapshotCommit):
                 raise ValueError("REST commit leases require a REST catalog.")
 
@@ -416,6 +412,15 @@ class FileStoreCommit:
                     commit_entries = changes
                     attempt_index_adds = index_adds
                     attempt_index_deletes = index_deletes
+
+                # A concurrent builder may publish an index between attempts. Always
+                # start from the explicit deletes and the snapshot we will commit on.
+                if updated_columns:
+                    from pypaimon.execution.python.write.global_index_update_checker import (
+                        apply_global_index_update_action,
+                    )
+                    attempt_index_deletes = attempt_index_deletes + apply_global_index_update_action(
+                        self.table, latest_snapshot, updated_columns, attempt_index_deletes)
 
                 # Callers opt in when the operation records an empty snapshot.
                 if (not allow_empty_commit and not commit_entries and not changelog_entries
@@ -543,7 +548,7 @@ class FileStoreCommit:
         # attempt's base + read only the incremental changes (mirrors Java).
         base_data_files = None
         discard_duplicates = (
-            commit_kind == "APPEND" and self.table.options.commit_discard_duplicate_files() is True)
+            commit_kind == "APPEND" and self.table.options.get(py_options.COMMIT_DISCARD_DUPLICATE_FILES) is True)
         if detect_conflicts or discard_duplicates:
             incremental = None
             commit_fail_retry = (
@@ -609,7 +614,8 @@ class FileStoreCommit:
         # Deletion vectors make mixed update/delete commits OVERWRITE.
         existing_row_changes = (
             [entry for entry in commit_entries if entry.file.first_row_id is not None]
-            if commit_kind in ('APPEND', 'OVERWRITE') and self.table.options.data_evolution_enabled() else [])
+            if commit_kind in ('APPEND', 'OVERWRITE')
+            and self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) else [])
         update_files = [entry.file for entry in existing_row_changes if entry.kind == 0]
         if existing_row_changes and latest_snapshot is not None and latest_snapshot.index_manifest is not None:
             from pypaimon.execution.python.write.commit.global_index_source_check import check_retained_centroid_indexes
@@ -617,12 +623,12 @@ class FileStoreCommit:
                 self.conflict_detection, latest_snapshot, existing_row_changes, index_entries)
 
         # Apply row tracking logic after conflict detection (matches Java ordering)
-        row_tracking_enabled = self.table.options.row_tracking_enabled()
+        row_tracking_enabled = self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
         next_row_id = None
         if row_tracking_enabled:
             commit_entries = self._assign_snapshot_id(new_snapshot_id, commit_entries)
             group_by_partition = (
-                self.table.options.row_tracking_partition_group_on_commit())
+                self.table.options.get(py_options.ROW_TRACKING_PARTITION_GROUP_ON_COMMIT))
             if group_by_partition:
                 commit_entries = self._group_commit_entries_by_partition(
                     commit_entries)
@@ -684,6 +690,9 @@ class FileStoreCommit:
             # staged IDs against the exact schema recorded by this attempt,
             # rather than relying only on the coordinator's earlier check.
             snapshot_schema = self.table.schema_manager.latest()
+            if index_adds:
+                from pypaimon.execution.python.globalindex.sorted_index_schema import validate_sorted_index_adds
+                validate_sorted_index_adds(snapshot_schema, self.table.schema_manager.get_schema, index_adds)
             if update_files:
                 validate_row_id_update_fields(snapshot_schema, self.table.schema_manager.get_schema, update_files)
             snapshot_data = Snapshot(
@@ -867,10 +876,11 @@ class FileStoreCommit:
                             entries.extend(self.manifest_file_manager.read(
                                 manifest.file_name, drop_stats=False,
                                 file_size=manifest.file_size))
+                        paths = self.table.path_factory()
                         for entry in entries:
                             file = entry.file
-                            file.file_path = file.physical_path() if file.external_path else canonical_data_file_path(
-                                self.table, tuple(entry.partition.values), entry.bucket, file.file_name)
+                            file.file_path = file.physical_path() if file.external_path else (
+                                paths.physical_data_file_path(entry.partition.values, entry.bucket, file.file_name))
                         self._notify_commit_callbacks(
                             snapshot, entries, commit_identifier)
                     return True
@@ -913,40 +923,13 @@ class FileStoreCommit:
             return None
         for msg in commit_messages:
             row = OffsetRow(msg.partition, 0, len(msg.partition))
-            if not partition_filter.test(row):
+            if not evaluate(partition_filter, row):
                 raise RuntimeError(f"Trying to overwrite partition {overwrite_partition}, but the changes "
                                    f"in {msg.partition} does not belong to this partition")
         return partition_filter
 
     def _create_partition_spec_filter(self, partition_spec):
-        """Convert textual spec values before matching manifest rows or stats."""
-        if not partition_spec:
-            return None
-        predicate_builder = PredicateBuilder(self.table.partition_keys_fields)
-        fields = {field.name: field for field in self.table.partition_keys_fields}
-        default_part_value = self.table.options.options.get(
-            CoreOptions.PARTITION_DEFAULT_NAME, "__DEFAULT_PARTITION__")
-        equalities = []
-        for key, value in partition_spec.items():
-            if key not in fields:
-                raise ValueError(f"Partition spec key '{key}' is not a partition column. "
-                                 f"Partition keys are: {list(self.table.partition_keys)}.")
-            if value is None or (isinstance(value, str) and value == default_part_value):
-                equalities.append(predicate_builder.is_null(key))
-            else:
-                try:
-                    value = _partition_spec_value(value, fields[key].type)
-                except (ValueError, TypeError, OverflowError) as error:
-                    raise ValueError("Invalid partition value for '%s': %r" % (key, value)) from error
-                if value is _UNREPRESENTABLE_PARTITION_VALUE:
-                    # Keep valid Java values outside Python's partition range
-                    # unmatched, without wrapping a TIME into another day.
-                    equalities.append(predicate_builder.and_predicates([
-                        predicate_builder.is_null(key), predicate_builder.is_not_null(key)]))
-                else:
-                    equalities.append(predicate_builder.is_null(key) if value is None
-                                      else predicate_builder.equal(key, value))
-        return predicate_builder.and_predicates(equalities)
+        return partition_spec_filter(self.table, partition_spec)
 
     def _overwrite_changes_provider(self, partition_filter, commit_messages):
         """Build a stateful provider of OVERWRITE commit entries that caches the
@@ -1058,8 +1041,8 @@ class FileStoreCommit:
                 path = None
                 try:
                     if not file.physical_path():
-                        file.file_path = canonical_data_file_path(
-                            self.table, tuple(message.partition), message.bucket, file.file_name)
+                        file.file_path = self.table.path_factory().physical_data_file_path(
+                            message.partition, message.bucket, file.file_name)
                     for path in file.collect_files():
                         self.table.file_io.delete_quietly(path)
                 except Exception as error:
@@ -1077,12 +1060,7 @@ class FileStoreCommit:
                         path = self.table.path_factory().bucket_index_path(
                             tuple(entry.partition.values), entry.bucket, index_file)
                     else:
-                        path = (
-                            index_file.external_path
-                            or self.table.path_factory()
-                            .global_index_path_factory()
-                            .to_path(file_name)
-                        )
+                        path = self.table.path_factory().index_file_path(index_file)
                     self.table.file_io.delete_quietly(path)
                 except Exception as error:
                     logger.warning(
@@ -1126,7 +1104,6 @@ class FileStoreCommit:
             # Java PartitionEntry.toPartitionStatistics reuses the path value
             # computer, without path escaping. Group by serialized partition rows:
             # NULL and whitespace remain distinct even if their names coincide.
-            partition_spec = dict(zip(self.table.partition_keys, path_factory._canonical_partition(partition_value)))
             partition_key = GenericRowSerializer.to_bytes(entry.partition)
 
             file_meta = entry.file
@@ -1135,7 +1112,7 @@ class FileStoreCommit:
 
             if partition_key not in partition_stats:
                 partition_stats[partition_key] = {
-                    'partition_spec': partition_spec,
+                    'partition_spec': path_factory.partition_spec(partition_value),
                     'record_count': 0,
                     'file_count': 0,
                     'file_size_in_bytes': 0,

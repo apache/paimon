@@ -61,7 +61,7 @@ print(preview(table))
 print(preview(catalog.get_table("default.events$snapshots")))
 ```
 
-For file-store tables, `to_arrow()` and `to_arrow_batch_reader()` also accept the plan directly. Passing the plan lets Native execution skip creating Python split objects. The existing split-list APIs remain supported.
+For file-store tables, you can also pass a plan directly to the [reader](./reading#generate-splits).
 
 Native catalogs also expose `$audit_log`, `$binlog` and `$physical_files_size` through `catalog.get_table()`. Read them with the same builders as `$snapshots`.
 
@@ -78,11 +78,13 @@ If you previously accessed the `comment` attribute of a format, object, or Icebe
 
 Write Arrow or pandas batches, publish a snapshot, overwrite data, and register commit callbacks.
 
-For format tables, create the writers and committer from the same overwrite builder. Each writer stages hidden files. Pass all writers' messages to one commit, including an empty list when there is no output. An empty overwrite clears an unpartitioned table or a fully specified partition. Dynamic partition overwrite replaces only partitions present in the output.
+For format tables, create the writers and committer from the same builder.
+Commit the staged files together, passing an empty list if there is no output.
+An empty overwrite clears an unpartitioned table or a fully specified partition.
+Dynamic partition overwrite replaces only partitions present in the output.
 
-Ray and Daft also stage format table appends. Only the task attempts selected by the coordinator publish files. A local append writer makes files visible as it writes them.
-
-Format tables publish files individually. Readers may see both old and new files during a commit. Avoid concurrent overwrite jobs on the same partition. If an older file uses the null partition marker as a literal value and the writer cannot safely replace the partition, the overwrite fails before publishing any files.
+Readers may see both old and new files during a commit. Avoid concurrent
+overwrites of the same partition.
 
 [Read the guide](./writing).
 
@@ -169,11 +171,10 @@ S3, OSS, and GCS; and batch reads and writes for append and primary-key tables.
 The guides cover projections, predicates, overwrite, incremental and streaming
 reads, BLOB data, row sharding, and table version management.
 
-Primary-key reads support `deduplicate`, `first-row`, basic `partial-update`, and
-`aggregation` with supported built-in aggregators. Support depends on the engine
-configuration: for example, partial-update sequence groups and field aggregators
-are not supported, and some delete/retract options are rejected. Do not assume
-that every Java merge-engine option is available in Python.
+For primary-key tables, choose a [merge engine](../primary-key-table/merge-engine/)
+to control how rows with the same key are combined. See
+[sparse updates](./writing#sparse-updates-on-primary-key-tables) to update
+selected columns.
 
 For media and column updates, use [data-evolution tables](./data-evolution).
 For optional file formats and compute engines, see [Installation](./installation).

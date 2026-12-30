@@ -24,9 +24,10 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_message, python_messages
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
-from pypaimon.execution.native.write.native_write import NativeTableWrite
+from pypaimon.execution.native.rust_table import RustTable
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
 
@@ -61,12 +62,13 @@ def _write(table, data, streaming=False, identifier=1):
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite) == isinstance(table, RustTable)
+        assert is_native_writer(writer) == isinstance(table, RustTable)
         writer.write_arrow(data)
         messages = writer.prepare_commit(identifier) if streaming else writer.prepare_commit()
         for message in messages:
-            for file in message.new_files + message.changelog_files:
-                assert bool(file.external_path) == (table.options.data_file_external_paths_strategy() != 'none')
+            for file in message_files(message) + python_message(message).changelog_files:
+                strategy = table.options.get(py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY)
+                assert bool(file.external_path) == (strategy != 'none')
                 assert table.file_io.exists(file.file_path), file.file_path
                 if file.external_path:
                     assert '/external-' in file.external_path
@@ -76,7 +78,7 @@ def _write(table, data, streaming=False, identifier=1):
         else:
             commit.commit(messages)
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
         return messages
     finally:
         writer.close()
@@ -126,7 +128,7 @@ def test_external_escaped_partition_and_abort(tmp_path, strategy):
     try:
         writer.write_arrow(data)
         messages = writer.prepare_commit()
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         assert files and all(table.file_io.exists(file.file_path) for file in files)
         commit.abort(messages)
         assert not any(table.file_io.exists(file.file_path) for file in files)
@@ -161,7 +163,7 @@ def test_external_updates_upserts_deletes_history_and_abort(tmp_path, strategy):
     messages = builder.new_update().delete_by_row_id([2])
     staged = [table.path_factory().bucket_index_path(
         tuple(entry.partition.values), entry.bucket, entry.index_file)
-        for message in messages for entry in message.index_adds]
+        for message in python_messages(messages) for entry in message.index_adds]
     assert staged and all(table.file_io.exists(path) for path in staged)
     commit = builder.new_commit()
     try:
@@ -199,12 +201,12 @@ def test_python_abort_removes_native_external_sidecars(tmp_path, mode):
     builder = table.new_batch_write_builder()
     writer, commit = builder.new_write(), builder.new_commit()
     try:
-        assert isinstance(writer, NativeTableWrite)
+        assert is_native_writer(writer)
         writer.write_arrow(pa.table({'id': [1], 'pt': ['a/b%?#'], 'value': [10]}, schema=_SCHEMA))
         messages = writer.prepare_commit()
-        files = [file for message in messages for file in message.new_files]
+        files = [file for message in messages for file in message_files(message)]
         assert files and all(file.extra_files for file in files)
-        paths = [path for message in messages for file in message.new_files + message.changelog_files
+        paths = [path for message in python_messages(messages) for file in message.new_files + message.changelog_files
                  for path in file.collect_files()]
         assert all(table.file_io.exists(path) for path in paths)
         commit.abort(messages)

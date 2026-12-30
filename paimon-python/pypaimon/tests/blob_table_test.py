@@ -25,10 +25,12 @@ import unittest
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.commit_utils import message_files, python_message, python_messages
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.table.row.blob import Blob
 from pypaimon.write.commit_message import CommitMessage
 
@@ -126,11 +128,11 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Verify commit message structure
         for commit_msg in commit_messages:
-            self.assertIsInstance(commit_msg.new_files, list)
-            self.assertGreater(len(commit_msg.new_files), 0)
+            self.assertIsInstance(message_files(commit_msg), list)
+            self.assertGreater(len(commit_msg.written_files()), 0)
 
             # Verify file metadata structure
-            for file_meta in commit_msg.new_files:
+            for file_meta in message_files(commit_msg):
                 self.assertIsNotNone(file_meta.file_name)
                 self.assertGreater(file_meta.file_size, 0)
                 self.assertGreater(file_meta.row_count, 0)
@@ -165,7 +167,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         }, schema=pa_schema))
         commit_messages = writer.prepare_commit()
         all_files = [
-            file for message in commit_messages for file in message.new_files
+            file for message in commit_messages for file in message_files(message)
         ]
         normal_files = [
             file for file in all_files if file.file_name.endswith('.parquet')
@@ -217,7 +219,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_files = [
             file
             for message in update_messages
-            for file in message.new_files
+            for file in message_files(message)
         ]
         self.assertTrue(update_files)
         self.assertTrue(all(
@@ -407,7 +409,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         write_builder.new_commit().commit(commit_messages)
         writer.close()
 
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreaterEqual(len(blob_files), 2, "Each blob column should produce blob files")
 
@@ -445,7 +447,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.write_arrow(test_data)
         commit_messages = writer.prepare_commit()
         self.assertGreater(len(commit_messages), 0)
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         parquet_files = [f for f in all_files if f.file_name.endswith('.parquet')]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertEqual(len(parquet_files), 1)
@@ -491,7 +493,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer = write_builder.new_write().with_write_type(['id', 'name'])
         writer.write_arrow(test_data)
         commit_messages = writer.prepare_commit()
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         self.assertFalse(any(f.file_name.endswith('.blob') for f in all_files))
         parquet_files = [f for f in all_files if f.file_name.endswith('.parquet')]
         self.assertEqual(len(parquet_files), 1)
@@ -535,7 +537,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer = write_builder.new_write().with_write_type(['id', 'blob1'])
         writer.write_arrow(test_data)
         commit_messages = writer.prepare_commit()
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertEqual(len(blob_files), 1)
         self.assertEqual(blob_files[0].write_cols, ['blob1'])
@@ -647,8 +649,8 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         # Verify we have commit messages
         self.assertEqual(len(commit_messages), 1)
         commit_message = commit_messages[0]
-        normal_file_meta = commit_message.new_files[0]
-        blob_file_metas = commit_message.new_files[1:]
+        normal_file_meta = message_files(commit_message)[0]
+        blob_file_metas = message_files(commit_message)[1:]
         # Validate row count consistency
         parquet_row_count = normal_file_meta.row_count
         blob_row_count_sum = sum(meta.row_count for meta in blob_file_metas)
@@ -660,11 +662,11 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         total_file_size = 0
         total_row_count = parquet_row_count
         for commit_msg in commit_messages:
-            self.assertIsInstance(commit_msg.new_files, list)
-            self.assertGreater(len(commit_msg.new_files), 0)
+            self.assertIsInstance(message_files(commit_msg), list)
+            self.assertGreater(len(commit_msg.written_files()), 0)
 
             # Verify file metadata structure
-            for file_meta in commit_msg.new_files:
+            for file_meta in message_files(commit_msg):
                 self.assertIsNotNone(file_meta.file_name)
                 self.assertGreater(file_meta.file_size, 0)
                 self.assertGreater(file_meta.row_count, 0)
@@ -675,7 +677,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         total_size_mb = total_file_size / (1024 * 1024)
         self.assertGreater(total_file_size, len(large_blob_data) * total_row_count)
 
-        total_files = sum(len(commit_msg.new_files) for commit_msg in commit_messages)
+        total_files = sum(len(commit_msg.written_files()) for commit_msg in commit_messages)
         print(f"Total data written: {total_size_mb:.2f}MB across {total_files} files")
         print(f"Total rows processed: {total_row_count}")
 
@@ -907,17 +909,17 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Verify commit message structure
         for commit_msg in commit_messages:
-            self.assertIsInstance(commit_msg.new_files, list)
-            self.assertGreater(len(commit_msg.new_files), 0)
+            self.assertIsInstance(message_files(commit_msg), list)
+            self.assertGreater(len(commit_msg.written_files()), 0)
 
             # Verify file metadata structure
-            for file_meta in commit_msg.new_files:
+            for file_meta in message_files(commit_msg):
                 self.assertIsNotNone(file_meta.file_name)
                 self.assertGreater(file_meta.file_size, 0)
                 self.assertGreater(file_meta.row_count, 0)
 
         # Should have both normal and blob files
-        file_names = [f.file_name for f in commit_msg.new_files]
+        file_names = [f.file_name for f in commit_msg.written_files()]
         parquet_files = [f for f in file_names if f.endswith('.parquet')]
         blob_files = [f for f in file_names if f.endswith('.blob')]
 
@@ -1073,7 +1075,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Verify file metadata structure
         for commit_msg in commit_messages:
-            for file_meta in commit_msg.new_files:
+            for file_meta in message_files(commit_msg):
                 self.assertIsNotNone(file_meta.file_name)
                 self.assertGreater(file_meta.file_size, 0)
                 self.assertGreater(file_meta.row_count, 0)
@@ -1128,11 +1130,11 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Verify commit message structure
         for commit_msg in commit_messages:
-            self.assertIsInstance(commit_msg.new_files, list)
-        self.assertGreater(len(commit_msg.new_files), 0)
+            self.assertIsInstance(message_files(commit_msg), list)
+        self.assertGreater(len(commit_msg.written_files()), 0)
 
         # Should have both normal and blob files
-        file_names = [f.file_name for f in commit_msg.new_files]
+        file_names = [f.file_name for f in commit_msg.written_files()]
         parquet_files = [f for f in file_names if f.endswith('.parquet')]
         blob_files = [f for f in file_names if f.endswith('.blob')]
 
@@ -1396,7 +1398,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_messages = table_update.update_by_arrow_with_row_id(update_data)
         update_builder.new_commit().commit(update_messages)
 
-        update_files = [f for msg in update_messages for f in msg.new_files]
+        update_files = [f for msg in update_messages for f in message_files(msg)]
         update_blob_files = [f for f in update_files if f.file_name.endswith('.blob')]
         self.assertEqual(len(update_blob_files), 1)
         self.assertEqual(update_blob_files[0].row_count, 2)
@@ -1495,7 +1497,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         })
         update_messages = table_update.update_by_arrow_with_row_id(update_data)
 
-        update_files = [f for msg in update_messages for f in msg.new_files]
+        update_files = [f for msg in update_messages for f in message_files(msg)]
         update_blob_files = [f for f in update_files if f.file_name.endswith('.blob')]
         self.assertEqual(len(update_blob_files), 1)
         self.assertEqual(update_blob_files[0].row_count, 2)
@@ -1641,7 +1643,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         })
         update_messages = table_update.update_by_arrow_with_row_id(update_data)
 
-        update_files = [f for msg in update_messages for f in msg.new_files]
+        update_files = [f for msg in update_messages for f in message_files(msg)]
         update_blob_files = [f for f in update_files if f.file_name.endswith('.blob')]
         self.assertEqual(len(update_blob_files), 1)
         self.assertEqual(update_blob_files[0].row_count, 2)
@@ -1859,7 +1861,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_builder.new_commit().commit(update_messages)
 
         update_blob_files = [
-            f for msg in update_messages for f in msg.new_files
+            f for msg in update_messages for f in message_files(msg)
             if f.file_name.endswith('.blob')
         ]
         self.assertEqual(len(update_blob_files), 1)
@@ -1926,7 +1928,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_blob_files = [
             file
             for message in update_messages
-            for file in message.new_files
+            for file in message_files(message)
             if file.file_name.endswith('.blob')
         ]
         self.assertEqual(len(update_blob_files), 1)
@@ -1999,7 +2001,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_builder.new_commit().commit(update_messages)
 
         update_blob_files = [
-            f for msg in update_messages for f in msg.new_files
+            f for msg in update_messages for f in message_files(msg)
             if f.file_name.endswith('.blob')
         ]
         self.assertEqual(len(update_blob_files), 1)
@@ -2056,7 +2058,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_builder.new_commit().commit(update_messages)
 
         update_blob_files = [
-            f for msg in update_messages for f in msg.new_files
+            f for msg in update_messages for f in message_files(msg)
             if f.file_name.endswith('.blob')
         ]
         self.assertEqual(len(update_blob_files), 2)
@@ -2129,7 +2131,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_builder.new_commit().commit(update_messages)
 
         update_blob_files = [
-            f for msg in update_messages for f in msg.new_files
+            f for msg in update_messages for f in message_files(msg)
             if f.file_name.endswith('.blob')
         ]
         self.assertEqual(len(update_blob_files), 2)
@@ -2190,7 +2192,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_builder.new_commit().commit(update_messages)
 
         update_blob_files = [
-            f for msg in update_messages for f in msg.new_files
+            f for msg in update_messages for f in message_files(msg)
             if f.file_name.endswith('.blob')
         ]
         self.assertEqual(len(update_blob_files), 1)
@@ -2247,7 +2249,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_builder.new_commit().commit(update_messages)
 
         update_blob_files = [
-            f for msg in update_messages for f in msg.new_files
+            f for msg in update_messages for f in message_files(msg)
             if f.file_name.endswith('.blob')
         ]
         self.assertEqual(len(update_blob_files), 1)
@@ -2319,7 +2321,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_blob_files = [
             file
             for msg in update_messages
-            for file in msg.new_files
+            for file in message_files(msg)
             if file.file_name.endswith('.blob')
         ]
         self.assertGreater(len(update_blob_files), 1)
@@ -2396,7 +2398,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         update_blob_files = [
             file
             for msg in update_messages
-            for file in msg.new_files
+            for file in message_files(msg)
             if file.file_name.endswith('.blob')
         ]
         self.assertGreater(len(update_blob_files), 1)
@@ -2738,7 +2740,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         write_builder.new_commit().commit(commit_messages)
         writer.close()
 
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertGreaterEqual(len(blob_files), 1)
         self.assertTrue(all(f.write_cols == ['pic1'] for f in blob_files))
@@ -2895,7 +2897,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         source_blob_paths = {
             str(f.file_path)
             for msg in source_commit_messages
-            for f in msg.new_files
+            for f in message_files(msg)
             if f.file_name.endswith('.blob')
         }
         self.assertGreater(len(source_blob_paths), 0)
@@ -2930,7 +2932,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         target_write_builder.new_commit().commit(target_commit_messages)
         target_writer.close()
 
-        all_target_files = [f for msg in target_commit_messages for f in msg.new_files]
+        all_target_files = [f for msg in target_commit_messages for f in message_files(msg)]
         self.assertFalse(
             any(f.file_name.endswith('.blob') for f in all_target_files),
             "Blob view fields should be stored inline without writing new blob files",
@@ -3474,11 +3476,11 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Verify commit message structure
         for commit_msg in commit_messages:
-            self.assertIsInstance(commit_msg.new_files, list)
-        self.assertGreater(len(commit_msg.new_files), 0)
+            self.assertIsInstance(message_files(commit_msg), list)
+        self.assertGreater(len(commit_msg.written_files()), 0)
 
         # Should have both normal and blob files
-        file_names = [f.file_name for f in commit_msg.new_files]
+        file_names = [f.file_name for f in commit_msg.written_files()]
         parquet_files = [f for f in file_names if f.endswith('.parquet')]
         blob_files = [f for f in file_names if f.endswith('.blob')]
 
@@ -3671,11 +3673,11 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Verify commit message structure
         for commit_msg in commit_messages:
-            self.assertIsInstance(commit_msg.new_files, list)
-        self.assertGreater(len(commit_msg.new_files), 0)
+            self.assertIsInstance(message_files(commit_msg), list)
+        self.assertGreater(len(commit_msg.written_files()), 0)
 
         # Should have both normal and blob files
-        file_names = [f.file_name for f in commit_msg.new_files]
+        file_names = [f.file_name for f in commit_msg.written_files()]
         parquet_files = [f for f in file_names if f.endswith('.parquet')]
         blob_files = [f for f in file_names if f.endswith('.blob')]
 
@@ -3780,11 +3782,11 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Verify commit message structure
         for commit_msg in commit_messages:
-            self.assertIsInstance(commit_msg.new_files, list)
-        self.assertGreater(len(commit_msg.new_files), 0)
+            self.assertIsInstance(message_files(commit_msg), list)
+        self.assertGreater(len(commit_msg.written_files()), 0)
 
         # Should have both normal and blob files
-        file_names = [f.file_name for f in commit_msg.new_files]
+        file_names = [f.file_name for f in commit_msg.written_files()]
         parquet_files = [f for f in file_names if f.endswith('.parquet')]
         blob_files = [f for f in file_names if f.endswith('.blob')]
 
@@ -3894,7 +3896,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.close()
 
         # Verify blob files were created
-        file_names = [f.file_name for f in commit_messages[0].new_files]
+        file_names = [f.file_name for f in commit_messages[0].written_files()]
         self.assertGreater(
             len([f for f in file_names if f.endswith('.blob')]), 0,
             "Should have at least one blob file")
@@ -3968,7 +3970,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.close()
 
         # Check blob files
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         total_size = sum(f.file_size for f in blob_files)
 
@@ -4034,7 +4036,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.close()
 
         # Extract blob files from commit messages
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
 
         # Should have multiple blob files due to rolling
@@ -4140,7 +4142,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.close()
 
         # Extract blob files from commit messages
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
 
         # Verify that we have at least one blob file
@@ -4217,7 +4219,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.close()
 
         # Extract blob files from commit messages
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
 
         # Verify that we have at least one blob file
@@ -4287,7 +4289,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.close()
 
         # Extract blob files from commit messages
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
 
         # Verify we have at least one blob file
@@ -4361,7 +4363,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.close()
 
         # Extract blob files from commit messages
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
 
         # Should have at least one blob file (may have multiple if rolling occurred)
@@ -4462,7 +4464,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         writer.close()
 
         # Extract blob files from commit messages
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
 
         # The key test: verify that blob.target-file-size is used instead of target-file-size
@@ -5353,7 +5355,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             ))
         commit_messages = w.prepare_commit()
         normal_files = [
-            f for msg in commit_messages for f in msg.new_files
+            f for msg in commit_messages for f in message_files(msg)
             if not DataFileMeta.is_blob_file(f.file_name)
             and not DataFileMeta.is_vector_file(f.file_name)
         ]
@@ -5377,7 +5379,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         updater = update_builder.new_update().new_update_by_row_id()
         msgs = updater.update_columns(update_data, ['name'])
         update_normal_files = [
-            f for msg in msgs for f in msg.new_files
+            f for msg in msgs for f in message_files(msg)
             if not DataFileMeta.is_blob_file(f.file_name)
             and not DataFileMeta.is_vector_file(f.file_name)
         ]
@@ -5430,7 +5432,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         write_builder.new_commit().commit(commit_messages)
         writer.close()
 
-        all_files = [f for msg in commit_messages for f in msg.new_files]
+        all_files = [f for msg in commit_messages for f in message_files(msg)]
         blob_files = [f for f in all_files if f.file_name.endswith('.blob')]
         self.assertEqual(blob_files, [])
         self.assertTrue(all(f.file_name.endswith('.parquet') for f in all_files))
@@ -5534,7 +5536,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         from unittest import mock
 
         from pypaimon import Schema
-        from pypaimon.globalindex.indexed_split import IndexedSplit
+        from pypaimon.table.source.indexed_split import IndexedSplit
         from pypaimon.execution.python.read.split_read import (RawFileSplitRead)
         from pypaimon.table.row.blob import BlobViewStruct
         from pypaimon.utils.range import Range
@@ -5606,7 +5608,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
 
         # Exercise RawFileSplitRead and observe its Python split selection.
         raw_table = target_table.copy({'data-evolution.enabled': 'false'})
-        self.assertFalse(raw_table.options.data_evolution_enabled())
+        self.assertFalse(raw_table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
 
         read_builder = raw_table.new_read_builder()
         predicate = read_builder.new_predicate_builder().equal("id", 9)
@@ -5702,7 +5704,7 @@ class DedicatedFormatWriterTest(unittest.TestCase):
         source_blob_paths = {
             str(f.file_path)
             for msg in source_commit_messages
-            for f in msg.new_files
+            for f in message_files(msg)
             if f.file_name.endswith('.blob')
         }
         self.assertGreater(len(source_blob_paths), 0)
@@ -5858,10 +5860,10 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             [field.name for field in table_read.read_type],
             ['picture', 'id'])
         self.assertEqual(
-            [field.name for field in table_read._scan_read_type],
+            [field.name for field in table_read._execution._scan_read_type],
             ['picture', 'id', 'grp'])
-        self.assertEqual(table_read._blob_view_output_indices, (0,))
-        self.assertTrue(table_read._blob_as_descriptor)
+        self.assertEqual(table_read._execution._blob_view_output_indices, (0,))
+        self.assertTrue(table_read._execution._blob_as_descriptor)
 
         result = table_read.to_arrow(read_builder.new_scan().plan().splits())
         self.assertEqual(list(result.column_names), ['picture', 'id'])
@@ -6143,9 +6145,9 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                     desc_table.fields,
                 ))
                 messages = desc_writer.prepare_commit()
-                self.assertEqual({message.partition for message in messages}, {('p0',), ('p1',)})
+                self.assertEqual({message.partition for message in python_messages(messages)}, {('p0',), ('p1',)})
                 for message in messages:
-                    self.assertEqual(message.total_buckets, 1)
+                    self.assertEqual(python_message(message).total_buckets, 1)
                 desc_wb.new_commit().commit(messages)
             finally:
                 desc_writer.close()
@@ -6212,9 +6214,9 @@ class DedicatedFormatWriterTest(unittest.TestCase):
                     view_table.fields,
                 ))
                 messages = view_writer.prepare_commit()
-                self.assertEqual({message.partition for message in messages}, {('p0',), ('p1',)})
+                self.assertEqual({message.partition for message in python_messages(messages)}, {('p0',), ('p1',)})
                 for message in messages:
-                    self.assertEqual(message.total_buckets, 1)
+                    self.assertEqual(python_message(message).total_buckets, 1)
                 view_wb.new_commit().commit(messages)
             finally:
                 view_writer.close()

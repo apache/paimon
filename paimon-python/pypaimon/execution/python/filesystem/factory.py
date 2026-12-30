@@ -23,7 +23,7 @@ from urllib.parse import urlparse
 
 from pypaimon.common.file_io import _is_local_path
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 
 
 def create_file_io(path, catalog_options):
@@ -40,7 +40,7 @@ def create_file_io(path, catalog_options):
         return LocalFileIO(path, catalog_options)
 
     if scheme in ("hdfs", "viewfs"):
-        from pypaimon.common.options.config import HdfsOptions
+        from pypaimon.execution.python.common.options import HdfsOptions
         impl_source = "hdfs.client.impl option"
         # Treat an empty option value the same as "unset" so callers can
         # blank it out (common in templated configs) without tripping

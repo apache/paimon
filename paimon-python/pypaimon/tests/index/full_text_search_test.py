@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse, ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
 from pypaimon.execution.native.runtime import native_runtime_available
@@ -416,7 +416,7 @@ def test_composite_scalar_indexes_are_excluded_from_search_pre_filters(rest_cata
     # definition through Rust to exercise Java-compatible search exclusion.
     messages = (_native_table(table).new_global_index_build_builder()
                 .with_index_columns(['label', 'id']).with_index_type('btree').build())
-    indexes._commit(table, indexes.from_native_commit_messages(table, messages))
+    indexes._commit(table, messages)
     pb = table.new_read_builder().new_predicate_builder()
     predicate = pb.and_predicates([pb.equal('label', 'keep'), pb.greater_than('id', 0)])
     assert set(_compare(table, predicate=predicate)) == (set() if mode == 'fast' else {1, 5, 7})

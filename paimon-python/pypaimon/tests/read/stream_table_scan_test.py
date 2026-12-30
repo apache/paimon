@@ -25,8 +25,11 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.split_utils import split_bucket, split_streaming
+from pypaimon.table.source.split import is_native_split, split_files
+from pypaimon.execution.native.rust_table import RustTable
 
 
 SCHEMA = pa.schema([('id', pa.int32()), ('value', pa.int32())])
@@ -94,9 +97,9 @@ def _frame(table, snapshot, mode, bucket_filter=None, projection=None, predicate
                     side_effect=AssertionError('Python read')
                 ))
             rows = reader.to_arrow(plan.splits()).to_pylist()
-        assert plan.snapshot_id == snapshot.id
+        assert plan_snapshot_id(plan) == snapshot.id
         if isinstance(table, RustTable):
-            assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+            assert all(is_native_split(split) for split in plan.splits())
         return plan, sorted(rows, key=lambda row: (row.get('id', 0), repr(row)))
     finally:
         scan.close()
@@ -114,7 +117,7 @@ def test_initial_frame_includes_level_zero_and_merges_latest_snapshot(tmp_path, 
     ]
     plan, rows = _frame(table, selected, 'initial')
     assert rows == expected
-    assert all(not split.is_streaming for split in plan.splits())
+    assert all(not split_streaming(split) for split in plan.splits())
 
 
 def test_overwrite_changelog_is_a_stream_frame_not_an_incremental_range(tmp_path):
@@ -135,9 +138,9 @@ def test_overwrite_changelog_is_a_stream_frame_not_an_incremental_range(tmp_path
     assert selected.commit_kind == 'OVERWRITE'
     plan, rows = _frame(table, selected, 'changelog')
     assert rows == [{'_row_kind': '+I', 'id': 1, 'value': 10}]
-    assert all(split.is_streaming for split in plan.splits())
+    assert all(split_streaming(split) for split in plan.splits())
     assert all(file.file_name.startswith('changelog-')
-               for split in plan.splits() for file in split.files)
+               for split in plan.splits() for file in split_files(split))
 
 
 @pytest.mark.parametrize('mode', ['initial', 'delta', 'changelog'])
@@ -153,7 +156,7 @@ def test_bucket_filter_is_applied_to_every_streaming_frame(tmp_path, mode, selec
     assert actual == expected
     splits = ((python_plan.splits() if python_plan is not None else [])
               + (native_plan.splits() if native_plan is not None else []))
-    assert all(split.bucket in selected for split in splits)
+    assert all(split_bucket(split) in selected for split in splits)
     if not selected:
         assert not actual and (native_plan is None or not native_plan.splits())
     elif len(selected) == 4:
@@ -165,7 +168,7 @@ def test_empty_selection_retains_snapshot_and_reader_schema(tmp_path, mode):
     table = _table(tmp_path, producer='input', buckets=4)
     snapshot = _write(table, [{'id': 1, 'value': 10}])
     plan, rows = _frame(table, snapshot, mode, bucket_filter=lambda bucket: False, projection=['value'])
-    assert (plan is None and mode != 'initial') or plan.snapshot_id == snapshot.id
+    assert (plan is None and mode != 'initial') or plan_snapshot_id(plan) == snapshot.id
     assert rows == []
 
 
@@ -210,7 +213,7 @@ def test_initial_deletion_vector_table_keeps_uncompacted_level_zero(tmp_path, me
     assert rows == [{'_row_kind': '+I', 'id': 1, 'value': 11},
                     {'_row_kind': '+I', 'id': 2, 'value': 20},
                     {'_row_kind': '+I', 'id': 3, 'value': 30}]
-    assert all(file.level == 0 for split in plan.splits() for file in split.files)
+    assert all(file.level == 0 for split in plan.splits() for file in split_files(split))
     predicate = table.new_read_builder().new_predicate_builder().equal('value', 10)
     _, rows = _frame(table, snapshot, 'initial', predicate=predicate)
     assert rows == []
@@ -226,7 +229,7 @@ def test_postpone_pending_visibility_matches_java_producer_rule(tmp_path, produc
     plan, rows = _frame(table, snapshot, mode)
     assert rows == expected
     if rows:
-        assert all(split.bucket == -2 for split in plan.splits())
+        assert all(split_bucket(split) == -2 for split in plan.splits())
 
 
 @pytest.mark.parametrize('mode', ['initial', 'delta', 'changelog'])
@@ -257,9 +260,6 @@ def test_zero_column_projection_keeps_frame_row_count(tmp_path, mode):
 
 @pytest.mark.parametrize('initial', [False, True])
 def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, initial):
-    from pypaimon.consumer.consumer_manager import ConsumerManager
-    from pypaimon.read.streaming_table_scan import AsyncStreamingTableScan
-
     table = _table(tmp_path)
     _write(table, [{'id': 1, 'value': 10}])
     failure = LookupError('retry selected snapshot')
@@ -272,10 +272,8 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
         return True
 
     scan = (table.new_stream_read_builder().with_bucket_filter(callback)
-            .with_consumer_id('failed-frame').new_streaming_scan() if isinstance(table, RustTable) else
-            AsyncStreamingTableScan(table, bucket_filter=callback, prefetch_enabled=False,
-                                    consumer_id='failed-frame'))
-    consumers = ConsumerManager(table.file_io, table.table_path)
+            .with_consumer_id('failed-frame').new_streaming_scan())
+    consumers = table.consumer_manager()
     if not initial:
         scan.next_snapshot_id = 1
 
@@ -285,14 +283,13 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
             await failed_stream.__anext__()
         assert caught.value is failure
         assert scan.next_snapshot_id == (None if initial else 1)
-        assert scan._pending_consumer_snapshot is None
         assert consumers.consumer('failed-frame') is None
         _write(table, [{'id': 2, 'value': 20}])
         retry = scan.stream()
         try:
             plan = await retry.__anext__()
             expected_id = 2 if initial else 1
-            assert plan.snapshot_id == expected_id
+            assert plan_snapshot_id(plan) == expected_id
             builder = table.new_stream_read_builder().with_include_row_kind()
             rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
             expected = [{'_row_kind': '+I', 'id': 1, 'value': 10}]
@@ -300,7 +297,6 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
                 expected.append({'_row_kind': '+I', 'id': 2, 'value': 20})
             assert sorted(rows, key=lambda row: row['id']) == expected
             assert scan.next_snapshot_id == expected_id + 1
-            assert scan._pending_consumer_snapshot == expected_id + 1
             # Consumer progress waits for the caller to process the yielded plan.
             assert consumers.consumer('failed-frame') is None
         finally:
@@ -312,7 +308,6 @@ def test_stream_callback_failure_does_not_advance_or_stage_consumer(tmp_path, in
 
 @pytest.mark.parametrize('producer', ['none', 'input'])
 def test_empty_follow_up_acknowledges_skipped_progress(tmp_path, producer):
-    from pypaimon.consumer.consumer_manager import ConsumerManager
     table = _table(tmp_path, producer=producer)
     for value in range(3):
         _write(table, [{'id': 1, 'value': value}])
@@ -326,14 +321,14 @@ def test_empty_follow_up_acknowledges_skipped_progress(tmp_path, producer):
     async def scenario():
         iterator = scan.stream()
         try:
-            with patch('pypaimon.read.streaming_table_scan.asyncio.sleep', new=stop_polling):
+            with patch('asyncio.sleep', new=stop_polling):
                 with pytest.raises(asyncio.CancelledError):
                     await iterator.__anext__()
         finally:
             await iterator.aclose()
     asyncio.run(scenario())
     assert scan.checkpoint() == 4
-    consumers = ConsumerManager(table.file_io, table.table_path)
+    consumers = table.consumer_manager()
     assert consumers.consumer('filtered').next_snapshot == 4
 
 
@@ -347,7 +342,7 @@ def test_large_gap_keeps_all_native_changelog_frames(tmp_path):
     scan.restore(1)
     for value in range(12):
         plan = scan.plan()
-        assert plan.snapshot_id == value + 1
+        assert plan_snapshot_id(plan) == value + 1
         assert builder.new_read().to_arrow(plan.splits()).to_pylist() == [
             {'_row_kind': '+I', 'id': 1, 'value': value}]
     assert scan.plan() is None
@@ -355,7 +350,6 @@ def test_large_gap_keeps_all_native_changelog_frames(tmp_path):
 
 
 def test_failed_empty_poll_acknowledgement_is_retryable(tmp_path):
-    from pypaimon.consumer.consumer_manager import ConsumerManager
     table = _table(tmp_path)
     _write(table, [{'id': 1, 'value': 10}])
     scan = (table.new_stream_read_builder()
@@ -369,20 +363,20 @@ def test_failed_empty_poll_acknowledgement_is_retryable(tmp_path):
     async def scenario():
         iterator = scan.stream()
         try:
-            with patch.object(scan, 'notify_checkpoint_complete', side_effect=failure):
+            with patch.object(type(scan), 'notify_checkpoint_complete', side_effect=failure):
                 with pytest.raises(IOError) as caught:
                     await iterator.__anext__()
             assert caught.value is failure
-            assert scan._pending_consumer_snapshot == 2
+            assert scan.checkpoint() == 2
+            assert table.consumer_manager().consumer('retry-empty') is None
         finally:
             await iterator.aclose()
         iterator = scan.stream()
         try:
-            with patch('pypaimon.read.streaming_table_scan.asyncio.sleep', new=stop_polling):
+            with patch('asyncio.sleep', new=stop_polling):
                 with pytest.raises(asyncio.CancelledError):
                     await iterator.__anext__()
         finally:
             await iterator.aclose()
     asyncio.run(scenario())
-    assert scan._pending_consumer_snapshot is None
-    assert ConsumerManager(table.file_io, table.table_path).consumer('retry-empty').next_snapshot == 2
+    assert table.consumer_manager().consumer('retry-empty').next_snapshot == 2

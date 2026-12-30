@@ -26,9 +26,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_writer
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 def _table(tmp_path, sequence_type, order, engine):
@@ -52,7 +52,7 @@ def _write(table, groups, streaming):
         for identifier, group in enumerate(groups, 1):
             writer = builder.new_write()
             if isinstance(table, RustTable):
-                assert isinstance(writer, NativeTableWrite)
+                assert is_native_writer(writer)
             try:
                 for chunk in group:
                     writer.write_arrow(chunk)
@@ -65,7 +65,7 @@ def _write(table, groups, streaming):
                     commit.close()
                     commit = builder.new_commit()
                 if isinstance(table, RustTable):
-                    assert writer._native_writer is not None
+                    assert is_native_writer(writer)
             finally:
                 writer.close()
     finally:

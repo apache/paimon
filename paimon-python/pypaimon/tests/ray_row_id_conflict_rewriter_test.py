@@ -19,6 +19,7 @@ import importlib.util
 import unittest
 from unittest.mock import Mock, patch
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.ray.data_evolution_merge_into import _reraise_inner
 from pypaimon.execution.python.write.row_id_rewrite import (
     _partial_file_write_cols,
@@ -125,9 +126,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
         table = Mock()
         table.copy_without_time_travel.return_value = commit_table
         table.latest_snapshot.side_effect = snapshots
-        table.options.commit_timeout.return_value = 60_000
-        table.options.commit_max_retries.return_value = max_retries
-        table.options.data_evolution_row_id_conflict_rewrite_max_size.return_value = 256 * 1024 * 1024
+        table.options = CoreOptions.from_dict({'commit.timeout': '60 s', 'commit.max-retries': str(max_retries)})
         return table
 
     def test_nested_row_id_conflict_is_rebased(self):
@@ -200,7 +199,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
                 commit = Mock()
                 commit.commit.side_effect = self._conflict('compact')
                 table = self._table([commit, Mock()], [Mock(id=2)] if eager else [Mock(id=1), Mock(id=2)])
-                table.options.commit_timeout.return_value = 100
+                table.options = CoreOptions.from_dict({'commit.timeout': '100 ms'})
                 clock = Mock()
                 clock.monotonic.return_value = 0.0
                 clock.time.side_effect = clock.monotonic
@@ -228,7 +227,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
     def test_successful_publication_past_deadline_is_not_replayed(self):
         commit = Mock()
         table = self._table([commit], [Mock(id=2)])
-        table.options.commit_timeout.return_value = 100
+        table.options = CoreOptions.from_dict({'commit.timeout': '100 ms'})
         clock = Mock()
         clock.monotonic.return_value = 0.0
         clock.time.side_effect = clock.monotonic
@@ -249,7 +248,7 @@ class RayRowIdConflictRewriterTest(unittest.TestCase):
     def test_publisher_preparation_consumes_remaining_timeout(self):
         commit = Mock()
         table = self._table([commit], [Mock(id=2)])
-        table.options.commit_timeout.return_value = 100
+        table.options = CoreOptions.from_dict({'commit.timeout': '100 ms'})
         commit_table = table.copy_without_time_travel.return_value
         builder = commit_table.new_batch_write_builder.return_value
         clock = Mock()

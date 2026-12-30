@@ -20,8 +20,47 @@ from typing import List, Optional
 import pyarrow as pa
 from pyarrow import RecordBatch
 
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import Blob
+
+
+def _direct_blob_column(file_io, blobs, parallelism):
+    """Fill a bounded Arrow values buffer as complete ranges arrive."""
+    if len(blobs) < 64:
+        return None
+
+    from array import array
+    from pypaimon.common.uri_reader import FileUriReader
+    from pypaimon.execution.python.file_io import PythonFileIO, _read_ranges_coalesced
+    from pypaimon.table.row.blob import BlobRef
+
+    # Respect custom BLOB readers, range readers and scoped file systems.
+    for method in (PythonFileIO.read_blobs_concurrent, PythonFileIO.read_ranges_coalesced):
+        if getattr(getattr(file_io, method.__name__, None), '__func__', None) is not method:
+            return None
+
+    ranges = []
+    offsets = array('q', [0])
+    for blob in blobs:
+        if (type(blob) is not BlobRef or not isinstance(blob.uri_reader, FileUriReader)
+                or blob.uri_reader.file_io is not file_io):
+            return None
+        descriptor = blob.to_descriptor()
+        path, start, size = descriptor.uri, descriptor.offset, descriptor.length
+        if not path or start is None or start < 0 or size is None or size < 0 or size > (256 << 20) - offsets[-1]:
+            return None
+        ranges.append((path, start, size))
+        offsets.append(offsets[-1] + size)
+
+    # Avoid the extra bookkeeping for small batches.
+    if offsets[-1] < 4 << 20:
+        return None
+
+    data = pa.allocate_buffer(offsets[-1])
+    _read_ranges_coalesced(
+        file_io, ranges, parallelism, *file_io._resolve_coalesce_limits(),
+        max_retained_amplification=0, return_views=False, destination=(memoryview(data).cast('B'), offsets))
+    return pa.Array.from_buffers(pa.large_binary(), len(blobs), [None, pa.py_buffer(offsets), data])
 
 
 class DeferredBlobResolveReader(RecordBatchReader):
@@ -59,10 +98,12 @@ class DeferredBlobResolveReader(RecordBatchReader):
             # because these values are already table-local blob payloads.
             blobs = [Blob.from_bytes(value, self._file_io) for value in values]
             # One worker still benefits from range coalescing and stream reuse.
-            payloads = self._file_io.read_blobs_concurrent(
-                blobs, self._blob_parallelism)
+            column = _direct_blob_column(self._file_io, blobs, self._blob_parallelism)
+            if column is None:
+                payloads = self._file_io.read_blobs_concurrent(blobs, self._blob_parallelism)
+                column = pa.array(payloads, type=pa.large_binary())
             source_field = batch.schema.field(column_index)
-            columns[column_index] = pa.array(payloads, type=pa.large_binary())
+            columns[column_index] = column
             fields[column_index] = pa.field(
                 field_name,
                 pa.large_binary(),

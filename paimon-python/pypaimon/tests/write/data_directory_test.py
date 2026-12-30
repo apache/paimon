@@ -26,10 +26,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.tests.commit_utils import is_native_writer, message_files, python_messages
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.execution.native.write.native_write import NativeTableWrite
 
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('pt', pa.string()), ('value', pa.int32())])
@@ -61,12 +61,12 @@ def _write(table, data, streaming=False, identifier=1):
     writer, commit = builder.new_write(), builder.new_commit()
     try:
         if isinstance(table, RustTable):
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
         writer.write_arrow(data)
         messages = writer.prepare_commit(identifier) if streaming else writer.prepare_commit()
         factory = table.path_factory()
-        for message in messages:
-            expected = factory.bucket_path(tuple(message.partition), message.bucket, canonical_partition=True)
+        for message in python_messages(messages):
+            expected = factory.bucket_path(tuple(message.partition), message.bucket)
             for file in message.new_files + message.changelog_files:
                 assert file.file_path.startswith(expected + '/')
                 assert table.file_io.exists(file.file_path)
@@ -75,7 +75,7 @@ def _write(table, data, streaming=False, identifier=1):
         else:
             commit.commit(messages)
         if isinstance(table, RustTable):
-            assert writer._native_writer is not None
+            assert is_native_writer(writer)
     finally:
         writer.close()
         commit.close()
@@ -141,7 +141,7 @@ def test_literal_data_directory_with_external_paths(tmp_path, strategy):
     try:
         writer.write_arrow(data)
         messages = writer.prepare_commit()
-        assert all(file.external_path for message in messages for file in message.new_files)
+        assert all(file.external_path for message in messages for file in message_files(message))
         commit.commit(messages)
     finally:
         writer.close()
@@ -180,7 +180,7 @@ def test_data_directory_updates_deletes_history_and_abort(tmp_path, directory, b
             commit.close()
         assert sorted(row['value'] for row in _read(table)) == expected
     messages = builder.new_update().delete_by_row_id([2])
-    staged = {entry.index_file.file_name for msg in messages for entry in msg.index_adds}
+    staged = {entry.index_file.file_name for msg in python_messages(messages) for entry in msg.index_adds}
     assert staged
     before = {p for p in tmp_path.rglob('index-*') if p.name in staged}
     assert before

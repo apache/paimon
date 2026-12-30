@@ -106,8 +106,10 @@ def test_remux_reuses_remote_source_blocks_between_episodes(video):
     from pypaimon.table.row.blob import VideoFrameDescriptor
 
     source = video.read_bytes()
-    file_io = Mock()
-    file_io.new_input_stream.side_effect = lambda _: io.BytesIO(source)
+    from pypaimon.common.options import Options
+    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
+    file_io = SourceFileIO(Options({}))
+    file_io.new_input_stream = Mock(side_effect=lambda _: io.BytesIO(source))
     factory = Mock()
     factory.create.return_value = FileUriReader(file_io)
     sources = _EpisodeVideoSources(factory)
@@ -116,13 +118,40 @@ def test_remux_reuses_remote_source_blocks_between_episodes(video):
     for start, end in ((0.7, 2.3), (2.3, 4.4)):
         sources.next_episode()
         descriptors = sources.descriptors(uri, start, end, [start], source_length=len(source))
-        descriptor = VideoFrameDescriptor.deserialize(descriptors[0])
+        descriptor = VideoFrameDescriptor.deserialize(descriptors[0].as_py())
         expected, mapping = remux_video_interval(str(video), start, end)
         with sources.new_input_stream(descriptor.uri) as clip:
             assert clip.read() == expected
         assert float(mapping[descriptor.frame_index][0]) == start
 
     file_io.new_input_stream.assert_called_once_with(uri)
+
+
+@pytest.mark.execution_defaults
+def test_remux_uses_source_storage_cache_for_remote_clips(tmp_path, monkeypatch):
+    from pypaimon.execution.native.file_io import RustSourceFileIO
+    from pypaimon.multimodal.lerobot.source import _SourceUriReaderFactory
+    from pypaimon.multimodal.video_remux import _EpisodeVideoSources
+
+    path = tmp_path / "source.mp4"
+    path.write_bytes(b"0123456789")
+    source = RustSourceFileIO({})
+    # Keep a remote URI at the remux boundary and use local storage for the test.
+    monkeypatch.setattr(RustSourceFileIO, "to_filesystem_path", staticmethod(lambda uri: str(path)))
+    clips = _EpisodeVideoSources(_SourceUriReaderFactory(source))
+    uri = "s3://source/clip.mp4"
+    try:
+        with clips._open_source(uri, 10) as first:
+            first.seek(2)
+            assert first.read(4) == b"2345"
+            path.unlink()
+            with clips._open_source(uri, 10) as second:
+                second.seek(1)
+                assert second.read(3) == b"123"
+                assert first.tell() == 6
+    finally:
+        clips.close()
+        source.close()
 
 
 def test_remux_bounds_output(video):
@@ -176,7 +205,7 @@ def test_task_remux_copies_original_when_clip_is_unsafe(video, monkeypatch, fail
             descriptors = _video_frame_descriptors(
                 dataset, {"fps": 10}, episode, [(frame, frame / 10)], "camera", {},
                 frame, frame + 1, cache, pa.float32())
-            descriptor = VideoFrameDescriptor.deserialize(descriptors[0])
+            descriptor = VideoFrameDescriptor.deserialize(descriptors[0].as_py())
             assert descriptor.uri == uri
             assert descriptor.length == video.stat().st_size
             assert descriptor.frame_index == frame
@@ -198,7 +227,7 @@ def test_remux_requires_supported_av_before_open(monkeypatch, version):
     with pytest.raises(ImportError, match="PyAV 14.2"):
         remux_video_interval("unused.mp4", 0, 1)
     table = Mock()
-    table.options.options.get.return_value = True
+    table.options.get.return_value = True
     with pytest.raises(ImportError, match="PyAV 14.2"):
         _prepare_dataset(table, Mock(), {}, None, None, 1, {}, video_fields=("camera",))
     table.new_batch_write_builder.assert_not_called()
@@ -242,7 +271,7 @@ def test_remux_preserves_float32_episode_bounds(tmp_path, b_frames):
     try:
         # Split calls also exercise reuse of the Episode mapping across batches.
         rows = [sources.descriptors(path.as_uri(), start, end, [times[i]])[0] for i in ordinals]
-        descriptors = [VideoFrameDescriptor.deserialize(row) for row in rows]
+        descriptors = [VideoFrameDescriptor.deserialize(row.as_py()) for row in rows]
         payload = sources.payloads[descriptors[0].uri][:descriptors[0].length]
         with av.open(io.BytesIO(payload)) as container:
             decoded = list(container.decode(video=0))

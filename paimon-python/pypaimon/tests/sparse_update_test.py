@@ -28,7 +28,7 @@ from pypaimon.execution.python.read.reader.sparse_update_merge_function import (
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.schema.schema_change import SchemaChange
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
 
 

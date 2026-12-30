@@ -18,12 +18,17 @@
 
 package org.apache.paimon.spark.sql
 
+import org.apache.paimon.data.BinaryString
+import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
 import org.apache.paimon.spark.{PaimonInputPartition, PaimonScan, PaimonSparkTestBase, SparkTable}
+import org.apache.paimon.spark.catalyst.optimizer.PushDownDisjunctivePredicates
 import org.apache.paimon.table.source.{DataSplit, Split}
 
 import org.apache.spark.sql.{Column, DataFrame, Row}
+import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, EqualTo, Expression, Literal, Substring}
-import org.apache.spark.sql.catalyst.plans.logical.Filter
+import org.apache.spark.sql.catalyst.optimizer.LikeSimplification
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DYNAMIC_PRUNING_SUBQUERY, LIMIT, SORT}
 import org.apache.spark.sql.connector.read.{InputPartition, ScanBuilder, SupportsPushDownLimit, SupportsPushDownTopN}
 import org.apache.spark.sql.execution.SparkPlan
@@ -397,6 +402,138 @@ abstract class PaimonPushDownTestBase extends PaimonSparkTestBase with AdaptiveS
           assert(checkFilterExists(q))
           checkAnswer(sql(q), Seq(Row(1, 100, "1")))
         }
+      }
+    }
+  }
+
+  test("Paimon push down: prune files by prefixes in partially supported disjunctions") {
+    withTable("events") {
+      sql("""
+            |CREATE TABLE events (id INT, sku STRING, attrs MAP<STRING, STRING>, shard INT)
+            |USING paimon PARTITIONED BY (shard)
+            |TBLPROPERTIES ('bucket' = '-1', 'fields.sku.stats-mode' = 'full')
+            |""".stripMargin)
+      // Write one file per shard. Some rows match a prefix but not its corresponding tier.
+      sql("""
+            |INSERT INTO events SELECT /*+ COALESCE(1) */ * FROM VALUES
+            |  (0, 'K0a', map('tier', 'guest'), 0),
+            |  (10, 'K1a', map('tier', 'gold'), 1),
+            |  (20, 'K2a', map('tier', 'guest'), 2),
+            |  (30, 'K3a', map('tier', 'guest'), 3),
+            |  (40, 'K4a', map('tier', 'vip'), 4),
+            |  (41, 'K4b', map('tier', 'gold'), 4),
+            |  (42, 'K4c', map('other', 'vip'), 4),
+            |  (43, 'K4d', NULL, 4),
+            |  (44, NULL, map('tier', 'vip'), 4),
+            |  (50, 'K5a', map('tier', 'guest'), 5),
+            |  (60, 'K6a', map('tier', 'vip'), 6),
+            |  (70, '中文', map('tier', 'vip'), 7)
+            |""".stripMargin)
+
+      val builder = new PredicateBuilder(loadTable("events").rowType())
+      def prefix(value: String) = builder.startsWith(1, BinaryString.fromString(value))
+      val prefixes = PredicateBuilder.or(prefix("K4"), prefix("K6"))
+      val left = "(sku LIKE 'K4%' AND attrs['tier'] = 'vip')"
+      val right = "(sku LIKE 'K6%' AND attrs['tier'] = 'gold')"
+      val query = s"SELECT id FROM events WHERE $left OR $right"
+
+      def checkScan(query: String, expected: Seq[Row], files: Int, filters: Predicate*): Unit = {
+        checkAnswer(sql(query), expected)
+        val scan = getPaimonScan(query)
+        val count = scan.inputSplits.map(_.asInstanceOf[DataSplit].dataFiles().size()).sum
+        val (expectedFiles, expectedFilters) =
+          if (gteqSpark3_4) (files, filters) else (8, Seq.empty)
+        assert(count == expectedFiles, scan.description())
+        assert(scan.pushedDataFilters == expectedFilters, scan.description())
+      }
+
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "false") {
+        checkScan(query, Seq(Row(40)), 2, prefixes)
+
+        val single = s"SELECT id FROM events WHERE $left OR sku LIKE 'K6%'"
+        checkScan(single, Seq(Row(40), Row(60)), 2, prefixes)
+
+        val three = PredicateBuilder.or(prefixes, prefix("K5"))
+        checkScan(s"$query OR sku LIKE 'K5%'", Seq(Row(40), Row(50)), 3, three)
+
+        // The second branch also matches id 10, outside both prefix ranges.
+        val open = s"SELECT id FROM events WHERE $left OR attrs['tier'] = 'gold'"
+        checkScan(open, Seq(Row(10), Row(40), Row(41)), 8)
+
+        if (gteqSpark3_4) {
+          // E4 is the first byte of 中. Converting it to a Java String changes the prefix.
+          val partial = "startswith(sku, CAST(X'E4' AS STRING))"
+          checkScan(s"SELECT id FROM events WHERE $left OR $partial", Seq(Row(40), Row(70)), 8)
+          checkScan(
+            s"SELECT id FROM events WHERE $left OR sku LIKE '中%'",
+            Seq(Row(40), Row(70)),
+            2,
+            PredicateBuilder.or(prefix("K4"), prefix("中")))
+        }
+      }
+
+      withSparkSQLConf("spark.sql.ansi.enabled" -> "true") {
+        if (gteqSpark3_4) {
+          checkScan(query, Seq(Row(40)), 2, prefixes)
+        } else {
+          // In older versions looking up a missing map key can throw.
+          assert(!getPaimonScan(query).pushedDataFilters.contains(prefixes))
+        }
+      }
+    }
+  }
+
+  test("Paimon push down: only add safe and distinct prefix predicates") {
+    withSparkSQLConf("spark.sql.ansi.enabled" -> "false") {
+      withTable("events") {
+        sql("""
+              |CREATE TABLE events (id INT, sku STRING, attrs MAP<STRING, STRING>) USING paimon
+              |TBLPROPERTIES ('row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')
+              |""".stripMargin)
+
+        def filter(predicate: String): Filter = {
+          val plan = spark.sql(s"SELECT * FROM events WHERE $predicate").queryExecution.analyzed
+          LikeSimplification(EliminateSubqueryAliases(plan)).collectFirst {
+            case f: Filter => f
+          }.get
+        }
+
+        val rule = PushDownDisjunctivePredicates
+        val prefixes = "sku LIKE 'K4%' OR sku LIKE 'K6%'"
+        val mixed = "(sku LIKE 'K4%' AND attrs['tier'] = 'vip') OR sku LIKE 'K6%'"
+        val original = filter(mixed)
+        val rewritten = rule(original)
+        assert(rewritten.fastEquals(original) == !gteqSpark3_4)
+        assert(rule(rewritten).fastEquals(rewritten))
+
+        val large = filter(
+          (1 to 500)
+            .map(i => s"((sku LIKE 'A$i%' AND attrs['k$i'] = 'vip') OR sku LIKE 'Z$i%')")
+            .mkString(" AND "))
+        assert(rule(large).fastEquals(large))
+
+        Seq(
+          prefixes,
+          s"($prefixes) AND ($mixed)",
+          "(sku LIKE 'K4%' AND id > 1) OR sku LIKE 'K6%'",
+          "(sku LIKE 'K4%' AND attrs['tier'] = 'vip') OR attrs['tier'] = 'gold'",
+          s"id > 1 AND ($mixed)",
+          s"NOT ($mixed)",
+          s"rand() > 0.5 AND ($mixed)",
+          s"CAST(sku AS INT) > 0 AND ($mixed)"
+        ).foreach {
+          predicate =>
+            val plan = filter(predicate)
+            assert(rule(plan).fastEquals(plan), predicate)
+        }
+
+        val other = original.copy(child = LocalRelation(original.child.output: _*))
+        assert(rule(other).fastEquals(other))
+
+        val search = """full_text_search('events', 'sku', '{"match":{"query":"K4a"}}', 10)"""
+        val scan = getPaimonScan(s"SELECT id FROM $search WHERE $mixed")
+        assert(scan.pushedFullTextSearch.isDefined)
+        assert(scan.pushedDataFilters.isEmpty)
       }
     }
   }

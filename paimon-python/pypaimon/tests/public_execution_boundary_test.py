@@ -40,18 +40,31 @@ sys.meta_path.insert(0, RejectExecutors())
 for name in (
     'pypaimon.multimodal', 'pypaimon.catalog.metadata', 'pypaimon.table.table',
     'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
-    'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
-    'pypaimon.filesystem.pyarrow_file_io', 'pypaimon.filesystem.resolving_file_io',
-    'pypaimon.common.file_io', 'pypaimon.common.uri_utils', 'pypaimon.ray.merge_condition',
-    'pypaimon.ray.global_index_build',
+    'pypaimon.catalog.table_query_auth',
+    'pypaimon.common.file_io', 'pypaimon.common.uri_utils',
+    'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog',
+    'pypaimon.data.map_shared_shredding', 'pypaimon.ray.compute_columns',
+    'pypaimon.schema.arrow_schema', 'pypaimon.schema.column_directive_utils',
+    'pypaimon.globalindex.index_types', 'pypaimon.execution.common.full_text_options',
+    'pypaimon.read.scan_request', 'pypaimon.common.predicate_utils', 'pypaimon.read.read_builder',
+    'pypaimon.common.predicate_utils', 'pypaimon.common.projection_parser', 'pypaimon.common.split_serializer',
+    'pypaimon.schema.variant_read_type', 'pypaimon.diagnostics.read_explain', 'pypaimon.diagnostics.scan_stats',
 ):
     importlib.import_module(name)
+assert not {'pypaimon.torch.dataset', 'pypaimon.ray.datasource'}.intersection(sys.modules)
 import pypaimon.globalindex as indexes
 for name in indexes.__all__:
     getattr(indexes, name)
-from pypaimon.schema.data_type_casts import supports_cast
-from pypaimon.schema.data_types import AtomicType
-assert supports_cast(AtomicType('INT'), AtomicType('BIGINT'))
+from pypaimon.common.file_io import FileIO
+from pypaimon.common.predicate_builder import PredicateBuilder
+from pypaimon.schema.data_types import AtomicType, DataField
+assert not {'write_avro', 'write_orc', 'write_parquet', '_resolve_coalesce_limits'}.intersection(vars(FileIO))
+predicate = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))]).equal('id', 1)
+assert predicate.field == 'id'
+assert not {'test', 'test_by_simple_stats', 'to_arrow'}.intersection(vars(type(predicate)))
+from pypaimon.ray import lit, source_col, target_col
+from pypaimon.write import merge_types
+assert (lit, source_col, target_col) == (merge_types.lit, merge_types.source_col, merge_types.target_col)
 assert not any(name.startswith(('pypaimon.execution.python.', 'pypaimon.execution.native.'))
                for name in sys.modules)
 '''
@@ -143,20 +156,48 @@ assert not any(m.startswith('pypaimon.execution.python') for m in sys.modules)
         server.shutdown()
 
 
-@pytest.mark.parametrize('module, name', [
-    ('local_file_io', 'LocalFileIO'),
-    ('local_file_io', 'FuseLocalFileIO'),
-    ('pyarrow_file_io', 'PyArrowFileIO'),
-    ('resolving_file_io', 'ResolvingFileIO'),
-    ('caching_file_io', 'CachingFileIO'),
+@pytest.mark.parametrize('module', [
+    'filesystem.local_file_io', 'globalindex.vindex_reader', 'globalindex.vindex_input',
+    'data.variant_shredding', 'globalindex.batch_vector_search',
+    'write.merge_inputs', 'write.merge_transform', 'write.row_utils',
+    'write.row_id_plan', 'write.table_upsert_by_key',
 ])
-def test_old_filesystem_imports_and_pickles_resolve_to_the_same_class(module, name):
-    import importlib
-    import pickle
+def test_execution_helpers_have_no_legacy_forwarders(module):
+    from importlib.util import find_spec
+    assert find_spec('pypaimon.' + module) is None
 
-    old_module = 'pypaimon.filesystem.' + module
-    implementation = importlib.import_module('pypaimon.execution.python.filesystem.' + module)
-    expected = getattr(implementation, name)
-    assert getattr(importlib.import_module(old_module), name) is expected
-    # Protocol 0 GLOBAL from workers that serialized the previous qualified name.
-    assert pickle.loads(f'c{old_module}\n{name}\n.'.encode('ascii')) is expected
+
+def test_schema_cast_support():
+    from pypaimon.execution.python.schema.data_type_casts import supports_cast
+    from pypaimon.schema.data_types import AtomicType
+
+    assert supports_cast(AtomicType('INT'), AtomicType('BIGINT'))
+
+
+@pytest.mark.skipif(not native_runtime_available(), reason='pypaimon-rust not installed')
+def test_primary_key_write_and_explain_keep_python_execution_unloaded(tmp_path):
+    script = r"""
+import sys
+import pyarrow as pa
+from pypaimon import CatalogFactory, Schema
+
+catalog = CatalogFactory.create({'warehouse': sys.argv[1], 'native.enabled': True})
+catalog.create_database('db', True)
+data = pa.table({'id': [1, 2], 'value': [10, 20]})
+catalog.create_table('db.t', Schema.from_pyarrow_schema(
+    data.schema, primary_keys=['id'], options={'bucket': '1'}), False)
+table = catalog.get_table('db.t')
+builder = table.new_batch_write_builder()
+writer, commit = builder.new_write(), builder.new_commit()
+try:
+    writer.write_arrow(data)
+    commit.commit(writer.prepare_commit())
+finally:
+    writer.close()
+    commit.close()
+reader = table.new_read_builder().with_filter('id = 1').with_projection(['value'])
+assert reader.explain().file_count == 1
+assert reader.new_read().to_arrow(reader.new_scan().plan())['value'].to_pylist() == [10]
+assert not any(m.startswith('pypaimon.execution.python') for m in sys.modules)
+"""
+    subprocess.run([sys.executable, '-c', script, str(tmp_path)], check=True, timeout=60)

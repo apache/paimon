@@ -25,6 +25,7 @@ from typing import Optional, Union
 
 from cachetools import TTLCache
 
+from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.rest.auth.bearer import BearTokenAuthProvider
 from pypaimon.execution.python.rest.auth.dlf_provider import DLFAuthProvider
 from pypaimon.execution.python.rest.rest_api import RESTApi
@@ -33,11 +34,11 @@ from pypaimon.execution.python.rest.rest_token import RESTToken
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions, OssOptions
+from pypaimon.execution.python.common.options import CatalogOptions, OssOptions
 from pypaimon.common.uri_reader import UriReaderFactory
 
 
-class RESTTokenFileIO(FileIO):
+class RESTTokenFileIO(PythonFileIO):
     """
     A FileIO to support getting token from REST Server.
     """

@@ -18,7 +18,8 @@
 import unittest
 
 from pypaimon.common.options.options import Options
-from pypaimon.snapshot.time_travel_util import SCAN_KEYS, TimeTravelUtil
+from pypaimon.snapshot.time_travel_util import SCAN_KEYS
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
 
 class _StubSnapshot:

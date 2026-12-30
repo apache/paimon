@@ -17,6 +17,8 @@
 
 from typing import Dict, Tuple
 
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -182,10 +184,10 @@ class PythonPostponeBucketPlanner:
         known_num_buckets=None,
     ):
         options = table.options
-        if options.bucket() != BucketMode.POSTPONE_BUCKET.value:
+        if options.get(CoreOptions.BUCKET) != BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "Postpone fixed bucket writes require bucket = -2, got {}"
-                .format(options.bucket())
+                .format(options.get(CoreOptions.BUCKET))
             )
         bucket_function = str(
             table.options().get("bucket-function.type", "default")
@@ -197,12 +199,14 @@ class PythonPostponeBucketPlanner:
                 .format(bucket_function)
             )
 
-        self.default_bucket_num = options.postpone_default_bucket_num()
+        self.default_bucket_num = options.get(py_options.POSTPONE_DEFAULT_BUCKET_NUM)
+        if self.default_bucket_num is not None and not 0 < self.default_bucket_num <= 2147483647:
+            raise ValueError('postpone.default-bucket-num must be a positive 32-bit integer')
         self.target_row_num_per_bucket = None
         self.target_size_per_bucket = None
         if self.default_bucket_num is None:
             self.max_num_buckets = (
-                options.postpone_batch_write_fixed_bucket_max_parallelism()
+                options.get(py_options.POSTPONE_BATCH_WRITE_FIXED_BUCKET_MAX_PARALLELISM)
             )
             if self.max_num_buckets <= 0:
                 raise ValueError(
@@ -210,7 +214,7 @@ class PythonPostponeBucketPlanner:
                     "positive, got {}".format(self.max_num_buckets)
                 )
             self.target_row_num_per_bucket = (
-                options.postpone_target_row_num_per_bucket()
+                options.get(py_options.POSTPONE_TARGET_ROW_NUM_PER_BUCKET)
             )
             if self.target_row_num_per_bucket is not None:
                 if self.target_row_num_per_bucket <= 0:
@@ -221,7 +225,7 @@ class PythonPostponeBucketPlanner:
                 self.target_size_per_bucket = None
             else:
                 self.target_size_per_bucket = (
-                    options.postpone_target_size_per_bucket()
+                    options.get(py_options.POSTPONE_TARGET_SIZE_PER_BUCKET).get_bytes()
                 )
                 if self.target_size_per_bucket <= 0:
                     raise ValueError(
@@ -229,20 +233,22 @@ class PythonPostponeBucketPlanner:
                         "{}".format(self.target_size_per_bucket)
                     )
 
+        from pypaimon.execution.common.bucket_plan import statistics_schema
+        self._statistics_schema = statistics_schema(table)
         self._partition_keys = list(table.partition_keys)
         self._field_dict = dict(table.field_dict)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table)
-        self._known_num_buckets = dict(known_num_buckets)
+        self._known_num_buckets = (known_num_buckets.as_dict() if isinstance(known_num_buckets, PostponeBucketPlan)
+                                   else dict(known_num_buckets))
 
     @staticmethod
     def _load_bucket_metadata(table):
-        from pypaimon.execution.python.read.table_scan import PythonTableScan
-        scan = PythonTableScan(table.new_read_builder().new_scan())._file_scanner()
+        scan = table.new_read_builder().new_scan()._execution._file_scanner()
         manifest_files, _ = scan.manifest_scanner()
         entries = scan.manifest_file_manager.read_entries_parallel(
             manifest_files,
-            max_workers=table.options.scan_manifest_parallelism(),
+            max_workers=table.options.get(py_options.SCAN_MANIFEST_PARALLELISM),
         )
 
         known = {}
@@ -261,27 +267,9 @@ class PythonPostponeBucketPlanner:
     def current_plan(self) -> PostponeBucketPlan:
         return PostponeBucketPlan(self._known_num_buckets)
 
-    def partition_statistics(self, batch):
-        import pickle
-        import pyarrow as pa
-
-        stats = self.input_partition_stats(batch)
-        return pa.table({
-            "partition": pa.array([pickle.dumps(key) for key in stats], type=pa.binary()),
-            "rows": pa.array([value[0] for value in stats.values()], type=pa.int64()),
-            "size": pa.array([value[1] for value in stats.values()], type=pa.int64()),
-        })
-
-    @staticmethod
-    def combine_statistics(batches):
-        import pickle
-        combined = {}
-        for batch in batches:
-            for partition, rows, size in zip(*(column.to_pylist() for column in batch.columns)):
-                key = pickle.loads(partition)
-                count, total = combined.get(key, (0, 0))
-                combined[key] = count + rows, total + size
-        return combined
+    def input_statistics(self, batch):
+        from pypaimon.execution.common.bucket_plan import statistics_batch
+        return statistics_batch(self._statistics_schema, self.input_partition_stats(batch))
 
     def input_partition_stats(self, data) -> Dict[Tuple, Tuple[int, int]]:
         if self._partition_keys:
@@ -313,6 +301,18 @@ class PythonPostponeBucketPlanner:
         self,
         partition_stats: Dict[Tuple, Tuple[int, int]],
     ) -> PostponeBucketPlan:
+        if not isinstance(partition_stats, dict):
+            import pyarrow as pa
+            if isinstance(partition_stats, pa.RecordBatch):
+                partition_stats = [partition_stats]
+            elif isinstance(partition_stats, pa.Table):
+                partition_stats = partition_stats.to_batches()
+            combined = {}
+            for batch in partition_stats:
+                for row in zip(*(column.to_pylist() for column in batch.columns)):
+                    count, size = combined.get(row[:-2], (0, 0))
+                    combined[row[:-2]] = count + row[-2], size + row[-1]
+            partition_stats = combined
         for partition, (row_count, data_size) in partition_stats.items():
             partition = tuple(partition)
             if partition in self._known_num_buckets:

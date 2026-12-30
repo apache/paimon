@@ -27,8 +27,8 @@ wrapper extracts the user-visible flat columns afterwards.
 
 from typing import Any, Iterable, List, Optional, Sequence, Set
 
-from pypaimon.read.reader.iface.record_iterator import RecordIterator
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.table.row.internal_row import InternalRow
 from pypaimon.table.row.offset_row import OffsetRow
 

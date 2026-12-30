@@ -19,11 +19,30 @@ import unittest
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.utils.range import Range
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 from pypaimon.execution.python.read.scanner.file_scanner import (_row_ranges_from_predicate)
 from pypaimon.table.special_fields import SpecialFields
 
 
 class RangeTest(unittest.TestCase):
+
+    def test_range_groups_keep_input_order_and_separate_adjacent_files(self):
+        helper = RangeHelper(lambda item: item[1])
+        first = ('a', Range(5, 9))
+        second = ('b', Range(0, 2))
+        bridge = ('c', Range(2, 5))
+        adjacent = ('d', Range(10, 12))
+        groups = helper.merge_overlapping_ranges([adjacent, first, ('missing', None), second, bridge])
+        assert groups == [[first, second, bridge], [adjacent]]
+        assert not helper.are_all_ranges_same(groups[0])
+        assert helper.are_all_ranges_same([first, ('e', Range(5, 9))])
+        assert helper.merge_overlapping_ranges([]) == []
+
+    def test_subtract_unsorted_overlapping_ranges(self):
+        span = Range(2, 12)
+        cuts = [Range(8, 9), Range(1, 3), Range(7, 8), Range(12, 14)]
+        assert span.exclude(cuts) == [Range(4, 6), Range(10, 11)]
+        assert span.exclude([Range(0, 15)]) == []
 
     def test_to_ranges(self):
         assert Range.to_ranges([]) == []

@@ -23,8 +23,8 @@ import pyarrow
 
 from pypaimon.table.source import TableRead
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.split import Split
-from pypaimon.schema.data_types import DataField, PyarrowFieldParser
+from pypaimon.table.source.split import Split
+from pypaimon.schema.data_types import DataField
 from pypaimon.table.system.system_table_scan import SystemSplit
 
 if TYPE_CHECKING:  # pragma: no cover - type-only import
@@ -87,17 +87,10 @@ class SystemTableRead(TableRead):
 
         if splits and (len(splits) != 1 or not isinstance(splits[0], SystemSplit)):
             raise TypeError("SystemTableRead expects one SystemSplit")
-        return self.system_table.base_table._read_builder_type.read_system_table(self, splits)
+        return self.system_table.base_table._read.read_system_table(self, splits)
 
     def _base_table(self, split):
         table = self.system_table.base_table
         if split.snapshot is None:
             return table
         return table._copy_with_snapshot(split.snapshot)
-
-    def _empty_table(self) -> pyarrow.Table:
-        target_schema = PyarrowFieldParser.from_paimon_schema(self.read_type)
-        return pyarrow.Table.from_arrays(
-            [pyarrow.array([], type=f.type) for f in target_schema],
-            schema=target_schema,
-        )

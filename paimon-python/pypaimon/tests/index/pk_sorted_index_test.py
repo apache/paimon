@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.tests.split_utils import python_split
 from pypaimon.read.scan_request import ScanRequest
 from pypaimon.execution.native.read.plan import (native_plan)
 from pypaimon.execution.native.runtime import (native_runtime_available)
@@ -59,15 +59,15 @@ def test_java_scalar_indexes_are_planned_in_rust(indexed_table, column, value, i
     table = indexed_table
     predicate = table.new_read_builder().new_predicate_builder().equal(column, value)
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
-    assert plan.snapshot_id == 6
+    assert plan.snapshot_id() == 6
     # Java's fixture also contains an uncovered APPEND file. Keep it as an
     # ordinary split; only the compacted source can use index positions.
-    indexed = [split for split in plan.splits() if isinstance(split, IndexedSplit)]
+    indexed = [split for split in plan.splits() if split.row_ranges() is not None]
     assert len(indexed) == (1 if ids else 0)
-    assert all(not split.raw_convertible for split in indexed)
+    assert all(not split.raw_convertible() for split in indexed)
     assert all(file.file_source != 1 for split in plan.splits()
-               if not isinstance(split, IndexedSplit) for file in split.files)
-    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+               if split.row_ranges() is None for file in split.data_files())
+    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries',
                side_effect=AssertionError('Python index planning must not run')):
         builder = table.new_read_builder().with_filter(predicate)
         scan_plan = builder.new_scan().plan()
@@ -86,7 +86,7 @@ def test_compound_predicates_keep_residuals(indexed_table, mode, ids):
         predicate = PredicateBuilder.or_predicates([pb.equal('name', 'name-4'), pb.equal('category', 'odd')])
     else:
         predicate = PredicateBuilder.or_predicates([pb.equal('name', 'name-1'), pb.equal('id', 2)])
-    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries',
                side_effect=AssertionError('Python index planning must not run')):
         builder = table.new_read_builder().with_filter(predicate)
         result = builder.new_read().to_arrow(builder.new_scan().plan().splits())
@@ -100,12 +100,12 @@ def test_index_uses_selected_snapshot(indexed_table, version):
     classic = base
     classic = classic.new_read_builder().with_filter(predicate)
     expected = classic.new_read().to_arrow(classic.new_scan().plan().splits()).to_pylist()
-    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries',
                side_effect=AssertionError('Python index planning must not run')):
         builder = base.new_read_builder().with_filter(predicate)
         plan = builder.new_scan().plan()
         rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
-    assert plan.snapshot_id == version
+    assert plan.snapshot_id() == version
     assert sorted(rows, key=lambda row: row['id']) == sorted(expected, key=lambda row: row['id'])
 
 
@@ -113,27 +113,25 @@ def test_index_uses_selected_snapshot(indexed_table, version):
     ('btree', 'name', 'name-4', [4]), ('bitmap', 'category', 'odd', [1, 3, 5]),
 ])
 def test_index_read_failure_keeps_data(indexed_table, index_type, column, value, ids):
-    from pypaimon.index.index_file_handler import IndexFileHandler
     table = indexed_table
-    entries = IndexFileHandler(table).scan(table.snapshot_manager().get_latest_snapshot())
+    entries = table.metadata_reader().index_entries(table.snapshot_manager().get_latest_snapshot())
     entry = next(entry for entry in entries if entry.index_file.index_type == index_type)
     table.file_io.delete(table.table_path + '/index/' + entry.index_file.file_name)
     predicate = table.new_read_builder().new_predicate_builder().equal(column, value)
-    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries',
                side_effect=AssertionError('Python index planning must not run')):
         builder = table.new_read_builder().with_filter(predicate)
         plan = builder.new_scan().plan()
-        assert all(not isinstance(split, IndexedSplit) for split in plan.splits())
+        assert all(split.row_ranges() is None for split in plan.splits())
         rows = builder.new_read().to_arrow(plan.splits())
     assert sorted(rows.column('id').to_pylist()) == ids
 
 
 def test_pk_index_positions_are_file_local_with_row_tracking(indexed_table):
-    from copy import deepcopy
     table = indexed_table
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'name-4')
     plan = native_plan(table, ScanRequest(read_predicate=predicate))
-    splits = deepcopy(plan.splits())
+    splits = [python_split(s) for s in plan.splits()]
     for split in splits:
         for file in split.files:
             file.first_row_id = 100
@@ -146,13 +144,13 @@ def test_sorted_index_limit_and_shards(indexed_table, disabled):
     table = indexed_table.copy({'global-index.enabled': str(not disabled).lower()})
     predicate = table.new_read_builder().new_predicate_builder().equal('category', 'odd')
     ids = []
-    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries',
                side_effect=AssertionError('Python index planning must not run')):
         for shard in range(2):
             builder = table.new_read_builder().with_filter(predicate).with_limit(1)
             plan = builder.new_scan().with_shard(shard, 2).plan()
             if disabled:
-                assert all(not isinstance(split, IndexedSplit) for split in plan.splits())
+                assert all(split.row_ranges() is None for split in plan.splits())
             rows = builder.new_read().to_arrow(plan.splits())
             assert rows.num_rows <= 1
             ids.extend(rows.column('id').to_pylist())
@@ -168,9 +166,9 @@ def test_sorted_index_does_not_resurrect_an_old_version(indexed_table):
     write(table, [{'id': 4, 'name': 'changed', 'category': 'even'}],
           pa.schema([('id', pa.int32()), ('name', pa.string()), ('category', pa.string())]))
     predicate = table.new_read_builder().new_predicate_builder().equal('name', 'name-4')
-    with patch('pypaimon.index.index_file_handler.IndexFileHandler.scan',
+    with patch('pypaimon.table.metadata_reader.TableMetadataReader.index_entries',
                side_effect=AssertionError('Python index planning must not run')):
         builder = table.new_read_builder().with_filter(predicate)
         plan = builder.new_scan().plan()
-        assert any(not split.raw_convertible and len(split.files) > 1 for split in plan.splits())
+        assert any(not split.raw_convertible() and len(split.files()) > 1 for split in plan.splits())
         assert builder.new_read().to_arrow(plan.splits()).num_rows == 0

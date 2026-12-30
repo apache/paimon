@@ -19,7 +19,7 @@ from typing import List, Optional
 
 import pyarrow
 
-from pypaimon.execution.python.read.system.timestamps import metadata_local_millis
+from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis
 
 
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
@@ -42,6 +42,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
     changelog_record_counts: List[Optional[int]] = []
     watermarks: List[Optional[int]] = []
     next_row_ids: List[Optional[int]] = []
+    operations: List[Optional[str]] = []
     writer_versions: List[Optional[str]] = []
 
     for snap in snapshots:
@@ -67,6 +68,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
             None if snap.watermark is None else int(snap.watermark))
         next_row_ids.append(
             None if snap.next_row_id is None else int(snap.next_row_id))
+        operations.append(snap.operation)
         writer_versions.append(snap.writer_version)
 
     return pyarrow.table({
@@ -91,5 +93,6 @@ def build_rows(table, predicate) -> pyarrow.Table:
             changelog_record_counts, type=pyarrow.int64()),
         "watermark": pyarrow.array(watermarks, type=pyarrow.int64()),
         "next_row_id": pyarrow.array(next_row_ids, type=pyarrow.int64()),
+        "operation": pyarrow.array(operations, type=pyarrow.string()),
         "writer_version": pyarrow.array(writer_versions, type=pyarrow.string()),
     })

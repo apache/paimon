@@ -21,6 +21,9 @@ package org.apache.paimon.spark.procedure;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.AppendCompactTask;
+import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
+import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
+import org.apache.paimon.append.dataevolution.DataEvolutionNormalCompactTask;
 import org.apache.paimon.casting.CastExecutor;
 import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.data.BinaryRow;
@@ -28,6 +31,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.InternalRow.FieldGetter;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.spark.DataConverter;
 import org.apache.paimon.spark.SparkTable;
@@ -37,6 +41,7 @@ import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InternalRowUtils;
@@ -64,11 +69,13 @@ import java.util.stream.Collectors;
 
 import static org.apache.paimon.spark.procedure.CompactProcedure.blank;
 import static org.apache.paimon.spark.procedure.CompactProcedure.compactOptions;
+import static org.apache.paimon.spark.procedure.CompactProcedure.newDataEvolutionCompactCoordinator;
+import static org.apache.paimon.spark.procedure.CompactProcedure.planDataEvolutionCompactionBatch;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 import static org.apache.spark.sql.types.DataTypes.LongType;
 import static org.apache.spark.sql.types.DataTypes.StringType;
 
-/** Previews one batch of ordinary unaware-bucket append compaction. */
+/** Previews one batch of unaware-bucket append compaction. */
 public class PlanCompactionProcedure extends BaseProcedure {
 
     private static final ProcedureParameter[] PARAMETERS = {
@@ -87,7 +94,7 @@ public class PlanCompactionProcedure extends BaseProcedure {
                     .add("input_file_count", LongType, false)
                     .add("input_bytes", LongType, false)
                     .add("estimated_output_file_count", LongType, false)
-                    .add("estimated_output_bytes", LongType, false)
+                    .add("estimated_output_bytes", LongType, true)
                     .add(
                             "partition_spec",
                             DataTypes.createMapType(StringType, StringType, true),
@@ -129,13 +136,30 @@ public class PlanCompactionProcedure extends BaseProcedure {
         }
         SparkTable sparkTable = loadSparkTable(tableIdent);
         FileStoreTable table = supportedTable(sparkTable.getTable());
+        boolean dataEvolution = table.coreOptions().dataEvolutionEnabled();
+        if (dataEvolution) {
+            checkArgument(
+                    !TimeTravelUtil.hasTimeTravelOptions(table.coreOptions().toConfiguration())
+                            && !TimeTravelUtil.hasTimeTravelOptions(
+                                    Options.fromMap(dynamicOptions)),
+                    "plan_compaction requires the current branch head for Data Evolution tables.");
+        }
         FileStoreTable effectiveTable = supportedTable(table.copy(dynamicOptions));
+        CoreOptions options = effectiveTable.coreOptions();
+        if (dataEvolution) {
+            validateDataEvolutionOptions(options);
+        }
         SnapshotManager manager = effectiveTable.snapshotManager();
-        Long snapshotId = manager.latestSnapshotId();
-        Snapshot snapshot =
-                snapshotId != null && manager.snapshotExists(snapshotId)
-                        ? manager.snapshot(snapshotId)
-                        : null;
+        Snapshot snapshot;
+        if (dataEvolution) {
+            snapshot = manager.latestSnapshot();
+        } else {
+            Long snapshotId = manager.latestSnapshotId();
+            snapshot =
+                    snapshotId != null && manager.snapshotExists(snapshotId)
+                            ? manager.snapshot(snapshotId)
+                            : null;
+        }
 
         PartitionPredicate partitionPredicate = null;
         if (partitions != null) {
@@ -154,10 +178,22 @@ public class PlanCompactionProcedure extends BaseProcedure {
             return new InternalRow[0];
         }
 
-        UnawareBucketCompactionPlan plan =
-                new UnawareBucketCompactionPlan(
-                        effectiveTable, snapshot, partitionPredicate, partitionIdleTime);
-        return summarize(effectiveTable, snapshot.id(), plan);
+        Map<BinaryRow, PartitionSummary> summaries;
+        if (dataEvolution) {
+            DataEvolutionCompactCoordinator coordinator =
+                    newDataEvolutionCompactCoordinator(
+                            effectiveTable, partitionPredicate, snapshot, null);
+            List<DataEvolutionCompactTask> tasks =
+                    planDataEvolutionCompactionBatch(
+                            coordinator, effectiveTable, partitionIdleTime, snapshot);
+            summaries = summarizeDataEvolution(tasks, options);
+        } else {
+            UnawareBucketCompactionPlan plan =
+                    new UnawareBucketCompactionPlan(
+                            effectiveTable, snapshot, partitionPredicate, partitionIdleTime);
+            summaries = summarizeAppend(plan, options.targetFileSize(false));
+        }
+        return toRows(effectiveTable, snapshot.id(), summaries, !dataEvolution);
     }
 
     @Override
@@ -170,7 +206,6 @@ public class PlanCompactionProcedure extends BaseProcedure {
             FileStoreTable fileStoreTable = (FileStoreTable) table;
             CoreOptions options = fileStoreTable.coreOptions();
             if (fileStoreTable.bucketMode() == BucketMode.BUCKET_UNAWARE
-                    && !options.dataEvolutionEnabled()
                     && !options.clusteringIncrementalEnabled()) {
                 if (options.queryAuthEnabled()) {
                     throw new UnsupportedOperationException(
@@ -181,13 +216,24 @@ public class PlanCompactionProcedure extends BaseProcedure {
             }
         }
         throw new UnsupportedOperationException(
-                "plan_compaction only supports ordinary bucket-unaware append tables (bucket=-1) "
-                        + "with Data Evolution and incremental clustering disabled.");
+                "plan_compaction only supports bucket-unaware append tables (bucket=-1) "
+                        + "with incremental clustering disabled.");
     }
 
-    private InternalRow[] summarize(
-            FileStoreTable table, long snapshotId, UnawareBucketCompactionPlan plan) {
-        long targetFileSize = table.coreOptions().targetFileSize(false);
+    private static void validateDataEvolutionOptions(CoreOptions options) {
+        if (options.blobCompactionEnabled() || options.vectorCompactionEnabled()) {
+            throw new UnsupportedOperationException(
+                    String.format(
+                            "plan_compaction only supports normal-column compaction for Data Evolution tables. "
+                                    + "Set %s=false and %s=false to preview normal compaction.",
+                            CoreOptions.BLOB_COMPACTION_ENABLED.key(),
+                            CoreOptions.VECTOR_COMPACTION_ENABLED.key()));
+        }
+        DataEvolutionCompactCoordinator.validateOptions(options);
+    }
+
+    private static Map<BinaryRow, PartitionSummary> summarizeAppend(
+            UnawareBucketCompactionPlan plan, long targetFileSize) {
         checkArgument(targetFileSize > 0, "target-file-size must be greater than zero.");
         Map<BinaryRow, PartitionSummary> summaries = new HashMap<>();
         for (AppendCompactTask task : plan.tasks()) {
@@ -196,6 +242,27 @@ public class PlanCompactionProcedure extends BaseProcedure {
                     .addTask(task, plan, targetFileSize);
         }
 
+        return summaries;
+    }
+
+    private static Map<BinaryRow, PartitionSummary> summarizeDataEvolution(
+            List<DataEvolutionCompactTask> tasks, CoreOptions options) {
+        Map<BinaryRow, PartitionSummary> summaries = new HashMap<>();
+        for (DataEvolutionCompactTask task : tasks) {
+            PartitionSummary summary =
+                    summaries.computeIfAbsent(task.partition(), ignored -> new PartitionSummary());
+            summary.addInputs(task.compactBefore());
+            summary.estimatedOutputFileCount +=
+                    ((DataEvolutionNormalCompactTask) task).plannedOutputFileCount(options);
+        }
+        return summaries;
+    }
+
+    private InternalRow[] toRows(
+            FileStoreTable table,
+            long snapshotId,
+            Map<BinaryRow, PartitionSummary> summaries,
+            boolean estimateOutputBytes) {
         RowType partitionType = table.schema().logicalPartitionType();
         @SuppressWarnings("unchecked")
         CastExecutor<org.apache.paimon.data.InternalRow, BinaryString> partitionCastExecutor =
@@ -214,7 +281,9 @@ public class PlanCompactionProcedure extends BaseProcedure {
                                     summary.inputFileCount,
                                     summary.inputBytes,
                                     summary.estimatedOutputFileCount,
-                                    Math.round(summary.estimatedOutputBytes),
+                                    estimateOutputBytes
+                                            ? Math.round(summary.estimatedOutputBytes)
+                                            : null,
                                     partitionSpec.apply(entry.getKey()));
                         })
                 .toArray(InternalRow[]::new);
@@ -272,14 +341,20 @@ public class PlanCompactionProcedure extends BaseProcedure {
         private long estimatedOutputFileCount;
         private double estimatedOutputBytes;
 
+        private void addInputs(List<DataFileMeta> files) {
+            taskCount++;
+            inputFileCount += files.size();
+            for (DataFileMeta file : files) {
+                inputBytes += file.fileSize();
+            }
+        }
+
         private void addTask(
                 AppendCompactTask task, UnawareBucketCompactionPlan plan, long targetFileSize) {
-            taskCount++;
-            inputFileCount += task.compactBefore().size();
+            addInputs(task.compactBefore());
             double taskOutputBytes = 0;
             boolean hasRemainingRows = false;
             for (DataFileMeta file : task.compactBefore()) {
-                inputBytes += file.fileSize();
                 long rowCount = file.rowCount();
                 if (rowCount == 0) {
                     continue;

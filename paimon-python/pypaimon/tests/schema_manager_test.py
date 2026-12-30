@@ -22,6 +22,7 @@ from copy import deepcopy
 from datetime import date
 from unittest.mock import patch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory
 from pypaimon.catalog.catalog_exception import ColumnNotExistException
 from pypaimon.branch.branch_manager import BranchManager
@@ -29,11 +30,11 @@ from pypaimon.catalog.catalog_exception import TableNotExistException
 from pypaimon.common.identifier import DEFAULT_MAIN_BRANCH
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.json_util import JSON
-from pypaimon.common.options.core_options import CoreOptions, MergeEngine
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.common.options.options import Options
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         MapType, MultisetType, RowType, VectorType)
-from pypaimon.schema.default_value import convert_default_value, validate_default_value
+from pypaimon.execution.python.schema.default_value import convert_default_value, validate_default_value
 from pypaimon.schema.schema import Schema
 from pypaimon.schema.schema_change import (RemoveOption, SchemaChange, SetOption,
                                            UpdateColumnDefaultValue)
@@ -568,8 +569,8 @@ class TestOptionValidation(unittest.TestCase):
                 self.assertNotIn(key, manager.latest().options)
 
     def test_create_rejects_invalid_target_file_row_num(self):
-        key = CoreOptions.TARGET_FILE_ROW_NUM.key()
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        key = py_options.TARGET_FILE_ROW_NUM.key()
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         manager = SchemaManager(self.file_io, self.table_path)
 
         invalid_values = [
@@ -582,8 +583,8 @@ class TestOptionValidation(unittest.TestCase):
                     manager.create_table(self._schema({key: value}))
 
     def test_alter_rejects_invalid_target_file_row_num(self):
-        key = CoreOptions.TARGET_FILE_ROW_NUM.key()
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        key = py_options.TARGET_FILE_ROW_NUM.key()
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         manager = SchemaManager(self.file_io, self.table_path)
         manager.create_table(self._schema())
 
@@ -608,14 +609,14 @@ class TestOptionValidation(unittest.TestCase):
                                "merge-engine": "partial-update", **options})
 
     def test_create_rejects_empty_sequence_field(self):
-        key = CoreOptions.SEQUENCE_FIELD.key()
+        key = py_options.SEQUENCE_FIELD.key()
         manager = SchemaManager(self.file_io, self.table_path)
         with self.assertRaisesRegex(ValueError, r"'sequence\.field' must not be empty"):
             manager.create_table(self._group_schema({key: ""}))
         self.assertIsNone(manager.latest())
 
     def test_alter_rejects_empty_sequence_field(self):
-        key = CoreOptions.SEQUENCE_FIELD.key()
+        key = py_options.SEQUENCE_FIELD.key()
         manager = SchemaManager(self.file_io, self.table_path)
         original = manager.create_table(self._group_schema({key: "ts"}))
 
@@ -627,7 +628,7 @@ class TestOptionValidation(unittest.TestCase):
         self.assertEqual(persisted.options[key], "ts")
 
     def test_alter_legacy_empty_sequence_field(self):
-        key = CoreOptions.SEQUENCE_FIELD.key()
+        key = py_options.SEQUENCE_FIELD.key()
         manager = SchemaManager(self.file_io, self.table_path)
         legacy = TableSchema.from_schema(0, self._group_schema({key: ""}))
         self.assertTrue(self.file_io.try_to_write_atomic(manager._to_schema_path(0), JSON.to_json(legacy)))
@@ -752,7 +753,7 @@ class TestAlterTableOptions(unittest.TestCase):
         self.assertEqual(str(ctx.exception), message)
 
     def test_immutable_options(self):
-        for key in CoreOptions.IMMUTABLE_OPTIONS | {"bucket-function.provider"}:
+        for key in py_options.IMMUTABLE_OPTIONS | {"bucket-function.provider"}:
             with self.subTest(key=key):
                 old_value = "false" if key == "primary-key.nullable" else "old"
                 for options, change in [
@@ -1521,7 +1522,7 @@ class TestUpdateColumnDefaultValue(unittest.TestCase):
 class TestOssSchemaLookup(unittest.TestCase):
     def setUp(self):
         from unittest.mock import Mock
-        from pypaimon.filesystem.oss_file_io import OssFileIO
+        from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 
         self.io = Mock(spec=OssFileIO)
         self.io._legacy_oss_mode.return_value = False

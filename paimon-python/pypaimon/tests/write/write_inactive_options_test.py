@@ -24,9 +24,9 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import is_native_writer, python_messages
 from pypaimon.table.table_factory import is_rust_table
-from pypaimon.execution.native.write.native_write import NativeTableWrite
-from pypaimon.execution.native.write.native_write import create_native_write
+from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
 
 
 pytestmark = pytest.mark.execution_defaults
@@ -54,19 +54,17 @@ def test_inactive_changelog_format_qualifies_for_native_write(
         rest_client, primary_key, stream, partition, producer):
     table = _table(rest_client, primary_key, producer)
     native_table = Mock()
-    with patch(
-            'pypaimon.execution.native.write.native_write._native_table',
-            return_value=native_table) as create:
-        writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
-    from pypaimon.execution.native.write.native_write import NativeTableWrite as NativeWrite
-    assert isinstance(writer, NativeWrite)
-    create.assert_called_once_with(table)
     builder = (native_table.new_stream_write_builder.return_value.with_commit_user.return_value if stream
                else native_table.new_batch_write_builder.return_value.with_commit_user.return_value)
+    builder.with_overwrite.return_value = builder
+    with patch(
+            'pypaimon.execution.native.table._native_table',
+            return_value=native_table) as create:
+        writer = StreamTableWrite(table, 'job') if stream else BatchTableWrite(table, 'job', partition)
+    create.assert_called_once_with(table)
     if partition is not None:
         builder.with_overwrite.assert_called_once_with(partition)
-        builder = builder.with_overwrite.return_value
-    assert writer._native_writer is builder.new_write.return_value
+    assert writer._execution is builder.new_write.return_value
     writer.close()
 
 
@@ -74,8 +72,8 @@ def test_inactive_changelog_format_qualifies_for_native_write(
 def test_active_avro_input_changelog_uses_native_writer(
         rest_client, stream, partition):
     table = _table(rest_client, True, 'input')
-    with patch('pypaimon.execution.native.write.native_write._native_table') as create:
-        writer = create_native_write(table, 'job', static_partition=partition, stream=stream)
+    with patch('pypaimon.execution.native.table._native_table') as create:
+        writer = StreamTableWrite(table, 'job') if stream else BatchTableWrite(table, 'job', partition)
         assert writer is not None
     create.assert_called_once_with(table)
 
@@ -88,11 +86,11 @@ def _write(table, rows, stream=False, overwrite=None):
     with ExitStack() as stack:
         if native:
             stack.enter_context(patch(
-                'pypaimon.execution.python.write.builder.new_writer',
+                'pypaimon.execution.python.write.builder.create_write_execution',
                 side_effect=AssertionError('Python write fallback')))
         writer, commit = builder.new_write(), builder.new_commit()
         if native:
-            assert isinstance(writer, NativeTableWrite)
+            assert is_native_writer(writer)
             for method in ('commit', 'overwrite'):
                 stack.enter_context(patch('pypaimon.execution.python.write.file_store_commit.'
                                           'FileStoreCommit.' + method,
@@ -105,8 +103,8 @@ def _write(table, rows, stream=False, overwrite=None):
                 current = writer.prepare_commit(identifier) if stream else writer.prepare_commit()
                 assert current
                 assert all(file.file_name.endswith('.parquet')
-                           for message in current for file in message.new_files)
-                assert all(not message.changelog_files for message in current)
+                           for message in current for file in message.written_files())
+                assert all(not message.changelog_files for message in python_messages(current))
                 if stream:
                     commit.commit(current, identifier)
                 else:

@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.ray.data_evolution_merge_into import (
     _normalize_source,
     _reraise_inner,
@@ -36,6 +37,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_read_by_row_id,
 )
 from pypaimon.table.table import Table
+from pypaimon.write.row_input import normalize_row_ids
 from pypaimon.ray.partitioning import (
     _estimate_dataset_num_rows,
     _estimate_dataset_size_bytes,
@@ -105,10 +107,10 @@ def read_by_row_id(
         raise ValueError("projection must be non-empty.")
     projection = list(dict.fromkeys(projection))
     table = CatalogFactory.create(catalog_options).get_table(target)
-    if not table.options.data_evolution_enabled():
+    if not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
         raise ValueError(
             f"read_by_row_id requires 'data-evolution.enabled'='true' on '{target}'.")
-    if not table.options.row_tracking_enabled():
+    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError(
             f"read_by_row_id requires 'row-tracking.enabled'='true' on '{target}'.")
 
@@ -150,7 +152,8 @@ def read_by_row_id(
     def _project_rid(batch: pa.Table) -> pa.Table:
         if src_rid_col not in batch.column_names:
             raise ValueError(f"row_ids source is missing the {src_rid_col!r} column.")
-        return pa.table({rid: batch.column(src_rid_col).cast(pa.int64())})
+        ids = normalize_row_ids(batch.column(src_rid_col)) if batch.num_rows else pa.array([], type=pa.int64())
+        return pa.table({rid: ids})
 
     rid_ds = source_ds.map_batches(_project_rid, batch_format="pyarrow")
     read_cols = list(projection) + ([rid] if rid not in projection else [])
@@ -159,18 +162,16 @@ def read_by_row_id(
     if base is not None and dynamic_options and any(k in dynamic_options for k in SCAN_KEYS):
         # A pre-row-tracking snapshot has files without row ids; fail clearly here rather
         # than deep in the planner (the persisted-table check above cannot see this).
-        from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.common.options.options import Options
         base_schema = table.metadata_reader().schema(base.schema_id)
         if table.schema().id != base_schema.id:
             raise ValueError(
                 "The time-travel schema changed while resolving the read snapshot; "
                 "retry read_by_row_id.")
-        if not CoreOptions(Options(base_schema.options)).row_tracking_enabled():
+        if not CoreOptions(base_schema.options).get(CoreOptions.ROW_TRACKING_ENABLED):
             raise ValueError(
                 f"the resolved snapshot ({base.id}) predates row-tracking; read_by_row_id needs it.")
     if base is None or (base.total_record_count == 0
-                        and not table.options.deletion_vectors_enabled()):
+                        and not table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)):
         # Force an action on the source only in this degenerate branch (like update_by_row_id).
         if rid_ds.limit(1).count() > 0:
             raise ValueError(

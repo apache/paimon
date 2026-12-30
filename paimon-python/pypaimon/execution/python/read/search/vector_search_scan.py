@@ -15,15 +15,17 @@
 # specific language governing permissions and limitations
 # under the License.
 
-
-from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
 """Vector search scan to scan index files."""
 
 from collections import defaultdict
 
+from pypaimon.execution.python.globalindex.sorted_index_schema import compatible_index_files
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.read.predicate import evaluate
+from pypaimon.table.source.search_types import (VectorSearchScanPlan, VectorSearchScan)
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
+from pypaimon.execution.python.globalindex.vector_index_options import VectorIndexOptions
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
     is_supported_scalar_index,
@@ -53,23 +55,16 @@ class DataEvolutionVectorScan(VectorSearchScan):
         self._partition_filter = partition_filter
         self._options = dict(options or {})
 
-    def scan(self, *, partition_entries=None):
-        from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.read.push_down_utils import _get_all_fields
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    def scan(self):
+        from pypaimon.common.predicate_utils import predicate_field_names
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
         vector_column = self._vector_column
 
         # Field IDs referenced by the scalar filter — used to pull in scalar
         # index files for pre-filtering.
-        filter_field_ids = set()
-        if self._filter is not None:
-            referenced = _get_all_fields(self._filter)
-            field_by_name = {f.name: f for f in self._table.fields}
-            for name in referenced:
-                field = field_by_name.get(name)
-                if field is not None:
-                    filter_field_ids.add(field.id)
+        referenced = predicate_field_names(self._filter) if self._filter is not None else set()
+        filter_field_ids = {field.id for field in self._table.fields if field.name in referenced}
 
         snapshot = TimeTravelUtil.resolve_snapshot(self._table)
         if snapshot is None:
@@ -77,35 +72,24 @@ class DataEvolutionVectorScan(VectorSearchScan):
 
         partition_filter = self._partition_filter
 
-        def contains_field(global_index_meta, field_id):
-            if global_index_meta.index_field_id == field_id:
-                return True
-            if global_index_meta.extra_field_ids is not None:
-                return field_id in global_index_meta.extra_field_ids
-            return False
-
-        def index_file_filter(entry):
-            if partition_entries is None and partition_filter is not None:
-                if not partition_filter.test(entry.partition):
-                    return False
-            global_index_meta = entry.index_file.global_index_meta
-            if global_index_meta is None:
-                return False
-            field_id = global_index_meta.index_field_id
-            if vector_column.id == field_id:
-                return True
-            if not is_supported_scalar_index(entry.index_file):
-                return False
-            for filter_field_id in filter_field_ids:
-                if contains_field(global_index_meta, filter_field_id):
-                    return True
-            return False
-
-        if partition_entries is None:
-            entries = IndexFileHandler(self._table).scan(snapshot, index_file_filter)
-        else:
-            entries = [entry for entry in partition_entries if index_file_filter(entry)]
-        all_index_files = [entry.index_file for entry in entries]
+        # A partition predicate restricts the rows to search, but the metric
+        # belongs to the column. Keep one source from this exact snapshot.
+        metric_file = None
+        all_index_files = []
+        for entry in self._table.metadata_reader().index_entries(snapshot):
+            file = entry.index_file
+            meta = file.global_index_meta
+            if meta is None:
+                continue
+            if meta.index_field_id == vector_column.id:
+                if metric_file is None:
+                    metric_file = file
+            elif not is_supported_scalar_index(file) or filter_field_ids.isdisjoint(
+                    (meta.index_field_id, *(meta.extra_field_ids or ()))):
+                continue
+            if partition_filter is None or evaluate(partition_filter, entry.partition):
+                all_index_files.append(file)
+        all_index_files = compatible_index_files(self._table, all_index_files)
 
         # Group vector index files by (rowRangeStart, rowRangeEnd).
         vector_by_range = defaultdict(list)
@@ -120,6 +104,8 @@ class DataEvolutionVectorScan(VectorSearchScan):
             vector_index_files.append(index_file)
 
         vector_index_type = _vector_index_type(vector_column, all_index_files)
+        if vector_index_type is None and metric_file is not None:
+            vector_index_type = metric_file.index_type
         if vector_index_type is None:
             vector_index_type = _configured_vector_index_type(
                 self._table, vector_column, self._options)
@@ -149,10 +135,10 @@ class DataEvolutionVectorScan(VectorSearchScan):
 
         # Java's DataEvolutionVectorScan overlays query options before resolving
         # the family search modes, without changing the table's configuration.
-        effective_options = dict(self._table.options.options.to_map())
+        effective_options = dict(self._table.options.to_map())
         effective_options.update(self._options)
-        effective_core = CoreOptions(Options(effective_options))
-        vector_search_mode = effective_core.vector_index_search_mode()
+        effective_core = CoreOptions(effective_options)
+        vector_search_mode = py_options.vector_index_search_mode(effective_core)
         raw_row_ranges = DataEvolutionGlobalIndexCoverage(
             self._table,
             snapshot,
@@ -177,7 +163,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
             ).unindexed_ranges(
                 self._table.fields,
                 self._filter,
-                search_mode=effective_core.scalar_prefilter_search_mode(),
+                search_mode=py_options.scalar_prefilter_search_mode(effective_core),
             )
             if vector_search_mode == GlobalIndexSearchMode.FAST:
                 scalar_unindexed_ranges = Range.and_(
@@ -190,6 +176,10 @@ class DataEvolutionVectorScan(VectorSearchScan):
                 True,
             )
         if raw_row_ranges:
+            metric_source = None
+            if not vector_index_files and metric_file is not None:
+                meta = metric_file.global_index_meta
+                metric_source = IndexVectorSearchSplit(meta.row_range_start, meta.row_range_end, [metric_file])
             splits.append(
                 RawVectorSearchSplit(
                     raw_row_ranges,
@@ -199,6 +189,7 @@ class DataEvolutionVectorScan(VectorSearchScan):
                         vector_column.id,
                     ),
                     vector_index_type,
+                    _metric_source=metric_source,
                 )
             )
 
@@ -242,7 +233,7 @@ def _vector_index_type(vector_column, index_files):
 
 
 def _configured_vector_index_type(table, vector_column, options):
-    table_options = getattr(getattr(table, "options", None), "options", None)
+    table_options = getattr(table, "options", None)
     values = dict(table_options.to_map()) if table_options is not None else {}
     values.update(options)
     return VectorIndexOptions.resolve(Options(values), None, vector_column.name, default_metric=False).index_type

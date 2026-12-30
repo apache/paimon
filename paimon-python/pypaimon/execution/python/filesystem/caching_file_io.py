@@ -36,8 +36,10 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from typing import Optional
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.file_io import FileIO, supports_pread, pread
-from pypaimon.utils.file_type import FileType
+from pypaimon.execution.python.file_io import PythonFileIO
+from pypaimon.execution.python.utils.file_type import FileType
 
 
 class _WorkerCacheRegistry:
@@ -95,17 +97,43 @@ def _restore_cache_manager(identity, cache_type, args):
     return _WORKER_CACHE_REGISTRY.restore(identity, cache_type, args)
 
 
-class LocalMemoryCacheManager:
+# Match the Java FileSizeMemo bound. Evicting a size only costs a new file status lookup.
+_MAX_FILE_SIZE_ENTRIES = 65536
+
+
+class _FileSizeCache:
+    """File sizes and blocks share the same lock so invalidation removes both together."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._file_size_cache = OrderedDict()
+
+    def get_file_size(self, file_path: str) -> int:
+        with self._lock:
+            size = self._file_size_cache.get(file_path)
+            if size is None:
+                return -1
+            self._file_size_cache.move_to_end(file_path)
+            return size
+
+    def put_file_size(self, file_path: str, size: int) -> None:
+        with self._lock:
+            self._file_size_cache[file_path] = size
+            self._file_size_cache.move_to_end(file_path)
+            if len(self._file_size_cache) > _MAX_FILE_SIZE_ENTRIES:
+                self._file_size_cache.popitem(last=False)
+
+
+class LocalMemoryCacheManager(_FileSizeCache):
     """Block-level in-memory cache with LRU eviction."""
 
     def __init__(self, max_size_bytes: int, block_size: int = 1 * 1024 * 1024):
+        super().__init__()
         self._identity = uuid.uuid4().hex
         self._max_size_bytes = max_size_bytes
         self._block_size = block_size
-        self._lock = threading.Lock()
         self._current_size = 0
         self._cache: OrderedDict = OrderedDict()
-        self._file_size_cache: dict = {}
 
     def __reduce__(self):
         # Rebuild process-local state without serializing cached blocks or locks.
@@ -137,12 +165,6 @@ class LocalMemoryCacheManager:
                 _, evicted = self._cache.popitem(last=False)
                 self._current_size -= len(evicted)
 
-    def get_file_size(self, file_path: str) -> int:
-        return self._file_size_cache.get(file_path, -1)
-
-    def put_file_size(self, file_path: str, size: int) -> None:
-        self._file_size_cache[file_path] = size
-
     def invalidate(self, file_path: str) -> None:
         with self._lock:
             keys = [key for key in self._cache if key[0] == file_path]
@@ -151,18 +173,17 @@ class LocalMemoryCacheManager:
             self._file_size_cache.pop(file_path, None)
 
 
-class LocalDiskCacheManager:
+class LocalDiskCacheManager(_FileSizeCache):
     """Block-level local disk cache with LRU eviction."""
 
     def __init__(self, cache_dir: str, max_size_bytes: int,
                  block_size: int = 1 * 1024 * 1024):
+        super().__init__()
         self._identity = uuid.uuid4().hex
         self._cache_dir = cache_dir
         self._max_size_bytes = max_size_bytes
         self._block_size = block_size
-        self._lock = threading.Lock()
         self._current_size = 0
-        self._file_size_cache: dict = {}
         # LRU-ordered index: cache_path -> size. OrderedDict with move_to_end for access order.
         self._entry_index: OrderedDict = OrderedDict()
         os.makedirs(cache_dir, exist_ok=True)
@@ -271,12 +292,6 @@ class LocalDiskCacheManager:
                 except OSError:
                     pass
         return total
-
-    def get_file_size(self, file_path: str) -> int:
-        return self._file_size_cache.get(file_path, -1)
-
-    def put_file_size(self, file_path: str, size: int) -> None:
-        self._file_size_cache[file_path] = size
 
     def invalidate(self, file_path: str) -> None:
         h = hashlib.sha256(file_path.encode('utf-8')).hexdigest()
@@ -459,7 +474,7 @@ class CachingInputStream(io.RawIOBase):
         return False
 
 
-class CachingFileIO(FileIO):
+class CachingFileIO(PythonFileIO):
     """FileIO wrapper that caches reads at block granularity.
 
     Only file types in the whitelist are cached. Others are read directly
@@ -494,11 +509,11 @@ class CachingFileIO(FileIO):
         """Creates a cache manager from options, or returns None if caching is not enabled."""
         from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions(options)
-        if not opts.local_cache_enabled():
+        if not opts.get(py_options.LOCAL_CACHE_ENABLED):
             return None
-        cache_dir = opts.local_cache_dir()
-        max_size_opt = opts.local_cache_max_size()
-        block_size = opts.local_cache_block_size().get_bytes()
+        cache_dir = opts.get(py_options.LOCAL_CACHE_DIR)
+        max_size_opt = opts.get(py_options.LOCAL_CACHE_MAX_SIZE)
+        block_size = opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes()
         if cache_dir is not None:
             max_size = (max_size_opt.get_bytes() if max_size_opt is not None
                         else CachingFileIO._DEFAULT_DISK_CACHE_MAX_SIZE)
@@ -526,7 +541,7 @@ class CachingFileIO(FileIO):
             return file_io
         from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions(options)
-        whitelist = FileType.parse_whitelist(opts.local_cache_whitelist())
+        whitelist = FileType.parse_whitelist(opts.get(py_options.LOCAL_CACHE_WHITELIST))
         if not whitelist:
             return file_io
         return CachingFileIO(file_io, cache, whitelist)
@@ -597,6 +612,15 @@ class CachingFileIO(FileIO):
     # FileIO base has raising / no-op defaults that block __getattr__ — forward explicitly.
     def to_filesystem_path(self, path: str) -> str:
         return self._delegate.to_filesystem_path(path)
+
+    def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+        # Let the local implementation escape literal filenames before joining a file URI.
+        if (isinstance(self._delegate, LocalFileIO) and self._delegate._is_plain_local
+                and isinstance(target_directory, str) and target_directory.lower().startswith("file:")):
+            return self._delegate._copy_files_to_uri(
+                source_directory, target_directory, overwrite, self.copy_file)
+        return super().copy_files(source_directory, target_directory, overwrite)
 
     def try_to_write_atomic(self, *args, **kwargs):
         return self._delegate.try_to_write_atomic(*args, **kwargs)

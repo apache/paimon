@@ -54,6 +54,33 @@ class SnapshotChangelogRetentionVerificationTest {
     }
 
     @ParameterizedTest
+    @CsvSource({", , 50, 50", "2, , 2, 2", ", 6, 50, 6", "2, 6, 2, 6", "6, 2, 6, 2"})
+    void testChangelogExpireLimit(
+            String snapshotLimit,
+            String changelogLimit,
+            int expectedSnapshot,
+            int expectedChangelog) {
+        Options options = new Options();
+        if (snapshotLimit != null) {
+            options.setString("snapshot.expire.limit", snapshotLimit);
+        }
+        if (changelogLimit != null) {
+            options.setString("changelog.expire.limit", changelogLimit);
+        }
+        CoreOptions table = new CoreOptions(options);
+        ExpireConfig config = table.expireConfig();
+        assertThat(table.changelogLifecycleDecoupled()).isFalse();
+        assertThat(config.getSnapshotMaxDeletes()).isEqualTo(expectedSnapshot);
+        assertThat(config.getChangelogMaxDeletes()).isEqualTo(expectedChangelog);
+        assertThat(config.isChangelogDecoupled()).isFalse();
+
+        ExpireConfig procedure =
+                ProcedureUtils.fillInChangelogOptions(table, null, null, null, null).build();
+        assertThat(procedure.getSnapshotMaxDeletes()).isEqualTo(expectedSnapshot);
+        assertThat(procedure.getChangelogMaxDeletes()).isEqualTo(expectedChangelog);
+    }
+
+    @ParameterizedTest
     @CsvSource({
         "changelog.num-retained.min, 10",
         "changelog.num-retained.max, 1000",

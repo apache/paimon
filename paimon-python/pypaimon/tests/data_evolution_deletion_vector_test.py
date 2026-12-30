@@ -27,15 +27,15 @@ from pypaimon.execution.python.deletionvectors.apply_deletion_vector_reader impo
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.table.source.indexed_split import IndexedSplit
 from pypaimon.execution.python.read.reader.concat_batch_reader import (
     BlobFallbackBatchReader,
     DataEvolutionMergeReader,
     MergeAllBatchReader,
 )
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
-from pypaimon.read.sliced_split import SlicedSplit
-from pypaimon.read.split import DataSplit
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.table.source.sliced_split import SlicedSplit
+from pypaimon.table.source.split import DataSplit
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead,
     RawFileSplitRead,
@@ -46,7 +46,7 @@ from pypaimon.table.row.blob import Blob, BlobData
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
+from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
 
 
 class _OneBatchReader(RecordBatchReader):

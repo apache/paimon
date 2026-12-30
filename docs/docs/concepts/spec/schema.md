@@ -147,9 +147,36 @@ column type. Nested field references, references to other generated columns, arb
 UDFs, and nondeterministic functions are not supported. `TIMESTAMP WITH LOCAL TIME ZONE` inputs
 and cast targets are rejected because their results can depend on a writer's default time zone.
 
+In a generation expression, casting an `ARRAY`, `MAP` or `ROW` directly to `CHAR(n)` or
+`VARCHAR(n)` preserves the full text without padding or truncation. This keeps generated
+keys stable when writers are upgraded. It applies to new tables as well. To enforce the
+length, cast through `STRING` explicitly. For example, for `tags = [123, 456]`,
+`CHAR_LENGTH(CAST(tags AS VARCHAR(3)))` yields 10 in a generated column, while
+`CHAR_LENGTH(CAST(CAST(tags AS STRING) AS VARCHAR(3)))` yields 3.
+
+When reading older files after a type change, primary-key tables also preserve the full text
+of these casts in sequence fields and ordering fields in partial-update sequence groups.
+This also applies to nested keys in `nested_update` and `nested_partial_update`, nested sequence
+fields in `nested_update`, and the timestamp field in `merge_map_with_keytime`. Truncation or
+padding could otherwise merge distinct keys or change which record survives a read or
+compaction. Other fields, including siblings in the same row, use the declared length.
+
 Generated columns are physical fields; readers use the stored values without evaluating the
 expression. A cast from `TIMESTAMP WITHOUT TIME ZONE` to `DATE` uses the timestamp's calendar
 date, independently of the writer's default time zone.
+
+In generation expressions, casting `TIME` to `TIMESTAMP(0)`, `TIMESTAMP(1)`, or `TIMESTAMP(2)`
+preserves the input milliseconds on both new and existing tables. For example, a generated
+`CAST(t AS TIMESTAMP(0))` maps `12:34:56.987` to `1970-01-01 12:34:56.987`. This keeps generated
+keys and partitions stable when a writer is upgraded. Direct casts and ordinary fields read after
+a type change use the target precision.
+
+When reading older files after a type change, primary-key tables preserve milliseconds for
+`TIME` conversions to `TIMESTAMP` or `TIMESTAMP_LTZ` in sequence fields, including ordering fields
+in partial-update sequence groups. This also applies to nested keys in `nested_update` and
+`nested_partial_update`, nested sequence fields in `nested_update`, and the timestamp field in
+`merge_map_with_keytime`. Truncation could otherwise merge distinct keys or change which record
+survives a read or compaction. Other fields in the same row use the declared precision.
 
 This is a write-time column-filling feature, not a strict computed-column constraint. Adapted
 writers evaluate an expression only when the input schema omits its column. If the input schema

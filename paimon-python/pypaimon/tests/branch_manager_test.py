@@ -24,7 +24,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.branch.branch_manager import BranchManager, DEFAULT_MAIN_BRANCH
-from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
 from pypaimon.common.identifier import Identifier
 
 
@@ -116,7 +116,7 @@ class FileSystemBranchManagerTest(unittest.TestCase):
         """Set up test environment."""
         self.temp_dir = tempfile.mkdtemp()
         self.table_path = os.path.join(self.temp_dir, "test_table")
-        from pypaimon.filesystem.local_file_io import LocalFileIO
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
         self.file_io = LocalFileIO(self.table_path)
 
     def tearDown(self):
@@ -247,7 +247,7 @@ class SnapshotManagerBranchAwarenessTest(unittest.TestCase):
 
     def test_copy_with_branch_rebranches_snapshot_loader(self):
         from pypaimon.common.identifier import Identifier
-        from pypaimon.snapshot.snapshot_loader import SnapshotLoader
+        from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
 
         from pypaimon.execution.python.snapshot_manager import SnapshotManager
 

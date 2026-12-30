@@ -27,7 +27,7 @@ import pytest
 from pypaimon import Schema
 from pypaimon.execution.python.rest.api_response import ErrorResponse
 from pypaimon.execution.native.table import (_native_table)
-from pypaimon.execution.native.read.builder import (_predicate_to_native)
+from pypaimon.tests.table_utils import python_table
 from pypaimon.table.source.full_text_search_builder import FullTextSearchBuilderImpl
 from pypaimon.table.source.primary_key_scored_result import PrimaryKeyScoredResult
 from pypaimon.tests.index import vector_search_test as vectors
@@ -66,7 +66,8 @@ def _native(table, text='Paimon', limit=10):
 
 
 def _compare(table, text='Paimon', limit=10):
-    classic = table
+    pytest.importorskip("paimon_ftindex")
+    classic = python_table(table)
     native = table
     expected = _builder(classic, text, limit).execute_local()
     with patch.object(FullTextSearchBuilderImpl, 'new_full_text_scan',
@@ -79,12 +80,37 @@ def _compare(table, text='Paimon', limit=10):
     assert [p.score for p in actual.positions] == pytest.approx([p.score for p in expected.positions], abs=1e-6)
     assert len(actual.splits) == len(expected.splits)
     for actual_split, expected_split in zip(actual.splits, expected.splits):
-        assert len(actual_split.files) == 1
-        assert actual_split.row_ranges() == expected_split.row_ranges()
+        assert len(actual_split.files()) == 1
+        assert actual_split.row_ranges() == [(r.from_, r.to) for r in expected_split.row_ranges()]
         assert actual_split.scores() == pytest.approx(expected_split.scores(), abs=1e-6)
     rows = vectors._rows(native, actual)
     assert rows.to_pylist() == vectors._rows(classic, expected).to_pylist()
     return rows
+
+
+@pytest.mark.parametrize('mask', ['row_ranges', 'deletion_vector'])
+def test_python_pk_full_text_filters_before_top_k(golden_catalog, mask):
+    pytest.importorskip('paimon_ftindex')
+    from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
+    from pypaimon.execution.python.deletionvectors.deletion_vector import DeletionVector
+    from pypaimon.table.source.deletion_file import DeletionFile
+    from pypaimon.utils.range import Range
+
+    table = python_table(golden_catalog.get_table('default.test_pk_full_text_golden'))
+    builder = _builder(table, limit=1)
+    plan = builder.new_full_text_scan().scan()
+    split, = plan.splits()
+    # The higher scoring document is at position 2. Position 0 must now win.
+    vector = BitmapDeletionVector()
+    vector.delete(2)
+    if mask == 'row_ranges':
+        split.row_ranges_by_file[split.data_split.files[0].file_name] = [Range(0, 0)]
+    else:
+        split.data_split.data_deletion_files = [DeletionFile("excluded.dv", 0, 0, 1)]
+    with patch.object(DeletionVector, 'read', return_value=vector) as load:
+        result = builder.new_full_text_read().read_plan(plan)
+    assert load.call_count == int(mask == 'deletion_vector')
+    assert [p.row_position for p in result.positions] == [0]
 
 
 @pytest.mark.parametrize('snapshot', [None, 1, 5, 8])
@@ -149,7 +175,7 @@ def test_search_returns_metadata_without_opening_user_parquet_files(source):
             result.new_read_builder().with_projection(['id']).read()
 
 
-@pytest.mark.parametrize('case', ['family', 'filter', 'kind', 'column'])
+@pytest.mark.parametrize('case', ['family', 'kind', 'column'])
 def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
     table, _ = source
     plan = _native(table).new_full_text_scan().scan()
@@ -157,12 +183,6 @@ def test_pk_plan_validates_source_family_and_reader_requirements(source, case):
         from pypaimon_rust.datafusion import FullTextScanPlan, RawVectorSearchSplit
         with pytest.raises(TypeError):
             FullTextScanPlan([RawVectorSearchSplit([(0, 1)])], plan.snapshot())
-    elif case == 'filter':
-        reader = _native(table)
-        reader.with_filter(_predicate_to_native(table.new_read_builder().new_predicate_builder().equal('id', 1)))
-        with pytest.raises(NotImplementedError,
-                           match='[Ff]ull-text row filters require a row-tracked append table'):
-            reader.new_full_text_read()
     elif case == 'kind':
         changed = table.copy({'pk-full-text.index.columns': ''})
         reader = _native(changed).new_full_text_read()
@@ -191,3 +211,32 @@ def test_pk_search_failure_does_not_retry_python(source):
                          side_effect=AssertionError('Python search retried')):
         with pytest.raises(Exception, match='snapshot unavailable'):
             _builder(table).execute_local()
+
+
+@pytest.mark.parametrize('method', ['execute_local', 'new_full_text_scan', 'new_full_text_read'])
+@pytest.mark.parametrize('literal', [1, None])
+def test_primary_key_full_text_rejects_data_predicates(source, method, literal):
+    table, _ = source
+    for view in (table, python_table(table)):
+        predicate = view.new_read_builder().new_predicate_builder().equal('id', literal)
+        builder = _builder(view).with_filter(predicate)
+        with pytest.raises(NotImplementedError, match='non-partition'):
+            getattr(builder, method)()
+
+
+def test_primary_key_full_text_checks_fields_before_folding(rest_catalog):
+    import pyarrow as pa
+    catalog, _ = rest_catalog
+    schema = pa.schema([('pt', pa.string()), ('id', pa.int32()), ('content', pa.string())])
+    catalog.create_table('default.partitioned_text', Schema.from_pyarrow_schema(
+        schema, partition_keys=['pt'], primary_keys=['pt', 'id'],
+        options={'bucket': '1', 'deletion-vectors.enabled': 'true',
+                 'pk-full-text.index.columns': 'content'}), False)
+    table = catalog.get_table('default.partitioned_text')
+    for view in (table, python_table(table)):
+        pb = view.new_read_builder().new_predicate_builder()
+        partition = pb.equal('pt', 'a')
+        _builder(view).with_filter(partition).new_full_text_read()
+        mixed = pb.or_predicates([pb.equal('id', None), partition])
+        with pytest.raises(NotImplementedError, match='non-partition'):
+            _builder(view).with_filter(mixed).new_full_text_read()

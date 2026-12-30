@@ -20,21 +20,24 @@ import os
 import shutil
 import threading
 from pathlib import Path
-from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from typing import Optional
+from urllib.parse import quote, urlparse
 
-import pyarrow
 import pyarrow.fs as pafs
 
-from pypaimon.common.file_io import FileIO, create_temp_path, normalize_naive_datetimes
+from pypaimon.common.file_io import create_temp_path
 from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import UriReaderFactory
+from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.filesystem.local import PaimonLocalFileSystem
 from pypaimon.common.uri_utils import _file_uri_path, local_path  # noqa: F401 (legacy import)
-from pypaimon.schema.data_types import PyarrowFieldParser
+
+# Escape only characters consumed by urlparse or unquote. Quoting the whole name
+# would reject undecodable bytes in local filenames.
+_FILE_URI_NAME_ESCAPES = str.maketrans({c: quote(c) for c in "%#?\t\r\n"})
 
 
-class LocalFileIO(FileIO):
+class LocalFileIO(PythonFileIO):
     """
     Local file system implementation of FileIO.
     """
@@ -47,6 +50,11 @@ class LocalFileIO(FileIO):
         self.properties = catalog_options or Options({})
         self.filesystem = PaimonLocalFileSystem()
         self.uri_reader_factory = UriReaderFactory(self.properties)
+
+    @property
+    def _is_plain_local(self):
+        # Subclasses such as FuseLocalFileIO can translate paths.
+        return type(self) is LocalFileIO
 
     def __reduce__(self):
         if type(self) is LocalFileIO:
@@ -237,6 +245,23 @@ class LocalFileIO(FileIO):
                 self.delete_quietly(str(temp_path))
         return success
 
+    def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
+        """Preserve literal filenames when copying local files to a file URI."""
+        if (not self._is_plain_local or not isinstance(target_directory, str)
+                or not target_directory.lower().startswith("file:")):
+            return super().copy_files(source_directory, target_directory, overwrite)
+
+        self._copy_files_to_uri(source_directory, target_directory, overwrite, self.copy_file)
+
+    def _copy_files_to_uri(self, source_directory, target_directory, overwrite, copy_file):
+        # Preserve the caller's single-file copy and overwrite behavior.
+        directory = target_directory.partition("?")[0].partition("#")[0].rstrip("/")
+        for status in self.list_status(source_directory):
+            if status.type == pafs.FileType.File:
+                # Keep the original URI spelling until the child is joined, including drive roots.
+                name = status.path.rsplit("/", 1)[-1].translate(_FILE_URI_NAME_ESCAPES)
+                copy_file(status.path, f"{directory}/{name}", overwrite)
+
     def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
         if not overwrite and self.exists(target_path):
             raise FileExistsError(f"Target file {target_path} already exists and overwrite=False")
@@ -268,105 +293,6 @@ class LocalFileIO(FileIO):
             return "file", uri.netloc, uri.path
         else:
             raise ValueError(f"LocalFileIO only supports file:// scheme, got {uri.scheme}")
-
-    def write_parquet(self, path: str, data: pyarrow.Table, compression: str = 'zstd',
-                      zstd_level: int = 1, **kwargs):
-        try:
-            import pyarrow.parquet as pq
-
-            file_path = self._to_file(path)
-            parent = file_path.parent
-            if parent and not parent.exists():
-                parent.mkdir(parents=True, exist_ok=True)
-
-            with open(file_path, 'wb') as f:
-                if compression.lower() == 'zstd':
-                    kwargs['compression_level'] = zstd_level
-                pq.write_table(data, f, compression=compression, **kwargs)
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write Parquet file {path}: {e}") from e
-
-    def write_orc(self, path: str, data: pyarrow.Table, compression: str = 'zstd',
-                  zstd_level: int = 1, **kwargs):
-        try:
-            import pyarrow.orc as orc
-
-            file_path = self._to_file(path)
-            parent = file_path.parent
-            if parent and not parent.exists():
-                parent.mkdir(parents=True, exist_ok=True)
-
-            data = self._cast_time_columns_for_orc(data)
-
-            with open(file_path, 'wb') as f:
-                # ORC compression= was added in PyArrow 7.0; PyArrow 6 lacks it.
-                from pypaimon.execution.python.filesystem.pyarrow_file_io import _pyarrow_lt_7
-                if _pyarrow_lt_7():
-                    orc.write_table(data, f, **kwargs)
-                else:
-                    orc.write_table(data, f, compression=compression, **kwargs)
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write ORC file {path}: {e}") from e
-
-    def write_avro(self, path: str, data: pyarrow.Table,
-                   avro_schema: Optional[Dict[str, Any]] = None,
-                   compression: str = 'zstd', zstd_level: int = 1, **kwargs):
-        import fastavro
-        if avro_schema is None:
-            avro_schema = PyarrowFieldParser.to_avro_schema(data.schema)
-
-        records_dict = data.to_pydict()
-
-        def record_generator():
-            num_rows = len(list(records_dict.values())[0])
-            for i in range(num_rows):
-                record = {}
-                for col in records_dict.keys():
-                    value = records_dict[col][i]
-                    record[col] = normalize_naive_datetimes(value)
-                yield record
-
-        records = record_generator()
-
-        codec_map = {
-            'null': 'null',
-            'deflate': 'deflate',
-            'snappy': 'snappy',
-            'bzip2': 'bzip2',
-            'xz': 'xz',
-            'zstandard': 'zstandard',
-            'zstd': 'zstandard',
-        }
-        compression_lower = compression.lower()
-
-        codec = codec_map.get(compression_lower)
-        if codec is None:
-            raise ValueError(
-                f"Unsupported compression '{compression}' for Avro format. "
-                f"Supported compressions: {', '.join(sorted(codec_map.keys()))}."
-            )
-
-        file_path = self._to_file(path)
-        parent = file_path.parent
-        if parent and not parent.exists():
-            parent.mkdir(parents=True, exist_ok=True)
-
-        with open(file_path, 'wb') as output_stream:
-            if codec == 'zstandard':
-                kwargs['codec_compression_level'] = zstd_level
-            fastavro.writer(output_stream, avro_schema, records, codec=codec, **kwargs)
-
-    def write_mosaic(self, path: str, data: pyarrow.Table, **kwargs):
-        try:
-            import mosaic
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, 'wb') as f:
-                mosaic.write_table(data, f, options=kwargs.get("options"))
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write Mosaic file {path}: {e}") from e
 
 
 class FuseLocalFileIO(LocalFileIO):

@@ -26,7 +26,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.write.row_id_conflict import message_snapshot
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
@@ -137,7 +138,7 @@ def test_lossy_temporal_row_key_does_not_overwrite_existing_rows(
             return
         messages = upsert()
         fallback.assert_called_once()
-    assert messages and all(message.check_from_snapshot is None for message in messages)
+    assert messages and all(message_snapshot(message) is None for message in messages)
     publisher = latest.new_stream_write_builder() if stream else latest.new_batch_write_builder()
     committer = publisher.new_commit()
     try:
@@ -163,7 +164,7 @@ def test_exact_temporal_row_keys_keep_native_matching(rest_client, kind):
                                              side_effect=AssertionError('Exact temporal key fell back')))
         messages = target.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
             [GenericRow([value, 99], fields)], ['key'])
-    assert messages and all(message.check_from_snapshot == 1 for message in messages)
+    assert messages and all(message_snapshot(message) == 1 for message in messages)
     latest.new_batch_write_builder().new_commit().commit(messages)
     assert _rows(latest) == [{'key': initial, 'value': 99, '_ROW_ID': 0}]
 
@@ -195,7 +196,7 @@ def test_integer_row_keys_are_not_reinterpreted_as_existing_temporal_keys(rest_c
             return
         messages = update.upsert_by_key(rows, ['key'])
         fallback.assert_called_once()
-    assert messages and all(message.check_from_snapshot is None for message in messages)
+    assert messages and all(message_snapshot(message) is None for message in messages)
     latest.new_batch_write_builder().new_commit().commit(messages)
     assert _rows(latest) == [
         {'key': initial, 'value': 10, '_ROW_ID': 0},
@@ -217,7 +218,7 @@ def test_temporal_precision_check_preserves_fold_and_equivalent_instants(rest_cl
     for value in inputs:
         update = target.new_batch_write_builder().new_update().with_update_type(['value'])
         messages = update.upsert_by_key([GenericRow([value, 99], target.fields)], ['key'])
-        assert messages and all(message.check_from_snapshot == 1 for message in messages)
+        assert messages and all(message_snapshot(message) == 1 for message in messages)
 
 
 @pytest.mark.execution_defaults
@@ -228,7 +229,7 @@ def test_pytz_temporal_keys_keep_the_existing_instant_conversion(rest_client):
     _, target = _tables(rest_client, pa.timestamp('ms', tz='UTC'), initial, False)
     update = target.new_batch_write_builder().new_update().with_update_type(['value'])
     messages = update.upsert_by_key([GenericRow([value, 99], target.fields)], ['key'])
-    assert messages and all(message.check_from_snapshot == 1 for message in messages)
+    assert messages and all(message_snapshot(message) == 1 for message in messages)
 
 
 @pytest.mark.execution_defaults

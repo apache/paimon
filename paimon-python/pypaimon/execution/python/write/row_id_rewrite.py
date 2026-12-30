@@ -23,12 +23,13 @@ from bisect import bisect_left
 from dataclasses import dataclass, replace
 from typing import Dict, List, Tuple
 
+from pypaimon.execution.python.schema.data_file import partial_file_write_cols
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.write.row_id_plan import row_id_groups
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.read.plan import Plan
-from pypaimon.read.split import DataSplit
+from pypaimon.execution.python.read.plan import Plan
+from pypaimon.table.source.split import DataSplit
 from pypaimon.schema.data_types import RowType, collect_field_ids
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
@@ -47,7 +48,7 @@ class _StagedFile:
 
 
 def plan_row_id_rewrite(table, update_messages, latest_snapshot):
-    if table.options.deletion_vectors_enabled(False) or latest_snapshot.next_row_id is None:
+    if table.options.get(CoreOptions.DELETION_VECTORS_ENABLED) or latest_snapshot.next_row_id is None:
         return None
     if any(message.deleted_files or message.changelog_files for message in update_messages):
         return None
@@ -217,7 +218,7 @@ def _partial_file_write_cols(table, file: DataFileMeta):
     )
     if schema is None:
         raise RuntimeError(f"Schema {file.schema_id} not found")
-    columns = schema.partial_file_write_cols(file.write_cols)
+    columns = partial_file_write_cols(schema, file.write_cols)
     if columns is not None and any(SpecialFields.is_system_field(name) for name in columns):
         return columns
     current_fields = {field.id: field for field in table.fields}

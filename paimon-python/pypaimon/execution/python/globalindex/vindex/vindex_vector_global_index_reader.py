@@ -21,42 +21,22 @@ import math
 
 import numpy as np
 
-from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _completed_future
+from pypaimon.execution.python.globalindex.batch_vector_reader import _BatchVectorReader
 from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
-from pypaimon.globalindex.vindex_input import VindexReaderResources, _filter_bytes
-from pypaimon.globalindex.vindex_options import NPROBE_PARAMETER, L_SEARCH_PARAMETER
+from pypaimon.execution.python.globalindex.vindex.vindex_input import VindexReaderResources, _filter_bytes
+from pypaimon.execution.python.globalindex.vindex_options import L_SEARCH_PARAMETER, NPROBE_PARAMETER
 
 
-class PythonVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexReader):
+class PythonVindexVectorGlobalIndexReader(VindexReaderResources, _BatchVectorReader):
     """Python SDK implementation selected only when Native is unavailable."""
 
     def __init__(self, file_io, index_path, io_metas, options=None, *, metric_only=False):
         super().__init__(file_io, index_path, io_metas, options)
         self._metric_only = metric_only
-
-    def visit_vector_search(self, vector_search):
-        results = self._run_search(
-            [vector_search.vector],
-            vector_search.limit,
-            vector_search.include_row_ids,
-            vector_search.options,
-        )
-        return _completed_future(results[0])
-
-    def visit_batch_vector_search(self, batch_vector_search):
-        results = self._run_search(
-            batch_vector_search.vectors,
-            batch_vector_search.limit,
-            batch_vector_search.include_row_ids,
-            batch_vector_search.options,
-        )
-        return _completed_future(results)
+        self._metadata = None
+        self._search_params_type = None
 
     def _run_search(self, vectors, limit, include_row_ids, query_options):
-        if include_row_ids is not None and include_row_ids.is_empty():
-            return [None] * len(vectors)
-        self._ensure_loaded()
-
         queries = self._validate_queries(vectors)
         n = len(queries)
         effective_k = self._effective_k(limit, include_row_ids)

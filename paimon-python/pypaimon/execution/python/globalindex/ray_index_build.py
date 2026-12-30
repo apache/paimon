@@ -18,19 +18,16 @@
 """Schedule the selected Python vector-index builder on Ray workers."""
 
 
-def build_vector_index(builder, splits, unindexed_ranges, index_field, table_read,
-                       index_path_factory, concurrency, remote_args):
+def build_vector_index(shards, context, index_paths, concurrency, remote_args):
     import ray
-    from pypaimon.execution.python.globalindex.build_plan import split_by_global_index_shard
     from pypaimon.execution.python.globalindex.index_file_utils import new_global_index_file_name
 
-    shards = split_by_global_index_shard(
-        splits, builder._core_options.global_index_row_count_per_shard(), unindexed_ranges)
+    builder = context.builder
     # Allocate paths before dispatch, so failed/lost result delivery cannot hide
     # files from cleanup. Workers never publish index manifests or snapshots.
-    outputs = [(index_path_factory.new_root_path(), new_global_index_file_name("vindex-" + builder._index_type))
+    outputs = [(index_paths.new_root_path(), new_global_index_file_name("vindex-" + builder._index_type))
                for _ in shards]
-    context = ray.put((builder, index_field, table_read))
+    context_ref = ray.put(context)
     remote = ray.remote(_build_shard).options(**remote_args)
     pending = {}
     results = {}
@@ -38,7 +35,7 @@ def build_vector_index(builder, splits, unindexed_ranges, index_field, table_rea
     try:
         while pending or next_shard < len(shards):
             while len(pending) < concurrency and next_shard < len(shards):
-                ref = remote.remote(context, shards[next_shard], outputs[next_shard])
+                ref = remote.remote(context_ref, shards[next_shard], outputs[next_shard])
                 pending[ref] = next_shard
                 next_shard += 1
             ready, _ = ray.wait(list(pending), num_returns=1)
@@ -59,8 +56,5 @@ def build_vector_index(builder, splits, unindexed_ranges, index_field, table_rea
 
 
 def _build_shard(context, shard, output):
-    builder, index_field, table_read = context
     index_path, file_name = output
-    index_split, index_range = shard
-    return builder._build_generic_shard(
-        index_split, index_range, index_field, table_read, index_path, file_name=file_name)
+    return context.builder._build_generic_shard(*shard, context, index_path, file_name=file_name)

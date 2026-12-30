@@ -22,7 +22,8 @@ from typing import Iterator, List, Optional
 
 import pyarrow
 
-from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
+from pypaimon.utils.arrow_utils import cast_arrow
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 def _try_to_pad_batch_by_schema(

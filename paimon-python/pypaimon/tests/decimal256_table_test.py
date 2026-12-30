@@ -56,7 +56,7 @@ def _read(table):
 
 @pytest.mark.parametrize('primary_key', [None, 'id', 'amount'])
 def test_decimal256_backend_and_merge(catalog, primary_key):
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.rust_table import RustTable
     schema = pa.schema([('id', pa.int32()), ('amount', pa.decimal256(76, 38))])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=[primary_key] if primary_key else None,

@@ -35,7 +35,7 @@ from pypaimon.execution.python.rest.commit_lease import (
 )
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
-from pypaimon.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
+from pypaimon.execution.python.snapshot.catalog_snapshot_commit import CatalogSnapshotCommit
 
 
 def test_commit_lock_wire_format():
@@ -79,7 +79,7 @@ def publish(table, catalog, callback=None):
         messages = writer.prepare_commit()
         snapshot = CatalogSnapshotCommit(catalog, Identifier('default', 't'), 'uuid')
         with patch.object(table, 'new_snapshot_commit', return_value=snapshot), patch(
-                'pypaimon.execution.native.write.commit.prepare_native_commit') as native:
+                'pypaimon.execution.native.write.native_commit.prepare_native_commit') as native:
             commit.commit(messages)
             native.assert_not_called()
     finally:

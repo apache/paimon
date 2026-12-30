@@ -18,6 +18,7 @@
 
 from typing import Callable, Dict, List
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.utils.range import Range
 
 __all__ = ["process_row_id_ranges"]
@@ -48,7 +49,7 @@ def process_row_id_ranges(
     from pypaimon.catalog.catalog_factory import CatalogFactory
 
     table = CatalogFactory.create(catalog_options).get_table(target)
-    if not table.options.row_tracking_enabled():
+    if not table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError(
             "process_row_id_ranges requires 'row-tracking.enabled'='true' "
             "on '{}'.".format(target)

@@ -29,11 +29,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.globalindex.index_types import BITMAP_IDENTIFIER, BTREE_IDENTIFIER
-from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.lerobot.loader import (
     _commit_messages, _prepare_dataset, _video_fps,
@@ -395,7 +395,7 @@ def _check_widened_frame_indexes(table, changes):
     if not widened:
         return
     fields = {field.id: field.name for field in table.fields if field.name in widened}
-    for entry in IndexFileHandler(table).scan(None):
+    for entry in table.metadata_reader().index_entries():
         index = entry.index_file
         meta = index.global_index_meta
         if index.index_type in (BTREE_IDENTIFIER, BITMAP_IDENTIFIER) and meta is not None:
@@ -629,7 +629,7 @@ def _resolve_import_target(connection, table_name, append):
         identifiers = _companion_table_identifiers(table.raw_table)
         components = {name: connection.catalog.get_table(value) for name, value in identifiers.items()}
         for component in [table.raw_table, *components.values()]:
-            if not component.options.row_tracking_enabled():
+            if not component.options.get(CoreOptions.ROW_TRACKING_ENABLED):
                 raise ValueError("LeRobot table %s requires row-tracking.enabled=true." % component.identifier)
         snapshot = components["datasets"].latest_snapshot()
         if snapshot is None or snapshot.next_row_id == 0:
@@ -774,10 +774,10 @@ def _import_preview(connection, table_name, plans, tables, *, append):
     }
 
 
-def _load_source_plan(source, ordinal, name, resources, *, source_options, extra_dataset_fields):
+def _load_source_plan(source, ordinal, name, resources, *, open_source, extra_dataset_fields):
     from pypaimon.multimodal.lerobot.api import _validated_counts
 
-    resolved, info = resources.enter_context(_resolved_source(source, source_options))
+    resolved, info = resources.enter_context(_resolved_source(source, open_source))
     source_label = "LeRobot source %d (%s)" % (ordinal, name or resolved.path)
     try:
         hub_metadata = None
@@ -816,7 +816,8 @@ def _import_sources(connection, table_name, sources, batch_size, options,
     table = _resolve_import_target(connection, table_name, append)
     with ExitStack() as stack:
         resources = [stack.enter_context(ExitStack()) for _ in sources]
-        load = partial(_load_source_plan, source_options=source_options,
+        open_source = partial(connection.catalog._source_file_io, source_options)
+        load = partial(_load_source_plan, open_source=open_source,
                        extra_dataset_fields=extra_dataset_fields)
         names = dataset_name if dataset_name is not None else [None] * len(sources)
         workers = min(len(sources), _MAX_PREFLIGHT_WORKERS)
@@ -897,6 +898,9 @@ def _import_sources(connection, table_name, sources, batch_size, options,
         episode_builder = episodes.new_batch_write_builder()
         episode_commit = episode_builder.new_commit()
         stack.callback(episode_commit.close)
+        # Initialize both lazy committers before local or Ray writers stage files.
+        commit._prepare([])
+        episode_commit._prepare([])
         episode_write = episode_builder.new_write()
         stack.callback(episode_write.close)
         episode_commit_started = False
@@ -908,7 +912,7 @@ def _import_sources(connection, table_name, sources, batch_size, options,
                 if use_ray:
                     from pypaimon.multimodal.lerobot.ray_loader import _prepare_sources_ray
                     messages = _prepare_sources_ray(
-                        table.raw_table, plans, source_options, batch_size, parallelism, max_parallelism)
+                        table.raw_table, plans, open_source, batch_size, parallelism, max_parallelism)
                 for plan in plans:
                     if not use_ray:
                         messages.extend(_prepare_dataset(

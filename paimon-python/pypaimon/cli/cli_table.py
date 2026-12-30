@@ -143,7 +143,7 @@ def cmd_table_read(args):
     # are included in the projection so the filter can work correctly.
     if user_columns:
         if predicate is not None:
-            from pypaimon.read.push_down_utils import predicate_field_names
+            from pypaimon.common.predicate_utils import predicate_field_names
             extra_where_columns = sorted(predicate_field_names(predicate).difference(user_columns))
         read_builder = read_builder.with_projection(user_columns + extra_where_columns)
 
@@ -156,7 +156,7 @@ def cmd_table_read(args):
     
     # Scan and read
     try:
-        from pypaimon.read.read_support import close_read_source
+        from pypaimon.common.read_support import close_read_source
         plan = read_builder.new_scan().plan()
         if limit and where_clause:
             # Restrict the reader after planning all candidates for the filter.
@@ -311,7 +311,7 @@ def cmd_table_full_text_search(args):
     limit = args.limit
 
     try:
-        table = table.copy_with_snapshot(table.resolve_snapshot())
+        table = table.pin_read_view()
         builder = table.new_full_text_search_builder()
         builder.with_query(args.column, args.query)
         builder.with_limit(limit)
@@ -577,11 +577,13 @@ def cmd_table_manifest(args):
         manager = table.manifest_file_reader()
         # Reading a single file preserves DELETE entries and their original order.
         entries = manager.read(name, drop_stats=False)
+        metadata = table.metadata_reader()
+        key_fields = {}
         result = {
             'table': args.table,
             'manifest_file': name,
             'manifest_path': manager.manifest_path + '/' + name,
-            'entries': [_manifest_entry_to_dict(table, entry) for entry in entries],
+            'entries': [_manifest_entry_to_dict(table, entry, metadata, key_fields) for entry in entries],
         }
         result = _manifest_json_value(result)
         if getattr(args, 'format', 'json') == 'json':
@@ -1352,7 +1354,7 @@ def _open_schema_table(args):
         sys.exit(1)
 
 
-def _manifest_entry_to_dict(table, entry):
+def _manifest_entry_to_dict(table, entry, metadata, key_fields):
     """Keep all stored file metadata and add the resolved data-file path and format."""
     from dataclasses import fields
     from pypaimon.utils.path import format_identifier
@@ -1360,13 +1362,15 @@ def _manifest_entry_to_dict(table, entry):
     meta = entry.file
     file = {field.name: getattr(meta, field.name) for field in fields(meta)}
     if table.primary_keys and meta.schema_id != table.schema().id:
-        schema = table.metadata_reader().schema(meta.schema_id)
-        key_names = [name for name in schema.primary_keys if name not in schema.partition_keys]
+        if meta.schema_id not in key_fields:
+            schema = metadata.schema(meta.schema_id)
+            key_fields[meta.schema_id] = [name for name in schema.primary_keys if name not in schema.partition_keys]
+        key_names = key_fields[meta.schema_id]
         # Key types cannot change, but the reader uses the latest key names.
         # Restore the names recorded by this file's schema after a rename.
         for name in ('min_key', 'max_key', 'key_stats'):
             file[name] = _manifest_json_value(file[name], key_names)
-    file['file_path'] = table.metadata_reader().data_file_path(entry)
+    file['file_path'] = metadata.data_file_path(entry)
     file['file_format'] = format_identifier(meta.file_name)
     file['file_source'] = {0: 'APPEND', 1: 'COMPACT'}.get(meta.file_source, meta.file_source)
     return {

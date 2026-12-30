@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link ScoredGlobalIndexResult}. */
 public class ScoredGlobalIndexResultTest {
@@ -158,6 +159,40 @@ public class ScoredGlobalIndexResultTest {
 
         assertThat(result.topK(3)).isSameAs(result);
         assertThat(result.topK(5)).isSameAs(result);
+    }
+
+    @Test
+    public void testOffsetPreservesScoresAcrossBitmapBoundary() {
+        long offset = (1L << 32) - 2;
+        ScoredGlobalIndexResult source =
+                result(new long[] {1, 2, 3, 8}, new float[] {0.1f, 0.2f, 0.8f, 0.5f});
+        ScoredGlobalIndexResult shifted = source.offset(offset);
+
+        assertThat(source.offset(0)).isSameAs(source);
+        assertThat(shifted.results())
+                .containsExactly(offset + 1, offset + 2, offset + 3, offset + 8);
+        assertThat(shifted.scoreGetter().score(offset + 3)).isEqualTo(0.8f);
+        assertThat(shifted.topK(2).results()).containsExactly(offset + 3, offset + 8);
+        assertThat(source.results()).containsExactly(1L, 2L, 3L, 8L);
+    }
+
+    @Test
+    public void testTopKZeroAndNegativeLimits() {
+        RoaringNavigableMap64 rows = new RoaringNavigableMap64();
+        rows.add(7);
+        ScoredGlobalIndexResult source =
+                ScoredGlobalIndexResult.create(
+                        rows,
+                        id -> {
+                            throw new AssertionError("Unexpected score lookup");
+                        });
+
+        assertThat(source.topK(0).results()).isEmpty();
+        assertThat(source.results()).containsExactly(7L);
+        assertThat(ScoredGlobalIndexResult.createEmpty().topK(0).results()).isEmpty();
+        assertThatThrownBy(() -> source.topK(-1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("non-negative");
     }
 
     private ScoredGlobalIndexResult result(long[] rowIds, float[] scores) {

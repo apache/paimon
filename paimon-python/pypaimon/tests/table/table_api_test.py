@@ -18,19 +18,26 @@
 """Exercise the public table contract without constructing a file-store table."""
 
 import pickle
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
+import pyarrow.fs as pafs
 import pytest
 
+from pypaimon.table.source.plan import plan_snapshot_id
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.common.identifier import Identifier
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.manifest.reader import IndexManifestFileReader, ManifestFileReader, ManifestListReader
-from pypaimon.read.datasource.split_provider import CatalogSplitProvider
+from pypaimon.ray.split_provider import CatalogSplitProvider
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.format import Format, FormatTable
-from pypaimon.table.iceberg.iceberg_table import IcebergTable
-from pypaimon.table.object import ObjectTable
+from pypaimon.table.format import Format
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.table.sink import BatchTableCommit, BatchTableWrite, BatchWriteBuilder
 from pypaimon.table.source import ReadBuilder, TableRead, TableScan
 
@@ -98,7 +105,7 @@ def test_table_metadata_and_copy(catalog, tmp_path, kind):
     assert copied.location() == table.location()
     assert copied.file_io is table.file_io
     assert copied.options()["read.parallelism"] == "3"
-    assert copied.options.read_parallelism() == 3
+    assert copied.options.get(py_options.READ_PARALLELISM) == 3
     assert "read.parallelism" not in table.options()
     assert "read.parallelism" not in copied.copy({"read.parallelism": None}).options()
     if kind == "iceberg":
@@ -135,7 +142,7 @@ def test_key_metadata_and_options(catalog, primary_keys, options):
     table: Table = catalog.get_table("db.keyed")
     assert table.primary_keys == primary_keys
     assert table.is_primary_key_table == bool(primary_keys)
-    assert table.options.data_evolution_enabled() == ("data-evolution.enabled" in options)
+    assert table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) == ("data-evolution.enabled" in options)
     table.options()["bucket"] = "5"
     assert table.options().get("bucket") != "5"
     _write(table)
@@ -199,6 +206,21 @@ def test_pin_resolves_scan_version_before_checking_selectors(catalog, version, k
     assert view.copy_with_snapshot(table.latest_snapshot()).resolve_snapshot().id == 2
     assert view.options()[key] == "overridden"
     assert view.options()["scan.version"] == version
+
+
+def test_pin_uses_the_same_timestamp_view_as_the_scan(catalog):
+    import time
+
+    table = catalog.get_table("db.events")
+    _write(table)
+    view = table.copy({"scan.timestamp-millis": str(int(time.time() * 1000) + 60000)})
+    _write(table)
+    assert table.resolve_snapshot().id == 2
+    selected = plan_snapshot_id(view.new_read_builder().new_scan().plan())
+    assert view.resolve_snapshot().id == selected
+    assert plan_snapshot_id(view.pin_read_view().new_read_builder().new_scan().plan()) == selected
+    if is_rust_table(view):
+        assert selected == 1
 
 
 def test_restored_incremental_tag_scan_respects_captured_snapshot(catalog):
@@ -339,6 +361,30 @@ def test_system_table_uses_its_own_schema_and_builder(catalog):
         assert provider.reader_factory(1)().to_arrow(provider.splits()).to_pydict() == {"snapshot_id": [1]}
 
 
+@pytest.mark.parametrize("error_type", [OSError, FileNotFoundError])
+def test_object_table_listing_error(tmp_path, error_type):
+    (tmp_path / "child").mkdir()
+    (tmp_path / "visible.txt").write_text("data")
+    file_io = LocalFileIO.create()
+    table = ObjectTable(file_io, Identifier("db", "objects"), TableSchema(), str(tmp_path))
+    builder = table.new_read_builder()
+    splits = builder.new_scan().plan().splits()
+    list_status = file_io.list_status
+
+    def fail_on_child(path):
+        if path.endswith("/child"):
+            raise error_type("failed to list child")
+        return list_status(path)
+
+    with patch.object(file_io, "list_status", side_effect=fail_on_child):
+        if error_type is FileNotFoundError:
+            result = builder.new_read().to_arrow(splits)
+            assert result.column("path").to_pylist() == ["visible.txt"]
+        else:
+            with pytest.raises(OSError, match="failed to list child"):
+                builder.new_read().to_arrow(splits)
+
+
 @pytest.mark.parametrize("selection", [
     {"snapshot_id": 123456}, {"tag_name": "missing"},
     {"dynamic_options": {"scan.timestamp-millis": "123456"}},
@@ -359,6 +405,73 @@ def test_ray_provider_rejects_unsupported_time_travel(catalog, tmp_path, selecti
         provider = CatalogSplitProvider(table.full_name(), {}, **selection)
         with pytest.raises(NotImplementedError, match="time travel"):
             provider.splits()
+
+
+@pytest.mark.parametrize("as_uri", [False, True])
+def test_object_table_relative_paths(tmp_path, as_uri):
+    root = tmp_path / "media set%20"
+    paths = ["a/frame.jpg", "b/frame.jpg", "b/frame%20.jpg"]
+    for path in paths:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(b"data")
+
+    location = root.as_uri() if as_uri else str(root)
+    table = ObjectTable(LocalFileIO.create(), Identifier("db", "objects"), TableSchema(), location)
+    builder = table.new_read_builder().with_projection(["path", "name"])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert sorted(rows.column("path").to_pylist()) == sorted(paths)
+    assert sorted(rows.column("name").to_pylist()) == ["frame%20.jpg", "frame.jpg", "frame.jpg"]
+
+
+@pytest.mark.parametrize("location, directory", [
+    ("file:///", "/a"),
+    ("file://localhost/", "/a"),
+    ("file://storage-host/media", "/media/a"),
+    ("file:///media%20set", "/media%20set/a"),
+])
+def test_object_table_relative_paths_matching_prefix(location, directory):
+    file_io = Mock(spec=LocalFileIO)
+    file_io.list_status.side_effect = [
+        [pafs.FileInfo(directory, pafs.FileType.Directory)],
+        [pafs.FileInfo(directory + "/frame.jpg", pafs.FileType.File)],
+    ]
+    table = ObjectTable(file_io, Identifier("db", "objects"), TableSchema(), location)
+    builder = table.new_read_builder().with_projection(["path"])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert rows.column("path").to_pylist() == ["a/frame.jpg"]
+
+
+def test_object_table_relative_paths_without_extra_token_requests(tmp_path):
+    from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
+
+    root = tmp_path / "media set"
+    for directory in ("a", "b"):
+        (root / directory).mkdir(parents=True)
+        (root / directory / "frame.jpg").write_bytes(b"data")
+
+    identifier = Identifier("db", "images")
+    file_io = RESTTokenFileIO(identifier, root.as_uri())
+    table = ObjectTable(file_io, identifier, TableSchema(), root.as_uri())
+    builder = table.new_read_builder().with_projection(["path"])
+    # Resolving the delegate may refresh a token. Only the three directory listings need it.
+    with patch.object(file_io, "file_io", side_effect=[LocalFileIO.create()] * 3):
+        rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert sorted(rows.column("path").to_pylist()) == ["a/frame.jpg", "b/frame.jpg"]
+
+
+def test_object_table_relative_paths_under_mapped_root(tmp_path):
+    from pypaimon.execution.python.filesystem.local_file_io import FuseLocalFileIO
+
+    mount = tmp_path / "media set"
+    root = mount / "db" / "images"
+    root.mkdir(parents=True)
+    (root / "frame.jpg").write_bytes(b"data")
+    location = mount.as_uri().replace("file:///", "file:/")
+    file_io = FuseLocalFileIO(location, str(root))
+    table = ObjectTable(file_io, Identifier("db", "images"), TableSchema(), location)
+    builder = table.new_read_builder().with_projection(["path"])
+    rows = builder.new_read().to_arrow(builder.new_scan().plan().splits())
+    assert rows.column("path").to_pylist() == ["frame.jpg"]
 
 
 @pytest.mark.parametrize("kind", ["format", "object"])

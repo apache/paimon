@@ -28,7 +28,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.execution.native.read.table_read import NativeTableRead
+from pypaimon.common.options import CoreOptions
+from pypaimon.execution.native.read import table_read as native_read_api
 
 
 def _run(script):
@@ -48,7 +49,7 @@ def test_table_api_does_not_import_file_store_or_execution():
         from pypaimon.table.sink import BatchWriteBuilder, BatchTableWrite, BatchTableCommit
 
         assert Table is PublicTable
-        assert 'pypaimon.table.file_store_table' not in sys.modules
+        assert 'pypaimon.execution.python.file_store_table' not in sys.modules
         assert 'pypaimon.read.read_builder' not in sys.modules
         assert 'pypaimon.write.write_builder' not in sys.modules
         assert not any(name.startswith('pypaimon.execution.') for name in sys.modules)
@@ -101,7 +102,7 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
         sys.meta_path.insert(0, RejectPythonRead())
         import pyarrow as pa
         from pypaimon import CatalogFactory, Schema
-        from pypaimon.read.plan import Plan
+        from pypaimon_rust import Plan
         from pypaimon.read.table_read import TableRead
         from pypaimon.read.table_scan import TableScan
         from pypaimon.read.stream_read_builder import StreamReadBuilder
@@ -114,25 +115,31 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             catalog.create_database('default', True)
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
                 pa.schema([('id', pa.int32())])), False)
-            from pypaimon.table.rust_table import RustTable
+            from pypaimon.execution.native.rust_table import RustTable
             table = catalog.get_table('default.lazy')
             assert isinstance(table, RustTable)
             builder = table.new_read_builder()
             assert table.file_io.to_filesystem_path('file:///tmp/a%20b').endswith('a b')
-            assert builder.new_scan().plan().splits() == []
-            with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)):
-                assert builder.new_scan().plan().snapshot_id == 7
-                assert builder.new_scan().plan_all().snapshot_id == 7
-                assert builder.new_scan().scan_with_stats()[0].snapshot_id == 7
+            plan = builder.new_scan().plan()
+            assert list(builder.new_read().to_iterator(plan)) == []
+            assert builder.explain().native_planned
+            assert plan.splits() == []
+            scan = SimpleNamespace(plan=lambda: Plan(7, []), plan_all=lambda: Plan(7, []))
+            with patch('pypaimon.execution.native.read.plan.create_scan', return_value=scan):
+                assert builder.new_scan().plan().snapshot_id() == 7
+                assert builder.new_scan().plan_all().snapshot_id() == 7
+                assert builder.new_scan().scan_with_stats()[0].snapshot_id() == 7
             reader = builder.new_read()
             assert reader.to_arrow([]).num_rows == 0
             batches = reader.to_arrow_batch_reader([])
             batches.close()
             assert list(reader.to_iterator([])) == []
-            native = SimpleNamespace(checkpoint=lambda: 8)
-            with patch('pypaimon.execution.native.read.streaming_table_scan.native_stream_scan', return_value=native):
-                stream = StreamReadBuilder(table).new_streaming_scan()
-                assert stream.checkpoint() == 8
+            from pypaimon_rust import StreamTableScan
+            stream = StreamReadBuilder(table).new_streaming_scan()
+            assert isinstance(stream, StreamTableScan)
+            stream.restore(8)
+            assert stream.checkpoint() == 8
+            stream.close()
         assert not any(name.startswith('pypaimon.execution.python') for name in sys.modules)
     """)
 
@@ -157,7 +164,10 @@ def test_python_read_entrypoints_do_not_import_native_execution():
             catalog.create_database('default', True)
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
                 pa.schema([('id', pa.int32())])), False)
-            read = catalog.get_table('default.lazy').new_read_builder().new_read()
+            builder = catalog.get_table('default.lazy').new_read_builder()
+            read = builder.new_read()
+            assert list(read.to_iterator(builder.new_scan().plan())) == []
+            assert not builder.explain().native_planned
             assert read.to_arrow([]).num_rows == 0
             reader = read.to_arrow_batch_reader([])
             assert reader.read_all().num_rows == 0
@@ -185,7 +195,6 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
 
     read = TableRead.__new__(TableRead)
     read.table = SimpleNamespace(options=SimpleNamespace())
-    read._read_parallelism = 1
     read.limit = None
     read.include_row_kind = False
     read.predicate = None
@@ -195,9 +204,9 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
         def __arrow_c_stream__(self, requested_schema=None):
             return pa.RecordBatchReader.from_batches(schema, batches()).__arrow_c_stream__()
 
-    native = NativeTableRead(read)
-    native.read_batches = Mock(return_value=Stream())
-    with patch.object(read, '_reader_type', return_value=native, create=True), \
+    from pypaimon.execution.native.read import builder as native_builder
+    read.table._read = native_builder
+    with patch.object(native_read_api, 'read_batches', return_value=Stream()), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
         reader = read.to_arrow_batch_reader([], parallelism=1)
         assert reader.read_next_batch().to_pydict() == {'id': [1]}
@@ -208,13 +217,12 @@ def test_stream_failure_does_not_create_a_python_reader(failure):
     assert closed == [True]
 
 
-def test_python_vector_executor_never_selects_the_native_vindex_facade():
+def test_python_vector_executor_opens_the_python_reader_directly():
     from pypaimon.execution.python.read.search.vector_search_read import _create_vector_reader
 
     expected = object()
     with patch('pypaimon.execution.python.globalindex.vindex.vindex_vector_global_index_reader.'
-               'PythonVindexVectorGlobalIndexReader', return_value=expected) as create, \
-            patch.dict(sys.modules, {'pypaimon.globalindex.vindex_reader': None}):
+               'PythonVindexVectorGlobalIndexReader', return_value=expected) as create:
         assert _create_vector_reader('ivf-flat', 'io', 'path', ['meta'], {'nprobe': '2'}) is expected
     create.assert_called_once_with('io', 'path', ['meta'], {'nprobe': '2'}, metric_only=False)
 
@@ -258,17 +266,20 @@ def test_python_materialization_closes_a_retained_batch_source(outcome, close_er
 
     source = Source()
     read = TableRead.__new__(TableRead)
-    read._read_parallelism = 1
+    from pypaimon.execution.python.file_store_table import PythonReadBuilder
+    read.table = SimpleNamespace(_read=PythonReadBuilder)
     read.include_row_kind = False
     read.output_projection = None
-    read._python_merge_validated = True
     read.limit = None
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
-    execution = PythonTableRead(read)
+    execution = PythonTableRead.__new__(PythonTableRead)
+    execution.request = read
+    execution.table = read.table
+    execution._read_parallelism = 1
     execution._arrow_schema = lambda: schema
     execution._arrow_batch_generator = Mock(return_value=source)
-    with patch.object(read, '_reader_type', return_value=execution, create=True):
+    with patch.object(read, '_execution', execution, create=True):
         if outcome == 'schema-error':
             with pytest.raises(pa.ArrowInvalid, match="Schema at index"):
                 read.to_arrow([], parallelism=1)
@@ -303,10 +314,10 @@ def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails():
     read.read_type = [DataField(0, 'id', AtomicType('INT'))]
     read.output_projection = None
     row_iterator = importlib.import_module('pypaimon.execution.native.read.row_iterator')
-    with patch.object(NativeTableRead, 'read_batches', return_value=source), \
+    with patch.object(native_read_api, 'read_batches', return_value=source), \
             patch.object(row_iterator, 'native_rows', side_effect=primary), \
             patch.dict(sys.modules, {'pypaimon.execution.python.read.table_read': None}):
-        rows = NativeTableRead(read).read_rows([object()])
+        rows = native_read_api.read_rows(read, [object()])
         with pytest.raises(ValueError) as caught:
             next(rows)
     assert caught.value is primary
@@ -315,7 +326,7 @@ def test_row_conversion_keeps_its_failure_when_closing_batches_also_fails():
 
 def _python_read_source(primary=None, cleanup=None):
     import pyarrow as pa
-    from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+    from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
     from pypaimon.schema.data_types import AtomicType, DataField
     from pypaimon.table.row.offset_row import OffsetRow
 
@@ -350,7 +361,7 @@ def _python_read_source(primary=None, cleanup=None):
     source = Source()
     read = SimpleNamespace(
         table=SimpleNamespace(is_primary_key_table=False,
-                              options=SimpleNamespace(data_evolution_enabled=lambda: False)),
+                              options=CoreOptions.from_dict({'data-evolution.enabled': 'false'})),
         _blob_as_descriptor=False,
         _blob_view_output_indices=(),
         _predicate_extra_fields=[],
@@ -361,7 +372,10 @@ def _python_read_source(primary=None, cleanup=None):
     )
     from pypaimon.execution.python.read.table_read import PythonTableRead
 
-    execution = PythonTableRead(read)
+    execution = PythonTableRead.__new__(PythonTableRead)
+    execution.request = read
+    execution.read_type = read._adapter_read_type
+    vars(execution).update(vars(read))
     execution._create_reader_for_split = lambda *args, **kwargs: source
     return execution, source, schema
 
