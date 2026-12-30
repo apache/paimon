@@ -21,13 +21,12 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.predicate_utils import (
     ReadPredicateBuilder as _ReadPredicateBuilder, normalize_filter as _normalize_filter, normalize_scalar_literals,
-    predicate_field_names, predicate_matches_physical_names, validate_predicate_paths)
+    predicate_field_names, predicate_matches_physical_names, validate_map_key_filter, validate_predicate_paths)
 from pypaimon.diagnostics.explain import ExplainResult
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
-from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type, table_read_fields
-from pypaimon.common.projection_parser import (
-    map_key_output_names, parse_expression_projection, resolve_projection_columns)
+from pypaimon.common.read_projection import OutputProjection, output_fields, project_columns, table_read_fields
+from pypaimon.common.projection_parser import parse_projection, resolve_projection_columns
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
 
@@ -89,22 +88,14 @@ class ReadBuilder(source.ReadBuilder):
         ``variant_get`` / ``try_variant_get`` expressions. Variant
         expressions require native reading.
         """
-        if isinstance(projection, dict):
-            read_type, output = parse_expression_projection(table_read_fields(self.table), projection)
-            self.with_read_type(read_type)
-            self._output_projection = output
-            return self
-        if projection is None:
-            return self.with_read_type(self.table.fields)
-        return self._with_projection_columns(self._resolve_projection_columns(projection))
+        self._read_type, self._output_projection = parse_projection(self.table, projection)
+        return self
 
     def _resolve_projection_columns(self, projection):
         return resolve_projection_columns(table_read_fields(self.table), projection)
 
     def _with_projection_columns(self, columns):
-        paths = [path for _, path in columns]
-        self.with_read_type(project_read_type(table_read_fields(self.table), paths))
-        self._output_projection = OutputProjection(columns)
+        self._read_type, self._output_projection = project_columns(table_read_fields(self.table), columns)
         return self
 
     def with_read_type(self, read_type: List[DataField]) -> 'ReadBuilder':
@@ -144,26 +135,13 @@ class ReadBuilder(source.ReadBuilder):
 
     def _nested_name_paths(self):
         """List-projection paths available to the predicate builder."""
-        if self._output_projection is not None and self._output_projection.named:
-            return None
-        return self._output_name_paths()
+        return self._output_projection.predicate_paths() if self._output_projection else None
 
     def _output_name_paths(self):
         return self._output_projection.nested_name_paths() if self._output_projection else None
 
     def new_predicate_builder(self) -> PredicateBuilder:
-        fields = self.read_type()
-        paths = {}
-        # Nested list projections already carry the public leaf names and
-        # physical paths. Named aliases apply only to the final output.
-        if self._nested_name_paths() is not None:
-            fields = self._output_fields()
-            paths = dict(self._output_projection.columns)
-        elif self._read_type is not None:
-            # Bind top-level predicates to their source columns for file pruning.
-            paths = {field.name: [field.name] for field in fields}
-        return _ReadPredicateBuilder(
-            fields, self._map_key_output_names(), paths)
+        return _ReadPredicateBuilder.for_projection(self.table, self._read_type, self._output_projection)
 
     def explain(self, verbose: bool = False) -> ExplainResult:
         """Produce a structured scan plan for this builder.
@@ -200,18 +178,4 @@ class ReadBuilder(source.ReadBuilder):
         return output_fields(self.read_type(), self._output_projection)
 
     def _validate_map_key_filter(self):
-        if self._predicate is None:
-            return
-        keys = self._map_key_output_names()
-        if not keys:
-            return
-        unsupported = predicate_field_names(self._predicate) & keys
-        if unsupported:
-            raise NotImplementedError("Filtering projected MAP keys is not supported: {}".format(sorted(unsupported)))
-
-    def _map_key_output_names(self):
-        projection = self._output_projection
-        if projection is None or projection.named:
-            # Named result aliases do not participate in source predicates.
-            return set()
-        return map_key_output_names(table_read_fields(self.table), projection)
+        validate_map_key_filter(self.table, self._predicate, self._output_projection)

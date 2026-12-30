@@ -39,7 +39,7 @@ from pypaimon.read.plan import is_native_plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking, split_auth
 from pypaimon.read.read_support import close_read_source
 from pypaimon.read.scan_distribution import shard_range
-from pypaimon.read.read_type import OutputProjection
+from pypaimon.common.read_projection import OutputProjection
 from pypaimon.read.split import DataSplit, PlannedSplit, is_native_split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields

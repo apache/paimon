@@ -23,9 +23,9 @@ import pyarrow
 
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import ScanPlan, resolve_read_input
+from pypaimon.read.plan import ScanPlan
 from pypaimon.read.split import PlannedSplit
-from pypaimon.read.read_type import output_schema
+from pypaimon.common.read_projection import output_schema
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
 
@@ -60,11 +60,7 @@ class TableRead(source.TableRead):
         self._execution = table._read_builder_type.prepare_read(self)
 
     def __setstate__(self, state):
-        # Preserve subclass slots when copying or unpickling a dataset.
-        attributes, slots = state if isinstance(state, tuple) else (state, {})
-        vars(self).update(attributes)
-        for name, value in slots.items():
-            setattr(self, name, value)
+        read_support.restore_state(self, state)
         # Older worker payloads carried only a prepared layout. Rebuild it with
         # the selected backend's current options. Copies can share the caches.
         if not hasattr(self._execution, 'request'):
@@ -84,7 +80,7 @@ class TableRead(source.TableRead):
         VARIANT extraction expressions require native reading.
         """
         if self.limit is None or self.limit > 0:
-            yield from self._execution.read_rows(resolve_read_input(splits))
+            yield from self._execution.read_rows(splits)
 
     def to_arrow_batch_reader(
             self,
@@ -104,7 +100,7 @@ class TableRead(source.TableRead):
         and total worker budget described in :meth:`to_arrow`.
         """
         return self._execution.to_arrow_batch_reader(
-            resolve_read_input(splits), parallelism, blob_parallelism)
+            splits, parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
@@ -113,7 +109,7 @@ class TableRead(source.TableRead):
             parallelism: Optional[int] = None):
         """Close the input on early exit, including retained Python generators."""
         return self._execution.managed_arrow_batch_reader(
-            resolve_read_input(splits), parallelism, blob_parallelism)
+            splits, parallelism, blob_parallelism)
 
     def to_arrow(
         self,
@@ -151,7 +147,7 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        return self._execution._materialize(resolve_read_input(splits), parallelism, blob_parallelism)
+        return self._execution._materialize(splits, parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):

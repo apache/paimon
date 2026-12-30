@@ -28,7 +28,7 @@ from pypaimon.consumer.consumer import Consumer
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.execution.python.read.plan import Plan
-from pypaimon.read.streaming_table_scan import _StreamPolling
+from pypaimon.execution.common.stream_cursor import StreamCursor
 from pypaimon.execution.python.read.auth_support import authorize, prune_scanner_by_auth, wrap_plan_with_auth
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
@@ -43,7 +43,7 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.table.bucket_mode import BucketMode
 
 
-class AsyncStreamingTableScan(_StreamPolling):
+class AsyncStreamingTableScan(StreamCursor):
     """
     Async streaming table scan for continuous reads from Paimon tables.
 
@@ -126,22 +126,19 @@ class AsyncStreamingTableScan(_StreamPolling):
         """Return the watermark of the last successfully planned frame."""
         return self._watermark
 
-    def restore(self, next_snapshot_id=None):
+    def _restore(self, next_snapshot_id):
         """Restore a checkpoint, or reset to the initial/consumer position."""
-        self._require_open()
         next_snapshot_id = self._snapshot_id(next_snapshot_id)
         if next_snapshot_id is not None and next_snapshot_id < 1:
             raise ValueError("next snapshot id must be positive")
-        self._reset_polling()
         self._discard_prefetch()
         self._next_snapshot_id = next_snapshot_id
         self._consumer_restored = next_snapshot_id is not None
         self._lookahead_skips = 0
         self._missing_snapshot_polls = 0
 
-    def notify_checkpoint_complete(self, next_snapshot):
+    def _notify_checkpoint_complete(self, next_snapshot):
         """Persist progress only after the caller has processed its plan."""
-        self._require_open()
         next_snapshot = self._snapshot_id(next_snapshot)
         if self._consumer_manager and self._consumer_id and next_snapshot is not None:
             if next_snapshot < 1:
@@ -149,22 +146,21 @@ class AsyncStreamingTableScan(_StreamPolling):
             self._consumer_manager.reset_consumer(
                 self._consumer_id, Consumer(next_snapshot=next_snapshot))
 
-    def plan(self):
+    def _plan(self, generation):
         """Plan one available frame; return None instead of waiting for data.
 
         Initial state may be empty. Empty follow-up frames and irrelevant
         commits advance the checkpoint without emitting a frame, as in Java
         and Rust. A planning failure leaves the selected snapshot retryable.
         """
-        self._require_open()
         if self._next_snapshot_id is None and not self._consumer_restored:
             if self._consumer_manager:
                 consumer = self._consumer_manager.consumer(self._consumer_id)
+                self._check_generation(generation)
                 if consumer is not None:
-                    self.restore(consumer.next_snapshot)
+                    self._restore(consumer.next_snapshot)
             self._consumer_restored = True
         if self._next_snapshot_id is None:
-            generation = self._generation
             latest = self._snapshot_manager.get_latest_snapshot()
             if latest is None:
                 self.__auth_query()
@@ -176,7 +172,6 @@ class AsyncStreamingTableScan(_StreamPolling):
             return plan
 
         while True:
-            generation = self._generation
             if self._prefetch_future is not None:
                 future = self._prefetch_future
                 self._prefetch_future = None
@@ -369,6 +364,8 @@ class AsyncStreamingTableScan(_StreamPolling):
         entries = self._manifest_file_manager.read_entries_parallel(
             manifest_files,
             manifest_entry_filter=require_add,
+            # Native readers verify transported authorized files against the snapshot.
+            drop_stats=not self.table.options.query_auth_enabled,
             max_workers=max_workers
         )
 

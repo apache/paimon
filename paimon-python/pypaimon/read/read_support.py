@@ -25,6 +25,14 @@ from pypaimon.read.constants import ROW_KIND_COLUMN
 from pypaimon.utils.arrow_utils import zero_column_batch
 
 
+def restore_state(obj, state):
+    """Restore both normal attributes and slots declared by reader subclasses."""
+    attributes, slots = state if isinstance(state, tuple) else (state, {})
+    vars(obj).update(attributes)
+    for name, value in slots.items():
+        setattr(obj, name, value)
+
+
 def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
     """Prepend the row-kind transport column, normally named _row_kind."""
     row_kind_field = pyarrow.field(column_name, pyarrow.string())

@@ -66,7 +66,37 @@ def normalize_scalar_literals(predicate: Optional[Predicate]) -> Optional[Predic
     return predicate.new_literals(values)
 
 
+def _projected_map_keys(table, projection):
+    if projection is None or projection.named:
+        return set()
+    from pypaimon.common.projection_parser import map_key_output_names
+    from pypaimon.common.read_projection import table_read_fields
+    return map_key_output_names(table_read_fields(table), projection)
+
+
+def validate_map_key_filter(table, predicate, projection):
+    if predicate is None:
+        return
+    keys = _projected_map_keys(table, projection)
+    if keys:
+        unsupported = predicate_field_names(predicate) & keys
+        if unsupported:
+            raise NotImplementedError("Filtering projected MAP keys is not supported: {}".format(sorted(unsupported)))
+
+
 class ReadPredicateBuilder(PredicateBuilder):
+
+    @classmethod
+    def for_projection(cls, table, read_type, projection):
+        fields = table.fields if read_type is None else read_type
+        paths = {}
+        if projection is not None and projection.predicate_paths() is not None:
+            from pypaimon.common.read_projection import output_fields
+            fields = output_fields(fields, projection)
+            paths = dict(projection.columns)
+        elif read_type is not None:
+            paths = {field.name: [field.name] for field in fields}
+        return cls(fields, _projected_map_keys(table, projection), paths)
 
     def __init__(self, fields, unsupported_fields, paths=None):
         super().__init__(fields)

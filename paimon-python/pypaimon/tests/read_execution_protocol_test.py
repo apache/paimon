@@ -20,6 +20,7 @@
 import pickle
 import sys
 from copy import copy
+from dataclasses import replace
 from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -73,6 +74,49 @@ def _table(tmp_path, native, options=None, primary_keys=None):
         writer.close()
         commit.close()
     return table
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('scanner_first', [False, True])
+def test_restore_legacy_scan_preserves_projection_and_edited_range(tmp_path, native, scanner_first):
+    table = _table(tmp_path, native, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
+    builder = table.new_read_builder().with_projection(['id'])
+    scan = builder.new_scan().with_row_ranges([Range(0, 2)])
+    scanner = scan.file_scanner
+    # Older scans kept projection and mutable file ranges outside ScanRequest.
+    vars(scan)['_read_type'] = scan._read_type
+    scan._scan_configuration = replace(scan._scan_configuration, read_type=None)
+    vars(scanner)['_row_ranges'] = [Range(0, 0)]
+    restored = pickle.loads(pickle.dumps(scanner if scanner_first else scan))
+    if scanner_first:
+        restored = restored._scan
+    assert restored._scan_request().read_type == tuple(builder.read_type())
+    assert builder.new_read().to_arrow(restored.plan()).to_pydict() == {'id': [1]}
+    restored.file_scanner._row_ranges[0].to = 1
+    again = pickle.loads(pickle.dumps(restored))
+    assert builder.new_read().to_arrow(again.plan()).to_pydict() == {'id': [1, 2]}
+
+
+def test_scan_uses_the_request_captured_before_authorization(table):
+    builder = table.new_read_builder().with_projection(['id'])
+    scan = builder.new_scan().with_slice(0, 1)
+
+    def authorize(select):
+        # A configuration change during authorization belongs to the next plan.
+        assert list(select) == ['id']
+        assert scan.file_scanner.with_slice(1, 2) is scan.file_scanner
+
+    scan._execution._query_auth_fn = authorize
+    reader = builder.new_read()
+    assert reader.to_arrow(scan.plan()).to_pydict() == {'id': [1]}
+    assert reader.to_arrow(scan.plan()).to_pydict() == {'id': [2]}
+
+
+def test_empty_python_plan_does_not_open_a_native_reader(tmp_path):
+    reader = _table(tmp_path, native=True).new_read_builder().new_read()
+    with patch.object(reader._execution, 'read_batches', side_effect=AssertionError('opened native reader')):
+        assert list(reader.to_iterator(Plan([]))) == []
 
 
 def test_old_native_dataset_restores_lazy_split(tmp_path):

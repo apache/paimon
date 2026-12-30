@@ -25,6 +25,7 @@ from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.read.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
+from pypaimon.read.plan import SplitPlan
 from pypaimon.read.split import PlannedSplit
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
@@ -186,10 +187,10 @@ class NativeTableRead:
     def prefetch_rows(self, splits, parallelism):
         read = self.request
         from pypaimon.execution.native.read.row_iterator import native_rows
-        from pypaimon.read.read_type import output_fields
+        from pypaimon.common.read_projection import output_fields
 
         fields = output_fields(read.read_type, read.output_projection)
-        if not splits:
+        if not splits or (isinstance(splits, SplitPlan) and not splits.splits()):
             return iter(())
         # InternalRow carries row kind separately from projected fields.
         batches = self.read_batches(splits, parallelism=parallelism, ordered=True, internal_rows=True)

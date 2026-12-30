@@ -22,8 +22,8 @@ from typing import Dict, List, Optional, Sequence, Union
 
 import pyarrow
 
-from pypaimon.read.constants import ROW_KIND_COLUMN
-from pypaimon.read.read_type import OutputProjection, project_read_type
+from pypaimon.common.read_projection import (
+    ROW_KIND_COLUMN, OutputProjection, project_columns, project_read_type, table_read_fields)
 from pypaimon.schema.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType
 from pypaimon.utils.projection import MapKey, Projection, is_row_type
@@ -73,6 +73,15 @@ def _normalize_sql_literals(expression: str) -> str:
         normalized.append(repr(''.join(literal)))
         previous_was_literal = True
     return ''.join(normalized)
+
+
+def parse_projection(table, projection):
+    if projection is None:
+        return table.fields, None
+    fields = table_read_fields(table)
+    if isinstance(projection, dict):
+        return parse_expression_projection(fields, projection)
+    return project_columns(fields, resolve_projection_columns(fields, projection))
 
 
 def resolve_projection_columns(fields, projection):

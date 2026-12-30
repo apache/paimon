@@ -22,6 +22,7 @@ from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import pyarrow as pa
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.scan_distribution import validate_shard, validate_slice
 from pypaimon.schema.data_types import DataField
@@ -38,6 +39,30 @@ def scan_option(name):
         view._configure(**{name: value})
 
     return property(get, set_value)
+
+
+class ScanOptions:
+    """Fluent updates shared by TableScan and its file-level view."""
+
+    predicate = scan_option('read_predicate')
+    limit = scan_option('read_limit')
+
+    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
+        return self._configure(ScanRequest.with_shard, idx_of_this_subtask, number_of_para_subtasks)
+
+    def with_slice(self, start_pos, end_pos):
+        return self._configure(ScanRequest.with_slice, start_pos, end_pos)
+
+    def with_global_index_result(self, result):
+        return self._configure(ScanRequest.with_global_index_result, result)
+
+    def with_row_ranges(self, row_ranges):
+        """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
+        return self._configure(ScanRequest.with_row_ranges, row_ranges,
+                               self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
+
+    def with_chunk_shuffle(self, seed: int, chunk_size: int):
+        return self._configure(ScanRequest.with_chunk_shuffle, seed, chunk_size)
 
 
 def capture_row_ranges(ranges):

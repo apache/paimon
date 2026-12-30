@@ -42,7 +42,7 @@ from pypaimon.execution.python.read.push_down import exclude_predicate_with_fiel
 from pypaimon.common.predicate_utils import predicate_field_names, rewrite_predicate_indices
 from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
 from pypaimon.globalindex.indexed_split import has_nested_selection
-from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.query_auth_split import QueryAuthSplit, split_auth
 from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader, AuthMaskingReader, ColumnProjectReader,
     RecordReaderToBatchAdapter, BatchToRecordReaderAdapter,
@@ -246,10 +246,9 @@ class PythonTableRead:
 
     def _split_reader(self, splits, include_row_kind):
         """Resolve the authorization schema once per stream, shared only by its workers."""
-        if any(isinstance(split, QueryAuthSplit) and split.auth_result is not None for split in splits):
-            return partial(self._create_reader_for_split, latest_fields=latest_auth_fields(self.table),
-                           include_row_kind=include_row_kind)
-        return self._create_reader_for_split
+        authorized = any(split_auth(split) is not None for split in splits)
+        return partial(self._create_reader_for_split, include_row_kind=include_row_kind,
+                       latest_fields=latest_auth_fields(self.table) if authorized else None)
 
     @staticmethod
     def _emit_overflow_safe_batches(

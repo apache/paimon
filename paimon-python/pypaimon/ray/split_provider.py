@@ -129,7 +129,7 @@ class SplitProvider(ABC):
         return PyarrowFieldParser.from_paimon_schema(self.read_type())
 
     def arrow_schema(self):
-        from pypaimon.read.read_type import output_schema
+        from pypaimon.common.read_projection import output_schema
         schema = output_schema(self._read_schema(), self.output_projection())
         if self.include_row_kind():
             schema = _add_row_kind_to_schema(schema)

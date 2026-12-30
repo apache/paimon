@@ -17,6 +17,9 @@
 
 """Shared read adapter constants."""
 
+from pypaimon.common.read_projection import ROW_KIND_COLUMN
+
+__all__ = ['MAX_TOTAL_BLOB_WORKERS', 'ROW_KIND_COLUMN']
+
 # Upper bound on concurrent BLOB range reads across split workers.
 MAX_TOTAL_BLOB_WORKERS = 64
-ROW_KIND_COLUMN = "_row_kind"

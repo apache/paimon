@@ -19,11 +19,11 @@ from copy import copy
 from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import ScanPlan
 from pypaimon.read.file_scanner import FileScanner
-from pypaimon.read.scan_request import ScanRequest, scan_option
+from pypaimon.read.read_support import restore_state
+from pypaimon.read.scan_request import ScanOptions, ScanRequest, scan_option
 from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.table import source
 
@@ -32,12 +32,10 @@ if TYPE_CHECKING:
     from pypaimon.table.table import Table
 
 
-class TableScan(source.TableScan):
+class TableScan(ScanOptions, source.TableScan):
     """Public scan facade selecting the configured execution backend."""
 
     _read_type = scan_option('read_type')
-    predicate = scan_option('read_predicate')
-    limit = scan_option('read_limit')
     partition_predicate = scan_option('partition_filter')
 
     def __init__(
@@ -54,6 +52,13 @@ class TableScan(source.TableScan):
             read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate, read_type=read_type,
             is_primary_key_table=table.is_primary_key_table)
         self._execution = table._read_builder_type.create_scan(self)
+
+    def __setstate__(self, state):
+        restore_state(self, state)
+        if '_read_type' in vars(self):
+            self._scan_configuration = replace(self._scan_configuration, read_type=vars(self).pop('_read_type'))
+            if isinstance(self._file_scanner, FileScanner):
+                self._file_scanner._restore_ranges()
 
     def __copy__(self):
         scan = type(self).__new__(type(self))
@@ -129,23 +134,6 @@ class TableScan(source.TableScan):
             # Detach only after validation succeeds. Hooks belong to the original scan.
             self._file_scanner = None
         return self
-
-    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks) -> 'TableScan':
-        return self._configure(ScanRequest.with_shard, idx_of_this_subtask, number_of_para_subtasks)
-
-    def with_slice(self, start_pos, end_pos) -> 'TableScan':
-        return self._configure(ScanRequest.with_slice, start_pos, end_pos)
-
-    def with_global_index_result(self, result) -> 'TableScan':
-        return self._configure(ScanRequest.with_global_index_result, result)
-
-    def with_row_ranges(self, row_ranges) -> 'TableScan':
-        """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
-        return self._configure(ScanRequest.with_row_ranges, row_ranges,
-                               self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED))
-
-    def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'TableScan':
-        return self._configure(ScanRequest.with_chunk_shuffle, seed, chunk_size)
 
     def _create_file_scanner(self) -> FileScanner:
         return FileScanner(self)

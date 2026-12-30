@@ -18,16 +18,15 @@
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_utils import bind_key_predicate, predicate_for_physical_fields
-from pypaimon.read.scan_request import scan_option
+from pypaimon.read.read_support import restore_state
+from pypaimon.read.scan_request import ScanOptions, scan_option
 from pypaimon.utils.range import Range
 
 
-class FileScanner:
+class FileScanner(ScanOptions):
     """A file-level view of the TableScan request."""
 
     _EXECUTION_HOOKS = frozenset(('scan', 'scan_with_stats', 'plan_files'))
-    predicate = scan_option('read_predicate')
-    limit = scan_option('read_limit')
     _partition_predicate = scan_option('partition_filter')
     skip_level0 = scan_option('skip_level0')
     only_read_real_buckets = scan_option('only_read_real_buckets')
@@ -48,12 +47,22 @@ class FileScanner:
         self.data_evolution = self.table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
         self.deletion_vectors_enabled = self.table.options.get(CoreOptions.DELETION_VECTORS_ENABLED)
 
+    def __setstate__(self, state):
+        restore_state(self, state)
+        self._restore_ranges()
+
+    def _restore_ranges(self):
+        # Either end of the old scan/scanner cycle can be unpickled first.
+        if '_row_ranges' in vars(self) and getattr(self._scan, '_file_scanner', None) is self:
+            self._row_ranges = vars(self).pop('_row_ranges')
+
     @property
     def _active_request(self):
         return self._scan._scan_configuration
 
-    def _configure(self, **options):
-        self._scan._configure(**options)
+    def _configure(self, *args, **options):
+        self._scan._configure(*args, **options)
+        return self
 
     @property
     def _explicit_partition_filter(self):
@@ -97,26 +106,6 @@ class FileScanner:
 
     def with_all_buckets(self):
         self.only_read_real_buckets = False
-        return self
-
-    def with_shard(self, idx_of_this_subtask, number_of_para_subtasks):
-        self._scan.with_shard(idx_of_this_subtask, number_of_para_subtasks)
-        return self
-
-    def with_slice(self, start_pos, end_pos):
-        self._scan.with_slice(start_pos, end_pos)
-        return self
-
-    def with_global_index_result(self, result):
-        self._scan.with_global_index_result(result)
-        return self
-
-    def with_row_ranges(self, row_ranges):
-        self._scan.with_row_ranges(row_ranges)
-        return self
-
-    def with_chunk_shuffle(self, seed, chunk_size):
-        self._scan.with_chunk_shuffle(seed, chunk_size)
         return self
 
     def _set_predicate(self, predicate):

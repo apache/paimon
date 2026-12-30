@@ -53,12 +53,13 @@ pypaimon/
     predicate.py                Predicate tree and literal validation
     predicate_utils.py          Literal normalization and predicate binding
     projection_parser.py        Column paths, aliases and projection expressions
+    read_projection.py          Reader fields, projected names and Arrow result schemas
     uri_reader.py               HTTP and file readers for BLOB references
   diagnostics/                  EXPLAIN results, rendering and scan counters
   schema/
     variant_read_type.py        Typed Variant projection metadata
   read/                         Public read and scan APIs, plans and Arrow output
-    read_type.py                Reader layout, result projection and typed field indices
+    read_type.py                Typed field indices and compatibility exports
     scan_request.py             Scan options shared by TableScan and FileScanner
     query_auth_split.py         Split and captured authorization result
     read_support.py             Shared output, schema and reader ownership
@@ -86,6 +87,7 @@ pypaimon/
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
+      stream_cursor.py          Open, restore and close checks for both streaming backends
       commit.py                 Commit identity, callbacks and file increment filtering
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
@@ -210,7 +212,9 @@ Each `TableRead` binds one executor and keeps its requested projection. Python
 prepares the file layout and caches once. Each Arrow stream captures its limit
 and row kind when opened. Workers in one read share the authorization schema
 for that read. Only the Python scanner collects partition and bucket identities.
-Rust plans expose their own counters and split selections directly.
+Each backend accepts plans and explicit splits. Rust consumes SDK plans directly.
+Python resolves nested selections before applying authorization and preserves
+the row kind captured when the stream opened.
 
 `TableScan` and its file scanner share one request. A scan that borrows another
 scanner keeps its own projection and follows the scanner's live settings until
@@ -218,8 +222,9 @@ the receiving scan changes its configuration. This captures the current request,
 including mutable ranges and partition specs. Scanner hooks stay on the original
 view. Each scan retains its executor across changes. A shallow copy captures
 the same settings and binds a new executor.
-The Python executor compares captured requests before reusing its private file scanner,
-so in-place changes to range containers refresh planning. Instance and subclass
+Python uses the same captured request for authorization and file planning.
+It compares requests before reusing a private file scanner, so in-place changes
+to range containers refresh planning. Instance and subclass
 hooks require a Python table. The executor binds them after authorization and
 restores the scanner's methods when the operation finishes. Statistics are
 collected for one scan, including when the scanner is reused.
@@ -420,8 +425,10 @@ Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
-batch arguments. The public streaming scans and the Python scanner share
-polling, cancellation and checkpoint acknowledgement.
+batch arguments. The public streaming scans and both cursors share polling,
+cancellation and checkpoint acknowledgement. Each cursor owns its generation
+and close flag. Restoring a checkpoint invalidates an in-flight plan, and a
+late restore cannot reopen a closed cursor.
 
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.
 The public batch facade exposes only `prepare_commit()`, with a one-time guard;

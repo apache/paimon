@@ -81,7 +81,7 @@ class ReadBuilder(ABC):
     def with_projection(self, projection: Union[List[str], Dict[str, str]]) -> "ReadBuilder":
         """Select columns by name, optionally mapping output names to source columns."""
         if isinstance(projection, dict):
-            from pypaimon.read.read_type import OutputProjection
+            from pypaimon.common.read_projection import OutputProjection
             if not projection or not all(isinstance(k, str) and k and isinstance(v, str) and v
                                          for k, v in projection.items()):
                 raise ValueError("Expected a non-empty mapping of output names to column names")
