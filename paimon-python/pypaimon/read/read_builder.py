@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 class ReadBuilder(source.ReadBuilder):
     """Read builder for Paimon tables."""
 
+    _update_read = False
+
     def __init__(self, table: "Table"):
         self.table = table
         self._predicate: Optional[Predicate] = None
@@ -108,12 +110,18 @@ class ReadBuilder(source.ReadBuilder):
         self._limit = limit
         return self
 
+    def for_update(self) -> 'ReadBuilder':
+        """Use the same update read semantics for planning and worker reads."""
+        self._update_read = True
+        return self
+
     def new_scan(self) -> TableScan:
         self._validate_map_key_filter()
         return TableScan(
             table=self.table,
             predicate=self._predicate,
             limit=self._limit,
+            update_read=self._update_read,
             partition_predicate=self._partition_filter,
             read_type=self._read_type,
         )
@@ -131,6 +139,7 @@ class ReadBuilder(source.ReadBuilder):
             output_projection=self._output_projection,
             include_row_kind=include_row_kind,
             limit=self._limit,
+            update_read=self._update_read,
         )
 
     def _nested_name_paths(self):

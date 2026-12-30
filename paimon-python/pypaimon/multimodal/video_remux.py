@@ -183,7 +183,6 @@ class _EpisodeVideoSources(dict):
         self._task_clips = {}
         self._whole_copies = set()
         self._staged_files = {}
-        self._source_cache = None
         self.payloads = {}
         self.clips = {}
         self.sequence = 0
@@ -216,12 +215,10 @@ class _EpisodeVideoSources(dict):
         reader = self.delegate.create(uri)
         if (source_length and isinstance(reader, FileUriReader)
                 and urlparse(uri).scheme not in ("", "file")):
-            # Each clip gets its own cursor; adjacent clips can reuse MP4
-            # headers and overlapping GOP data from the same source URI.
-            from pypaimon.execution.python.filesystem.caching_file_io import CachingInputStream, LocalMemoryCacheManager
-            if self._source_cache is None:
-                self._source_cache = LocalMemoryCacheManager(_REMUX_SOURCE_CACHE_BYTES, _REMUX_INPUT_BUFFER_BYTES)
-            return CachingInputStream(reader.file_io, uri, self._source_cache, file_size=source_length)
+            # Cursors are independent. The source owns the cache shared across clips.
+            cached = getattr(reader.file_io, "new_cached_input_stream", None)
+            if cached is not None:
+                return cached(uri, source_length, _REMUX_SOURCE_CACHE_BYTES, _REMUX_INPUT_BUFFER_BYTES)
         return reader.new_input_stream(uri)
 
     @staticmethod

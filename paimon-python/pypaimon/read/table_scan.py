@@ -44,13 +44,14 @@ class TableScan(ScanOptions, source.TableScan):
         predicate: Optional[Predicate],
         limit: Optional[int],
         partition_predicate: Optional[Predicate] = None,
+        update_read: bool = False,
         read_type=None,
     ):
         self.table: "Table" = table
         self._file_scanner = None
         self._scan_configuration = ScanRequest(
             read_predicate=predicate, read_limit=limit, partition_filter=partition_predicate, read_type=read_type,
-            is_primary_key_table=table.is_primary_key_table)
+            update_read=update_read, is_primary_key_table=table.is_primary_key_table)
         self._execution = table._read_builder_type.create_scan(self)
 
     def __setstate__(self, state):
@@ -95,7 +96,7 @@ class TableScan(ScanOptions, source.TableScan):
             return local
         # Share live options, but keep the receiving table's constraints and projection.
         return replace(self._file_scanner._active_request, is_primary_key_table=local.is_primary_key_table,
-                       read_type=local.read_type)
+                       read_type=local.read_type, update_read=local.update_read)
 
     def _scan_request(self) -> ScanRequest:
         return self._active_request.snapshot()

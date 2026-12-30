@@ -50,6 +50,7 @@ class TableRead(source.TableRead):
         include_row_kind: bool = False,
         output_projection=None,
         limit: Optional[int] = None,
+        update_read: bool = False,
     ):
         self.table: "Table" = table
         self.predicate = predicate
@@ -57,10 +58,13 @@ class TableRead(source.TableRead):
         self.output_projection = output_projection
         self.include_row_kind = include_row_kind
         self.limit = limit
+        self.update_read = update_read
         self._execution = table._read_builder_type.prepare_read(self)
 
     def __setstate__(self, state):
         read_support.restore_state(self, state)
+        if 'update_read' not in vars(self):
+            self.update_read = vars(self).pop('_for_merge', False)
         # Older worker payloads carried only a prepared layout. Rebuild it with
         # the selected backend's current options. Copies can share the caches.
         if not hasattr(self._execution, 'request'):

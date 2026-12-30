@@ -417,7 +417,9 @@ def test_native_update_uses_only_rust_authorization(rest_catalog):
     with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.table_query_auth',
                side_effect=AssertionError('Python authorization')):
         from pypaimon_rust import BatchTableUpdate
-        assert isinstance(create_native_update(table, 'test', ['value']), BatchTableUpdate)
+        update = create_native_update(table, 'test', ['value'])
+        assert isinstance(update.writer, BatchTableUpdate)
+        assert update.update_by_arrow_with_row_id(pa.table({'_ROW_ID': [0], 'value': [11]}))
 
 
 def test_unrestricted_empty_target_merge_evaluates_insert_in_rust_or_python(rest_catalog):

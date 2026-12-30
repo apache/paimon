@@ -57,6 +57,90 @@ def _append(table, ids):
 
 
 @pytest.mark.execution_defaults
+@pytest.mark.parametrize("native", [False, True])
+def test_update_builder_reads_original_row_ids_from_worker_plan(tmp_path, native):
+    from pypaimon.read.plan import plan_snapshot_id
+
+    table = _create_table(tmp_path, **{'native.enabled': native})
+    _append(table, [10, 20])
+    builder = table.new_read_builder().for_update().with_projection(['id', '_ROW_ID'])
+    plan = builder.new_scan().plan()
+    worker_plan = pickle.loads(pickle.dumps(plan))
+    _append(table, [30])
+
+    assert builder.new_read().to_arrow(worker_plan).to_pydict() == {
+        'id': [10, 20], '_ROW_ID': [0, 1]}
+    assert plan_snapshot_id(table.new_read_builder().new_scan().plan()) > plan_snapshot_id(plan)
+
+
+@pytest.mark.execution_defaults
+def test_distributed_delete_restores_one_plan_per_worker_function(table):
+    pytest.importorskip("ray")
+    from ray import cloudpickle
+    from pypaimon.ray.data_evolution_merge_join import distributed_delete_apply
+
+    _append(table, [1, 2])
+    _append(table, [3])
+    source = Mock()
+    mapped = source.map_batches.return_value.groupby.return_value.map_groups
+    mapped.return_value.iter_batches.return_value = []
+    with patch("ray.put", side_effect=lambda x: x), patch("ray.get", side_effect=lambda x: x) as get:
+        distributed_delete_apply(source, table, num_partitions=1)
+        assign = cloudpickle.loads(cloudpickle.dumps(source.map_batches.call_args[0][0]))
+        delete = cloudpickle.loads(cloudpickle.dumps(mapped.call_args[0][0]))
+        for row_id in (0, 2):
+            result = delete(assign(pa.table({"_ROW_ID": [row_id]})))
+            assert result["n_deleted"].to_pylist() == [1]
+            assert pickle.loads(result["msgs_blob"][0].as_py())
+        assert get.call_count == 2
+
+
+@pytest.mark.execution_defaults
+def test_distributed_lookup_selects_only_the_routed_group(table):
+    pytest.importorskip("ray")
+    from ray import cloudpickle
+    from pypaimon.ray.data_evolution_merge_join import distributed_read_by_row_id
+
+    _append(table, [1, 2])
+    _append(table, [3])
+    source = Mock()
+    plan_type = type(capture_row_id_plan(table))
+    select = plan_type.select
+
+    def select_group(plan, ids):
+        assert len(plan) == 1
+        return select(plan, ids)
+
+    with patch("ray.put", side_effect=lambda x: x), patch("ray.get", side_effect=lambda x: x) as get, \
+            patch.object(plan_type, "select", select_group):
+        distributed_read_by_row_id(source, table, ["id"], num_partitions=1)
+        assign = source.map_batches.call_args[0][0]
+        read = source.map_batches.return_value.groupby.return_value.map_groups.call_args[0][0]
+        # Ray serializes the routing and reading functions into separate tasks.
+        assign = cloudpickle.loads(cloudpickle.dumps(assign))
+        read = cloudpickle.loads(cloudpickle.dumps(read))
+        for row_id in (2, 0, 1):
+            result = read(assign(pa.table({"_ROW_ID": [row_id]})))
+            assert result.to_pylist() == [{"id": row_id + 1, "_ROW_ID": row_id}]
+        assert get.call_count == 2
+
+
+@pytest.mark.execution_defaults
+def test_complete_shards_do_not_materialize_split_wrappers(table):
+    for i in range(3):
+        _append(table, [i])
+    routing = capture_row_id_plan(table)
+    with patch('pypaimon_rust.Plan.splits',
+               side_effect=AssertionError('expanded splits for a worker')):
+        for index, expected in enumerate(([0, 1], [2])):
+            part = pickle.loads(pickle.dumps(routing.shard(index, 2)))
+            assert part.snapshot_id() == routing.snapshot_id()
+            assert part.first_row_ids() == expected
+            assert len(part.plan()) == len(expected)
+        assert len(routing.shard(3, 4)) == 0
+
+
+@pytest.mark.execution_defaults
 @pytest.mark.parametrize('native', [False, True])
 def test_integer_chunks_route_and_select_against_one_snapshot(tmp_path, native):
     table = _create_table(tmp_path, **{'native.enabled': native})

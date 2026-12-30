@@ -58,15 +58,6 @@ class NativeReadBuilder(ReadBuilder):
 
         return builder, materialize, parallelism
 
-    def plan_for_merge(self):
-        from pypaimon.execution.native.read.plan import plan_for_merge
-        return plan_for_merge(self)
-
-    def new_merge_read(self):
-        read = self.new_read()
-        read._for_merge = True
-        return read
-
     @staticmethod
     def indexed_lookup():
         from pypaimon.execution.native.read import indexed_lookup
@@ -83,7 +74,7 @@ class NativeReadBuilder(ReadBuilder):
         return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
-    def frame_locator(table, snapshot, splits):
+    def frame_locator(table, snapshot, plan):
         # Core applies frame predicates directly in the snapshot scan.
         return None
 

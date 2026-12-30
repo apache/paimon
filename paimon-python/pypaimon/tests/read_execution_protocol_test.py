@@ -211,6 +211,7 @@ def test_read_restores_previously_pickled_executor_state(tmp_path, native):
     builder = _table(tmp_path, native).new_read_builder()
     read = _TaggedRead(builder.table, None, builder.read_type())
     read.tag = 'legacy'
+    del read.update_read
     # Older datasets serialized a prepared layout without a back-reference to TableRead.
     module = sys.modules[type(read._execution).__module__]
     name = 'NativeReadState' if native else 'PythonReadState'
@@ -222,6 +223,7 @@ def test_read_restores_previously_pickled_executor_state(tmp_path, native):
         # A shallow copy formerly shared this same layout with the original.
         other = _TaggedRead(builder.table, None, builder.read_type(), limit=1)
         other._execution = state
+        del other.update_read
         from pypaimon.common.options.options import Options
         # Before TableOptions inherited Options, its pickle wrapped an Options instance.
         options = read.table.options
@@ -232,6 +234,11 @@ def test_read_restores_previously_pickled_executor_state(tmp_path, native):
     restored.limit = 2
     plan = builder.new_scan().plan()
     assert copy(restored).tag == 'legacy'
+    assert not restored.update_read
+    legacy_merge = copy(restored)
+    del legacy_merge.update_read
+    legacy_merge._for_merge = True
+    assert pickle.loads(pickle.dumps(legacy_merge)).update_read
     assert restored.to_arrow(plan).to_pydict() == {'id': [1, 2]}
     assert short.to_arrow(plan).to_pydict() == {'id': [1]}
 
@@ -243,6 +250,19 @@ def test_copied_scan_applies_slice_independently(tmp_path, native):
     sliced = copy(scan).with_slice(0, 1)
     assert builder.new_read().to_arrow(sliced.plan())['id'].to_pylist() == [1]
     assert builder.new_read().to_arrow(scan.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_scanner_keeps_update_mode_on_the_receiver(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    ordinary = builder.new_scan()
+    update = builder.for_update().new_scan()
+    update.file_scanner = ordinary.file_scanner
+    assert update._scan_request().update_read
+    assert update.with_shard(0, 1)._scan_request().update_read
+    ordinary.file_scanner = update.file_scanner
+    assert not ordinary._scan_request().update_read
+    assert builder.new_read().update_read
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -513,3 +533,37 @@ def test_python_scanner_uses_private_cache_and_captured_configuration(table):
     assert [(value.from_, value.to) for value in ranges] == [(7, 9)]
     assert '_python_file_scanner' not in vars(scan)
     assert execution._file_scanner_cache is scanner
+
+
+def test_row_kind_is_separate_from_projected_fields(tmp_path):
+    from pypaimon.execution.native.read.row_iterator import native_rows
+    from pypaimon.table.row.row_kind import RowKind
+
+    table = _table(tmp_path, native=True)
+    kinds = ['+I', '-U', '+U', '-D']
+    batch = pa.record_batch([pa.array(kinds), pa.array([1, 2, 3, 4])], names=['rowkind', 'id'])
+    rows = native_rows([batch], table, table.fields)
+    assert [(row.get_row_kind(), row.get_field(0), len(row)) for row in rows] == [
+        (RowKind.from_string(kind), i, 1) for i, kind in enumerate(kinds, 1)]
+    invalid = pa.record_batch([pa.array(['?']), pa.array([1])], names=['rowkind', 'id'])
+    with pytest.raises(ValueError, match='Unknown row kind'):
+        next(native_rows([invalid], table, table.fields))
+
+
+def test_conflict_rewrite_keeps_staged_plan_captured(tmp_path):
+    pytest.importorskip('ray')
+    from pypaimon.ray.row_id_conflict_rewriter import _rewrite_group
+    from pypaimon.write.row_id_conflict import RowIdRewriteGroup
+
+    table = _table(tmp_path, native=True)
+    plan = table.new_read_builder().new_scan().plan()
+    group = RowIdRewriteGroup(['id'], plan, plan)
+    with patch('pypaimon_rust.Plan.splits',
+               side_effect=AssertionError('materialized staged splits')), \
+            patch('ray.data.read_datasource') as read, \
+            patch('pypaimon.ray.data_evolution_merge_join.distributed_update_apply',
+                  return_value=([], 3, 0)) as update:
+        assert _rewrite_group(table, group, num_partitions=1) == []
+        assert read.call_args[0][0]._read_input() is plan
+        assert update.call_args[1]['estimated_num_rows'] == 3
+        assert update.call_args[1]['estimated_size_bytes'] > 0

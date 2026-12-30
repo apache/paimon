@@ -220,6 +220,11 @@ class PythonRowIdPlan:
     def first_row_ids(self):
         return self._starts.tolist()
 
+    def shard(self, index, count):
+        from pypaimon.read.scan_distribution import shard_range, validate_shard
+        validate_shard(index, count)
+        return self.for_groups(*shard_range(len(self), index, count))
+
     def for_groups(self, start, end):
         return PythonRowIdPlan(self.group_plan(start, end), self._groups[start:end], source=self._source)
 

@@ -215,7 +215,7 @@ class NativeTableUpdateByRowId(TableUpdateByRowId):
             messages = self.writer.update_rows_columns(values, row_ids_by_row, column_names)
         else:
             from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-            blobs = NativeBlobRows()
+            blobs = NativeBlobRows(self.table.file_io)
             encode = blobs.row_encoder(self.table, fields)
             for row, ids in zip(values, row_ids_by_row):
                 if ids:
@@ -250,13 +250,14 @@ class NativeTableUpsert:
             elif fields:
                 data = (row.copy() for row in data)
             if fields:
-                blobs = NativeBlobRows()
+                blobs = NativeBlobRows(self.table.file_io)
                 data = map(blobs.row_encoder(self.table, fields), data)
                 self.writer.with_blob_uri_reader_factory(blobs)
         try:
             return prepare_native(self.writer.upsert_by_key, data, self.keys)
         finally:
-            if blobs:
+            if blobs is not None:
+                self.writer.with_blob_uri_reader_factory(None)
                 blobs.clear()
 
 

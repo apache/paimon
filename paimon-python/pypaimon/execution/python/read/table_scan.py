@@ -20,7 +20,7 @@
 import pyarrow as pa
 
 from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.common.options.core_options import StartupMode
+from pypaimon.common.options.core_options import CoreOptions, StartupMode
 from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.execution.python.common.table_options import IncrementalBetweenScanMode
 from contextlib import contextmanager
@@ -299,13 +299,22 @@ class PythonTableScan:
     def plan(self):
         return self._run_file_scan('scan')
 
-    def plan_for_bucket_join(self, bucket_count):
+    def group_by_bucket(self):
+        bucket_count = self._scan.table.options.get(CoreOptions.BUCKET)
         entries = self._scan.file_scanner.plan_files()
         stale = {entry.total_buckets for entry in entries if entry.total_buckets != bucket_count}
         if stale:
             raise ValueError(f"Bucket join requires bucket count {bucket_count}, but found "
                              f"{sorted(stale)} (rescale in progress)")
-        return self.plan()
+        plan = self.plan()
+        buckets = {}
+        for split in plan.splits():
+            buckets.setdefault(split.bucket, []).append(split)
+        return {bucket: plan._with_splits(splits) for bucket, splits in buckets.items()}
+
+    def ranged_splits(self, column):
+        from pypaimon.execution.python.read.split_min_max import split_min_max
+        return split_min_max(self._scan.table, self.plan(), column)
 
     def file_group_ranges(self):
         from pypaimon.execution.python.utils.range_helper import RangeHelper

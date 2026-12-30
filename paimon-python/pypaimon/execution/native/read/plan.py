@@ -25,7 +25,8 @@ from pypaimon.diagnostics.scan_stats import ScanStats
 
 def _scan_builder(table, request, *, limit=None, projection=None):
     builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table), request.read_predicate, limit, projection)
+        native_builder._native_read_builder(table, update_read=request.update_read),
+        request.read_predicate, limit, projection)
     selection = request.partition_filter
     if selection is None:
         return builder
@@ -43,7 +44,7 @@ def _new_scan(builder, request, *, batch_files=False):
     return scan
 
 
-def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False, bucket_count=None):
+def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False):
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -71,18 +72,7 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False,
             scan = scan.with_row_position_shard(*shard)
     elif request.start_pos_of_this_subtask is not None:
         scan = scan.with_row_position_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
-    if bucket_count is not None:
-        return scan._plan_for_bucket_join(bucket_count)
     return scan.plan_all() if all_files else scan.plan()
-
-
-def plan_for_merge(builder):
-    """Use the mutation scan for the distributed MERGE inputs."""
-    scan = builder.new_scan()
-    native = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(builder.table), scan.predicate, scan.limit, None,
-        read_type=builder.read_type())
-    return native.new_scan()._plan_for_merge()
 
 
 def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
@@ -121,8 +111,13 @@ class NativeTableScan:
     def plan_all(self):
         return self._plan(all_files=True)
 
-    def plan_for_bucket_join(self, bucket_count):
-        return native_plan(self._scan.table, self._scan_request(), bucket_count=bucket_count)
+    def group_by_bucket(self):
+        return self.plan().group_by_bucket()
+
+    def ranged_splits(self, column):
+        plan = self.plan()
+        min_max = plan.split_min_max(column)
+        return [(split, *(pair or (None, None))) for split, pair in zip(plan.splits(), min_max)]
 
     def file_group_ranges(self):
         from pypaimon.utils.range import Range
