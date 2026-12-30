@@ -237,9 +237,6 @@ def native_commit_callback(table, callbacks):
 
     def notify(native_context):
         entries = manifest_entries(table, native_context.commit_entries)
-        # Commit callbacks consume filesystem paths, including on file: warehouses.
-        for entry in entries:
-            entry.file.file_path = entry.file.physical_path()
         context = CommitCallbackContext(
             JSON.from_json(native_context._snapshot_json(), Snapshot), entries, native_context.identifier)
         for callback in callbacks:

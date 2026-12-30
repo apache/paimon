@@ -22,6 +22,7 @@ from copy import copy
 
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
+from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
 from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
@@ -31,13 +32,7 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
-    def _take_row_ids(self, plan, requested):
-        return self.row_id_index(plan).read(self.new_read(), requested)
-
-    @staticmethod
-    def row_id_index(splits):
-        from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
-        return NativeRowIdReadIndex(splits)
+    row_id_index = NativeRowIdReadIndex
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):

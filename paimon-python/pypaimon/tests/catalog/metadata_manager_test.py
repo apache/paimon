@@ -61,6 +61,9 @@ def test_manifest_paths_preserve_logical_uri_without_rebuilding_bucket_paths(tmp
     assert logical.startswith("file:")
     assert "/pt=a%2Fb/bucket-0/" in logical
     assert entry.file.physical_path().startswith(str(tmp_path))
+    assert table.file_io.exists(entry.file.file_path)
+    with table.file_io.new_input_stream(entry.file.file_path) as stream:
+        assert stream.read(4) == b"PAR1"
 
 
 def test_default_reader_does_not_serialize_a_full_projection(table):

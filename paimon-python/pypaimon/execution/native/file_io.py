@@ -159,12 +159,12 @@ class RustSourceFileIO:
 
     def _resolve(self, path):
         from urllib.parse import urlsplit
-        from pypaimon_rust import FileIO
 
         parts = urlsplit(path)
         key = parts.scheme, parts.netloc
         path = self.to_filesystem_path(path)
         if key not in self._filesystems:
+            from pypaimon_rust import FileIO
             self._filesystems[key] = FileIO.from_path(path, options=self._options)
         return self._filesystems[key], path
 

@@ -138,7 +138,7 @@ class PythonRowIdReadIndex:
         indices = pc.index_in(requested, value_set=found)
         if indices.null_count:
             missing = requested.filter(indices.is_null()).to_pylist()
-            raise RuntimeError("Row ids %s disappeared from the read result" % missing)
+            raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
         return indices
 
     def select(self, row_ids, *, exact=False):

@@ -64,7 +64,7 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False,
     elif request.start_pos_of_this_subtask is not None:
         scan = scan.with_row_position_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
     if bucket_count is not None:
-        return _from_native_plan(table, scan.plan_for_bucket_join(bucket_count))
+        return _from_native_plan(table, scan._plan_for_bucket_join(bucket_count))
     rust_plan = scan.plan_all() if all_files else scan.plan()
     return _from_native_plan(table, rust_plan)
 

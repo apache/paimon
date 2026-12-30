@@ -737,9 +737,7 @@ class MultimodalTable:
             # A row-tracked append table supports _ROW_ID predicates but not range scans.
             predicate = builder.new_predicate_builder().is_in(row_id_name, requested.to_pylist())
             plan = builder.with_filter(predicate).new_scan().plan()
-        if isinstance(requested, pa.ChunkedArray):
-            requested = requested.combine_chunks()
-        batch = builder._take_row_ids(plan, requested)
+        batch = builder.new_read().to_arrow(plan)
 
         # Scans flatten nested paths and may omit unknown selectors. Restore
         # names by position before looking up _ROW_ID or repeating columns.
@@ -747,8 +745,8 @@ class MultimodalTable:
             raise KeyError("Could not resolve all requested columns: %s" % columns)
         if batch.column_names != read_columns:
             batch = batch.rename_columns(read_columns)
-
-        return batch.select(columns)
+        positions = builder.row_id_index.take_indices(batch.column(0), requested)
+        return batch.take(positions).select(columns)
 
     def video_clip(self, frames):
         """Bind ordered video-frame descriptors to this table for clip URLs."""

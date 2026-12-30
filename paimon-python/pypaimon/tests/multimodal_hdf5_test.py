@@ -73,6 +73,30 @@ def test_source_file_io_resolves_escaped_uri_and_random_access(tmp_path):
         source.close()
 
 
+def test_source_status_preserves_literal_percent_in_object_names():
+    from pypaimon.execution.native.file_io import RustSourceFileIO
+    from pypaimon.multimodal.hdf5 import _discover_hdf5_files
+
+    directory = "s3://bucket/root"
+    for escape in ("%2F", "%20"):
+        key = directory + "/a" + escape + "z.h5"
+        uri = key.replace("%", "%25")
+        file = pafs.FileInfo(key, pafs.FileType.File, size=6)
+        backend = Mock()
+        backend.get_file_status.side_effect = lambda path: (
+            file if path == key else pafs.FileInfo(directory, pafs.FileType.Directory))
+        backend.list_status.return_value = [file]
+        backend.new_input_stream.side_effect = lambda path: io.BytesIO(
+            b"origin" if path == key else b"wrong")
+        source = RustSourceFileIO({})
+        source._filesystems[("s3", "bucket")] = backend
+        for path in (uri, directory):
+            result, = _discover_hdf5_files([path], source)
+            assert result.path == uri
+            with source.new_input_stream(result.path) as stream:
+                assert stream.read() == b"origin"
+
+
 class Hdf5RuntimeContractTest(unittest.TestCase):
 
     def test_hdf5_load_requires_python_38_or_newer(self):

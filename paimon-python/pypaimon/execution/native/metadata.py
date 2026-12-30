@@ -62,7 +62,7 @@ class _SnapshotCommit(SnapshotCommit):
 
 class RustTableMetadata(TableMetadataReader):
     def data_file_path(self, entry):
-        return entry.file.external_path or entry.file.file_path
+        return entry.file.external_path or entry.file.logical_path or entry.file.file_path
 
     def load_system_table(self, name):
         from pypaimon.execution.native.read.system_table import RustSystemTable

@@ -37,6 +37,31 @@ from pypaimon.ray import bucket_join
 bjmod = importlib.import_module("pypaimon.ray.bucket_join")
 
 
+def test_projected_bucket_join_requires_unrestricted_layout(rest_catalog):
+    from pypaimon.catalog.catalog_exception import TableNoPermissionException
+    from pypaimon.tests.write import authorized_update_test as auth
+
+    catalog, server = rest_catalog
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(
+        auth._SCHEMA, primary_keys=['id'], options={'query-auth.enabled': 'true', 'bucket': '2'}), False)
+    table = catalog.get_table('default.t')
+    auth._append(table, auth._ROWS)
+
+    def plan(columns):
+        builder = table.new_read_builder().with_projection(columns)
+        return builder, builder.new_scan()._planner().plan_for_bucket_join(2)
+
+    for columns in (['id'], auth._SCHEMA.names):
+        builder, splits = plan(columns)
+        rows = builder.new_read().to_arrow(splits)
+        assert rows.column_names == columns
+        assert sorted(rows['id'].to_pylist()) == [1, 2, 3]
+    for policy in ('filter', 'mask'):
+        with auth._restricted(server, table, policy), pytest.raises(
+                (TableNoPermissionException, NotImplementedError, PermissionError)):
+            plan(['id'])
+
+
 class RayBucketJoinTest(unittest.TestCase):
     """Bucket-aligned join between two HASH_FIXED tables must equal a global join,
     with each bucket joined only against the same bucket (no cross-bucket shuffle)."""

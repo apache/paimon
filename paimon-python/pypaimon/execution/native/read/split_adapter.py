@@ -222,6 +222,12 @@ class NativeRowIdReadIndex:
         self._index = RowIdReadIndex(plan)
         self._count = self._index.position_count()
 
+    @staticmethod
+    def take_indices(found, requested):
+        from pypaimon.utils.arrow_utils import as_array
+        from pypaimon_rust import RowIdReadIndex
+        return RowIdReadIndex.take_indices(as_array(found), as_array(requested))
+
     def __contains__(self, row_id):
         return row_id in self._index
 

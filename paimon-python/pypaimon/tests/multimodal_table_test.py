@@ -2794,6 +2794,9 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(3, docs.take_batch([2, 0, 2], columns=[]).num_rows)
 
         docs.delete(where="id = 1")
+        with self.assertRaises(KeyError) as error:
+            docs.take_batch([99, 1, 2, 99, 77, 1], columns="id")
+        self.assertEqual("Row IDs not found: [99, 1, 77]", error.exception.args[0])
         for row_ids in ([2, 1, 2], [99], [99, 1, 99]):
             with self.subTest(row_ids=row_ids):
                 with self.assertRaisesRegex(KeyError, "Row IDs not found"):
