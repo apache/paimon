@@ -17,6 +17,7 @@
 
 """Bound scan/read executors share an explicit protocol and live configuration."""
 
+from copy import copy
 from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -50,10 +51,11 @@ def table(tmp_path):
     return _table(tmp_path, native=False)
 
 
-def _table(tmp_path, native, options=None):
+def _table(tmp_path, native, options=None, primary_keys=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
-    schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())]), options=options)
+    schema = Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int32())]), options=options, primary_keys=primary_keys)
     catalog.create_table('default.protocol', schema, False)
     table = catalog.get_table('default.protocol')
     builder = table.new_batch_write_builder()
@@ -82,6 +84,64 @@ def test_python_reader_keeps_the_public_request_and_state_separate(table):
     read.limit = 2
     assert [row.get_field(0) for row in read.to_iterator(plan)] == [1, 2]
     assert read.output_projection is projection
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_copied_read_uses_its_own_options(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    plan = builder.new_scan().plan()
+    original = builder.new_read()
+    read = copy(original)
+    read.limit = 1
+    read.include_row_kind = True
+    assert read.to_arrow(plan).to_pydict() == {'_row_kind': ['+I'], 'id': [1]}
+    assert [row.get_field(0) for row in read.to_iterator(plan)] == [1]
+    assert original.to_arrow(plan).to_pydict() == {'id': [1, 2, 3]}
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_copied_scan_applies_slice_independently(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    scan = builder.new_scan()
+    sliced = copy(scan).with_slice(0, 1)
+    assert builder.new_read().to_arrow(sliced.plan())['id'].to_pylist() == [1]
+    assert builder.new_read().to_arrow(scan.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+def test_cached_scanner_does_not_modify_previous_plan_statistics(table):
+    scan = table.new_read_builder().new_scan()
+    plan, stats = scan.file_scanner.scan_with_stats()
+    assert stats.entries_total == 1
+    scan.file_scanner = None
+    scan.plan()
+    assert plan.stats().entries_total == 1
+
+
+def test_failed_statistics_scan_restores_regular_planning(table):
+    scan = table.new_read_builder().new_scan()
+    scanner = scan._execution._file_scanner()
+    with patch.object(scanner, 'scan', side_effect=OSError('scan failed')):
+        with pytest.raises(OSError, match='scan failed'):
+            scan.scan_with_stats()
+    assert scanner.scan_stats is None
+
+
+@pytest.mark.parametrize('initial,updated,all_files', [(False, True, True), (True, None, False)])
+def test_hook_file_filter_changes_survive_the_current_scan(tmp_path, initial, updated, all_files):
+    table = _table(tmp_path, False, options={'bucket': '1'}, primary_keys=['id'])
+    scan = table.new_read_builder().new_scan()
+    scanner = scan.file_scanner
+    scanner.skip_level0 = initial
+    base = scanner.scan
+
+    def hook():
+        scanner.skip_level0 = updated
+        return base()
+
+    scanner.scan = hook
+    assert (scan.plan_all() if all_files else scan.plan()).splits()
+    del scanner.scan
+    assert bool(scan.plan().splits()) == (not updated)
 
 
 def test_replacing_scanner_drops_hooks_even_if_the_request_is_unchanged(table):

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from copy import copy
 from dataclasses import replace
 from typing import Optional, Tuple, TYPE_CHECKING
 
@@ -51,6 +52,15 @@ class TableScan(source.TableScan):
             data_evolution=table.options.data_evolution_enabled())
         self._execution = table._read_builder_type.create_scan(self)
 
+    def __copy__(self):
+        scan = type(self).__new__(type(self))
+        scan.__dict__ = vars(self).copy()
+        if isinstance(self._file_scanner, FileScanner) and self._file_scanner._scan is self:
+            scan._file_scanner = copy(self._file_scanner)
+            scan._file_scanner._scan = scan
+        scan._execution = scan.table._read_builder_type.create_scan(scan)
+        return scan
+
     @property
     def file_scanner(self):
         """Return file-level configuration using the selected execution backend."""
@@ -65,11 +75,12 @@ class TableScan(source.TableScan):
     def _scan_request(self) -> ScanRequest:
         scanner = self._file_scanner
         # A shared scanner contributes filters and ranges, but not its projection.
-        source = self if scanner is None else scanner._scan
-        request = source._scan_configuration
-        ranges = request.row_ranges if scanner is None else capture_row_ranges(scanner._row_ranges)
+        if isinstance(scanner, FileScanner):
+            source, ranges = scanner._scan, capture_row_ranges(scanner._row_ranges)
+        else:
+            source, ranges = self, self._scan_configuration.row_ranges
         return replace(
-            request, read_predicate=source.predicate, read_limit=source.limit,
+            source._scan_configuration, read_predicate=source.predicate, read_limit=source.limit,
             partition_filter=source.partition_predicate, row_ranges=ranges,
             read_type=tuple(self._read_type) if self._read_type is not None else None)
 

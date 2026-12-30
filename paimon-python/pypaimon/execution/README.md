@@ -183,16 +183,18 @@ direct construction.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
 
-`TableRead` keeps the requested projection. The Python backend prepares its
-file schema, projection adapters and caches in `PythonReadState`. The native
-adapter converts Rust planning counters when a caller requests statistics
-or serializes the plan.
+`TableRead` keeps the requested projection. Python prepares the file schema,
+projection adapters and caches once. Each read binds its own live options
+and authorization schema to that layout. The native adapter converts Rust
+planning counters when a caller requests statistics or serializes the plan.
 
-Each scan retains its executor across configuration changes. The Python
-executor compares captured requests before reusing its private file scanner,
+Each scan retains its executor across configuration changes. A shallow copy
+binds a new executor to the copied scan. The Python executor compares
+captured requests before reusing its private file scanner,
 so in-place changes to range containers refresh planning. Instance and subclass
 hooks require a Python table. The executor binds them after authorization and
-restores the scanner's methods when the operation finishes.
+restores the scanner's methods when the operation finishes. Statistics are
+collected for one scan, including when the scanner is reused.
 Scanner hooks delegate base calls to the current Python scanner, preserving its
 snapshot and statistics when nested hooks change configuration. Unchanged query
 scopes reuse their grant and wrap the plan once. Adding protected filter fields
@@ -337,12 +339,12 @@ Message conversion happens during preparation; publication uses the selected
 executor's prepared messages. Batch/stream binding details stay in the Native
 adapter, and overwrite details stay in each backend.
 
-Both batch scanners expose `plan(auth_result=None)`, `plan_all()` and
-`scan_with_stats(auth_result=None)`. Both readers expose `read_rows(splits)` and
-`read_batches(splits, schema, parallelism=None, blob_parallelism=1,
-ordered=False)`. Output materialization and Python parallel-read helpers are
-separate from this execution protocol. Native read adaptation calls its own
-helpers directly; TableRead does not mirror private Native methods.
+Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
+Each backend obtains the authorization for its own scan. Both readers expose
+`read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
+blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
+batch arguments. The public streaming scans and the Python scanner share
+polling, cancellation and checkpoint acknowledgement.
 
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.
 The public batch facade exposes only `prepare_commit()`, with a one-time guard;

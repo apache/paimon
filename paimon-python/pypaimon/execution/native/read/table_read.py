@@ -22,7 +22,7 @@ from typing import List, Optional
 import pyarrow as pa
 
 from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
-from pypaimon.read.read_support import close_read_source
+from pypaimon.read.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
@@ -156,7 +156,7 @@ class NativeTableRead:
             ordered: bool = False):
         """Read batches using the selected Rust table."""
         read = self._read
-        read._resolve_blob_parallelism(blob_parallelism)
+        _resolve_blob_parallelism(blob_parallelism)
         parallelism = read._resolve_parallelism(parallelism)
         from pypaimon_rust import Plan
         if not isinstance(splits, Plan):

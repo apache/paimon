@@ -30,6 +30,13 @@ from pypaimon.data.map_shared_shredding import map_selected_keys_field
 from pypaimon.schema.data_types import DataField, MapType, RowType
 
 
+def table_read_fields(table):
+    """Columns available to projections and filters, including tracked row IDs."""
+    from pypaimon.table.special_fields import SpecialFields
+    fields = table.fields
+    return SpecialFields.row_type_with_row_tracking(fields) if table.options.row_tracking_enabled() else fields
+
+
 class OutputProjection(NamedTuple):
     columns: list
     named: bool = False

@@ -26,12 +26,11 @@ from pypaimon.read.explain import ExplainResult
 from pypaimon.read.push_down_utils import predicate_field_names, predicate_matches_physical_names
 from pypaimon.read.table_read import TableRead
 from pypaimon.read.table_scan import TableScan
-from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type
+from pypaimon.read.read_type import OutputProjection, output_fields, project_read_type, table_read_fields
 from pypaimon.read.projection_parser import (
     map_key_output_names, parse_expression_projection, resolve_projection_columns)
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
-from pypaimon.table.special_fields import SpecialFields
 
 
 if TYPE_CHECKING:
@@ -153,7 +152,7 @@ class ReadBuilder(source.ReadBuilder):
         expressions require native reading.
         """
         if isinstance(projection, dict):
-            read_type, output = parse_expression_projection(self._table_read_fields(), projection)
+            read_type, output = parse_expression_projection(table_read_fields(self.table), projection)
             self.with_read_type(read_type)
             self._output_projection = output
             return self
@@ -162,11 +161,11 @@ class ReadBuilder(source.ReadBuilder):
         return self._with_projection_columns(self._resolve_projection_columns(projection))
 
     def _resolve_projection_columns(self, projection):
-        return resolve_projection_columns(self._table_read_fields(), projection)
+        return resolve_projection_columns(table_read_fields(self.table), projection)
 
     def _with_projection_columns(self, columns):
         paths = [path for _, path in columns]
-        self.with_read_type(project_read_type(self._table_read_fields(), paths))
+        self.with_read_type(project_read_type(table_read_fields(self.table), paths))
         self._output_projection = OutputProjection(columns)
         return self
 
@@ -175,11 +174,6 @@ class ReadBuilder(source.ReadBuilder):
         self._read_type = read_type
         self._output_projection = None
         return self
-
-    def _table_read_fields(self):
-        fields = self.table.fields
-        return (SpecialFields.row_type_with_row_tracking(fields)
-                if self.table.options.row_tracking_enabled() else fields)
 
     def with_limit(self, limit: int) -> 'ReadBuilder':
         self._limit = limit
@@ -296,4 +290,4 @@ class ReadBuilder(source.ReadBuilder):
         if projection is None or projection.named:
             # Named result aliases do not participate in source predicates.
             return set()
-        return map_key_output_names(self._table_read_fields(), projection)
+        return map_key_output_names(table_read_fields(self.table), projection)

@@ -34,6 +34,7 @@ from typing import Dict, Iterable, List, Optional, Union
 
 from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
 from pypaimon.read.plan import Plan, resolve_read_input
+from pypaimon.read.read_support import _add_row_kind_to_schema
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.table.table import Table
 from pypaimon.utils.path import to_file_io_path
@@ -117,8 +118,7 @@ class SplitProvider(ABC):
         from pypaimon.read.read_type import output_schema
         schema = output_schema(self._read_schema(), self.output_projection())
         if self.include_row_kind():
-            from pypaimon.read.table_read import TableRead
-            schema = TableRead._add_row_kind_to_schema(schema)
+            schema = _add_row_kind_to_schema(schema)
         return schema
 
     @abstractmethod

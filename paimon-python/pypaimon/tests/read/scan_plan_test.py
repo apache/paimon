@@ -107,7 +107,6 @@ def _scan(planner, file_scanner):
         scan.file_scanner = file_scanner
     scan.predicate = None
     scan.partition_predicate = None
-    scan.table.catalog_environment.table_query_auth.return_value = None
     scan._execution = planner(scan)
     scan._read_type = None
     scan.limit = None               # no row limit

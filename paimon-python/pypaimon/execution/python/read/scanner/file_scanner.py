@@ -755,16 +755,17 @@ class FileScanner:
     def scan_with_stats(self) -> Tuple[Plan, ScanStats]:
         """Run one scan pass while recording :class:`ScanStats` counters.
 
-        Side-effects: forces single-thread manifest reads and disables the
-        early bucket filter so every entry reaches
-        ``_filter_manifest_entry`` exactly once. The scanner is one-shot
-        in this mode — call ``scan()`` on a fresh instance afterwards if
-        you need the regular hot path.
+        Collecting statistics temporarily disables early pruning and parallel
+        manifest reads. Restore ordinary planning even when a hook fails.
         """
-        self.scan_stats = ScanStats()
-        plan = self.scan()
-        plan._scan_stats = self.scan_stats
-        return plan, self.scan_stats
+        previous = self.scan_stats
+        self.scan_stats = stats = ScanStats()
+        try:
+            plan = self.scan()
+            plan._scan_stats = stats
+            return plan, stats
+        finally:
+            self.scan_stats = previous
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'FileScanner':
         validate_chunk_shuffle(seed, chunk_size)

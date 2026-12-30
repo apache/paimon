@@ -27,6 +27,7 @@ from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.row.internal_row import InternalRow
+from pypaimon.read.read_support import _add_row_kind_to_schema
 from pypaimon.table.row.row_kind import RowKind
 
 
@@ -190,7 +191,7 @@ def test_named_iterator_adapts_native_batches(projected_table, stop):
     read, splits = builder.new_read(), builder.new_scan().plan().splits()
     # The SDK has already resolved aliases and repeated columns. The user
     # column named rowkind shares a name with the transport column.
-    schema = read._add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
+    schema = _add_row_kind_to_schema(read._output_arrow_schema(), 'rowkind')
     cities = ['Hangzhou', None, None, 'Beijing']
     ids = [1, 2, 3, 4]
     batch = pa.record_batch([['+I', '-U', '+U', '-D'], cities, ids, ['web', None, None, 'api'],

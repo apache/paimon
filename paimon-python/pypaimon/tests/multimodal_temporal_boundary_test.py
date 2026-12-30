@@ -46,11 +46,7 @@ from pypaimon.read.read_builder import ReadBuilder
 schema = pa.schema([('value', pa.int32())])
 batch = pa.record_batch([pa.array([7], type=pa.int32())], schema=schema)
 assert payload_reader() is ReadBuilder.new_read
-read = SimpleNamespace(
-    include_row_kind=False,
-    _read_parallelism=None,
-    _resolve_parallelism=lambda value, count: 1,
-    _resolve_blob_parallelism=lambda value: 1)
+read = SimpleNamespace(include_row_kind=False)
 source = pa.RecordBatchReader.from_batches(schema, [batch])
 with patch.object(NativeTableRead, 'read_batches', return_value=source):
     assert NativeTableRead(read)._materialize([object()]).to_pydict() == {'value': [7]}

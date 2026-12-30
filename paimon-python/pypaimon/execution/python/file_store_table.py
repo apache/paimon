@@ -96,13 +96,14 @@ class PythonReadBuilder(ReadBuilder):
 
     @staticmethod
     def create_scan(scan):
+        from pypaimon.execution.python.read.auth_support import table_query_auth
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
         validate_scan_options(scan.table)
         # A shared ReadBuilder or a direct TableScan can supply a raw spec.
         if isinstance(scan.partition_predicate, dict):
             scan.partition_predicate = PythonReadBuilder._partition_selector(scan.table, scan.partition_predicate)
-        return PythonTableScan(scan)
+        return PythonTableScan(scan, table_query_auth(scan.table))
 
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):

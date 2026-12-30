@@ -42,6 +42,7 @@ class TableRead(source.TableRead):
     """Public read facade selecting the configured execution backend."""
 
     _schema_for_read = staticmethod(read_arrow_schema)
+    _row_kind_column = ROW_KIND_COLUMN
 
     def __init__(
         self,
@@ -57,7 +58,6 @@ class TableRead(source.TableRead):
         self.read_type = read_type
         self.output_projection = output_projection
         self.include_row_kind = include_row_kind
-        self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
         self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
         self._reader_type, self._execution = table._read_builder_type.prepare_read(self)
@@ -103,8 +103,6 @@ class TableRead(source.TableRead):
         """Close the input on early exit, including retained Python generators."""
         return self._reader_type(self).managed_arrow_batch_reader(
             resolve_read_input(splits), parallelism, blob_parallelism)
-
-    _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
 
     def to_arrow(
         self,
@@ -153,7 +151,6 @@ class TableRead(source.TableRead):
         return output_schema(self._schema_for_read(self.read_type), self.output_projection)
 
     _resolve_parallelism = read_support._resolve_parallelism
-    _resolve_blob_parallelism = staticmethod(read_support._resolve_blob_parallelism)
 
     def to_pandas(
         self,

@@ -20,6 +20,7 @@ import random
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import copy
 from typing import Dict, Iterator, List, Optional
 
 import pyarrow
@@ -48,7 +49,7 @@ from pypaimon.execution.python.read.reader.filter_record_batch_reader import Fil
 from pypaimon.read.split import Split
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read import batches as batch_utils
-from pypaimon.read.read_support import _add_row_kind_to_schema, close_read_source
+from pypaimon.read.read_support import _add_row_kind_to_schema, _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.python.read.split_read import (
     DataEvolutionSplitRead, MergeFileSplitRead, RawFileSplitRead, SplitRead)
 from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, is_map_blob_type
@@ -134,7 +135,6 @@ class PythonReadState:
     def __init__(self, request):
         from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
 
-        self.request = request
         self.table = request.table
         self.read_type = request.read_type
         self.output_projection = request.output_projection
@@ -158,7 +158,7 @@ class PythonReadState:
                 self.table,
                 self._scan_read_type,
                 self.predicate,
-                self.limit,
+                request.limit,
             )
             if self.table.options.data_evolution_enabled() else set()
         )
@@ -239,7 +239,10 @@ class PythonTableRead:
         from pypaimon.read.variant_read_type import has_variant_extractions
         if has_variant_extractions(getattr(read, "read_type", ())):
             raise RuntimeError("Variant extraction requires a compatible native reader: native.enabled is false")
-        self._read = read._execution
+        # Reuse the prepared layout and caches, but bind live options and
+        # authorization state to this invocation, including shallow copies.
+        self._read = copy(read._execution)
+        self._read.request = read
 
     @staticmethod
     def _emit_overflow_safe_batches(
@@ -345,10 +348,7 @@ class PythonTableRead:
                             batch = batch.slice(0, remaining)
                         batch = self._serialize_blob_views_as_descriptors(
                             batch, reader)
-                        batch = file_projection.project_batch_to_output(read, batch)
-                        if read.include_row_kind:
-                            if "_row_kind" not in batch.schema.names:
-                                batch = _add_row_kind_column_to_batch(batch)
+                        batch = self._project_output_batch(batch)
                         # Auth masks may change types. Align Python results
                         # before Arrow exposes them through its fixed schema.
                         yield batch_utils._try_to_pad_batch_by_schema(
@@ -483,10 +483,7 @@ class PythonTableRead:
                         batch = batch.slice(0, allowed)
                     batch = self._serialize_blob_views_as_descriptors(
                         batch, reader)
-                    batch = file_projection.project_batch_to_output(read, batch)
-                    if read.include_row_kind:
-                        if "_row_kind" not in batch.schema.names:
-                            batch = _add_row_kind_column_to_batch(batch)
+                    batch = self._project_output_batch(batch)
                     out.append(batch)
                     if remaining_state.exhausted():
                         break
@@ -525,6 +522,13 @@ class PythonTableRead:
             close_read_source(reader, failure)
         return out
 
+    def _project_output_batch(self, batch):
+        read = self._read
+        batch = file_projection.project_batch_to_output(read, batch, read.include_row_kind)
+        if read.include_row_kind and ROW_KIND_COLUMN not in batch.schema.names:
+            return _add_row_kind_column_to_batch(batch)
+        return batch
+
     def _convert_rows_to_output_batches(
         self,
         row_tuples: List[tuple],
@@ -542,7 +546,7 @@ class PythonTableRead:
         for batch in self._convert_rows_to_arrow_batches_with_row_kind(
                 row_tuples, row_kinds, physical_schema):
             yield batch_utils._try_to_pad_batch_by_schema(
-                file_projection.project_batch_to_output(read, batch), schema, allow_type_cast=True)
+                self._project_output_batch(batch), schema, allow_type_cast=True)
 
     def _convert_rows_to_arrow_batches_with_row_kind(
         self,
@@ -812,7 +816,7 @@ class PythonTableRead:
         """Unique top-level fields from ``name_paths``, in path order."""
         read = self._read
         paths = file_projection.nested_name_paths(read) if name_paths is None else name_paths
-        table_fields_by_name = {f.name: f for f in file_projection.table_read_fields(read)}
+        table_fields_by_name = {f.name: f for f in read._table_fields}
         paths_by_top = {}
         for path in paths or []:
             paths_by_top.setdefault(path[0], []).append(path)
@@ -1012,7 +1016,7 @@ class PythonTableRead:
 
     def _materialize(self, splits, parallelism=None, blob_parallelism=1):
         schema = self._arrow_schema()
-        blob_parallelism = self._read.request._resolve_blob_parallelism(blob_parallelism)
+        blob_parallelism = _resolve_blob_parallelism(blob_parallelism)
         read = self._read
         workers = read.request._resolve_parallelism(parallelism, len(splits))
         effective = _limit_parallelism(read, workers)
@@ -1038,7 +1042,7 @@ class PythonTableRead:
     def _arrow_reader(self, splits, parallelism, blob_parallelism, *, managed):
         """Read lazily in split order."""
         read = self._read
-        blob_parallelism = read.request._resolve_blob_parallelism(blob_parallelism)
+        blob_parallelism = _resolve_blob_parallelism(blob_parallelism)
         workers = read.request._resolve_parallelism(parallelism, len(splits))
         effective = _limit_parallelism(read, workers)
         if _should_run_parallel(read, splits, effective):
