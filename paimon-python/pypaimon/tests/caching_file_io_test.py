@@ -33,7 +33,6 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
-from pypaimon.execution.python.filesystem import caching_file_io
 from pypaimon.execution.python.filesystem.caching_file_io import (
     LocalDiskCacheManager,
     LocalMemoryCacheManager,
@@ -86,7 +85,7 @@ def _read_rest_cached_twice(file_io, path, connection):
 
 class FileSizeCacheTest(unittest.TestCase):
 
-    @patch.object(caching_file_io, "_MAX_FILE_SIZE_ENTRIES", 2)
+    @patch("pypaimon.execution.python.filesystem.caching_file_io._MAX_FILE_SIZE_ENTRIES", 2)
     def test_file_size_lru_preserves_cached_blocks(self):
         with tempfile.TemporaryDirectory() as directory:
             for cache in (LocalMemoryCacheManager(128, 64), LocalDiskCacheManager(directory, 128, 64)):
