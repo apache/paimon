@@ -58,9 +58,13 @@ public class RoaringBitmap32 {
         roaringBitmap.add(x);
     }
 
-    /** Adds the half-open range [start, end). */
-    public void addRange(long start, long end) {
-        roaringBitmap.add(start, end);
+    /** Adds an inclusive range of physical positions. */
+    public void addRange(Range range) {
+        if (range.from == range.to) {
+            add(Math.toIntExact(range.from));
+        } else {
+            roaringBitmap.add(range.from, range.to + 1);
+        }
     }
 
     public void and(RoaringBitmap32 other) {

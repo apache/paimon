@@ -104,11 +104,7 @@ public class PrimaryKeyIndexedSplitRead implements SplitRead<InternalRow> {
                     range.to <= Integer.MAX_VALUE,
                     "Indexed row range %s exceeds supported physical positions.",
                     range);
-            if (range.from == range.to) {
-                rowPositions.add((int) range.from);
-            } else {
-                rowPositions.addRange(range.from, range.to + 1);
-            }
+            rowPositions.addRange(range);
             if (scoreByPosition != null) {
                 for (long position = range.from; position <= range.to; position++) {
                     checkArgument(

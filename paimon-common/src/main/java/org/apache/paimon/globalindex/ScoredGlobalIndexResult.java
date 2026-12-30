@@ -80,10 +80,11 @@ public interface ScoredGlobalIndexResult extends GlobalIndexResult {
         if (k < 0) {
             throw new IllegalArgumentException("k must be non-negative");
         }
+        // Physical primary-key results do not support global row-ID ranking, even for k=0.
+        RoaringNavigableMap64 rowIds = results();
         if (k == 0) {
             return createEmpty();
         }
-        RoaringNavigableMap64 rowIds = results();
         if (rowIds.getIntCardinality() <= k) {
             return this;
         }
