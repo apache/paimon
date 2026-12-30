@@ -40,18 +40,13 @@ def _callable_assignment(function, on_pairs, callable_input_columns=None, hidden
 def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns=()):
     from pypaimon_rust.datafusion import MergePlan
 
-    plan = MergePlan(
-        target_schema, source_columns, on,
-        [encode_merge_clause(c) for c in matched],
+    actions = [encode_merge_clause(c) for c in matched]
+    if source_columns is None:
+        return MergePlan.for_self_merge(target_schema, actions, read_columns)
+    return MergePlan.for_join(
+        target_schema, source_columns, on, actions,
         [encode_merge_clause(c, not_matched=True) for c in inserts],
-        read_columns,
     )
-    # Ray ships the normalized clauses, not a driver-side SDK object.
-    for clause, condition in zip(matched, plan.matched_conditions):
-        clause.condition = condition
-    for clause, condition in zip(inserts, plan.insert_conditions):
-        clause.condition = condition
-    return plan
 
 
 def scan_predicate(plan, fields):
@@ -75,16 +70,10 @@ def encode_merge_clause(clause, on_pairs=(), input_schema=None,
     values = {}
     for name, value in clause.spec.items():
         if isinstance(value, SourceColumnRef):
-            kind, column = 'source', value.column
-            if available is not None and 's.' + column not in available:
-                target = next((target for source, target in on_pairs
-                               if source == column and 't.' + target in available), None)
-                if target is None:
-                    values[name] = MergeAssignment.literal(None)
-                    continue
-                kind, column = 'target', target
-            values[name] = (MergeAssignment.source_column(column) if kind == 'source' else
-                            MergeAssignment.target_column(column))
+            if available is not None and 's.' + value.column not in available:
+                values[name] = MergeAssignment.literal(None)
+            else:
+                values[name] = MergeAssignment.source_column(value.column)
         elif isinstance(value, TargetColumnRef):
             if available is not None and 't.' + value.column not in available:
                 values[name] = MergeAssignment.literal(None)
@@ -131,6 +120,9 @@ class _NativeMergeTransform:
     def __call__(self, batch):
         if batch.num_rows == 0:
             return self.output_schema.empty_table()
+        from pypaimon.write.merge_transform import restore_join_keys
+
+        batch = restore_join_keys(batch, self.on_pairs)
         output_schema = self.output_schema
         hidden_columns = ()
         if self.mode != 'insert' and self.row_id_name != '_ROW_ID':
@@ -173,7 +165,7 @@ def _build_matched_transform(
 
 def _build_matched_delete_transform(clauses, on_map, row_id_name, delete_schema):
     return _NativeMergeTransform(
-        clauses, delete_schema, 'delete', row_id_name=row_id_name,
+        clauses, delete_schema, 'delete', list(on_map.items()), row_id_name=row_id_name,
     )
 
 

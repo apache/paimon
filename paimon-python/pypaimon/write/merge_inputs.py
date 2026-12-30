@@ -46,6 +46,19 @@ def _prepare(
     source_names=None,
     source_loader=None,
 ):
+    matched_specs, not_matched_specs = _prepare_clauses(
+        target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
+    )
+    source_table = None
+    if not is_self_merge and source_names is None:
+        source_table = (source_loader(source, source_on_cols) if source_loader is not None
+                        else _normalize_memory_source(source))
+        source_names = source_table.schema.names
+    _validate_source_columns(target_table, source_names, source_on_cols, matched_specs, not_matched_specs)
+    return source_table, matched_specs, not_matched_specs
+
+
+def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge):
     if not when_matched and not when_not_matched:
         raise ValueError(
             "At least one of when_matched or when_not_matched must be non-empty."
@@ -60,8 +73,7 @@ def _prepare(
                     "clauses unreachable.".format(label, i)
                 )
 
-    full_target_field_names = list(target_table.field_names)
-    settable_field_names = list(full_target_field_names)
+    settable_field_names = list(target_table.field_names)
     on_map = dict(zip(target_on_cols, source_on_cols))
 
     matched_specs = []
@@ -114,22 +126,16 @@ def _prepare(
             "support WHEN NOT MATCHED clauses."
         )
 
-    source_table = None
-    if is_self_merge:
-        source_col_names = set(full_target_field_names) | set(source_on_cols)
+    return matched_specs, not_matched_specs
+
+
+def _validate_source_columns(target_table, source_names, source_on_cols, matched_specs, not_matched_specs):
+    if source_names is None:
+        names = set(target_table.field_names) | set(source_on_cols)
     else:
-        if source_names is None:
-            source_table = (source_loader(source, source_on_cols) if source_loader is not None
-                            else _normalize_memory_source(source))
-            source_names = source_table.schema.names
-        source_col_names = set(source_names)
-        _validate_source_on_cols(source_col_names, source_on_cols)
-
-    _validate_source_has_target_cols(
-        source_col_names, matched_specs + not_matched_specs
-    )
-
-    return source_table, matched_specs, not_matched_specs
+        names = set(source_names)
+        _validate_source_on_cols(names, source_on_cols)
+    _validate_source_has_target_cols(names, matched_specs + not_matched_specs)
 
 
 def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:

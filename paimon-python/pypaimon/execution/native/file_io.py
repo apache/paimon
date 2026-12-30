@@ -162,6 +162,8 @@ class RustSourceFileIO:
 
         parts = urlsplit(path)
         key = parts.scheme, parts.netloc
+        if parts.netloc and not parts.path and parts.scheme in ('s3', 's3a', 'oss', 'gs', 'gcs', 'cos', 'cosn', 'obs'):
+            path = parts._replace(path='/').geturl()
         path = self.to_filesystem_path(path)
         if key not in self._filesystems:
             from pypaimon_rust import FileIO

@@ -120,7 +120,7 @@ def test_update_restores_callable_aliases_and_preserves_result_chunks(native_pro
 
     def execute(rows, compiled):
         input_schema, output_schema, clauses, mode = compiled
-        assert input_schema == batch.schema
+        assert input_schema == batch.append_column('s.source_id', batch['t.id']).schema
         assert output_schema == _update_schema()
         assert mode == 'update'
         assert clauses[0].condition == '"t.id" > 0'
@@ -213,7 +213,7 @@ def test_transports_coalesced_and_missing_column_assignments(native_protocol):
     native_protocol.execute.return_value = _update_schema().empty_table()
     transform(_joined_batch())
     assert native_protocol.calls[0][2][0].assignments == {
-        'key': MergeAssignment.target_column('id'),
+        'key': MergeAssignment.source_column('source_id'),
         'source': MergeAssignment.source_column('value'),
         'target': MergeAssignment.target_column('value'),
         'missing_source': MergeAssignment.literal(None),
@@ -384,7 +384,7 @@ def test_ray_merge_seals_table_backend_for_every_action(self_merge):
     ctx = SimpleNamespace(
         is_self_merge=self_merge,
         target_on_cols=['id'], source_on_cols=['source_id'], full_pa_schema=_update_schema(),
-        plan=SimpleNamespace(update_columns=['value'], has_delete=True,
+        plan=SimpleNamespace(update_columns=['value'],
                              update_target=['_ROW_ID', 'id'], update_source=['source_id'],
                              delete_target=['_ROW_ID', 'id'], delete_source=['source_id'],
                              insert_source=['source_id']),
@@ -473,7 +473,7 @@ def test_ray_preparation_does_not_require_python_datafusion(
     result = transform(batch)
     assert result.schema == output_schema
     assert result.num_rows == batch.num_rows
-    assert (matched or not_matched)[0].condition == '"s.value" > 0'
+    assert (matched or not_matched)[0].condition == 's.value > 0'
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert'])
@@ -572,7 +572,7 @@ def test_ray_merge_binds_condition_before_source_projection(tmp_path):
     with patch.object(merge, '_normalize_source', return_value=source) as load:
         _, _, matched, _, ctx = merge._prepare(
             'default.t', 'default.src', options,
-            [WhenMatched.update({'value': 5}, 's.key > 0 AND s.flag = 1 /* s.unused */')],
+            [WhenMatched.update({'value': 5}, 's.key > 0 AND/*tag*/s.flag = 1 /* s.unused */')],
             [], {'id': 'key'})
     assert set(load.call_args.kwargs['projection']) == {'key', 'flag'}
     assert ctx.plan.update_source == ['key', 'flag']
@@ -609,3 +609,31 @@ def test_ray_merge_projects_each_join_before_reading_source(tmp_path):
     assert ctx.plan.delete_target == ['_ROW_ID', 'id', 'floor']
     assert ctx.plan.delete_source == ['key', 'flag']
     assert ctx.plan.insert_source == ['key', 'new_val']
+
+
+def test_ray_merge_validates_before_loading_source_and_respects_file_pruning(tmp_path):
+    from pypaimon import CatalogFactory, Schema
+    from pypaimon.ray import data_evolution_merge_into as merge
+    from pypaimon.write.merge_types import WhenMatched
+
+    options = {'warehouse': str(tmp_path)}
+    catalog = CatalogFactory.create(options)
+    catalog.create_database('default', True)
+    schema = pa.schema([('id', pa.int32()), ('value', pa.int32())])
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(schema, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+        'deletion-vectors.enabled': 'true', 'data-evolution.merge-into.file-pruning': 'false',
+    }), False)
+    action = WhenMatched.delete('s.value = 1')
+    with patch.object(merge, '_normalize_source', side_effect=AssertionError('loaded source')):
+        for clauses, error in [
+            ([], 'At least one'),
+            ([WhenMatched.update({'unknown': 3})], 'unknown target column'),
+            ([WhenMatched.delete(), action], 'Only the last'),
+        ]:
+            with pytest.raises(ValueError, match=error):
+                merge._prepare('default.t', object(), options, clauses, [], ['id'])
+        with pytest.raises(ValueError, match='read_columns'):
+            merge._prepare('default.t', object(), options, [action], [], ['id'], ['value'])
+        *_, ctx = merge._prepare('default.t', 'default.t', options, [action], [], ['_ROW_ID'])
+        assert ctx.self_merge_scan_predicate is None

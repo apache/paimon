@@ -123,3 +123,29 @@ def test_self_update_callable_keeps_explicit_unqualified_projection():
                       't.value': pa.array([3, 4], type=pa.int32())})
     assert transform(batch).to_pylist() == [{'_ROW_ID': 1, 'value': 4}]
     assert calls == [['value', 'id']]
+
+
+@pytest.mark.parametrize('backend', ['native', 'python'])
+@pytest.mark.parametrize('condition,expected', [
+    ('s.id = 1', [19]),
+    ('EXISTS (SELECT 1 FROM (VALUES (99)) AS s(id) WHERE s.id = 1)', []),
+    ('EXISTS (SELECT 1 FROM (VALUES (99)) AS _merge_batch("s.id") WHERE s.id = 99)', []),
+    ('EXISTS (SELECT 1 FROM (VALUES (99)) AS x("s.id") WHERE s.id = 99)', []),
+    ('EXISTS (SELECT 1 FROM (VALUES (99)) AS x("t.key") WHERE t.key = 99)', []),
+    ('EXISTS (SELECT * FROM (SELECT 99 AS "s.id" UNION ALL SELECT 100) AS x WHERE "s.id" = 1)', []),
+    ('EXISTS (SELECT 1 FROM (VALUES (99)) AS x("t.key") WHERE s.id = 99)', []),
+])
+def test_coalesced_key_preserves_subquery_scope(backend, condition, expected):
+    if backend == 'python':
+        pytest.importorskip('datafusion')
+        from pypaimon.execution.python.write import merge_transform as execution
+    else:
+        execution = transforms
+    clauses = [_NormalizedClause({}, condition=condition, delete=True)]
+    plan = execution.plan_merge(pa.schema([('key', pa.int64())]), ['id'], {'key': 'id'}, clauses, [])
+    assert plan.delete_target == ['_ROW_ID', 'key']
+    assert clauses[0].condition == condition
+    delete = execution._build_matched_delete_transform(
+        clauses, {'id': 'key'}, '_ROW_ID', pa.schema([('_ROW_ID', pa.int64())]))
+    batch = pa.table({'t._ROW_ID': [19, 23], 't.key': [1, 2]})
+    assert delete(batch)['_ROW_ID'].to_pylist() == expected

@@ -943,7 +943,7 @@ groups, and `viewfs` mount tables. Three options:
 
    ```python
    CatalogFactory.create({
-       "warehouse": "viewfs://cluster/warehouse",
+       "warehouse": "viewfs://cluster/prod/warehouse",
        "dfs.nameservices": "ns1",
        "dfs.ha.namenodes.ns1": "nn1,nn2",
        "dfs.namenode.rpc-address.ns1.nn1": "host-1:8020",

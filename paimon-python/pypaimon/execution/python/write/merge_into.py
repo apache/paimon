@@ -185,7 +185,7 @@ def _build_tables(
                     update_cols_union,
                     base_snapshot_id,
                 )
-            if ctx.plan.has_delete:
+            if ctx.plan.delete_target is not None:
                 delete_table = _build_self_merge_delete_table(
                     target_table,
                     matched_specs,
@@ -195,7 +195,7 @@ def _build_tables(
         return update_table, delete_table, insert_table, update_cols_union
 
     if matched_specs and base_snapshot is not None:
-        if not update_cols_union and not ctx.plan.has_delete:
+        if not update_cols_union and ctx.plan.delete_target is None:
             names = list(dict.fromkeys(ctx.target_on_cols + [SpecialFields.ROW_ID.name]))
             target = _read_table(target_table, projection=names, snapshot_id=base_snapshot_id)
             target = _rename_with_prefix(target, "t.")
@@ -212,7 +212,7 @@ def _build_tables(
                 update_cols_union,
                 base_snapshot_id,
             )
-        if ctx.plan.has_delete:
+        if ctx.plan.delete_target is not None:
             delete_table = _build_matched_delete_table(
                 target_table,
                 source_table,

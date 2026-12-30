@@ -39,7 +39,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.write.merge_inputs import _normalize_on, _prepare as prepare_inputs
+from pypaimon.write.merge_inputs import _normalize_on, _prepare_clauses, _validate_source_columns
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
 from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
@@ -179,18 +179,8 @@ def _prepare(
 
     full_target_field_names = list(table.field_names)
     is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
-    source_ds = source_table = source_names = None
-    if not is_self_merge:
-        if isinstance(source, str):
-            source_table = catalog.get_table(source)
-            check_update_access(source_table)
-            source_names = list(source_table.field_names)
-        else:
-            source_ds = _normalize_source(source, catalog_options)
-            source_names = list(_source_schema_or_raise(source_ds).names)
-    _, matched_specs, not_matched_specs = prepare_inputs(
-        table, source, when_matched, when_not_matched, target_on_cols, source_on_cols,
-        is_self_merge, source_names=source_names,
+    matched_specs, not_matched_specs = _prepare_clauses(
+        table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
     )
     read_columns = tuple(dict.fromkeys(read_columns or ()))
     has_callable = any(
@@ -206,6 +196,18 @@ def _prepare(
                 raise ValueError(
                     f"Read column {col!r} is not in target '{target}'."
                 )
+
+    # Ray may execute the source pipeline to discover its schema.
+    source_ds = source_table = source_names = None
+    if not is_self_merge:
+        if isinstance(source, str):
+            source_table = catalog.get_table(source)
+            check_update_access(source_table)
+            source_names = list(source_table.field_names)
+        else:
+            source_ds = _normalize_source(source, catalog_options)
+            source_names = list(_source_schema_or_raise(source_ds).names)
+    _validate_source_columns(table, source_names, source_on_cols, matched_specs, not_matched_specs)
 
     from pypaimon.schema.data_types import PyarrowFieldParser
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
@@ -228,7 +230,10 @@ def _prepare(
         full_pa_schema=full_pa_schema,
         catalog_options=catalog_options,
         is_self_merge=is_self_merge,
-        self_merge_scan_predicate=transforms.scan_predicate(plan, table.fields) if is_self_merge else None,
+        self_merge_scan_predicate=(
+            transforms.scan_predicate(plan, table.fields)
+            if is_self_merge and table.options.data_evolution_merge_into_file_pruning() else None
+        ),
         read_columns=read_columns,
     )
     return table, source_ds, matched_specs, not_matched_specs, ctx
@@ -275,7 +280,7 @@ def _build_datasets(
                     scan_predicate=ctx.self_merge_scan_predicate,
                     read_columns=ctx.read_columns,
                 )
-            if plan.has_delete:
+            if plan.delete_target is not None:
                 delete_ds = build_self_merge_delete_ds(
                     target_identifier=target,
                     clauses=matched_specs,
@@ -310,7 +315,7 @@ def _build_datasets(
                 ray_remote_args=ray_remote_args,
                 transforms=transforms,
             )
-        if plan.has_delete:
+        if plan.delete_target is not None:
             delete_ds = build_matched_delete_ds(
                 target_identifier=target,
                 source_ds=source_ds,

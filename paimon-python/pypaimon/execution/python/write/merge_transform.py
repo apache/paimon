@@ -23,10 +23,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
-from pypaimon.execution.python.write.merge_condition import _load_datafusion
+from pypaimon.execution.python.write.merge_condition import (
+    _load_datafusion, extract_columns, has_subquery, rewrite_condition,
+)
 from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
 from pypaimon.write.merge_transform import (
     cast_to_schema,
+    restore_join_keys,
     vectorized_delete_transform,
     vectorized_insert_transform,
     vectorized_matched_transform,
@@ -34,11 +37,15 @@ from pypaimon.write.merge_transform import (
 
 
 def _condition_columns(clauses, source_names, target_names=None):
-    from pypaimon.execution.python.write.merge_condition import extract_columns, rewrite_condition
-
     target, source = set(), set()
     for clause in clauses:
         if clause.condition is None:
+            continue
+        if has_subquery(clause.condition):
+            # Only the SQL planner can distinguish correlated inputs from
+            # names declared in the subquery.
+            target.update(target_names or ())
+            source.update(source_names)
             continue
         for ref in extract_columns(clause.condition):
             alias, name = ref.split(".", 1)
@@ -52,7 +59,6 @@ def _condition_columns(clauses, source_names, target_names=None):
                 if name not in source_names:
                     raise ValueError(f"condition references unknown source column '{name}'")
                 source.add(name)
-        clause.condition = rewrite_condition(clause.condition)
     return target, source
 
 
@@ -61,11 +67,10 @@ class _MergePlan:
     update_columns: List[str]
     update_target: List[str]
     update_source: List[str]
-    delete_target: List[str]
+    delete_target: Optional[List[str]]
     delete_source: List[str]
     insert_source: List[str]
     source_projection: List[str]
-    has_delete: bool
     matched_conditions: List[Optional[str]]
 
 
@@ -112,9 +117,10 @@ def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns
     assignments(inserts, set(), insert_source)
     return _MergePlan(
         outputs, target_projection(target, source), source_projection(source),
-        target_projection(delete_target, delete_source), source_projection(delete_source),
+        target_projection(delete_target, delete_source) if any(c.delete for c in matched) else None,
+        source_projection(delete_source),
         source_projection(insert_source), source_projection(source | insert_source),
-        any(c.delete for c in matched), [c.condition for c in matched],
+        [c.condition for c in matched],
     )
 
 
@@ -124,7 +130,7 @@ def scan_predicate(plan, fields):
 
     predicates = []
     for condition in plan.matched_conditions:
-        predicate = try_parse_self_merge_predicate(condition, fields)
+        predicate = try_parse_self_merge_predicate(rewrite_condition(condition) if condition else None, fields)
         if predicate is None:
             return None
         predicates.append(predicate)
@@ -144,12 +150,7 @@ def _build_matched_transform(
     for clause in clauses:
         rewritten = None
         if clause.condition is not None:
-            from pypaimon.execution.python.write.merge_condition import (
-                remap_source_on_keys, rewrite_condition,
-            )
-            rewritten = remap_source_on_keys(
-                rewrite_condition(clause.condition), on_map,
-            )
+            rewritten = rewrite_condition(clause.condition)
         prepared_clauses.append((clause.spec, rewritten, clause.delete))
 
     _filter_batch = None
@@ -158,7 +159,7 @@ def _build_matched_transform(
         from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
-        remaining = batch
+        remaining = restore_join_keys(batch, on_map.items())
         parts = []
         for spec, rewritten, is_delete in prepared_clauses:
             if remaining.num_rows == 0:
@@ -211,12 +212,7 @@ def _build_matched_delete_transform(
     for clause in clauses:
         rewritten = None
         if clause.condition is not None:
-            from pypaimon.execution.python.write.merge_condition import (
-                remap_source_on_keys, rewrite_condition,
-            )
-            rewritten = remap_source_on_keys(
-                rewrite_condition(clause.condition), on_map,
-            )
+            rewritten = rewrite_condition(clause.condition)
         prepared_clauses.append((rewritten, clause.delete))
 
     _filter_batch = None
@@ -225,7 +221,7 @@ def _build_matched_delete_transform(
         from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
-        remaining = batch
+        remaining = restore_join_keys(batch, on_map.items())
         parts = []
         for rewritten, is_delete in prepared_clauses:
             if remaining.num_rows == 0:
@@ -265,8 +261,6 @@ def _build_insert_transform(
     for clause in clauses:
         rewritten = None
         if clause.condition is not None:
-            from pypaimon.execution.python.write.merge_condition import rewrite_condition
-
             rewritten = rewrite_condition(clause.condition)
         prepared_clauses.append((clause.spec, rewritten))
 

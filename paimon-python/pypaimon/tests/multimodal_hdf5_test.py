@@ -29,6 +29,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pyarrow as pa
 import pyarrow.fs as pafs
+import pytest
 
 import pypaimon.multimodal as pmm
 from pypaimon.common.options import Options
@@ -69,6 +70,40 @@ def test_source_file_io_resolves_escaped_uri_and_random_access(tmp_path):
             assert stream.read(2) == b'67'
             stream.seek(1)
             assert stream.read(3) == b'123'
+    finally:
+        source.close()
+
+
+def test_hadoop_source_resolves_nameservices_before_opening_files():
+    pytest.importorskip('pypaimon_rust')
+    from pypaimon.execution.native.file_io import RustSourceFileIO
+
+    # Fail before any connection attempt. Both paths must resolve to the
+    # configured nameservice before checking its missing RPC address.
+    source = RustSourceFileIO({
+        'fs.defaultFS': 'hdfs://test-cluster',
+        'hadoop.fs.viewfs.mounttable.prod.link./events': 'hdfs://test-cluster/data',
+        'dfs.ha.namenodes.test-cluster': 'first',
+    })
+    try:
+        for path in ('viewfs://prod/events/a.h5', 'hdfs:///data/a.h5'):
+            with pytest.raises(ValueError, match='dfs.namenode.rpc-address.test-cluster.first'):
+                source.get_file_status(path)
+    finally:
+        source.close()
+
+
+def test_source_status_accepts_bucket_without_a_trailing_slash():
+    pytest.importorskip('pypaimon_rust')
+    from pypaimon.execution.native.file_io import RustSourceFileIO
+
+    source = RustSourceFileIO({
+        's3.endpoint': 'http://127.0.0.1:1', 's3.region': 'us-east-1',
+        's3.access-key': 'test', 's3.secret-key': 'test',
+    })
+    try:
+        assert source.get_file_status('s3://pypaimon-example').is_dir
+        assert source.get_file_status('s3://pypaimon-example/').is_dir
     finally:
         source.close()
 

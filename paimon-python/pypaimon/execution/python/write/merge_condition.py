@@ -18,7 +18,7 @@
 
 import re
 import sys
-from typing import Mapping, Set
+from typing import Set
 
 import pyarrow as pa
 
@@ -48,10 +48,16 @@ _SQL_TOKEN = re.compile(_STRING_LITERAL.pattern + r'|"(?:[^"]|"")*"', re.DOTALL)
 
 
 def _strip_string_literals(condition: str) -> str:
-    return _STRING_LITERAL.sub('', condition)
+    return _STRING_LITERAL.sub(' ', condition)
+
+
+def has_subquery(condition: str) -> bool:
+    return bool(re.search(r'\bselect\b', _SQL_TOKEN.sub(' ', condition), re.I))
 
 
 def rewrite_condition(condition: str) -> str:
+    if has_subquery(condition):
+        return _SQL_TOKEN.sub(lambda m: ' ' if m.group().startswith(('--', '/*')) else m.group(), condition)
     parts, last = [], 0
     for m in _SQL_TOKEN.finditer(condition):
         parts.append(_COL_REF_PATTERN.sub(r'"\1.\2"', condition[last:m.start()]))
@@ -61,25 +67,36 @@ def rewrite_condition(condition: str) -> str:
     return ''.join(parts)
 
 
-def remap_source_on_keys(
-    rewritten: str, on_map: Mapping[str, str],
-) -> str:
-    for s_col, t_col in on_map.items():
-        old, new = f'"s.{s_col}"', f'"t.{t_col}"'
-        parts, last = [], 0
-        for m in _STRING_LITERAL.finditer(rewritten):
-            parts.append(rewritten[last:m.start()].replace(old, new))
-            parts.append(" " if m.group().startswith(("--", "/*")) else m.group())
-            last = m.end()
-        parts.append(rewritten[last:].replace(old, new))
-        rewritten = ''.join(parts)
-    return rewritten
-
-
 def extract_columns(condition: str) -> Set[str]:
     stripped = _strip_string_literals(condition)
     return {f"{m.group(1)}.{m.group(2)}"
             for m in _COL_REF_PATTERN.finditer(stripped)}
+
+
+def _filter_subquery(ctx, batch: pa.Table, condition: str) -> pa.Table:
+    # Real relation aliases let DataFusion resolve local names and correlated
+    # references. A local "s.id" is distinct from an outer s.id. Join only
+    # by the position in this batch and recover input order after filtering.
+    import pyarrow.compute as pc
+
+    position = '__merge_position'
+    while any(name.split('.', 1)[-1] == position for name in batch.column_names):
+        position += '_'
+    indices = pa.array(range(batch.num_rows), type=pa.int64())
+    rows = batch.append_column(position, indices)
+    ctx.register_record_batches('_batch', [[part] for part in rows.to_batches()])
+    query = f'SELECT _batch.{position} FROM _batch'
+    for alias in ('s', 't'):
+        columns = []
+        for name in batch.column_names:
+            if name.startswith(alias + '.'):
+                field = name[2:].replace('"', '""')
+                columns.append(f'"{alias}.{field}" AS "{field}"')
+        if columns:
+            projection = ', '.join(columns)
+            query += f' JOIN (SELECT {position}, {projection} FROM _batch) {alias} USING ({position})'
+    selected = ctx.sql(f'{query} WHERE {condition}').to_arrow_table().column(0)
+    return batch.filter(pc.is_in(indices, value_set=selected))
 
 
 def filter_batch(
@@ -93,6 +110,8 @@ def filter_batch(
         "datafusion.optimizer.enable_round_robin_repartition", "false"
     )
     ctx = datafusion.SessionContext(config)
+    if has_subquery(rewritten):
+        return _filter_subquery(ctx, batch, rewritten)
     input_batches = batch.to_batches()
     # Use one batch per partition and rebuild from partitioned batches so
     # DataFusion neither concatenates 32-bit offsets nor reorders the input.

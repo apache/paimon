@@ -4804,32 +4804,15 @@ class MergeConditionUnitTest(unittest.TestCase):
             '"s.status" = \'t.active\' AND "s.age" > "t.age"',
         )
 
-    def test_remap_source_on_keys(self):
-        from pypaimon.execution.python.write.merge_condition import (
-            remap_source_on_keys, rewrite_condition,
-        )
-        rewritten = rewrite_condition('s.id > 1 AND s.age > t.age')
-        remapped = remap_source_on_keys(rewritten, {'id': 'id'})
-        self.assertEqual(remapped, '"t.id" > 1 AND "s.age" > "t.age"')
+    def test_restore_coalesced_keys_without_rewriting_sql(self):
+        from pypaimon.write.merge_transform import restore_join_keys
 
-    def test_remap_source_on_keys_renamed(self):
-        from pypaimon.execution.python.write.merge_condition import (
-            remap_source_on_keys, rewrite_condition,
-        )
-        rewritten = rewrite_condition('s.uid > 1')
-        remapped = remap_source_on_keys(rewritten, {'uid': 'id'})
-        self.assertEqual(remapped, '"t.id" > 1')
-
-    def test_remap_preserves_string_literals(self):
-        from pypaimon.execution.python.write.merge_condition import (
-            remap_source_on_keys, rewrite_condition,
-        )
-        rewritten = rewrite_condition("s.note = '\"s.id\"' AND s.id = 1")
-        remapped = remap_source_on_keys(rewritten, {'id': 'id'})
-        self.assertEqual(
-            remapped,
-            '"s.note" = \'\"s.id\"\' AND "t.id" = 1',
-        )
+        rows = pa.table({'t.id': [2, 3], 's.note': ['"s.uid"', 's.id']})
+        restored = restore_join_keys(rows, [('uid', 'id')])
+        self.assertEqual(restored['s.uid'].to_pylist(), [2, 3])
+        self.assertEqual(restored['s.note'].to_pylist(), ['"s.uid"', 's.id'])
+        self.assertEqual(restored['s.uid'].chunk(0).buffers()[1].address,
+                         rows['t.id'].chunk(0).buffers()[1].address)
 
     def test_extract_columns_ignores_literals_and_comments(self):
         from pypaimon.execution.python.write.merge_condition import extract_columns
