@@ -57,6 +57,14 @@ public class S3FileIO extends HadoopCompliantFileIO {
     };
 
     /**
+     * Skips the HEAD/LIST probes S3A sends before each {@code create()}. Paimon writes every file
+     * through {@code create(overwrite=false)} under a unique name, and publishes files whose
+     * existence matters (snapshots, schemas) through {@code rename}, which this flag does not
+     * affect. Users can restore the S3A default by setting {@code s3.create.performance=false}.
+     */
+    static final String CREATE_PERFORMANCE_KEY = "fs.s3a.create.performance";
+
+    /**
      * Shared cache of {@link S3AFileSystem} instances across {@link S3FileIO} objects. Sharing
      * instances avoids creating duplicate filesystem instances for the same cache key. There is
      * currently no reference-counted shutdown for published entries. Pool-shutdown recovery only
@@ -83,7 +91,8 @@ public class S3FileIO extends HadoopCompliantFileIO {
 
     @Override
     public void configure(CatalogContext context) {
-        this.hadoopOptions = mirrorCertainHadoopConfig(loadHadoopConfigFromContext(context));
+        this.hadoopOptions =
+                applyDefaults(mirrorCertainHadoopConfig(loadHadoopConfigFromContext(context)));
     }
 
     @Override
@@ -123,6 +132,14 @@ public class S3FileIO extends HadoopCompliantFileIO {
             if (value != null) {
                 hadoopConfig.set(mirrored[1], value);
             }
+        }
+        return hadoopConfig;
+    }
+
+    // set Paimon-specific defaults unless the user configured them explicitly
+    private Options applyDefaults(Options hadoopConfig) {
+        if (!hadoopConfig.containsKey(CREATE_PERFORMANCE_KEY)) {
+            hadoopConfig.set(CREATE_PERFORMANCE_KEY, "true");
         }
         return hadoopConfig;
     }
