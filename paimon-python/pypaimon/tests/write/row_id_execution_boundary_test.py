@@ -190,9 +190,9 @@ class Execution:
         return self.commit_messages
 
 native_update.create_native_update_by_row_id = lambda *args: Execution()
-native_update.create_native_row_id_delete = lambda *args: Execution()
+native_update.create_native_update = lambda table, commit_user, plan: Execution()
 from pypaimon.execution.native.write import builder
-table = SimpleNamespace(_write=builder, identifier=object(),
+table = SimpleNamespace(_write=builder, options={}, identifier=object(),
                         catalog_environment=SimpleNamespace(table_query_auth=lambda *args: None))
 if sys.argv[1] == 'update':
     update = TableUpdateByRowId(table, 'user', BATCH_COMMIT_IDENTIFIER)

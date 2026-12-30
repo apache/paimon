@@ -82,7 +82,7 @@ def _operation(tmp_path, operation):
 
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_delete.PythonTableDeleteByRowId', pure))
-                factory = 'create_native_row_id_delete'
+                factory = 'create_native_update'
                 invoke = lambda: TableDeleteByRowId(table)
             elif operation in ('update', 'batch-update'):
                 data = data.append_column('_ROW_ID', pa.array([0], pa.int64()))
@@ -101,7 +101,7 @@ def _operation(tmp_path, operation):
             elif operation == 'delete':
                 context.enter_context(patch(
                     'pypaimon.execution.python.write.table_update.PythonTableUpdate', pure))
-                factory = 'create_native_delete'
+                factory = 'create_native_update'
                 invoke = lambda: updater.delete_by_row_id([0])
             elif operation == 'predicate-delete':
                 context.enter_context(patch(

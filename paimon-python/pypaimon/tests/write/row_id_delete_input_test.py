@@ -17,6 +17,7 @@
 
 """Arrow row-ID deletes preserve the same snapshot and bitmap semantics."""
 
+import pickle
 from pathlib import Path
 from unittest.mock import patch
 
@@ -73,7 +74,7 @@ def _ids(table):
 def test_row_id_delete_inputs_are_idempotent(table, entry, layout):
     worker_table = table
     row_ids = {
-        'sequence': [1, 3, 1],
+        'sequence': [1, '3', 1.9],
         'slice': pa.array([99, 1, 3, 1, 99], type=pa.uint32()).slice(1, 3),
         'chunked': pa.chunked_array([[], [1, 3], [], [1]], type=pa.int16()),
     }[layout]
@@ -142,26 +143,47 @@ def test_empty_delete_keeps_native_execution_selected(table, row_ids):
 
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('dtype', [pa.int16(), pa.uint32(), pa.int64()])
-def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table, dtype):
-    from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
+def test_native_delete_preserves_arrow_chunks_and_buffer_ownership(table, dtype):
     original = pa.chunked_array([pa.array([99, 1, 3], type=dtype).slice(1),
                                  pa.array([0], type=dtype)])
     visited = []
 
     class ArrowOnlyDelete:
-        def delete_by_row_id(self, ids):
+        def delete_by_row_id(self, ids, commit_identifier=None):
             assert isinstance(ids, pa.ChunkedArray)
             assert ids.num_chunks == 2 and ids.chunk(0).offset == 1
             assert [chunk.buffers()[1].address for chunk in ids.chunks] == [
                 chunk.buffers()[1].address for chunk in original.chunks]
-            visited.append(ids)
+            visited.append(commit_identifier)
             return []
 
-    with patch('pypaimon.execution.native.write.native_update.create_native_delete',
-               return_value=NativeBatchTableUpdate(table, ArrowOnlyDelete())):
+    with patch('pypaimon.execution.native.write.native_update.create_native_update',
+               return_value=ArrowOnlyDelete()):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(original) == []
         assert TableDeleteByRowId(table).delete(original) == []
-    assert len(visited) == 2
+        assert table.new_stream_write_builder().new_update().delete_by_row_id(original, 7) == []
+    assert visited == [None, None, 7]
+
+
+@pytest.mark.parametrize('configured', [False, True])
+def test_stream_row_id_operations_keep_commit_identifiers_after_pickle(table, configured):
+    builder = table.new_stream_write_builder()
+    update = builder.new_update()
+    if configured:
+        update.with_update_type(['v'])
+    worker = pickle.loads(pickle.dumps(update))
+    commit = builder.new_commit()
+    try:
+        data = pa.table({'_ROW_ID': [1], 'v': pa.array([42], type=pa.int32())})
+        commit.commit(worker.update_by_arrow_with_row_id(data, 7), 7)
+        assert table.snapshot_manager().get_latest_snapshot().commit_identifier == 7
+        commit.commit(worker.delete_by_row_id(['2'], 8), 8)
+        assert table.snapshot_manager().get_latest_snapshot().commit_identifier == 8
+    finally:
+        commit.close()
+    read = table.new_read_builder()
+    rows = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')
+    assert rows.to_pydict() == {'id': [0, 1, 3], 'v': [0, 42, 3]}
 
 
 def test_sequence_callers_keep_integer_coercion():

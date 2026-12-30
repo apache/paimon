@@ -65,10 +65,10 @@ def validate_restore_snapshot(table, snapshot_id):
     _native_table(table).new_stream_write_builder().with_restore_snapshot(snapshot_id)
 
 
-def row_update(update, commit_identifier):
+def row_update(update):
     from pypaimon.execution.native.write.native_update import create_native_update
     return prepare_native(create_native_update, update.table, update.commit_user, update.update_cols,
-                          configured=update._configured, commit_identifier=commit_identifier)
+                          stream=update._stream, configured=update._configured)
 
 
 def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
@@ -79,11 +79,6 @@ def predicate_update(request, predicate, assignments, commit_identifier, read_co
 def predicate_delete(request, predicate, commit_identifier):
     from pypaimon.execution.native.write.native_update import create_native_predicate_update
     return prepare_native(create_native_predicate_update, request.table, request.commit_user, predicate)
-
-
-def row_id_delete(request, commit_identifier):
-    from pypaimon.execution.native.write.native_update import create_native_delete
-    return prepare_native(create_native_delete, request.table, request.commit_user)
 
 
 def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
@@ -112,8 +107,9 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed):
 
 
 def create_row_id_delete(table, precomputed):
-    from pypaimon.execution.native.write.native_update import create_native_row_id_delete
-    return prepare_native(create_native_row_id_delete, table, precomputed).delete_by_row_id
+    from pypaimon.execution.common.commit import new_commit_user
+    from pypaimon.execution.native.write.native_update import create_native_update
+    return prepare_native(create_native_update, table, new_commit_user(table), plan=precomputed).delete_by_row_id
 
 
 def upsert(request, data, upsert_keys, update_cols, *, configured=None):

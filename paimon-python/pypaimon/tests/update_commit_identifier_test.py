@@ -18,7 +18,7 @@
 """Update commit identifiers use Java long and Rust i64 before execution."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyarrow as pa
 import pytest
@@ -34,12 +34,12 @@ pytestmark = pytest.mark.python_only
 
 _OPERATIONS = [
     ('new_update_by_row_id', 'create_row_id_update_execution', 2),
-    ('update_by_arrow_with_row_id', '_update_by_arrow_with_row_id', 1),
+    ('update_by_arrow_with_row_id', 'update_by_arrow_with_row_id', 1),
     ('upsert_by_arrow_with_key', '_upsert_by_key', 2),
     ('upsert_by_key', '_upsert_by_key', 2),
     ('update_by_predicate', '_update_by_predicate', 2),
     ('delete_by_predicate', '_delete_by_predicate', 1),
-    ('delete_by_row_id', '_delete_by_row_id', 1),
+    ('delete_by_row_id', 'delete_by_row_id', 1),
     ('merge_into', '_merge_into', 4),
 ]
 _INVALID_IDENTIFIERS = [(1 << 63, OverflowError), (-(1 << 63) - 1, OverflowError),
@@ -72,25 +72,34 @@ def _invoke(update, method, identifier):
     return update.merge_into(object(), on=['id'], commit_identifier=identifier)
 
 
+def _execution_target(update, method):
+    if method == 'new_update_by_row_id':
+        return table_update
+    if method in ('update_by_arrow_with_row_id', 'delete_by_row_id'):
+        return update.table._write.row_update.return_value
+    return update
+
+
 @pytest.mark.parametrize('identifier, error', _INVALID_IDENTIFIERS)
 @pytest.mark.parametrize('method, hook, position', _OPERATIONS)
 def test_stream_update_rejects_invalid_identifiers_before_delegation(identifier, error, method, hook, position):
-    table = SimpleNamespace(options=SimpleNamespace())
+    table = SimpleNamespace(_write=Mock(), options=SimpleNamespace())
     update = StreamTableUpdate(table, 'writer')
-    target = table_update if method == 'new_update_by_row_id' else update
+    target = _execution_target(update, method)
     with patch.object(target, hook, side_effect=AssertionError('An invalid update reached execution')) as execute:
         with pytest.raises(error):
             _invoke(update, method, identifier)
         execute.assert_not_called()
+        table._write.row_update.assert_not_called()
 
 
 @pytest.mark.parametrize('identifier', [-(1 << 63), (1 << 63) - 1, _IndexValue(37)])
 @pytest.mark.parametrize('method, hook, position', _OPERATIONS)
 def test_stream_update_preserves_long_bounds_and_normalizes_index_values(identifier, method, hook, position):
-    table = SimpleNamespace(options=SimpleNamespace())
+    table = SimpleNamespace(_write=Mock(), options=SimpleNamespace())
     update = StreamTableUpdate(table, 'writer')
     expected = identifier.value if isinstance(identifier, _IndexValue) else identifier
-    target = table_update if method == 'new_update_by_row_id' else update
+    target = _execution_target(update, method)
     with patch.object(target, hook, return_value=['prepared']) as execute:
         assert _invoke(update, method, identifier) == ['prepared']
         forwarded = execute.call_args[0][position]

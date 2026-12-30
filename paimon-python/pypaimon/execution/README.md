@@ -475,12 +475,14 @@ the public facade only delegates these operations. Native passes simple column
 names to Rust. Nested paths, aliases and computed projections retain the
 read builder's output mapping.
 
-Python executors bind an explicit public context and retain its instance hooks;
-Native adapters own Rust handles. The context is not copied or hidden behind a
-generic proxy. Predicate/row-ID operations use bound executors, and prepared
-upsert and MERGE requests expose `upsert()` and `prepare_commit()` respectively
-on either backend. Private helper structure follows each implementation's
-algorithms.
+Python executors retain the public context and its instance hooks.
+For Arrow row-ID updates and deletes, Native uses the Rust SDK's
+`BatchTableUpdate` or `StreamTableUpdate` directly. The public update type
+selects the mode even when a worker restores the request without a cached
+column projection. Stream calls pass the commit identifier at execution time.
+The shared input layer converts Python sequences to integers for deletes.
+Predicate operations use bound executors. Prepared upsert and MERGE requests
+expose `upsert()` and `prepare_commit()` respectively on either backend.
 
 The operation protocols do not imply identical backend capabilities. Python
 Data Evolution reads still reject nested ROW field projections supported by

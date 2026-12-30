@@ -330,7 +330,7 @@ def test_branch_predicate_upsert_and_batch_updates(tmp_path, rest_client, rest):
     ids = {row['id']: row['_ROW_ID'] for row in read.new_read().to_arrow(
         read.new_scan().plan().splits()).to_pylist()}
     builder = branch.new_batch_write_builder()
-    with patch.object(PythonTableUpdate, '_update_by_arrow_batches_with_row_id',
+    with patch.object(PythonTableUpdate, 'update_by_arrow_batches_with_row_id',
                       side_effect=AssertionError('Python grouped update fallback')):
         messages = builder.new_update().with_update_type(['value']).update_by_arrow_batches_with_row_id([
             pa.table({'_ROW_ID': [ids[1]], 'value': [13]}),

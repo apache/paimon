@@ -29,7 +29,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
-from pypaimon.execution.native.write.native_update import create_native_delete, create_native_update
+from pypaimon.execution.native.write.native_update import create_native_update
 from pypaimon.write.table_delete import TableDeleteByRowId
 from pypaimon.read.table_read import TableRead
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
@@ -220,7 +220,7 @@ def test_batch_row_id_delete_uses_rust_deletion_vectors(tmp_path):
     pinned = table.copy({
         'scan.snapshot-id': str(table.snapshot_manager().get_latest_snapshot().id),
     })
-    assert create_native_delete(pinned, builder.commit_user) is not None
+    assert create_native_update(pinned, builder.commit_user) is not None
 
     with patch.object(TableDeleteByRowId, 'delete',
                       side_effect=AssertionError('Python delete was selected')):
@@ -323,7 +323,7 @@ def test_batch_update_preserves_input_table_boundaries(tmp_path):
         pa.record_batch([pa.array([1], type=pa.int64()), pa.array([22])],
                         names=['_ROW_ID', 'age']),
     ])
-    with patch.object(PythonTableUpdate, '_update_by_arrow_batches_with_row_id',
+    with patch.object(PythonTableUpdate, 'update_by_arrow_batches_with_row_id',
                       side_effect=AssertionError('Python batch update selected')):
         with pytest.raises(ValueError, match='overlapping first_row_ids.*0'):
             table.new_batch_write_builder().new_update().with_update_type(
@@ -370,7 +370,7 @@ def test_batch_update_preserves_input_table_boundaries(tmp_path):
         concurrent.new_commit().commit(changed.update_by_arrow_with_row_id(
             pa.Table.from_pydict({'_ROW_ID': [1], 'age': [23]})))
 
-    with patch.object(PythonTableUpdate, '_update_by_arrow_batches_with_row_id',
+    with patch.object(PythonTableUpdate, 'update_by_arrow_batches_with_row_id',
                       side_effect=AssertionError('Python batch update selected')):
         staged = (table.new_batch_write_builder().new_update()
                   .with_update_type(['age'])

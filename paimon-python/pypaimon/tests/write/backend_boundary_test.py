@@ -59,7 +59,7 @@ def test_native_upsert_forwards_batches_without_copying_or_draining(tmp_path, as
         assert list(data) == batches
         return []
 
-    with patch('pypaimon.execution.native.write.native_update._new_update') as create:
+    with patch('pypaimon.execution.native.write.native_update.create_native_update') as create:
         create.return_value.upsert_by_key.side_effect = receive
         operation = TableUpsertByKey(table, 'user', BATCH_COMMIT_IDENTIFIER)
         assert operation.upsert(source() if as_iterator else batches, ['id']) == []
@@ -82,23 +82,29 @@ def test_update_selection_is_validated_before_modifying_configuration(tmp_path, 
 @pytest.mark.parametrize('stream', [False, True])
 def test_native_update_reuses_projection_until_public_columns_change(tmp_path, stream):
     import pickle
+    from pypaimon_rust import BatchTableUpdate, StreamTableUpdate
     from pypaimon.execution.native.write import native_update
 
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    expected = StreamTableUpdate if stream else BatchTableUpdate
+    assert isinstance(table._write.row_update(builder.new_update()), expected)
     with patch.object(native_update, '_new_writer', wraps=native_update._new_writer) as create:
         update = builder.new_update().with_update_type(['value', 'value'])
-        first = table._write.row_update(update, 1).writer
-        second = table._write.row_update(update, 2).writer
+        first = table._write.row_update(update)
+        second = table._write.row_update(update)
+        assert isinstance(first, expected) and isinstance(second, expected)
         assert first is not second
         assert first.update_columns == second.update_columns == ['value']
         create.assert_called_once()
         update.update_cols.append('id')
-        assert table._write.row_update(update, 3).writer.update_columns is None
+        assert table._write.row_update(update).update_columns is None
         assert first.update_columns == ['value']
         update.update_cols.pop()
         restored = pickle.loads(pickle.dumps(update))
-        assert restored.table._write.row_update(restored, 4).writer.update_columns == ['value']
+        worker = restored.table._write.row_update(restored)
+        assert isinstance(worker, expected)
+        assert worker.update_columns == ['value']
 
 
 def test_python_writer_reuses_only_the_current_row_projection(tmp_path):

@@ -127,14 +127,11 @@ class PythonTableUpdate:
         self._has_callable = has_callable
         self._has_array = has_array
 
-    def update_by_arrow_with_row_id(self, data):
+    def update_by_arrow_with_row_id(self, data, commit_identifier=BATCH_COMMIT_IDENTIFIER):
         columns = self._columns_for_input(data)
         if not data.num_rows:
             return []
-        return self._new_row_id_updater(self._commit_identifier).update_columns(data, columns)
-
-    def update_by_arrow_batches_with_row_id(self, tables):
-        return self._update_by_arrow_batches_with_row_id(tables, self._commit_identifier)
+        return self._new_row_id_updater(commit_identifier).update_columns(data, columns)
 
     def _columns_for_input(self, table):
         columns = self._context.update_cols
@@ -146,19 +143,17 @@ class PythonTableUpdate:
             raise ValueError(f"Input data must contain {SpecialFields.ROW_ID.name} column")
         return columns
 
-    def _update_by_arrow_batches_with_row_id(
-            self, tables: Iterable[pa.Table], commit_identifier: int
-    ) -> List[CommitMessage]:
+    def update_by_arrow_batches_with_row_id(self, tables: Iterable[pa.Table]) -> List[CommitMessage]:
         updater = None
         for table in tables:
             columns = self._columns_for_input(table)
             if updater is None:
-                updater = self._new_row_id_updater(commit_identifier)
+                updater = self._new_row_id_updater(BATCH_COMMIT_IDENTIFIER)
             updater.update_columns(table, columns)
         return [] if updater is None else updater.commit_messages
 
-    def delete_by_row_id(self, row_ids):
-        return self._delete_rows_with_python(row_ids)
+    def delete_by_row_id(self, row_ids, commit_identifier=BATCH_COMMIT_IDENTIFIER):
+        return PythonTableDeleteByRowId(self._context.table).delete(row_ids)
 
     def update(self, assignments, read_columns):
         return self._execute_predicate_update(
@@ -482,11 +477,7 @@ class PythonTableUpdate:
             return self._delete_by_partition_filter(partition_filter)
 
         row_ids = self._matched_delete_row_ids(predicate)
-        return self._delete_rows_with_python(row_ids)
-
-    def _delete_rows_with_python(self, row_ids):
-        context = self._context
-        return PythonTableDeleteByRowId(context.table).delete(row_ids)
+        return self.delete_by_row_id(row_ids, commit_identifier)
 
 
 class _ShardBatchIterator:
