@@ -115,10 +115,11 @@ class PythonTableDeleteByRowId:
         if self._plan is None:
             return self._scan_anchor_ranges()
         anchors = []
-        for _, _, split in self._plan.groups:
+        for _, _, split in self._plan.groups():
             anchor = retrieve_anchor_file(split.files)
             anchors.append(_AnchorRange(anchor.row_id_range(), split.partition, split.bucket, anchor))
-        return self._plan.snapshot_id, anchors
+        snapshot_id = self._plan.snapshot_id()
+        return snapshot_id if snapshot_id is not None else -1, anchors
 
     def _scan_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         scan = self.table.new_read_builder().new_scan()

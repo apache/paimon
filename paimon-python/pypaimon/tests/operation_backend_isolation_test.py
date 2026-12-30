@@ -268,7 +268,7 @@ def test_disabled_native_row_id_plan_and_python_liveness_never_import_native(sea
     with _forbid_native():
         captured = capture_row_id_plan(table)
         assert captured.route(row_ids).to_pylist() == [0, 0]
-        assert captured.select(row_ids).snapshot_id == captured.snapshot_id
+        assert captured.select(row_ids).snapshot_id == captured.snapshot_id()
         updater = TableUpdateByRowId(table, 'row-id', BATCH_COMMIT_IDENTIFIER, captured)
         assert isinstance(updater._execution, PythonTableUpdateByRowId)
 

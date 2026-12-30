@@ -287,6 +287,10 @@ class ShardTableUpdator:
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
                                   stream=False, plan=None, configured=None):
-    from pypaimon.execution.common.row_id import create_shard_update_execution as create
-    return create(table, projection, columns, commit_user, shard, shard_count,
-                  stream=stream, plan=plan, configured=configured)
+    """Validate builder, direct and worker requests before capturing files."""
+    if not 0 <= shard < shard_count:
+        raise ValueError('Shard index must be smaller than a positive shard count')
+    if columns == []:
+        raise ValueError('Shard update columns must not be empty')
+    return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
+                                     stream=stream, plan=plan, configured=configured)
