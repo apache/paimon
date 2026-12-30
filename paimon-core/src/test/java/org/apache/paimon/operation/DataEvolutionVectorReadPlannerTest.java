@@ -21,6 +21,7 @@ package org.apache.paimon.operation;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
@@ -75,6 +76,32 @@ public class DataEvolutionVectorReadPlannerTest {
                 .extracting(DataFileMeta::fileName)
                 .containsExactly("data-1.vector.lance");
         assertThat(ranges.get(1).files).isEmpty();
+    }
+
+    @Test
+    public void testUnprojectedVectorsDoNotSplitDedicatedGroup() {
+        // Two overlapping unprojected vector files with different bunch keys (formats) would
+        // trigger range planning if unprojected vectors were not skipped for dedicated-only groups.
+        DataFileMeta blob = file("data-0.blob", "b", 0L, 10L, 1L);
+        DataFileMeta lanceVector = file("data-1.vector.lance", "embedding", 0L, 10L, 2L);
+        DataFileMeta jsonVector = file("data-2.vector.json", "embedding", 2L, 3L, 3L);
+        RowType readType =
+                RowType.of(new DataField(4, "b", DataTypes.BLOB()), SpecialFields.SEQUENCE_NUMBER);
+
+        assertThat(
+                        DataEvolutionVectorReadPlanner.plan(
+                                Arrays.asList(blob, lanceVector, jsonVector),
+                                readType,
+                                this::rowType,
+                                null))
+                .isNull();
+        assertThat(
+                        DataEvolutionVectorReadPlanner.plan(
+                                Arrays.asList(lanceVector, jsonVector),
+                                RowType.of(SpecialFields.SEQUENCE_NUMBER),
+                                this::rowType,
+                                null))
+                .isNull();
     }
 
     @Test

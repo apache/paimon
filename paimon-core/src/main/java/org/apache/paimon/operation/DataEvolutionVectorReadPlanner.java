@@ -57,7 +57,12 @@ class DataEvolutionVectorReadPlanner {
             @Nullable List<Range> rowRanges) {
         Set<Integer> readIds =
                 readType.getFields().stream().map(DataField::id).collect(Collectors.toSet());
-        boolean vectorOnly = files.stream().allMatch(file -> isVectorStoreFile(file.fileName()));
+        boolean withoutNormalFile =
+                files.stream()
+                        .allMatch(
+                                file ->
+                                        isBlobFile(file.fileName())
+                                                || isVectorStoreFile(file.fileName()));
         Map<Integer, VectorStoreBunchKey> fieldGroups = new HashMap<>();
         Set<Integer> vectorReadIds = new HashSet<>();
         List<Candidate> candidates = new ArrayList<>();
@@ -84,15 +89,19 @@ class DataEvolutionVectorReadPlanner {
                             rowType);
             Set<Integer> fieldIds = new HashSet<>();
             for (DataField field : rowType.getFields()) {
+                boolean readField = readIds.contains(field.id());
+                if (withoutNormalFile && !readField) {
+                    continue;
+                }
                 // Match historical fields by id: a rename must not create a different provider.
                 VectorStoreBunchKey previous = fieldGroups.putIfAbsent(field.id(), key);
                 overlappingGroups |= previous != null && !previous.equals(key);
-                if (readIds.contains(field.id())) {
+                if (readField) {
                     fieldIds.add(field.id());
                     vectorReadIds.add(field.id());
                 }
             }
-            if (!fieldIds.isEmpty() || vectorOnly) {
+            if (!fieldIds.isEmpty()) {
                 candidates.add(new Candidate(file, fieldIds));
             }
         }
@@ -158,11 +167,6 @@ class DataEvolutionVectorReadPlanner {
                     if (assigned.size() == vectorReadIds.size()) {
                         break;
                     }
-                }
-                if (providers.isEmpty() && vectorOnly && !active.isEmpty()) {
-                    // Column pruning can remove the normal anchor. Retain a row-count provider
-                    // for ranges where the projected vector has not been populated yet.
-                    providers.add(active.first().file);
                 }
                 ReadRange previous = result.isEmpty() ? null : result.get(result.size() - 1);
                 if (previous != null && previous.files.equals(providers)) {
