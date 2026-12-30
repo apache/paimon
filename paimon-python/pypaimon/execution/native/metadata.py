@@ -73,10 +73,6 @@ class RustTableMetadata(TableMetadataReader):
             raise ValueError("Cannot commit through a pinned snapshot")
         return _SnapshotCommit(self._table._native_table())
 
-    def split_bounds(self, plan, column):
-        bounds = plan._captured_plan().split_bounds(self._table._native_table(), column)
-        return [(split, *(pair or (None, None))) for split, pair in zip(plan.splits(), bounds)]
-
     def snapshot_manager(self):
         return RustSnapshotManager(self._table)
 

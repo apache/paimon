@@ -37,6 +37,23 @@ from pypaimon.ray import range_join
 rjmod = importlib.import_module("pypaimon.ray.range_join")
 
 
+def test_orc_char_bounds_keep_matching_range():
+    from types import SimpleNamespace
+
+    from pypaimon.execution.python.read.split_bounds import _split_key_range
+    from pypaimon.schema.data_types import AtomicType, DataField
+
+    row = SimpleNamespace(fields=[DataField(0, "k", AtomicType("CHAR(4)"))], get_field=lambda i: "AB  ")
+    stats = SimpleNamespace(min_values=row, max_values=row)
+    file = SimpleNamespace(external_path="data.ORC", file_name="data.parquet", key_stats=stats, value_stats=stats)
+    split = SimpleNamespace(files=[file])
+    lo, hi = _split_key_range(split, 0, pa.string(), {})
+    assert (lo, hi) == (None, None)
+    assert rjmod._overlaps(lo, hi, "AB", "AB ")
+    file.external_path = None
+    assert _split_key_range(split, 0, pa.string(), {}) == ("AB  ", "AB  ")
+
+
 class RayRangeJoinTest(unittest.TestCase):
     """Range-aligned join must equal a global inner join, cutting the key space from
     per-file min/max stats so each range is read/joined in its own task (no shuffle)."""
@@ -383,6 +400,11 @@ class RayRangeJoinTest(unittest.TestCase):
             ranged, _ = rjmod._plan_ranged_splits(
                 "default.rj_manifest", self.catalog_options, None, "k")
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(10, 20)])
+
+        planner = self.catalog.get_table("default.rj_manifest").new_read_builder().new_scan()._planner()
+        for _ in range(2):
+            bounds = planner.plan_for_range_join("k")
+            self.assertEqual([(lo, hi) for _, lo, hi in bounds], [(10, 20)])
 
     def test_key_stats_avoid_footer_reads(self):
         schema = pa.schema([("k", pa.int64()), ("v", pa.string())])

@@ -42,7 +42,7 @@ def _manifest_files(table, snapshot_id):
     return (entry.file for entry in entries)
 
 
-def _stats_range(stats, field_id, key_type):
+def _stats_range(file, stats, field_id, key_type):
     """Read matching field-id/type bounds from manifest stats."""
     min_row, max_row = stats.min_values, stats.max_values
     min_fields = getattr(min_row, "fields", []) or []
@@ -51,6 +51,9 @@ def _stats_range(stats, field_id, key_type):
     if idx is None or idx >= len(max_fields) or max_fields[idx].id != field_id:
         return None
     try:
+        # ORC CHAR statistics can retain padding stripped from decoded values.
+        if str(min_fields[idx].type).upper().startswith("CHAR") and _file_identity(file).lower().endswith(".orc"):
+            return None
         stored_type = PyarrowFieldParser.from_paimon_type(min_fields[idx].type)
         max_type = PyarrowFieldParser.from_paimon_type(max_fields[idx].type)
         if stored_type != key_type or max_type != key_type:
@@ -63,8 +66,8 @@ def _stats_range(stats, field_id, key_type):
 
 def _file_stats_range(file, field_id, key_type):
     """Prefer key stats, then value stats."""
-    return (_stats_range(file.key_stats, field_id, key_type)
-            or _stats_range(file.value_stats, field_id, key_type))
+    return (_stats_range(file, file.key_stats, field_id, key_type)
+            or _stats_range(file, file.value_stats, field_id, key_type))
 
 
 def _file_identity(file):

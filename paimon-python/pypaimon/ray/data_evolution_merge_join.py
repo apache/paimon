@@ -29,6 +29,20 @@ from pypaimon.ray.partitioning import (
 )
 
 
+def _worker_row_id_plan(ref):
+    """Deserialize the captured plan once per worker function, across batches and groups."""
+    import ray
+    plan = None
+
+    def get_plan():
+        nonlocal plan
+        if plan is None:
+            plan = ray.get(ref)
+        return plan
+
+    return get_plan
+
+
 def _map_kwargs(
     ray_remote_args: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
@@ -447,13 +461,13 @@ def distributed_update_apply(
 
     # Capture files and the resolved snapshot together. Workers must not plan
     # again after later append/compaction commits.
-    precomputed_info_ref = ray.put(planner)
+    get_plan = _worker_row_id_plan(ray.put(planner))
 
     frid_col = "_FIRST_ROW_ID"
     sentinel_row_id = -1
 
     def _assign_frid(batch: pa.Table) -> pa.Table:
-        return batch.append_column(frid_col, planner.route(batch.column(key)))
+        return batch.append_column(frid_col, get_plan().route(batch.column(key)))
 
     map_kwargs = _map_kwargs(ray_remote_args)
     with_frid = update_ds.map_batches(_assign_frid, **map_kwargs)
@@ -465,7 +479,6 @@ def distributed_update_apply(
     ).append_column(frid_col, pa.array([sentinel_row_id], type=pa.int64()))
     with_frid = with_frid.union(ray.data.from_arrow(sentinel))
 
-    captured_table = planner.table
     captured_cols = cols
 
     def _apply_group(group: pa.Table) -> pa.Table:
@@ -486,8 +499,8 @@ def distributed_update_apply(
                              "Deduplicate the source before merging.")
         msgs = []
         if for_update.num_rows:
-            info = ray.get(precomputed_info_ref).for_first_row_id(first_row_id)
-            update = captured_table.new_batch_write_builder().new_update()
+            info = get_plan().for_first_row_id(first_row_id)
+            update = info.table.new_batch_write_builder().new_update()
             worker = update.new_update_by_row_id(_precomputed_files_info=info)
             msgs = worker.update_columns(for_update, list(captured_cols))
         return pa.Table.from_pydict({
@@ -580,18 +593,17 @@ def distributed_read_by_row_id(
         data_context=data_context,
     )
 
-    precomputed_info_ref = ray.put(planner)
+    get_plan = _worker_row_id_plan(ray.put(planner))
     frid_col = "_FIRST_ROW_ID"
 
     def _assign_frid(batch: pa.Table) -> pa.Table:
-        info = ray.get(precomputed_info_ref)
-        return batch.append_column(frid_col, info.route(batch.column(row_id_name)))
+        return batch.append_column(frid_col, get_plan().route(batch.column(row_id_name)))
 
     def _read_group(group: pa.Table) -> pa.Table:
         if group.num_rows == 0:
             return empty_out
         first_row_id = group.column(frid_col)[0].as_py()
-        info = ray.get(precomputed_info_ref).for_first_row_id(first_row_id)
+        info = get_plan().for_first_row_id(first_row_id)
         selected = info.select(group.column(row_id_name))
         read = info.table.new_read_builder().with_projection(read_cols).new_read()
         return read.to_arrow(selected)
@@ -638,16 +650,15 @@ def distributed_delete_apply(
         # Keep the matched join and file-routing shuffle in separate Ray jobs.
         delete_ds = delete_ds.materialize()
 
-    precomputed_info_ref = ray.put(anchor_info)
+    get_plan = _worker_row_id_plan(ray.put(anchor_info))
 
     group_col = "_DELETE_GROUP_KEY"
 
     def _assign_group(batch: pa.Table) -> pa.Table:
-        return batch.append_column(group_col, anchor_info.route_by_bucket(batch.column(row_id_name)))
+        return batch.append_column(group_col, get_plan().route_by_bucket(batch.column(row_id_name)))
 
     map_kwargs = _map_kwargs(ray_remote_args)
     with_group = delete_ds.map_batches(_assign_group, **map_kwargs)
-    captured_table = anchor_info.table
 
     def _apply_group(group: pa.Table) -> pa.Table:
         if group.num_rows == 0:
@@ -667,10 +678,8 @@ def distributed_delete_apply(
             )
 
         row_ids = group.column(row_id_name)
-        worker = TableDeleteByRowId(
-            captured_table,
-            _precomputed_anchor_ranges=ray.get(precomputed_info_ref),
-        )
+        info = get_plan()
+        worker = TableDeleteByRowId(info.table, _precomputed_anchor_ranges=info)
         msgs = worker.delete(row_ids)
         return pa.Table.from_pydict({
             "msgs_blob": pa.array([pickle.dumps(msgs)], type=pa.binary()),

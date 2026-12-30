@@ -320,6 +320,10 @@ class PythonTableScan:
             buckets.setdefault(split.bucket, []).append(split)
         return {bucket: plan._with_splits(splits) for bucket, splits in buckets.items()}
 
+    def plan_for_range_join(self, column):
+        from pypaimon.execution.python.read.split_bounds import split_bounds
+        return split_bounds(self._scan.table, self.plan(), column)
+
     def file_group_ranges(self):
         from pypaimon.execution.python.utils.range_helper import RangeHelper
         files = [entry.file for entry in self.scan_files(self._scan.file_scanner)]

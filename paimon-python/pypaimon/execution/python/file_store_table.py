@@ -657,10 +657,6 @@ class FileStoreTableMetadata(TableMetadataReader):
     def new_snapshot_commit(self):
         return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
 
-    def split_bounds(self, plan, column):
-        from pypaimon.execution.python.read.split_bounds import split_bounds
-        return split_bounds(self._table, plan, column)
-
     def consumer_manager(self):
         from pypaimon.execution.python.consumer_manager import PythonConsumerManager
         return PythonConsumerManager(self._table.file_io, self._table.table_path, self._table.current_branch())

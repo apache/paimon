@@ -26,7 +26,7 @@ import pyarrow as pa
 from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, is_blob_file_field
 from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
 from pypaimon.execution.native.read.row_iterator import NativeUriReader, _NativeBlobRef
-from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
+from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor, BlobRef
 from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
 
 
@@ -176,8 +176,10 @@ class NativeBlobRows:
                 raise ValueError('Blob placeholders are reserved for unchanged rows.')
             # A literal payload with descriptor magic must stay opaque. An application
             # reader or a different storage owner must retain its own stream as well.
-            if type(value) is BlobData and not BlobDescriptorSerde.is_descriptor(value.data):
-                return value.data
+            if type(value) is BlobData:
+                from pypaimon_rust.data import contains_blob_descriptor
+                if not contains_blob_descriptor(value.data):
+                    return value.data
             if type(value) in (BlobRef, _NativeBlobRef) and self.fallback is None:
                 reader = value.uri_reader
                 descriptor = value.to_descriptor()

@@ -2036,17 +2036,22 @@ class MultimodalTableTest(unittest.TestCase):
                 with patch("pypaimon.execution.native.write.native_blob_rows._BlobRowReader.new_input_stream",
                            side_effect=AssertionError("standard input opened in Python")):
                     store.put_object("http", uri=uri, offset=2, length=4)
+                    store.put_object("open", uri=uri + "/open", offset=2)
                     store.put_object("inline", body=b"bytes")
             finally:
                 server.shutdown()
                 thread.join()
-        self.assertEqual(requests, ["/object", "/object"])
+        self.assertEqual(requests, ["/object", "/object", "/object/open"])
         self.assertEqual(store.get_object("http").read(), b"data")
+        self.assertEqual(store.get_object("open").read(), b"data--")
         self.assertEqual(store.get_object("inline").read(), b"bytes")
         # A literal payload can begin with descriptor magic without referencing a file.
         literal = BlobDescriptor("/must-not-open", 0, 4).serialize()
-        store.put_object("opaque", body=literal)
-        self.assertEqual(store.get_object("opaque").read(), literal)
+        for version in (0, 1, 2):
+            key = "opaque-%d" % version
+            body = bytes([version]) + literal[1:]
+            store.put_object(key, body=body)
+            self.assertEqual(store.get_object(key).read(), body)
 
     def test_blob_store_put_object_accepts_blob_without_materializing(self):
         from pypaimon.table.row.blob import Blob, BlobDescriptor

@@ -165,6 +165,12 @@ class NativeTableScan:
         buckets = _native_scan(table, self._scan_request())._plan_for_bucket_join(bucket_count)
         return {bucket: _from_native_plan(table, plan) for bucket, plan in buckets.items()}
 
+    def plan_for_range_join(self, column):
+        table = self._scan.table
+        plan, bounds = _native_scan(table, self._scan_request()).plan_with_bounds(column)
+        splits = _from_native_plan(table, plan).splits()
+        return [(split, *(pair or (None, None))) for split, pair in zip(splits, bounds)]
+
     def file_group_ranges(self):
         from pypaimon.utils.range import Range
         return [Range(start, end) for start, end in self._file_scan().file_group_ranges()]
