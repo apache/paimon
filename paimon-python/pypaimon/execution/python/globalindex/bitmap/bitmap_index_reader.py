@@ -20,7 +20,7 @@
 from dataclasses import dataclass
 import struct
 import threading
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Union
 
 from pypaimon.common.file_io import FileIO, pread, supports_pread
 from pypaimon.execution.python.globalindex.block_compression import (
@@ -29,7 +29,7 @@ from pypaimon.execution.python.globalindex.block_compression import (
 )
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
-from pypaimon.execution.python.globalindex.key_serializer import KeySerializer
+from pypaimon.execution.python.globalindex.key_serializer import IntSerializer, KeySerializer, LongSerializer
 from pypaimon.execution.python.globalindex.memory_slice_input import MemorySliceInput
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
@@ -87,7 +87,7 @@ class BitmapIndexReader:
         self._null_rows: Optional[RoaringBitmap64] = None
         self._non_null_rows: Optional[RoaringBitmap64] = None
         self._dictionary_blocks: Optional[List[_DictionaryBlockMeta]] = None
-        self._dictionary_block_cache: Dict[_DictionaryBlockMeta, List[_DictionaryEntry]] = {}
+        self._dictionary_block_cache: Dict[_DictionaryBlockMeta, Union[bytes, List[_DictionaryEntry]]] = {}
         self._lazy_lock = threading.Lock()
 
     def _read_from(self, offset: int, length: int) -> bytes:
@@ -144,13 +144,13 @@ class BitmapIndexReader:
             blocks.append(_DictionaryBlockMeta(offset, length, first_key))
         return sorted(blocks, key=lambda block: block.first_key)
 
-    def _read_dictionary_block(self, block: _DictionaryBlockMeta) -> List[_DictionaryEntry]:
-        data_input = MemorySliceInput(self._read_compressible_block(block))
+    @staticmethod
+    def _decode_dictionary_block(data: bytes) -> Iterator[_DictionaryEntry]:
+        data_input = MemorySliceInput(data)
         entry_count = data_input.read_var_len_int()
         if entry_count < 0:
             raise ValueError("Invalid bitmap dictionary entry count.")
 
-        entries = []
         for _ in range(entry_count):
             key_length = data_input.read_var_len_int()
             if key_length < 0:
@@ -158,8 +158,7 @@ class BitmapIndexReader:
             key = data_input.read_slice(key_length)
             bitmap_offset = data_input.read_var_len_long()
             bitmap_length = data_input.read_var_len_int()
-            entries.append(_DictionaryEntry(key, _BlockInfo(bitmap_offset, bitmap_length)))
-        return entries
+            yield _DictionaryEntry(key, _BlockInfo(bitmap_offset, bitmap_length))
 
     def _get_null_rows(self) -> RoaringBitmap64:
         if self._null_rows is None:
@@ -182,15 +181,26 @@ class BitmapIndexReader:
                     self._dictionary_blocks = self._read_index_block()
         return self._dictionary_blocks
 
-    def _get_dictionary_block(self, meta: _DictionaryBlockMeta) -> List[_DictionaryEntry]:
+    def _get_dictionary_block(
+        self, meta: _DictionaryBlockMeta, lazy: bool = False,
+    ) -> Iterable[_DictionaryEntry]:
         block = self._dictionary_block_cache.get(meta)
-        if block is None:
-            with self._lazy_lock:
-                block = self._dictionary_block_cache.get(meta)
-                if block is None:
-                    block = self._read_dictionary_block(meta)
+        if isinstance(block, list):
+            return block
+        with self._lazy_lock:
+            block = self._dictionary_block_cache.get(meta)
+            if isinstance(block, list):
+                return block
+            if block is None:
+                block = self._read_compressible_block(meta)
+                if lazy:
+                    # Cache bytes, never a partially decoded prefix. A second
+                    # lookup promotes the block to a reusable entry list.
                     self._dictionary_block_cache[meta] = block
-        return block
+                    return self._decode_dictionary_block(block)
+            entries = list(self._decode_dictionary_block(block))
+            self._dictionary_block_cache[meta] = entries
+            return entries
 
     def _find_dictionary_block_index(self, key: bytes) -> int:
         blocks = self._get_dictionary_blocks()
@@ -231,11 +241,13 @@ class BitmapIndexReader:
             offset = block.offset - start
             result.or_inplace(RoaringBitmap64.deserialize(data[offset:offset + block.length]))
 
-    def _scan_dictionary(self, predicate: Callable[[object], bool]) -> RoaringBitmap64:
+    def _scan_dictionary(
+        self, predicate: Callable[[object], bool], remaining: Optional[int] = None,
+    ) -> RoaringBitmap64:
         result = RoaringBitmap64()
         run: List[_BlockInfo] = []
         for block_meta in self._get_dictionary_blocks():
-            for entry in self._get_dictionary_block(block_meta):
+            for entry in self._get_dictionary_block(block_meta, lazy=remaining is not None):
                 key = self._key_serializer.deserialize(entry.key)
                 if not predicate(key):
                     continue
@@ -246,6 +258,11 @@ class BitmapIndexReader:
                     self._union_bitmap_run(run, result)
                     run.clear()
                 run.append(block)
+                if remaining is not None:
+                    remaining -= 1
+                    if remaining == 0:
+                        self._union_bitmap_run(run, result)
+                        return result
         if run:
             self._union_bitmap_run(run, result)
         return result
@@ -348,10 +365,18 @@ class BitmapIndexReader:
     def visit_between(self, from_v: object, to_v: object) -> Optional[GlobalIndexResult]:
         if from_v is None or to_v is None or self._comparator(from_v, to_v) > 0:
             return GlobalIndexResult.create_empty()
+        # Each distinct key has one bitmap per file. Stop only when every
+        # integer in the interval has matched, since byte order may differ
+        # from numeric order.
+        remaining = None
+        if (type(self._key_serializer) in (IntSerializer, LongSerializer)
+                and type(from_v) is int and type(to_v) is int):
+            remaining = to_v - from_v + 1
         return GlobalIndexResult.create(
             self._scan_dictionary(
                 lambda key: self._comparator(key, from_v) >= 0
-                and self._comparator(key, to_v) <= 0))
+                and self._comparator(key, to_v) <= 0,
+                remaining))
 
     def like(self, key_predicate: Callable[[object], bool]) -> RoaringBitmap64:
         return self._scan_dictionary(key_predicate)
