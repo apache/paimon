@@ -597,9 +597,8 @@ class ContiguousWindowDataset(Dataset):
             self._reads[key] = self._table.new_read_builder().with_projection(projection).new_read()
 
         # __getitems__ already coalesced IDs across overlapping windows.
-        read = self._reads[key]
-        arrow = read._reader_type.read_row_ids(
-            read, self._row_id_index, row_ids, blob_parallelism=self.blob_parallelism)
+        arrow = self._reads[key]._execution.read_row_ids(
+            self._row_id_index, row_ids, blob_parallelism=self.blob_parallelism)
         rows = arrow.drop([SpecialFields.ROW_ID.name]).to_pylist()
         for name in columns:
             collator = self._video_collators.get(name)

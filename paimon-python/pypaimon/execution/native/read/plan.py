@@ -20,7 +20,7 @@
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.diagnostics.scan_stats import ScanStats
 
 
 def _scan_builder(table, request, *, limit=None, projection=None):

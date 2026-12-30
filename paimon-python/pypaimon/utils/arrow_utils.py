@@ -19,6 +19,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 
+def zero_column_batch(num_rows: int, metadata=None) -> pa.RecordBatch:
+    """Build a zero-column batch without losing its logical row count."""
+    empty_struct = pa.Array.from_buffers(
+        pa.struct([]), num_rows, [None], children=[])
+    return pa.RecordBatch.from_struct_array(empty_struct).replace_schema_metadata(metadata)
+
+
 def as_array(column):
     """Return one Arrow array, reusing the buffer when the column is already contiguous."""
     if isinstance(column, pa.ChunkedArray):

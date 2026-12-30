@@ -28,7 +28,6 @@ from pypaimon.execution.python.read.scan_distribution import normalize_file_slic
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.split import Split
-from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
 
 
@@ -140,14 +139,6 @@ class PythonRowIdReadIndex:
             previous_end = ends[range_index - 1] if range_index else 0
             row_ids.append(ranges[range_index].from_ + index - previous_end)
         return row_ids
-
-    def read(self, read, row_ids, *, blob_parallelism=None):
-        requested = pa.array(row_ids, type=pa.int64())
-        data = read.to_arrow(self.select(requested), blob_parallelism=blob_parallelism)
-        id_column = SpecialFields.ROW_ID.name
-        if read.output_projection is not None:
-            id_column = next(name for name, path in read.output_projection.columns if path == [id_column])
-        return data.take(self.take_indices(data.column(id_column), requested))
 
     @staticmethod
     def take_indices(found, requested):

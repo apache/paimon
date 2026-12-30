@@ -129,8 +129,10 @@ def test_python_split_readers_share_read_state_without_public_dispatch():
 
     cache = _DecodedRowGroupCache(1024)
     validate = Mock()
-    state = SimpleNamespace(_parquet_row_group_cache=cache, _validate_blob_descriptors=validate)
-    execution = PythonTableRead(SimpleNamespace(_execution=state))
+    execution = PythonTableRead.__new__(PythonTableRead)
+    execution.request = SimpleNamespace(limit=None)
+    execution._parquet_row_group_cache = cache
+    execution._validate_blob_descriptors = validate
     execution._build_split_read = Mock(side_effect=lambda *args: SimpleNamespace())
     with patch.dict(sys.modules, {'pypaimon.read.table_read': None}):
         first = execution._create_split_read(object())

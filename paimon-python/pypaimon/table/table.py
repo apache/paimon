@@ -42,6 +42,12 @@ if TYPE_CHECKING:
 class TableOptions(CoreOptions):
     """Typed table options, also accessible as a map via table.options()."""
 
+    def __setstate__(self, state):
+        # Older worker payloads wrapped an Options object instead of inheriting its data.
+        if 'options' in state and 'data' not in state:
+            state['data'] = state.pop('options').to_map()
+        vars(self).update(state)
+
     def __call__(self) -> Dict[str, str]:
         # Dynamic changes must go through Table.copy and its validation.
         return dict(self.to_map())

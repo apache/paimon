@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from copy import copy
 from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING, Union
 
 import pandas
@@ -22,9 +23,9 @@ import pyarrow
 
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import ScanPlan, resolve_read_input
+from pypaimon.read.plan import ScanPlan
 from pypaimon.read.split import PlannedSplit
-from pypaimon.read.read_type import output_schema
+from pypaimon.common.read_projection import output_schema
 from pypaimon.schema.data_types import DataField
 from pypaimon.table import source
 
@@ -60,9 +61,17 @@ class TableRead(source.TableRead):
         self.update_read = update_read
         self._execution = table._read_builder_type.prepare_read(self)
 
-    @property
-    def _reader_type(self):
-        return self._execution.reader_type
+    def __setstate__(self, state):
+        read_support.restore_state(self, state)
+        if 'update_read' not in vars(self):
+            self.update_read = vars(self).pop('_for_merge', False)
+        # Older worker payloads carried only a prepared layout. Rebuild it with
+        # the selected backend's current options. Copies can share the caches.
+        if not hasattr(self._execution, 'request'):
+            self._execution = self.table._read_builder_type.prepare_read(self)
+        elif self._execution.request is not self:
+            self._execution = copy(self._execution)
+            self._execution.request = self
 
     def to_iterator(self, splits: Union[ScanPlan, List[PlannedSplit]]) -> Iterator:
         """Lazily read InternalRows from a scan Plan or its list of splits.
@@ -75,7 +84,7 @@ class TableRead(source.TableRead):
         VARIANT extraction expressions require native reading.
         """
         if self.limit is None or self.limit > 0:
-            yield from self._reader_type(self).read_rows(resolve_read_input(splits))
+            yield from self._execution.read_rows(splits)
 
     def to_arrow_batch_reader(
             self,
@@ -94,8 +103,8 @@ class TableRead(source.TableRead):
         serial. ``blob_parallelism`` follows the backend-specific defaults
         and total worker budget described in :meth:`to_arrow`.
         """
-        return self._reader_type(self).to_arrow_batch_reader(
-            resolve_read_input(splits), parallelism, blob_parallelism)
+        return self._execution.to_arrow_batch_reader(
+            splits, parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
@@ -103,8 +112,8 @@ class TableRead(source.TableRead):
             blob_parallelism: Optional[int] = None,
             parallelism: Optional[int] = None):
         """Close the input on early exit, including retained Python generators."""
-        return self._reader_type(self).managed_arrow_batch_reader(
-            resolve_read_input(splits), parallelism, blob_parallelism)
+        return self._execution.managed_arrow_batch_reader(
+            splits, parallelism, blob_parallelism)
 
     def to_arrow(
         self,
@@ -142,7 +151,7 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        return self._reader_type(self)._materialize(resolve_read_input(splits), parallelism, blob_parallelism)
+        return self._execution._materialize(splits, parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):
@@ -201,8 +210,8 @@ class TableRead(source.TableRead):
         See `Ray Data API <https://docs.ray.io/en/latest/data/api/doc/ray.data.read_datasource.html>`_
         for details.
         """
-        from pypaimon.read.datasource.ray_datasource import create_ray_dataset
-        from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+        from pypaimon.ray.datasource import create_ray_dataset
+        from pypaimon.ray.split_provider import PreResolvedSplitProvider
         return create_ray_dataset(
             PreResolvedSplitProvider.from_read(self, splits),
             ray_remote_args=ray_remote_args, concurrency=concurrency,
@@ -262,7 +271,7 @@ class TableRead(source.TableRead):
             sharding_rank: Explicit rank in the intended DDP process group.
             sharding_world_size: Explicit size of that process group.
         """
-        from pypaimon.read.datasource.torch_factory import create_torch_dataset
+        from pypaimon.torch.factory import create_torch_dataset
         return create_torch_dataset(
             self, splits, streaming=streaming, prefetch_concurrency=prefetch_concurrency,
             blob_parallelism=blob_parallelism, cache_blob_descriptors=cache_blob_descriptors,

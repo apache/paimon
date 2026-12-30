@@ -820,7 +820,7 @@ class _RowIdFetcher:
             )
 
         try:
-            arrow = self._read._reader_type.read_row_ids(self._read, self._row_id_index, row_ids)
+            arrow = self._read._execution.read_row_ids(self._row_id_index, row_ids)
         except KeyError as error:
             # Temporal keys already came from this snapshot. A missing payload
             # row is a consistency error, unlike an arbitrary point lookup.

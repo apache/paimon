@@ -94,8 +94,8 @@ class NativeReadBuilder(ReadBuilder):
 
     @staticmethod
     def prepare_read(read):
-        from pypaimon.execution.native.read.table_read import NativeReadState
-        return NativeReadState(read)
+        from pypaimon.execution.native.read.table_read import NativeTableRead
+        return NativeTableRead(read)
 
     @staticmethod
     def create_scan(scan):

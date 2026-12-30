@@ -351,7 +351,7 @@ def test_unchanged_plan_retains_native_splits(table):
 
     _append(table, [1, 2])
     plan = table.new_read_builder().new_scan().plan_all()
-    with patch('pypaimon.read.split_serializer.serialize_split_v1',
+    with patch('pypaimon.common.split_serializer.serialize_split_v1',
                side_effect=AssertionError('re-encoded a native split')):
         captured = capture_row_id_plan(table, plan)
         assert len(captured.groups()) == 1

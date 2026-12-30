@@ -260,7 +260,8 @@ def test_iterator_delegates_ordered_global_limit_in_one_native_read(tmp_path, pr
     assert config.limit == 3
     assert native.call_args.kwargs['parallelism'] == 1
     assert native.call_args.kwargs['ordered'] is True
-    assert config.include_row_kind is True
+    assert config is read and not config.include_row_kind
+    assert native.call_args.kwargs['internal_rows'] is True
     assert batches.closed
     assert read.limit == 3
 

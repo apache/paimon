@@ -219,7 +219,7 @@ def test_python_wrappers_narrow_captured_scores_without_reencoding(authorized):
         data = QueryAuthSplit(data, TableQueryAuthResult(None, {'value': '{}'}))
     native = plan_split(data)
     selected = IndexedSplit(SlicedSplit(native, {'first.parquet': (1, 4)}), [Range(100, 101)])
-    with patch('pypaimon.read.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
+    with patch('pypaimon.common.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
         result = read_split(table, selected)
     assert result.row_ranges() == [(101, 101)]
     assert result.scores() == [0.5]
@@ -378,7 +378,7 @@ def test_slice_conversion_requires_the_readers_coordinate_system():
 def test_file_slices_reuse_captured_files_and_the_readers_coordinate_system():
     native = plan_split(_data_split())
     sliced = SlicedSplit(native, {'first.parquet': (-1, -1), 'second.parquet': (1, 3)})
-    with patch('pypaimon.read.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
+    with patch('pypaimon.common.split_serializer.serialize_split_v1', side_effect=AssertionError('re-encoded split')):
         local = read_split(_test_table(False), sliced)
         tracked = read_split(_test_table(True), sliced)
         assert local.row_ranges() == [(5, 6)]

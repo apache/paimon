@@ -118,7 +118,7 @@ def _read_lookup_splits(
 ) -> "Dataset":
     from ray.data import DataContext
 
-    from pypaimon.read.datasource.split_provider import _estimated_size
+    from pypaimon.ray.split_provider import _estimated_size
 
     splits = resolve_read_input(plan)
     if override_num_blocks is None and splits:

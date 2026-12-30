@@ -25,12 +25,13 @@ from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.read.read_support import _resolve_blob_parallelism, close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
+from pypaimon.read.plan import SplitPlan
 from pypaimon.read.split import PlannedSplit
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
 
-def read_builder(read):
+def read_builder(read, *, internal_rows=False):
     from pypaimon_rust import TableType
     # Object metadata has a fixed schema, including the required path and size.
     objects = read.table.table_type is TableType.OBJECT_TABLE
@@ -44,45 +45,46 @@ def read_builder(read):
         native_builder._native_read_builder(read.table, update_read=read.update_read), read.predicate, read.limit,
         [field.name for field in read.read_type] if objects else None,
         read_type=read_type,
-        include_row_kind=read.include_row_kind)
+        include_row_kind=internal_rows or read.include_row_kind)
 
 
-def _table_reader(read, blob_parallelism=None):
-    builder = read_builder(read)
+def _table_reader(read, blob_parallelism=None, *, internal_rows=False):
+    builder = read_builder(read, internal_rows=internal_rows)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     return builder.new_read()
 
 
-def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None):
+def native_read(read, splits, *, parallelism=1, ordered=False, blob_parallelism=None, internal_rows=False):
     """Apply the public read configuration once and stream from Rust."""
     from pypaimon.execution.native.read.split_adapter import read_splits
 
-    reader = _table_reader(read, blob_parallelism)
+    reader = _table_reader(read, blob_parallelism, internal_rows=internal_rows)
     batches = reader.read_arrow(read_splits(read.table, splits), parallelism=parallelism, ordered=ordered)
-    return project_reader(batches, read)
+    return project_reader(batches, read, internal_rows=internal_rows)
 
 
-def output_projection(read):
+def output_projection(read, *, internal_rows=False):
     if read.output_projection is None:
         return None
+    include_row_kind = internal_rows or read.include_row_kind
     columns = read.output_projection.columns
     if all(path == [name] for name, path in columns):
         names = [name for name, _ in columns]
-        return ['rowkind', *names] if read.include_row_kind else names
+        return ['rowkind', *names] if include_row_kind else names
 
     aliases = {name: path[0] if len(path) == 1 else tuple(path) for name, path in columns}
-    if read.include_row_kind:
+    if include_row_kind:
         # The leading transport field must not overwrite a user's alias.
-        kind = read._row_kind_column
+        kind = 'rowkind' if internal_rows else read._row_kind_column
         while kind in aliases:
             kind = '_' + kind
         aliases = {kind: 'rowkind', **aliases}
     return aliases
 
 
-def project_reader(reader, read):
-    projection = output_projection(read)
+def project_reader(reader, read, *, internal_rows=False):
+    projection = output_projection(read, internal_rows=internal_rows)
     return reader if projection is None else reader.project(projection)
 
 
@@ -140,20 +142,20 @@ class NativeTableRead:
         limit = min(MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
         return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
 
-    @staticmethod
-    def read_row_ids(read, index, row_ids, *, blob_parallelism=None):
+    def read_row_ids(self, index, row_ids, *, blob_parallelism=None):
+        read = self.request
         reader = _table_reader(read, blob_parallelism).read_row_ids(index, pa.array(row_ids, type=pa.int64()))
         with arrow_reader(project_reader(reader, read), read) as batches:
             return batches.read_all()
 
     @staticmethod
     def read_torch_rows(dataset, row_ids):
-        batch = NativeTableRead.read_row_ids(
-            dataset._row_id_read, dataset._row_id_index, row_ids, blob_parallelism=dataset._blob_parallelism)
+        batch = dataset._row_id_read._execution.read_row_ids(
+            dataset._row_id_index, row_ids, blob_parallelism=dataset._blob_parallelism)
         return batch.remove_column(batch.num_columns - 1).to_pylist()
 
     def __init__(self, read):
-        self._read = read
+        self.request = read
 
     def _materialize(self, splits, parallelism=None, blob_parallelism=None):
         with self._arrow_reader(splits, parallelism, blob_parallelism, ordered=True) as reader:
@@ -167,16 +169,16 @@ class NativeTableRead:
     def _arrow_reader(self, splits, parallelism, blob_parallelism, *, ordered):
         reader = self.read_batches(splits, parallelism=parallelism, blob_parallelism=blob_parallelism,
                                    ordered=ordered)
-        return arrow_reader(reader, self._read)
+        return arrow_reader(reader, self.request)
 
     def read_batches(
             self,
             splits: List[PlannedSplit],
             parallelism: Optional[int] = None,
             blob_parallelism=1,
-            ordered: bool = False):
+            ordered: bool = False, *, internal_rows=False):
         """Read batches using the selected Rust table."""
-        read = self._read
+        read = self.request
         _resolve_blob_parallelism(blob_parallelism)
         if parallelism is not None and parallelism < 1:
             raise ValueError(f"parallelism must be >= 1, got: {parallelism}")
@@ -185,7 +187,7 @@ class NativeTableRead:
         try:
             return native_read(
                 read, splits, parallelism=parallelism,
-                ordered=ordered, blob_parallelism=blob_parallelism)
+                ordered=ordered, blob_parallelism=blob_parallelism, internal_rows=internal_rows)
         except Exception as error:
             runtime.propagate_fork_safety_error(error)
             raise
@@ -194,19 +196,15 @@ class NativeTableRead:
         return self.prefetch_rows(splits, 1)
 
     def prefetch_rows(self, splits, parallelism):
-        read = self._read
-        from copy import copy
+        read = self.request
         from pypaimon.execution.native.read.row_iterator import native_rows
-        from pypaimon.read.read_type import output_fields
+        from pypaimon.common.read_projection import output_fields
 
-        # InternalRow carries row kind separately from projected fields.
-        read = copy(read)
-        read.include_row_kind = True
-        read._row_kind_column = 'rowkind'
         fields = output_fields(read.read_type, read.output_projection)
-        if not splits:
+        if not splits or (isinstance(splits, SplitPlan) and not splits.splits()):
             return iter(())
-        batches = NativeTableRead(read).read_batches(splits, parallelism=parallelism, ordered=True)
+        # InternalRow carries row kind separately from projected fields.
+        batches = self.read_batches(splits, parallelism=parallelism, ordered=True, internal_rows=True)
 
         def rows():
             failure = None
@@ -220,17 +218,16 @@ class NativeTableRead:
 
         return rows()
 
-
-class NativeReadState:
-    """Output layout for Core reads, independent of the current limit and row kind."""
-
-    reader_type = NativeTableRead
-
-    def __init__(self, read):
+    def schema_for_read(self, fields):
         from pypaimon_rust import TableType
-        self.schema_for_read = (PyarrowFieldParser.from_paimon_schema
-                                if read.table.table_type is TableType.OBJECT_TABLE else read_arrow_schema)
+        if self.request.table.table_type is TableType.OBJECT_TABLE:
+            return PyarrowFieldParser.from_paimon_schema(fields)
+        return read_arrow_schema(fields)
 
     def configure_lance_export(self, columns, validate):
         # Core never expands legacy video descriptors in ordinary BLOB columns.
         pass
+
+
+# Older TableRead pickles stored this layout separately from the executor.
+NativeReadState = NativeTableRead
