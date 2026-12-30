@@ -52,27 +52,6 @@ class ManifestLists(ManifestListReader):
                 + self.read(snapshot.delta_manifest_list, snapshot.delta_manifest_list_size))
 
 
-def bind_file_stats(table, files):
-    """Resolve each schema once per read, including its physical value layout."""
-    metadata = table.metadata_reader()
-    layouts = {}
-    for file in files:
-        if file.schema_id not in layouts:
-            layouts[file.schema_id] = metadata.file_layout(file.schema_id)
-
-        keys, default, by_name = layouts[file.schema_id]
-        if file.value_stats_cols is not None:
-            values = [by_name[name] for name in file.value_stats_cols]
-        elif file.write_cols is not None:
-            values = [by_name[name] for name in file.write_cols if name in by_name]
-        else:
-            values = list(default)
-        for stats, columns in ((file.key_stats, list(keys)), (file.value_stats, values)):
-            stats.min_values.fields = stats.max_values.fields = columns
-            if columns and len(stats.min_values) and not stats.null_counts:
-                stats.null_counts = None
-
-
 class Manifests(ManifestFileReader):
     def __init__(self, table):
         self.table = table
@@ -81,20 +60,14 @@ class Manifests(ManifestFileReader):
     def read(self, manifest_file_name, *, drop_stats=True):
         native = self.table._native_table()
         values = native.read_manifest(manifest_file_name, drop_stats=drop_stats)
-        return self._entries(native, values, drop_stats)
+        return manifest_entries(self.table, values, native=native, drop_stats=drop_stats)
 
     def read_snapshot(self, snapshot, *, drop_stats=True):
         if snapshot is None:
             return []
         native = self.table._native_table()
         entries = native.read_snapshot_entries(_native_snapshot(snapshot), drop_stats=drop_stats)
-        return self._entries(native, entries, drop_stats)
-
-    def _entries(self, native, values, drop_stats):
-        entries = manifest_entries(self.table, values, native=native, drop_stats=drop_stats)
-        if not drop_stats:
-            bind_file_stats(self.table, (entry.file for entry in entries))
-        return entries
+        return manifest_entries(self.table, entries, native=native, drop_stats=drop_stats)
 
 
 class IndexManifests(IndexManifestFileReader):

@@ -660,11 +660,6 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
-    def data_file_fields(self, schema_id):
-        from pypaimon.execution.python.schema.data_file import data_file_fields
-        schema = self._table.schema()
-        return data_file_fields(schema if schema.id == schema_id else self.schema(schema_id))
-
     def new_snapshot_commit(self):
         return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
 

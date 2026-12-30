@@ -28,7 +28,13 @@ def data_file(value, key_fields, bucket_path=None, *, file_path=None, drop_stats
     from pypaimon.table.row.binary_row import BinaryRow
 
     def stats(raw, fields):
-        return SimpleStats(BinaryRow(raw.min_values, fields), BinaryRow(raw.max_values, fields), raw.null_counts)
+        from pypaimon.schema.data_types import DataField
+        columns = raw.fields
+        if columns is not None:
+            fields = [DataField.from_dict(field) for field in columns]
+        low, high = BinaryRow(raw.min_values, fields), BinaryRow(raw.max_values, fields)
+        nulls = raw.null_counts
+        return SimpleStats(low, high, None if fields and len(low) and not nulls else nulls)
 
     value_stats = SimpleStats.empty_stats() if drop_stats else stats(value.value_stats, [])
     created = value.creation_time
@@ -42,7 +48,8 @@ def data_file(value, key_fields, bucket_path=None, *, file_path=None, drop_stats
         delete_row_count=value.delete_row_count, embedded_index=value.embedded_index,
         file_source=value.file_source, value_stats_cols=value.value_stats_cols,
         external_path=value.external_path, first_row_id=value.first_row_id,
-        write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers)
+        write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers,
+        physical_columns=value.physical_columns)
     if file_path is not None:
         file.logical_path = file_path
         file.file_path = to_file_io_path(file_path)

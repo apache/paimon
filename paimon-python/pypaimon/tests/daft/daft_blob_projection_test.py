@@ -55,6 +55,7 @@ class _FakeFile:
     write_cols: Optional[List[str]]
     first_row_id: Optional[int]
     row_count: int
+    physical_columns: Optional[List[str]] = None
 
 
 class BlobCoveringFilesTest(unittest.TestCase):
@@ -83,6 +84,12 @@ class BlobCoveringFilesTest(unittest.TestCase):
         got = self.call(files, ["id", "name"])
         self.assertIsNotNone(got)
         self.assertEqual([f.file_name for f in got], ["data-a.parquet", "data-b.parquet"])
+
+    def test_implicit_projection_uses_resolved_columns_without_changing_write_cols(self):
+        files = self._files(("data-a.parquet", None, 0, 4, ["id"]), ("data-a.blob", ["content"], 0, 4))
+        self.assertEqual(self.call(files, ["id"]), [files[0]])
+        self.assertIsNone(self.call(files, ["missing"]))
+        self.assertIsNone(files[0].write_cols)
 
     def test_blob_column_projected_returns_none(self):
         files = self._files(

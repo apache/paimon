@@ -265,6 +265,7 @@ class ManifestFileManager(ManifestFileReader):
             buffer, early_entry_filter, partition_filter,
             self.partition_keys_fields)
 
+        physical_columns = {}
         for record, partition, prefix_filtered in records:
             if not prefix_filtered and early_entry_filter is not None:
                 try:
@@ -295,6 +296,8 @@ class ManifestFileManager(ManifestFileReader):
                 file_schema = self.table.table_schema
             else:
                 file_schema = self.table.schema_manager.get_schema(schema_id)
+            if file_dict.get('_WRITE_COLS') is None and schema_id not in physical_columns:
+                physical_columns[schema_id] = [field.name for field in data_file_fields(file_schema)]
             fields = self._get_value_stats_fields(file_dict, file_schema)
             value_dict = dict(file_dict['_VALUE_STATS'])
             value_stats = SimpleStats(
@@ -339,7 +342,9 @@ class ManifestFileManager(ManifestFileReader):
                 value_stats_cols=file_dict.get('_VALUE_STATS_COLS'),
                 external_path=file_dict.get('_EXTERNAL_PATH'),
                 first_row_id=file_dict['_FIRST_ROW_ID'] if '_FIRST_ROW_ID' in file_dict else None,
-                write_cols=file_dict['_WRITE_COLS'] if '_WRITE_COLS' in file_dict else None,
+                write_cols=file_dict.get('_WRITE_COLS'),
+                physical_columns=(file_dict['_WRITE_COLS'] if file_dict.get('_WRITE_COLS') is not None
+                                  else physical_columns[schema_id]),
                 write_cols_sequences=file_dict.get(
                     '_WRITE_COLS_SEQUENCES'),
             )

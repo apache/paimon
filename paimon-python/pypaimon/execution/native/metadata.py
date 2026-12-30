@@ -61,16 +61,6 @@ class _SnapshotCommit(SnapshotCommit):
 
 
 class RustTableMetadata(TableMetadataReader):
-    def file_layout(self, schema_id):
-        from pypaimon.schema.data_types import DataField
-        layout = self._table._native_table()._file_layout(schema_id)
-        fields = {field['name']: DataField.from_dict(field) for field in layout['fields']}
-        return ([fields[name] for name in layout['keys']],
-                [fields[name] for name in layout['values']], fields)
-
-    def data_file_fields(self, schema_id):
-        return self.file_layout(schema_id)[1]
-
     def data_file_path(self, entry):
         return entry.file.external_path or entry.file.logical_path or entry.file.file_path
 
@@ -84,9 +74,7 @@ class RustTableMetadata(TableMetadataReader):
         return _SnapshotCommit(self._table._native_table())
 
     def bind_split_stats(self, splits, snapshot_id):
-        """Bind retained stats by field ID without reading another manifest."""
-        from pypaimon.execution.native.manifest import bind_file_stats
-        bind_file_stats(self._table, (file for split in splits for file in split.files))
+        # Split metadata already carries the file's typed bounds.
         return ()
 
     def snapshot_manager(self):

@@ -32,6 +32,7 @@ class _DataSplit(DataSplit):
 
     def __init__(self, table, split):
         self._source = split
+        self._table = getattr(table, "_native", None)
         self._key_fields = table.trimmed_primary_keys_fields
         self._partition_fields = table.partition_keys_fields
         self._bucket = split.bucket()
@@ -75,7 +76,7 @@ class _DataSplit(DataSplit):
 
     @cached_property
     def _files(self):
-        return [data_file(f, self._key_fields, self.bucket_path) for f in self._source.data_files()]
+        return [data_file(f, self._key_fields, self.bucket_path) for f in self._source.data_files(self._table)]
 
 
 def from_native_split(table, native):

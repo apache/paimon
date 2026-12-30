@@ -442,7 +442,6 @@ def _blob_native_covering_files(
     task_columns: list[str],
     blob_column_names: set[str],
     partition_keys: list[str],
-    data_file_fields=None,
 ) -> list[DataFileMeta] | None:
     """Return the parquet files that can serve a blob-table split via Daft's
     native reader, or ``None`` if the split must use the pypaimon fallback.
@@ -463,16 +462,10 @@ def _blob_native_covering_files(
     if projected & set(blob_column_names):
         return None
 
-    layouts = {}
     covering: list[DataFileMeta] = []
     for f in files:
         name = f.file_name
-        if f.write_cols is None and data_file_fields is not None:
-            if f.schema_id not in layouts:
-                layouts[f.schema_id] = {field.name for field in data_file_fields(f.schema_id)}
-            write_cols = layouts[f.schema_id]
-        else:
-            write_cols = set(f.write_cols or [])
+        write_cols = set(f.write_cols if f.write_cols is not None else f.physical_columns or [])
         carried = write_cols & projected
         if name.endswith((".blob", ".video")) or ".vector." in name:
             if carried:
@@ -962,7 +955,6 @@ class PaimonDataSource(DataSource):
             task_columns,
             blob_column_names,
             self._table.partition_keys,
-            self._table.metadata_reader().data_file_fields,
         )
 
     @staticmethod

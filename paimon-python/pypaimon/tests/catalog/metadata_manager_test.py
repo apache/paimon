@@ -97,10 +97,15 @@ def test_native_implicit_value_fields_use_file_schema(tmp_path):
     table = _write_table(tmp_path, data, options={
         "row-tracking.enabled": "true", "data-evolution.enabled": "true",
         "data-evolution.write-cols-optimization.enabled": "true"})
-    fields = table.metadata_reader().data_file_fields(table.schema().id)
-    assert [field.name for field in fields] == ["id"]
     files = table.manifest_file_reader().read_snapshot(table.latest_snapshot(), drop_stats=False)
     values = next(entry.file for entry in files if entry.file.write_cols is None)
+    assert values.physical_columns == ["id"]
+    split, = table.new_read_builder().new_scan().plan().splits()
+    base = next(file for file in split.files if file.write_cols is None)
+    assert base.physical_columns == ["id"]
+    raw = next(entry.file for entry in table._native_table().read_snapshot_entries(
+        table._native_table().latest_snapshot()) if entry.file.write_cols is None)
+    assert values.value_stats_cols == raw.value_stats_cols
     assert [field.name for field in values.value_stats.min_values.fields] == ["id"]
     assert values.value_stats.min_values.get_field(0) == 1
 
@@ -113,10 +118,10 @@ def test_native_layout_uses_each_files_schema_version(tmp_path):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     catalog.alter_table("db.t", [SchemaChange.add_column("v", AtomicType("INT"))], False)
     current = catalog.get_table("db.t")
-    metadata = current.metadata_reader()
-    assert [f.name for f in metadata.data_file_fields(original.schema().id)] == ["id"]
-    assert [f.name for f in metadata.data_file_fields(current.schema().id)] == ["id", "v"]
-    entry, = current.manifest_file_reader().read_snapshot(current.latest_snapshot(), drop_stats=False)
+    assert current.schema().id != original.schema().id
+    with patch.object(current.schema_manager, 'get_schema', side_effect=AssertionError("extra schema lookup")):
+        entry, = current.manifest_file_reader().read_snapshot(current.latest_snapshot(), drop_stats=False)
+    assert entry.file.physical_columns == ["id"]
     assert [f.name for f in entry.file.value_stats.min_values.fields] == ["id"]
 
 
@@ -126,7 +131,9 @@ def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
     table = _write_table(tmp_path, pa.table({"id": [1], "v": [5]}), primary_keys=["id"],
                          options={"bucket": "1", "merge-engine": "sparse-update"})
     assert table.field_names == ["id", "v"]
-    assert table.metadata_reader().data_file_fields(table.schema().id) == table.fields + [SpecialFields.SPARSE_UPDATE]
+    entry, = table.manifest_file_reader().read_snapshot(table.latest_snapshot(), drop_stats=False)
+    assert entry.file.physical_columns == ["id", "v", SpecialFields.SPARSE_UPDATE.name]
+    assert entry.file.write_cols is None
 
 
 def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
