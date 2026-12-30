@@ -543,7 +543,7 @@ def test_public_sdk_plan_constructs_from_typed_sources_and_snapshot(table, famil
                    if full_text else isinstance(split, (sdk.IndexVectorSearchSplit, sdk.RawVectorSearchSplit))
                    for split in reconstructed.splits())
         assert not hasattr(reconstructed, 'metadata') and not hasattr(reconstructed, 'snapshot_id')
-        transported = _plan_from_native(table, reconstructed, full_text, False)
+        transported = _plan_from_native(reconstructed, full_text, False)
         # Enumerating the tasks and shipping each source must not unpack index files.
         with patch('pypaimon.execution.native.read.native_search_plan.index_file',
                    side_effect=AssertionError("Decoded index metadata in Python")):

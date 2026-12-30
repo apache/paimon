@@ -350,9 +350,10 @@ def test_mutation_transport_retains_canonical_bucket_and_external_layout(
     selected = QueryAuthSplit(split, grant) if authorized else split
     module = ModuleType('pypaimon_rust.datafusion')
     module.Plan = lambda snapshot_id, splits: SimpleNamespace(snapshot_id=snapshot_id, splits=lambda: splits)
-    module.Split = SimpleNamespace(deserialize=lambda value: deserialize_split_v1(
+    module.Split = SimpleNamespace(deserialize=lambda value, *, schema: deserialize_split_v1(
         value, table.partition_keys_fields, table.trimmed_primary_keys_fields))
-    with patch.dict(sys.modules, {'pypaimon_rust.datafusion': module}):
+    with patch.dict(sys.modules, {'pypaimon_rust.datafusion': module}), \
+            patch.object(table, '_native_table', create=True):
         transported = native_plan(table, Plan([selected], read_plan.snapshot_id)).splits()[0]
     if authorized:
         assert isinstance(transported, QueryAuthSplit)

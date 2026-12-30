@@ -111,6 +111,44 @@ def test_native_implicit_value_fields_use_file_schema(tmp_path):
     assert values.value_stats.min_values.get_field(0) == 1
 
 
+def test_native_split_decodes_partition_and_key_bounds_without_a_table(tmp_path):
+    from pypaimon_rust import Split
+    from pypaimon.execution.native.read.split_adapter import from_native_split
+
+    table = _write_table(tmp_path, pa.table({"pt": [2, 2], "id": [7, 9], "v": ["x", "y"]}),
+                         partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
+    plan = table.new_read_builder().new_scan().plan()
+    with patch.object(type(table), '__getstate__', side_effect=AssertionError("serialized split table")):
+        split, = pickle.loads(pickle.dumps(plan)).splits()
+    wire = split._native_split.serialize()
+    restored = Split.deserialize(wire, schema=table._native_table().schema())
+    for current in (split, pickle.loads(pickle.dumps(split)), from_native_split(restored)):
+        assert vars(current).keys().isdisjoint(("_table", "_key_fields", "_partition_fields"))
+        assert current.partition.to_dict() == {"pt": 2}
+        file, = current.files
+        assert file.min_key.to_dict() == {"id": 7}
+        assert file.max_key.to_dict() == {"id": 9}
+        assert [field.name for field in file.key_stats.min_values.fields] == ["id"]
+
+
+def test_row_id_plan_restores_typed_partition_after_split_edit(tmp_path):
+    from datetime import date
+    from pypaimon.write.row_id_plan import capture_row_id_plan
+
+    day = date(2025, 1, 1)
+    data = pa.table({"id": [7, 9], "pt": pa.array([None, None], pa.int32()), "dt": [day, day]})
+    table = _write_table(tmp_path, data, partition_keys=["dt", "pt"],
+                         options={"row-tracking.enabled": "true", "data-evolution.enabled": "true"})
+    plan = table.new_read_builder().new_scan().plan_all()
+    split, = plan.splits()
+    split.total_buckets = 17
+    routing = pickle.loads(pickle.dumps(capture_row_id_plan(table, plan)))
+    (_, _, restored), = routing.groups
+    assert restored.total_buckets == 17
+    assert restored.partition.values == [day, None]
+    assert restored.partition.to_dict() == {"dt": day, "pt": None}
+
+
 def test_native_layout_uses_each_files_schema_version(tmp_path):
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.schema.schema_change import SchemaChange

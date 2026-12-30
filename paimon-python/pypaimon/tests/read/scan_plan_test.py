@@ -748,8 +748,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(native.new_read_builder.call_count, 5)
 
     def test_plan_keeps_split_and_delays_file_conversion(self):
-        keys = [object()]
-        table = Mock(trimmed_primary_keys_fields=keys, partition_keys_fields=[])
+        table = Mock()
         table.current_branch.return_value = 'main'
         split = Mock()
         split.partition_bytes.return_value = b''
@@ -765,7 +764,7 @@ class PlanTest(unittest.TestCase):
 
         decoded, = result.splits()
         self.assertIs(decoded._native_split, split)
-        self.assertNotIn('_table', vars(decoded))
+        self.assertTrue(vars(decoded).keys().isdisjoint(('_table', '_key_fields', '_partition_fields')))
         self.assertEqual(result.snapshot_id, 3)
         builder.with_row_ranges.assert_called_once_with(((1, 2),))
         split.serialize.assert_not_called()
@@ -773,7 +772,7 @@ class PlanTest(unittest.TestCase):
         with patch('pypaimon.execution.native.read.split_adapter.data_file') as convert:
             self.assertEqual(decoded.files, [convert.return_value])
             split.data_files.assert_called_once_with()
-            convert.assert_called_once_with(split.data_files.return_value[0], keys, split.bucket_path())
+            convert.assert_called_once_with(split.data_files.return_value[0], bucket_path=split.bucket_path())
 
     def test_plan_empty_snapshot_reports_snapshot_id(self):
         for snapshot_id in (None, 7):

@@ -21,28 +21,31 @@ from pypaimon.read import split_serializer
 from pypaimon.utils.path import to_file_io_path
 
 
-def data_file(value, key_fields, bucket_path=None, *, file_path=None, drop_stats=False):
+def data_file(value, key_fields=None, *, bucket_path=None, file_path=None, drop_stats=False):
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
     from pypaimon.table.row.binary_row import BinaryRow
 
-    def stats(raw, fields):
+    def stats(raw, fields=None):
         from pypaimon.schema.data_types import DataField
         columns = raw.fields
         if columns is not None:
             fields = [DataField.from_dict(field) for field in columns]
+        fields = fields or []
         low, high = BinaryRow(raw.min_values, fields), BinaryRow(raw.max_values, fields)
         nulls = raw.null_counts
         return SimpleStats(low, high, None if fields and len(low) and not nulls else nulls)
 
-    value_stats = SimpleStats.empty_stats() if drop_stats else stats(value.value_stats, [])
+    key_stats = stats(value.key_stats, key_fields)
+    key_fields = key_stats.min_values.fields
+    value_stats = SimpleStats.empty_stats() if drop_stats else stats(value.value_stats)
     created = value.creation_time
     file = DataFileMeta(
         value.file_name, value.file_size, value.row_count,
         split_serializer._decode_key(value.min_key, key_fields),
         split_serializer._decode_key(value.max_key, key_fields),
-        stats(value.key_stats, key_fields), value_stats, value.min_sequence_number,
+        key_stats, value_stats, value.min_sequence_number,
         value.max_sequence_number, value.schema_id, value.level, value.extra_files,
         creation_time=None if created is None else Timestamp(round(created.timestamp() * 1000)),
         delete_row_count=value.delete_row_count, embedded_index=value.embedded_index,

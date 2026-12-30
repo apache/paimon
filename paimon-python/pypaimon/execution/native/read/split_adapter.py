@@ -30,10 +30,8 @@ from pypaimon.utils.path import to_file_io_path
 class _DataSplit(DataSplit):
     """Only materialize file metadata when a Python caller inspects it."""
 
-    def __init__(self, table, split):
+    def __init__(self, split):
         self._source = split
-        self._key_fields = table.trimmed_primary_keys_fields
-        self._partition_fields = table.partition_keys_fields
         self._bucket = split.bucket()
         self.raw_convertible = split.raw_convertible()
         self.snapshot_id = split.snapshot_id()
@@ -64,7 +62,9 @@ class _DataSplit(DataSplit):
 
     @cached_property
     def _partition(self):
-        return GenericRowDeserializer.from_bytes(self._source.partition_bytes(), self._partition_fields)
+        from pypaimon.schema.data_types import DataField
+        fields = [DataField.from_dict(field) for field in self._source.partition_fields()]
+        return GenericRowDeserializer.from_bytes(self._source.partition_bytes(), fields)
 
     @cached_property
     def data_deletion_files(self):
@@ -75,14 +75,14 @@ class _DataSplit(DataSplit):
 
     @cached_property
     def _files(self):
-        return [data_file(f, self._key_fields, self.bucket_path) for f in self._source.data_files()]
+        return [data_file(f, bucket_path=self.bucket_path) for f in self._source.data_files()]
 
 
-def from_native_split(table, native):
+def from_native_split(native):
     from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.utils.range import Range
 
-    split = _DataSplit(table, native)
+    split = _DataSplit(native)
     ranges = native.row_ranges()
     if ranges is not None:
         split = IndexedSplit(split, [Range(*r) for r in ranges], native.scores())
@@ -132,7 +132,7 @@ def _captured_split(split):
     return None
 
 
-def plan_split(split, prepare=None):
+def plan_split(split, prepare=None, *, schema=None):
     """Reuse an intact native split. Respect Python edits and outer selectors."""
     # Search and mutation plans can replace the physical file and deletion lists.
     if isinstance(split, _DataSplit) and vars(split).keys().isdisjoint(('_files', '_partition', 'data_deletion_files')):
@@ -140,7 +140,8 @@ def plan_split(split, prepare=None):
         if native is not None:
             return native
     from pypaimon_rust.datafusion import Split
-    return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
+    data = split_serializer.serialize_split_v1(prepare(split) if prepare else split)
+    return Split.deserialize(data, schema=schema)
 
 
 def _native_read_split(split, ranges_use_row_ids, table=None):

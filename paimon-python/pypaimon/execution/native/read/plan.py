@@ -99,9 +99,9 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
 class _NativeSplits:
     """Keep the captured SDK plan until the public, mutable splits are requested."""
 
-    def __init__(self, table, native):
-        self.table = table
+    def __init__(self, native, convert=None):
         self.native = native
+        self.convert = convert
 
     def captured_plan(self, snapshot_id):
         return self.native if self.native.snapshot_id() == snapshot_id else None
@@ -110,24 +110,26 @@ class _NativeSplits:
         # All native splits have file metadata, including format and object
         # splits whose public reader types expose only a path or location.
         from pypaimon.execution.native.read.split_adapter import from_native_split
-        return (from_native_split(self.table, split) for split in self.native.splits())
+        return (from_native_split(split) for split in self.native.splits())
 
     def __call__(self):
-        from pypaimon_rust import TableType
-        from pypaimon.execution.native.read.split_adapter import from_native_split
-        table = self.table
-        splits = self.native.splits()
-        if table.table_type is TableType.FORMAT_TABLE:
-            from pypaimon.execution.native.file_table import format_split
-            return [format_split(table, split) for split in splits]
-        if table.table_type is TableType.OBJECT_TABLE:
-            from pypaimon.table.object.object_split import ObjectSplit
-            return [ObjectSplit(table.file_io, table.location(), split) for split in splits]
-        return [from_native_split(table, split) for split in splits]
+        if self.convert is None:
+            return list(self.explain_splits())
+        return [self.convert(split) for split in self.native.splits()]
 
 
 def _from_native_plan(table, rust_plan) -> Plan:
-    return Plan(_NativeSplits(table, rust_plan), snapshot_id=rust_plan.snapshot_id(),
+    from functools import partial
+    from pypaimon_rust import TableType
+
+    convert = None
+    if table.table_type is TableType.FORMAT_TABLE:
+        from pypaimon.execution.native.file_table import format_split
+        convert = partial(format_split, table)
+    elif table.table_type is TableType.OBJECT_TABLE:
+        from pypaimon.table.object.object_split import ObjectSplit
+        convert = partial(ObjectSplit, table.file_io, table.location())
+    return Plan(_NativeSplits(rust_plan, convert), snapshot_id=rust_plan.snapshot_id(),
                 _native_stats=rust_plan.stats())
 
 
