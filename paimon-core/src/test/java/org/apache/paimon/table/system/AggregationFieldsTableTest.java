@@ -150,6 +150,41 @@ public class AggregationFieldsTableTest extends TableTestBase {
     }
 
     @Test
+    public void testVectorMetricAliasesOnlyOnIndexedColumns() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .primaryKey("id")
+                        .option("bucket", "1")
+                        .option("merge-engine", "aggregation")
+                        .option("deletion-vectors.enabled", "true")
+                        .option("global-index.ivf-flat.index-columns", "embedding,price.usd")
+                        .option("fields.embedding.metric", "cosine")
+                        .option("fields.embedding.distance.metric", "cosine")
+                        .option("fields.embedding.nlist", "64")
+                        .option("fields.price.aggregate-function", "custom")
+                        .option("fields.price.metric", "first")
+                        .option("fields.price.distance.metric", "second")
+                        .option("fields.price.nlist", "third")
+                        .option("fields.price.usd.metric", "fourth")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString())
+                .contains("custom", "first", "second", "third", "fourth");
+        assertThat(rows.get(1).getString(3).toString())
+                .contains(
+                        "fields.price.metric",
+                        "fields.price.distance.metric",
+                        "fields.price.nlist",
+                        "fields.price.usd.metric");
+        assertThat(rows.get(2).getString(2).toString()).isEqualTo("[]");
+        assertThat(rows.get(2).getString(3).toString()).isEqualTo("[]");
+    }
+
+    @Test
     public void testPreserveCustomOptionsWithMatchingSuffixes() throws Exception {
         Schema schema =
                 Schema.newBuilder()

@@ -26,6 +26,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.options.VectorIndexOptions;
 import org.apache.paimon.predicate.LeafPredicateExtractor;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
@@ -54,12 +56,14 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Function;
 
 import static org.apache.paimon.catalog.Identifier.SYSTEM_TABLE_SPLITTER;
@@ -259,11 +263,19 @@ public class AggregationFieldsTable implements ReadonlyTable {
 
         private Iterator<InternalRow> createInternalRowIterator(TableSchema schema) {
             Map<String, String> options = new LinkedHashMap<>(schema.options());
+            Set<String> vectorColumns =
+                    new HashSet<>(VectorIndexOptions.columns(Options.fromMap(schema.options())));
             // Match complete keys because both column names and custom options can contain dots.
             for (DataField field : schema.fields()) {
                 String prefix = CoreOptions.FIELDS_PREFIX + "." + field.name() + ".";
                 for (String option : NON_AGGREGATION_OPTIONS) {
                     options.remove(prefix + option);
+                }
+                // Flat vector options can also be custom aggregate parameters on other fields.
+                if (vectorColumns.contains(field.name())) {
+                    options.remove(prefix + "distance.metric");
+                    options.remove(prefix + "metric");
+                    options.remove(prefix + "nlist");
                 }
             }
 
