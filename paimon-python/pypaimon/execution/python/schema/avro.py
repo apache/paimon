@@ -19,8 +19,14 @@
 
 import pyarrow as pa
 
+_AVRO_NAMESPACE = "org.apache.paimon.avro.generated"
+
 
 def to_avro_type(field_type, field_name, parent_name="record"):
+    return _to_avro_type(field_type, field_name, parent_name, {})
+
+
+def _to_avro_type(field_type, field_name, parent_name, record_suffixes):
     if pa.types.is_integer(field_type):
         signed = pa.types.is_signed_integer(field_type)
         return "int" if field_type.bit_width < 32 or (signed and field_type.bit_width == 32) else "long"
@@ -51,18 +57,35 @@ def to_avro_type(field_type, field_name, parent_name="record"):
     if (pa.types.is_fixed_size_list(field_type) or pa.types.is_list(field_type)
             or pa.types.is_large_list(field_type)):
         element = field_type.value_field
-        items = to_avro_type(element.type, element.name, parent_name)
+        items = _to_avro_type(element.type, element.name, parent_name, record_suffixes)
         if element.nullable and not pa.types.is_fixed_size_list(field_type):
             items = ["null", items]
         return {"type": "array", "items": items}
     if pa.types.is_struct(field_type):
-        return to_avro_schema(field_type, name=f"{parent_name}_{field_name}")
+        return _to_avro_schema(field_type, f"{parent_name}_{field_name}", record_suffixes)
     raise ValueError(f"Unsupported pyarrow type for Avro conversion: {field_type}")
 
 
-def to_avro_schema(pyarrow_schema, name="record", namespace="org.apache.paimon.avro.generated"):
+def to_avro_schema(pyarrow_schema, name="record", namespace=_AVRO_NAMESPACE):
+    return _to_avro_schema(pyarrow_schema, name, {}, namespace)
+
+
+def _to_avro_schema(pyarrow_schema, name, record_suffixes, namespace=_AVRO_NAMESPACE):
+    # Avro ignores the namespace when the record name is already qualified.
+    prefix = f"{namespace}." if namespace and "." not in name else ""
+    full_name = prefix + name
+    # Reserve each record, including the root, before visiting its fields.
+    # Sibling arrays often share the element name "item".
+    if full_name in record_suffixes:
+        suffix = record_suffixes[full_name] + 1
+        while f"{full_name}_{suffix}" in record_suffixes:
+            suffix += 1
+        record_suffixes[full_name] = suffix
+        name = f"{name}_{suffix}"
+    record_suffixes[prefix + name] = 0
+
     fields = []
     for field in pyarrow_schema:
-        avro_type = to_avro_type(field.type, field.name, name)
+        avro_type = _to_avro_type(field.type, field.name, name, record_suffixes)
         fields.append({"name": field.name, "type": ["null", avro_type] if field.nullable else avro_type})
     return {"type": "record", "name": name, "namespace": namespace, "fields": fields}

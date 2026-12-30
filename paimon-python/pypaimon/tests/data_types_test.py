@@ -484,6 +484,71 @@ class DataTypesTest(unittest.TestCase):
 
         self.assertEqual([row["values"] for row in rows], values)
 
+    def test_avro_single_array_keeps_record_name(self):
+        items = pa.list_(pa.struct([('id', pa.int32())]))
+        schema = PyarrowFieldParser.to_avro_schema(pa.schema([('events', items)]))
+        self.assertEqual(schema['fields'][0]['type'][1]['items'][1]['name'], 'record_item')
+
+    def test_avro_single_array_keeps_qualified_record_name(self):
+        items = pa.list_(pa.field("x.batch", pa.struct([("id", pa.int32())])))
+        schema = PyarrowFieldParser.to_avro_schema(
+            pa.schema([("events", items)]), name="batch_1", namespace="batch_1_x")
+        self.assertEqual(schema["fields"][0]["type"][1]["items"][1]["name"], "batch_1_x.batch")
+
+    def test_avro_sibling_arrays_reserve_root_record_name(self):
+        import fastavro
+
+        left = pa.list_(pa.field("x.batch", pa.struct([("id", pa.int32())])))
+        right = pa.list_(pa.field("x.batch", pa.struct([("label", pa.string())])))
+        # Both elements produce batch_1_x.batch. Its first suffix is the root's full name.
+        schema = PyarrowFieldParser.to_avro_schema(
+            pa.schema([("left", left), ("right", right)]), name="batch_1", namespace="batch_1_x")
+        self.assertEqual(fastavro.parse_schema(schema)["name"], "batch_1_x.batch_1")
+
+    def test_avro_sibling_arrays_with_existing_record_name(self):
+        import fastavro
+
+        row = pa.struct([("id", pa.int32())])
+        # The first suffix for a duplicate "item" would collide with item_1.
+        payload = pa.struct([("item_1", row), ("a", pa.list_(row)), ("b", pa.large_list(row))])
+        fastavro.parse_schema(PyarrowFieldParser.to_avro_type(payload, "payload"))
+
+    def test_avro_sibling_arrays_through_parser(self):
+        from io import BytesIO
+
+        import fastavro
+
+        items = pa.list_(pa.struct([("c", pa.int64())]))
+        schema = PyarrowFieldParser.to_avro_schema(pa.schema([("left", items), ("right", items)]))
+        rows = [{"left": [{"c": 1}], "right": [{"c": 2}]}]
+        stream = BytesIO()
+        fastavro.writer(stream, schema, rows)
+        stream.seek(0)
+        self.assertEqual(list(fastavro.reader(stream)), rows)
+
+    def test_avro_sibling_arrays_of_rows(self):
+        import os
+        import tempfile
+
+        import fastavro
+
+        from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
+
+        left = pa.list_(pa.struct([('id', pa.int32())]))
+        right = pa.list_(pa.struct([('label', pa.string())]))
+        data = pa.table({
+            'left_items': pa.array([[{'id': 7}, None], []], type=left),
+            'right_items': pa.array([[{'label': 'a'}], None], type=right),
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'rows.avro')
+            LocalFileIO().write_avro(path, data, compression='null')
+            with open(path, 'rb') as stream:
+                self.assertEqual(list(fastavro.reader(stream)), [
+                    {'left_items': [{'id': 7}, None], 'right_items': [{'label': 'a'}]},
+                    {'left_items': [], 'right_items': None},
+                ])
+
     def test_avro_nested_timestamp_roundtrips_on_non_utc_host(self):
         # A naive TIMESTAMP(0) nested in a ROW or ARRAY must survive a write on
         # a non-UTC host. fastavro converts a naive datetime using the host
