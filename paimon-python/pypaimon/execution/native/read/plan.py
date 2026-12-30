@@ -72,9 +72,8 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False,
     elif request.start_pos_of_this_subtask is not None:
         scan = scan.with_row_position_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
     if bucket_count is not None:
-        return _from_native_plan(table, scan._plan_for_bucket_join(bucket_count))
-    rust_plan = scan.plan_all() if all_files else scan.plan()
-    return _from_native_plan(table, rust_plan)
+        return _from_native_plan(scan._plan_for_bucket_join(bucket_count))
+    return _from_native_plan(scan.plan_all() if all_files else scan.plan())
 
 
 def plan_for_merge(builder):
@@ -83,7 +82,7 @@ def plan_for_merge(builder):
     native = native_builder._configure_native_read_builder(
         native_builder._native_read_builder(builder.table), scan.predicate, scan.limit, None,
         read_type=builder.read_type())
-    return _from_native_plan(builder.table, native.new_scan()._plan_for_merge())
+    return _from_native_plan(native.new_scan()._plan_for_merge())
 
 
 def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None, consumer_id=None):
@@ -98,35 +97,8 @@ def native_stream_scan(table, predicate=None, read_type=None, bucket_filter=None
     return scan
 
 
-class _NativeSplits:
-    """Keep the SDK plan until the public split list is requested."""
-
-    def __init__(self, native, convert=None):
-        self.native = native
-        self.convert = convert
-
-    def captured_plan(self, snapshot_id):
-        return self.native if self.native.snapshot_id() == snapshot_id else None
-
-    def __call__(self):
-        if self.convert is None:
-            return self.native.splits()
-        return [self.convert(split) for split in self.native.splits()]
-
-
-def _from_native_plan(table, rust_plan) -> Plan:
-    from functools import partial
-    from pypaimon_rust import TableType
-
-    convert = None
-    if table.table_type is TableType.FORMAT_TABLE:
-        from pypaimon.execution.native.file_table import format_split
-        convert = partial(format_split, table)
-    elif table.table_type is TableType.OBJECT_TABLE:
-        from pypaimon.table.object.object_split import ObjectSplit
-        convert = partial(ObjectSplit, table.file_io, table.location())
-    return Plan(_NativeSplits(rust_plan, convert), snapshot_id=rust_plan.snapshot_id(),
-                _native_stats=rust_plan.stats())
+def _from_native_plan(rust_plan) -> Plan:
+    return Plan(rust_plan, snapshot_id=rust_plan.snapshot_id(), _native_stats=rust_plan.stats())
 
 
 class NativeTableScan:

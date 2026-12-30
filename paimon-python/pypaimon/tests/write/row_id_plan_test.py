@@ -85,7 +85,7 @@ def test_reused_file_scanner_keeps_the_receiving_projection(table):
 def test_routing_keeps_uninspected_scan_in_rust(table):
     _append(table, [1, 2])
     _append(table, [3])
-    with patch('pypaimon.execution.native.read.plan._NativeSplits.__call__',
+    with patch('pypaimon_rust.Plan.splits',
                side_effect=AssertionError('unexpected split materialization')):
         plan = table.new_read_builder().new_scan().plan_all()
         assert plan.snapshot_id == 2

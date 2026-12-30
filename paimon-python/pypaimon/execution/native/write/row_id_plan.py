@@ -97,8 +97,7 @@ class NativeRowIdPlan:
 
     @cached_property
     def plan(self):
-        from pypaimon.execution.native.read.plan import _NativeSplits
-        return replace(self._template, _splits=_NativeSplits(self._native.plan()))
+        return replace(self._template, _splits=self._native.plan())
 
     def __getstate__(self):
         return dict(_native=self._native, _template=self._template)
@@ -110,9 +109,8 @@ class NativeRowIdPlan:
         return self._native.route_by_bucket(row_ids)
 
     def select(self, row_ids):
-        from pypaimon.execution.native.read.plan import _NativeSplits
         # Workers can select groups without restoring the driver's full scan.
-        return self._template._with_splits(_NativeSplits(self._native.select(row_ids)))
+        return self._template._with_splits(self._native.select(row_ids))
 
     def for_first_row_id(self, first_row_id):
         group = self._native.for_first_row_id(first_row_id)

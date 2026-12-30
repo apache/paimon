@@ -16,10 +16,13 @@
 # under the License.
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 from pypaimon.read.split import PlannedSplit, is_native_split
 from pypaimon.read.scan_stats import ScanStats
+
+if TYPE_CHECKING:
+    from pypaimon_rust import Plan as NativePlan
 
 
 def resolve_read_input(splits):
@@ -30,7 +33,7 @@ def resolve_read_input(splits):
 @dataclass(eq=False)
 class Plan:
     """A scan result whose public splits may be materialized on first access."""
-    _splits: Union[List[PlannedSplit], Callable[[], List[PlannedSplit]]]
+    _splits: Union[List[PlannedSplit], 'NativePlan']
     snapshot_id: Optional[int] = field(default=None)
     _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
     _native_stats: Any = field(default=None, repr=False, compare=False)
@@ -43,10 +46,8 @@ class Plan:
 
     def _captured_plan(self):
         """The public list takes precedence once the caller can mutate it."""
-        if callable(self._splits):
-            capture = getattr(self._splits, "captured_plan", None)
-            if capture is not None:
-                return capture(self.snapshot_id)
+        if hasattr(self._splits, 'splits') and self._splits.snapshot_id() == self.snapshot_id:
+            return self._splits
 
     def _read_input(self):
         captured = self._captured_plan()
@@ -61,14 +62,14 @@ class Plan:
     def _row_id_input(self, table):
         # A captured plan is usable until the mutable list escapes. Restricted
         # reads need the per-split grants to validate the requested index keys.
-        if callable(self._splits) and not table.options.query_auth_enabled:
+        if self._captured_plan() is not None and not table.options.query_auth_enabled:
             return self
         return self.splits()
 
     def splits(self) -> List[PlannedSplit]:
-        """Return a mutable list. Native file-store entries are read-only Rust splits."""
-        if callable(self._splits):
-            self._splits = self._splits()
+        """Return a mutable list. Native entries are read-only Rust splits."""
+        if hasattr(self._splits, 'splits'):
+            self._splits = self._splits.splits()
         return self._splits
 
     def stats(self) -> Optional[ScanStats]:
@@ -109,7 +110,7 @@ class Plan:
         if stats is not None:
             counters = stats.planning_counters
             stats = replace(stats, planning_counters=None if counters is None else dict(counters))
-        return replace(self, _splits=splits if callable(splits) else list(splits),
+        return replace(self, _splits=splits if hasattr(splits, 'splits') else list(splits),
                        _scan_stats=stats, _splits_replaced=True)
 
     def __getstate__(self):

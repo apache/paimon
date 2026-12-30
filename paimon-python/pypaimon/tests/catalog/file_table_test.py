@@ -24,6 +24,7 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.table import _native_table
 from pypaimon.filesystem.local_file_io import LocalFileIO
+from pypaimon.read.split import is_native_split, split_partition
 from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
 from pypaimon.execution.native.rust_table import RustTable
@@ -95,10 +96,11 @@ def test_rest_format_table_shares_metadata_and_stages_files(rest_catalog, manage
 
         builder = table.new_read_builder().with_partition_filter({'dt': 'b'})
         splits = pickle.loads(pickle.dumps(builder.new_scan().plan().splits()))
-        assert [split.partition for split in splits] == [{'dt': 'b'}]
-        native = splits[0]._native_split
-        assert splits[0].file_size == native.total_size() > 0
-        assert native.partition() == splits[0].partition
+        split, = splits
+        assert is_native_split(split)
+        assert split.partition() == {'dt': 'b'}
+        file, = split.files()
+        assert file.file_size == split.total_size() > 0
         assert builder.new_read().to_arrow(splits).to_pydict() == {'id': [3], 'dt': ['b']}
         assert requests.call_count == 1
 
@@ -162,9 +164,27 @@ def test_filesystem_format_table_uses_native_splits(tmp_path):
     batch = table.new_batch_write_builder()
     batch.new_commit().commit(_prepare(batch, pa.table({'id': [4]}, schema=schema)))
     builder = table.new_read_builder()
-    split, = builder.new_scan().plan().splits()
-    assert split._native_split is not None
+    plan = builder.new_scan().plan()
+    with patch.object(RustTable, '__getstate__', side_effect=AssertionError('plan retained its table')):
+        plan = pickle.loads(pickle.dumps(plan))
+    assert builder.new_read().to_arrow(plan).to_pydict() == {'id': [4]}
+    split, = plan.splits()
+    assert is_native_split(split)
+    assert split.partition() == {}
     assert builder.new_read().to_arrow([split]).to_pydict() == {'id': [4]}
+
+
+def test_native_format_split_keeps_escaped_partition_uri(tmp_path):
+    data = pa.table({'id': [1], 'pt': ['a/b']})
+    table = _format_table(tmp_path.as_uri(), data.schema, ['pt'])
+    batch = table.new_batch_write_builder()
+    batch.new_commit().commit(_prepare(batch, data))
+    builder = table.new_read_builder()
+    split, = pickle.loads(pickle.dumps(builder.new_scan().plan().splits()))
+    assert split.partition() == {'pt': 'a/b'}
+    file, = split.files()
+    assert '/pt=a%2Fb/' in file.path
+    assert builder.new_read().to_arrow([split]).equals(data)
 
 
 def test_rest_objects_reuse_metadata_and_limit_across_splits(rest_catalog):  # noqa: F811
@@ -176,6 +196,9 @@ def test_rest_objects_reuse_metadata_and_limit_across_splits(rest_catalog):  # n
         table = catalog.get_table('default.t')
         builder = table.new_read_builder()
         splits = builder.new_scan().plan().splits()
+        split, = splits
+        assert is_native_split(split)
+        assert split.files() == []
         root = LocalFileIO._to_file(table.location())
         root.mkdir(parents=True, exist_ok=True)
         (root / 'b').write_bytes(b'data')
@@ -206,8 +229,11 @@ def test_filesystem_object_workers_use_the_planned_directory(tmp_path):
     assert 'test.option' not in view.options()
     assert _native_table(table) is native
     builder = table.new_read_builder().with_filter('length = 3').with_projection(['name']).with_limit(1)
-    splits = builder.new_scan().plan().splits()
-    worker, splits = pickle.loads(pickle.dumps((builder, splits)))
+    plan = builder.new_scan().plan()
+    with patch.object(type(table.file_io), '__getstate__', side_effect=AssertionError('plan retained FileIO')):
+        plan = pickle.loads(pickle.dumps(plan))
+    worker, splits = pickle.loads(pickle.dumps((builder, plan.splits())))
+    assert len(splits) == 1 and is_native_split(splits[0])
     assert _native_table(worker.table) is not native
     # Enumeration is deferred to the worker, even when the catalog entry is gone.
     catalog.drop_table('default.t')
@@ -234,7 +260,7 @@ def test_format_filter_projection_and_empty_overwrite(tmp_path):
     overwrite.new_commit().commit(_prepare(overwrite, data.slice(0, 0)))
     read = table.new_read_builder()
     split, = read.new_scan().plan().splits()
-    assert split.partition == {'pt': None}
+    assert split_partition(split).to_dict() == {'pt': None}
     assert read.new_read().to_arrow([split]).to_pydict() == {'id': [3], 'pt': [None], 'value': ['c']}
     assert read.new_read().to_arrow([]).schema == read.arrow_schema()
 
@@ -265,7 +291,7 @@ def test_catalog_backend_owns_splits_and_commit_messages(rest_catalog):  # noqa:
         native.new_batch_write_builder().overwrite().new_commit().commit(empty)
     splits = other.new_read_builder().new_scan().plan().splits()
     assert len(splits) == 1
-    with pytest.raises(ValueError, match='native table'):
+    with pytest.raises(TypeError, match='SplitSerializer.*FormatDataSplit'):
         native.new_read_builder().new_read().to_arrow(splits)
 
 
@@ -330,7 +356,8 @@ def test_format_default_partition_filter(tmp_path, value):
         assert entry.spec == {'pt': 'NA'}
         assert entry.file_count == entry.record_count == -1
         split, = reader.new_scan().plan().splits()
-        assert split.partition == {'pt': None}
+        assert split.partition() == {'pt': 'NA'}
+        assert split_partition(split).to_dict() == {'pt': None}
         assert reader.new_read().to_arrow([split]).to_pydict() == {'id': [2], 'pt': [None]}
     if value == 'x':
         assert not table.new_read_builder().with_filter("pt = 'NA'").new_scan().plan().splits()

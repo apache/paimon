@@ -29,6 +29,8 @@ from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.projection import extract_array, reader_adapter
+from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
+from pypaimon.execution.python.table.object.object_split import ObjectSplit
 from pypaimon.read.read_type import OutputProjection, project_read_type
 from pypaimon.read.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
@@ -660,15 +662,12 @@ def test_reader_setup_failure_propagates_before_batches(ordered):
     native.assert_called_once()
 
 
-def test_reader_rejects_unplanned_directory_splits_before_starting_core():
-    from pypaimon.table.format.format_data_split import FormatDataSplit
-
+@pytest.mark.parametrize('split', [FormatDataSplit('data.parquet', 1), ObjectSplit(Mock(), 'objects')])
+def test_reader_rejects_python_directory_splits_before_starting_core(split):
     read = _table_read()
-    splits = [mock_native_split(), FormatDataSplit('data.parquet', 1)]
     with patch('pypaimon.execution.native.read.table_read.native_read') as native:
-        with pytest.raises(ValueError, match='planned by the native table'):
-            NativeTableRead(read).read_batches(
-                splits, parallelism=2)
+        with pytest.raises(TypeError, match=f'SplitSerializer.*{type(split).__name__}'):
+            NativeTableRead(read).read_batches([mock_native_split(), split], parallelism=2)
     native.assert_not_called()
 
 

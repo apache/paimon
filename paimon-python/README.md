@@ -298,14 +298,19 @@ and Object tables. Copies share the Rust catalog client and FileIO. To use
 Python execution, create a separate catalog with `native.enabled=false`.
 
 Use the same read builder for all three table types. Pass the plan directly to
-the reader or call `plan.splits()` to distribute work across readers. Native
-file-store scans return read-only `pypaimon_rust.Split` objects. Use
-`split.files()` for paths and sizes, `split.data_files()` for full metadata,
-and `split.row_ranges()` for inclusive range pairs. A full split has no ranges.
-Use `split.row_count()` for selected or physical rows and `split.merged_row_count()`
-for the logical count when known. To change the selection, plan with
-`with_row_ranges()` or replace entries in the split list. Python execution
-continues to use Python split objects.
+the reader or call `plan.splits()` to distribute work across readers.
+All native scans return read-only `pypaimon_rust.Split` objects. Python
+execution continues to use Python split objects.
+
+- For file-store tables, use `split.files()` for paths and sizes,
+  `split.data_files()` for full metadata and `split.row_ranges()` for inclusive
+  range pairs. A full split has no ranges. Use `split.row_count()` for selected
+  or physical rows and `split.merged_row_count()` for the logical count when known.
+- For Format tables, `split.files()[0]` provides the file's `path` and `file_size`.
+  `split.partition()` returns the partition spec with the configured default
+  name for nulls. The reader returns null values for those partitions.
+- For Object tables, the split captures the directory. `split.files()` is empty
+  because the reader lists objects when it runs.
 
 Object tables are read-only. Format tables stage files until the batch
 committer publishes them. Transfer prepared messages between workers with
@@ -544,11 +549,12 @@ explanation = builder.explain()
 print(explanation.native_planned)
 ```
 
-For file-store tables, pass the plan directly to `to_arrow()`,
-`to_arrow_batch_reader()` or `to_iterator()`. Native execution can then read
-and pickle the plan without building a Python object for each split.
-All three methods also accept `plan.splits()`. If you change the returned list
-or narrow an indexed split's row ranges, subsequent reads use those selections.
+Pass the plan directly to `to_arrow()`, `to_arrow_batch_reader()` or
+`to_iterator()`. Native execution can then read and pickle the plan without
+building a Python object for each split. All three methods also accept
+`plan.splits()`. Changes to the returned list apply to subsequent reads of
+that plan. For row-range selection on file-store tables, use
+`with_row_ranges()` before planning.
 
 The catalog selects the planner. A native planning error propagates to the caller.
 Native plans preserve `plan.snapshot_id`

@@ -154,17 +154,21 @@ def test_python_captured_routing_pickle_and_complete_group_scope(captured):
 def test_routing_is_arrow_transport_and_never_replays_python(captured, operation):
     core = Mock()
     core.snapshot_id.return_value = 7
-    expected = (Plan([], 7) if operation == 'select' else pa.array([10, 20], type=pa.int64()))
+    expected = Mock() if operation == 'select' else pa.array([10, 20], type=pa.int64())
+    if operation == 'select':
+        expected.snapshot_id.return_value = 7
+        expected.splits.return_value = []
     getattr(core, operation).return_value = expected
     execution = NativeRowIdPlan(captured.plan, core)
     captured = replace(captured, _execution=execution)
     source = pa.chunked_array([pa.array([12], type=pa.int32()), pa.array([20], type=pa.int32())])
-    with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')), \
-            patch('pypaimon.execution.native.read.plan._NativeSplits.__call__', return_value=[]) as decode:
+    with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')):
         actual = getattr(captured, operation)(source)
-        decode.assert_not_called()
         if operation == 'select':
-            assert actual == expected
+            assert actual._captured_plan() is expected
+            expected.splits.assert_not_called()
+            assert actual == Plan([], 7)
+            expected.splits.assert_called_once_with()
             assert actual._scan_stats is not captured.plan._scan_stats
             assert actual._scan_stats == captured.plan._scan_stats
             assert actual.stats().entries_total == 17
@@ -173,7 +177,6 @@ def test_routing_is_arrow_transport_and_never_replays_python(captured, operation
     transported = getattr(core, operation).call_args.args[0]
     assert transported.type == pa.int64()
     assert transported.to_pylist() == [12, 20]
-    assert decode.call_count == int(operation == 'select')
     failure = PermissionError('injected Core routing error')
     getattr(core, operation).side_effect = failure
     with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')):

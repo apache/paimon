@@ -65,7 +65,7 @@ def test_iterator_uses_the_plan_until_its_split_list_is_exposed(table):
     builder = table.new_read_builder().with_projection(['id'])
     plan = builder.new_scan().plan()
     reader = builder.new_read()
-    with patch('pypaimon.execution.native.read.plan._NativeSplits.__call__',
+    with patch('pypaimon_rust.Plan.splits',
                side_effect=AssertionError('materialized the captured plan')):
         assert sorted(row.get_field(0) for row in reader.to_iterator(plan)) == [1, 2]
     plan.splits().clear()

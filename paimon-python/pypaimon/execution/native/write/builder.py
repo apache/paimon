@@ -176,8 +176,8 @@ def plan_row_id_rewrite(table, messages, snapshot):
         plan = commit.plan_row_id_rewrite(converted, _native_snapshot(snapshot))
     if plan is None:
         return None
-    groups = [RowIdRewriteGroup(group.columns, _from_native_plan(table, group.staged),
-                                _from_native_plan(table, group.current)) for group in plan.groups]
+    groups = [RowIdRewriteGroup(group.columns, _from_native_plan(group.staged),
+                                _from_native_plan(group.current)) for group in plan.groups]
     return RowIdRewritePlan(plan.remaining_messages, plan.rewritten_file_count, groups)
 
 

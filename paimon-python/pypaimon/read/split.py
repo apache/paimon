@@ -54,7 +54,7 @@ class Split(ABC):
     """
     Base interface for Split following Java's org.apache.paimon.table.source.Split.
 
-    Python execution uses this interface. Native file-store scans return pypaimon_rust.Split.
+    Python file-store scans use this interface. Native scans return pypaimon_rust.Split.
     """
 
     @property

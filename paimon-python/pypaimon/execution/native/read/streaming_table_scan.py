@@ -27,7 +27,6 @@ class StreamTableScan:
 
     def __init__(self, table, predicate=None, read_type=None, poll_interval_ms=1000,
                  bucket_filter=None, consumer_id=None):
-        self.table = table
         self._scan = native_stream_scan(
             table, predicate=predicate, read_type=read_type,
             bucket_filter=bucket_filter, consumer_id=consumer_id)
@@ -68,7 +67,7 @@ class StreamTableScan:
         if native_plan is None:
             return None
         try:
-            plan = _from_native_plan(self.table, native_plan)
+            plan = _from_native_plan(native_plan)
             self._check_generation(generation)
             return plan
         except Exception:

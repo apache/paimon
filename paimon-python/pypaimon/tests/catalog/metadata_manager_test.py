@@ -293,7 +293,7 @@ def test_explain_expands_splits_only_for_details(tmp_path):
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30]}))
     builder = table.new_read_builder()
-    with patch('pypaimon.execution.native.read.plan._NativeSplits.__call__',
+    with patch('pypaimon_rust.Plan.splits',
                side_effect=AssertionError("materialized Python splits")):
         result = builder.explain()
     expected = summarize_splits([python_split(s) for s in builder.new_scan().plan().splits()])
@@ -361,7 +361,7 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     builder = table.new_read_builder()
     plan = builder.new_scan().with_row_ranges([Range(0, 1)]).plan()
     reader = builder.new_read()
-    with patch('pypaimon.execution.native.read.plan._NativeSplits.__call__',
+    with patch('pypaimon_rust.Plan.splits',
                side_effect=AssertionError("materialized Python splits")):
         restored = pickle.loads(pickle.dumps(plan))
         assert reader.to_arrow(restored)["id"].to_pylist() == [10, 20]

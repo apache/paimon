@@ -36,12 +36,6 @@ def native_split_from_python(split, *, ranges_use_row_ids=None, table=None):
     only its row ranges to perform the physical read. File slices need the
     reader's tracking mode to map their local offsets to those ranges.
     """
-    from pypaimon.table.format.format_data_split import FormatDataSplit
-    from pypaimon.table.object.object_split import ObjectSplit
-    if isinstance(split, (FormatDataSplit, ObjectSplit)):
-        if split._native_split is None:
-            raise ValueError("Native reads require splits planned by the native table")
-        return split._native_split
     data = split_serializer.serialize_split_v1(
         normalize_file_slices(split, ranges_use_row_ids, table=table), include_scores=False)
     from pypaimon_rust.datafusion import Split as NativeSplit

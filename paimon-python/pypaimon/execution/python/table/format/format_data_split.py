@@ -15,6 +15,17 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.table.object.object_split import ObjectSplit
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
 
-__all__ = ["ObjectSplit"]
+
+@dataclass(frozen=True)
+class FormatDataSplit:
+    """One file and its partition values for the Python Format table reader."""
+
+    file_path: str
+    file_size: int
+    partition: Optional[Dict[str, Any]] = None  # partition column name -> value
+
+    def data_path(self) -> str:
+        return self.file_path

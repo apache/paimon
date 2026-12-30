@@ -117,7 +117,7 @@ def test_task_counts_only_indexed_rows_inside_file_slice(catalog_options, index_
 def test_task_preserves_captured_plan_until_public_split_access(catalog_options):
     provider = CatalogSplitProvider("default.data", dict(catalog_options, **{"native.enabled": True}))
     source = RayDatasource(provider)
-    with patch("pypaimon.execution.native.read.plan._NativeSplits.__call__",
+    with patch("pypaimon_rust.Plan.splits",
                side_effect=AssertionError("materialized Python splits")):
         assert source.estimate_inmemory_data_size() > 0
         task, = source.get_read_tasks(1)
