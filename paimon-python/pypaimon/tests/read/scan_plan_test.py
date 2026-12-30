@@ -765,12 +765,14 @@ class PlanTest(unittest.TestCase):
 
         decoded, = result.splits()
         self.assertIs(decoded._native_split, split)
+        self.assertNotIn('_table', vars(decoded))
         self.assertEqual(result.snapshot_id, 3)
         builder.with_row_ranges.assert_called_once_with(((1, 2),))
         split.serialize.assert_not_called()
         split.data_files.assert_not_called()
         with patch('pypaimon.execution.native.read.split_adapter.data_file') as convert:
             self.assertEqual(decoded.files, [convert.return_value])
+            split.data_files.assert_called_once_with()
             convert.assert_called_once_with(split.data_files.return_value[0], keys, split.bucket_path())
 
     def test_plan_empty_snapshot_reports_snapshot_id(self):

@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import pickle
 from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
@@ -121,8 +122,13 @@ def test_native_layout_uses_each_files_schema_version(tmp_path):
     assert current.schema().id != original.schema().id
     with patch.object(current.schema_manager, 'get_schema', side_effect=AssertionError("extra schema lookup")):
         entry, = current.manifest_file_reader().read_snapshot(current.latest_snapshot(), drop_stats=False)
-    assert entry.file.physical_columns == ["id"]
-    assert [f.name for f in entry.file.value_stats.min_values.fields] == ["id"]
+        split, = current.new_read_builder().new_scan().plan().splits()
+        restored = pickle.loads(pickle.dumps(split))
+        file, = restored.files
+    for metadata in (entry.file, file):
+        assert metadata.physical_columns == ["id"]
+        assert [f.name for f in metadata.value_stats.min_values.fields] == ["id"]
+        assert metadata.value_stats.min_values.get_field(0) == 1
 
 
 def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
