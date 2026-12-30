@@ -20,15 +20,15 @@
 from functools import cached_property
 
 from pypaimon.common.json_util import JSON
-from pypaimon.write.commit_callback import CommitCallbackContext
+from pypaimon.execution.common import commit_rows
+from pypaimon.execution.common.commit import conflict_baseline
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.utils.path import resolve_path
+from pypaimon.write.commit_callback import CommitCallbackContext
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.common.data_file_meta_serializer import serialize_data_file_meta as _file_row
-from pypaimon.execution.common.commit import conflict_baseline
-from pypaimon.execution.common.commit_rows import _index_row, partition_row
+from pypaimon.write.commit_message_serializer import VERSION
 
 
 def validate_file_store_messages(table, messages):
@@ -71,17 +71,11 @@ def to_native_commit_messages(table, messages, *, conflict_check=False):
                 message._validate_target(table)
             if message._native is not None:
                 return message._native
-        baseline = conflict_baseline(message) if conflict_check else message.check_from_snapshot
+        if conflict_check:
+            conflict_baseline(message)
         validate_file_store_messages(table, [message])
-        # A mutable field escaped. Use the current Python metadata without
-        # rebuilding a whole Java message just to parse it again in Rust.
-        return NativeCommitMessage._from_file_rows(
-            partition_row(message, table.partition_keys_fields), message.bucket,
-            tuple([_file_row(file) for file in files] for files in (
-                message.new_files, message.deleted_files, message.changelog_files)),
-            tuple([_index_row(entry.index_file) for entry in entries] for entries in (
-                message.index_adds, message.index_deletes)),
-            total_buckets=message.total_buckets, check_from_snapshot=baseline)
+        body = commit_rows.serialize_commit_message(message, table.partition_keys_fields)
+        return NativeCommitMessage.deserialize(body, version=VERSION)
 
     return [convert(message) for message in messages]
 

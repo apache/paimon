@@ -44,7 +44,7 @@ class CommitMessage(BatchCommitMessage):
     compact_index_deletes: List['IndexManifestEntry'] = field(default_factory=list)
 
     def _serialize(self, partition_fields):
-        from pypaimon.execution.python.write.commit_message_serializer import serialize_commit_message
+        from pypaimon.execution.common.commit_rows import serialize_commit_message
         return serialize_commit_message(self, partition_fields)
 
     def _added_index_count(self):

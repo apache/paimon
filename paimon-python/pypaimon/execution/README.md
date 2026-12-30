@@ -75,7 +75,8 @@ pypaimon/
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
-      commit_rows.py            File increment filtering, partition and index encoding
+      commit.py                 Commit identity, callbacks and file increment filtering
+      commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
       merge_inputs.py           MERGE clauses and source column validation
       pandas_input.py           DataFrame conversion using the writer's column layout
@@ -113,7 +114,7 @@ pypaimon/
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
       write/                    MERGE conditions, row-kind filtering, file writers, commits and updates
-        commit_message_serializer.py Java-compatible commit message encoding
+        commit_message_serializer.py Java v14 commit message decoding
         merge_transform.py      Projection planning and first-match clause evaluation
         merge_assignment.py     Arrow assignment and callable evaluation
       globalindex/              Index file codecs, option translation, readers and writers

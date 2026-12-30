@@ -96,14 +96,13 @@ def _must_not_fallback(commit, method='commit'):
 
 @requires_native
 def test_bulk_filter_keeps_original_messages_and_respects_overrides(tmp_path):
-    from pypaimon.execution.native.write.native_commit import _PreparedMessage
+    from pypaimon.execution.native.write.native_commit import _PreparedMessage, to_native_commit_messages
     from pypaimon.write.table_commit import messages_for_commit
-    from pypaimon_rust.datafusion import CommitMessage as NativeMessage
 
     table = _table(tmp_path)
     message, = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
-    empty = _PreparedMessage.from_native(table, NativeMessage._from_file_rows(
-        message._native.partition(), 0, ([], [], []), ([], []), total_buckets=1, check_from_snapshot=None))
+    native, = to_native_commit_messages(table, [CommitMessage(message.partition, 0, [])])
+    empty = _PreparedMessage.from_native(table, native)
     with patch.object(_PreparedMessage, 'is_empty', side_effect=AssertionError('per-message call')):
         filtered = messages_for_commit(table, [empty, message])
         assert len(filtered) == 1 and filtered[0] is message
@@ -203,7 +202,8 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
     messages = _prepare(table.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
     commit = table.new_batch_write_builder().new_commit()
     try:
-        with patch.object(native_commit, '_file_row', side_effect=AssertionError('serialized')), \
+        with patch('pypaimon.execution.common.commit_rows.serialize_commit_message',
+                   side_effect=AssertionError('serialized')), \
                 patch('pypaimon.write.commit_message_serializer.deserialize_commit_message',
                       side_effect=AssertionError('decoded')):
             from pypaimon.write.commit_message_serializer import serialize_commit_message
@@ -274,7 +274,7 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
 
 
 @requires_native
-def test_native_commit_imports_current_file_rows_without_v14_framing(tmp_path):
+def test_native_commit_rebuilds_python_and_edited_messages_with_java_v14(tmp_path):
     from pypaimon.execution.native.write.native_commit import to_native_commit_messages
     from pypaimon.tests.commit_message_serializer_test import _JAVA_RICH_INDEXED
     from pypaimon.write.commit_message_serializer import deserialize_commit_message, serialize_commit_message
@@ -284,15 +284,17 @@ def test_native_commit_imports_current_file_rows_without_v14_framing(tmp_path):
     file, = message.new_files
     message.deleted_files = [file]
     message.changelog_files = [file]
-    message.index_adds = deserialize_commit_message(_JAVA_RICH_INDEXED, []).index_adds
+    indexed = deserialize_commit_message(_JAVA_RICH_INDEXED, [])
+    message.index_adds = indexed.index_adds
     message.index_deletes = message.index_adds
     message.check_from_snapshot = 7
     message.total_buckets = 5
-    expected = serialize_commit_message(message, [])
-    with patch('pypaimon.execution.python.write.commit_message_serializer.serialize_commit_message',
-               side_effect=AssertionError('unexpected v14 framing')):
-        rebuilt, = to_native_commit_messages(table, [message])
-    assert rebuilt.serialize() == expected
+    with patch.dict(sys.modules, {'pypaimon.execution.python.write.commit_message_serializer': None}):
+        imported, rebuilt = to_native_commit_messages(table, [indexed, message], conflict_check=True)
+        assert imported.serialize() == _JAVA_RICH_INDEXED
+        assert rebuilt.serialize() == serialize_commit_message(message, [])
+    assert rebuilt.total_buckets() == 5
+    assert rebuilt.check_from_snapshot() == 7
 
 
 def _seed(table):

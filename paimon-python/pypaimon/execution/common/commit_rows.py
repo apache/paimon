@@ -15,21 +15,17 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Encode the binary metadata rows shared by the two commit backends."""
+"""Encode Java v14 commit messages and their binary metadata rows for both backends."""
 
 import struct
 from typing import List
 
+from pypaimon.common.binary_io import BinaryWriter, binary_array_header, round_to_word
+from pypaimon.common.data_file_meta_serializer import serialize_data_file_meta
 from pypaimon.index.index_file_meta import IndexFileMeta
-from pypaimon.common.binary_io import binary_array_header, round_to_word
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
-
-
-def partition_row(message, fields):
-    if len(message.partition) != len(fields):
-        raise ValueError('partition arity does not match partition fields')
-    return GenericRowSerializer.to_bytes(GenericRow(list(message.partition), fields))
+from pypaimon.write.commit_message import CommitMessage
 
 
 def _fields(types):
@@ -89,3 +85,41 @@ def _index_row(meta: IndexFileMeta) -> bytes:
     return _row([meta.index_type, meta.file_name, meta.file_size,
                  meta.row_count, dv, meta.external_path, global_meta],
                 _INDEX_FIELDS)
+
+
+def _write_list(writer: BinaryWriter, values, encode):
+    writer.i32(len(values))
+    for value in values:
+        row = encode(value)
+        writer.i32(len(row))
+        writer.take(row)
+
+
+def serialize_commit_message(message: CommitMessage,
+                             partition_fields: List[DataField]) -> bytes:
+    """Return the unframed Java v14 ``CommitMessageSerializer.serialize`` bytes."""
+    writer = BinaryWriter()
+    if len(message.partition) != len(partition_fields):
+        raise ValueError('partition arity does not match partition fields')
+    partition = GenericRowSerializer.to_bytes(GenericRow(list(message.partition), partition_fields))
+    writer.i32(len(partition))
+    writer.take(partition)
+    writer.i32(message.bucket)
+    writer.u8(1 if message.total_buckets is not None else 0)
+    if message.total_buckets is not None:
+        writer.i32(message.total_buckets)
+    for values in (message.new_files, message.deleted_files,
+                   message.changelog_files):
+        _write_list(writer, values, serialize_data_file_meta)
+    for values in (message.index_adds, message.index_deletes):
+        _write_list(writer, values, lambda entry: _index_row(entry.index_file))
+    for values in (message.compact_before, message.compact_after,
+                   message.compact_changelog_files):
+        _write_list(writer, values, serialize_data_file_meta)
+    for values in (message.compact_index_adds, message.compact_index_deletes):
+        _write_list(writer, values, lambda entry: _index_row(entry.index_file))
+    check = message.check_from_snapshot
+    writer.u8(0 if check is None else 1)
+    if check is not None:
+        writer.i64(check)
+    return writer.finish()
