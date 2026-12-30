@@ -587,7 +587,8 @@ Native planning, reading, writing, updating and committing use the matching
 older extensions. Install the companion release when upgrading PyPaimon.
 Filesystem tables and tables opened with `Table.from_path()` keep their resolved
 schema, FileIO and read options across copies. Use `copy()` for table read options.
-Opening a JDBC catalog or calling `FileStoreTable.from_path()` selects Python.
+Set `native.enabled=false` to open a JDBC catalog. Calling
+`FileStoreTable.from_path()` selects Python directly.
 REST tables use `Table.copy_with_resolved_schema()` to preserve the same schema
 and option semantics, including branches whose schemas are catalog-managed.
 Matching REST tables retain the native environment across scans and read-option

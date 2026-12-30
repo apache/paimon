@@ -200,6 +200,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/native/rust_table.py",
             "pypaimon/execution/python/catalog/catalog.py",
             "pypaimon/execution/python/catalog/catalog_context.py",
+            "pypaimon/execution/python/catalog/catalog_factory.py",
             "pypaimon/execution/python/catalog/filesystem_catalog.py",
             "pypaimon/execution/python/catalog/rest_catalog.py",
             "pypaimon/execution/native/catalog/rust_catalog.py",

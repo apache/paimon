@@ -23,6 +23,7 @@ from pypaimon.common.uri_reader import UriReader, UriReaderFactory
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
+from pypaimon.execution.python.catalog.catalog_factory import create_from_context
 from pypaimon.table.row.blob import Blob, BlobDescriptor, BlobViewStruct
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.range import Range
@@ -316,7 +317,6 @@ class BlobViewLookup:
         if catalog_loader is not None and dependency_context is catalog_context:
             catalog = catalog_loader.load()
         else:
-            from pypaimon.catalog.catalog_factory import CatalogFactory
             # A nested external REST table may already carry Read-Via, which makes
             # dependency_read_context() return the original context unchanged. Such
             # a table has no catalog loader, and the REST response is the provenance
@@ -330,8 +330,7 @@ class BlobViewLookup:
                 if not dependency_options.contains(CatalogOptions.METASTORE):
                     dependency_options.set(CatalogOptions.METASTORE, "rest")
                 dependency_context = PythonCatalogContext(dependency_options, dependency_context)
-            catalog = CatalogFactory.create_from_context(
-                dependency_context, config_required=False)
+            catalog = create_from_context(dependency_context, config_required=False)
         return catalog.get_table(identifier)
 
     @staticmethod

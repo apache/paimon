@@ -262,10 +262,9 @@ class CatalogEnvironmentTest(unittest.TestCase):
 
         with mock.patch.dict(
                 CatalogFactory.CATALOG_REGISTRY, {"rest": rest_catalog}):
-            result = CatalogFactory.create_from_context(
-                context, config_required=False)
+            result = CatalogFactory.create_from_context(context)
 
-        rest_catalog.assert_called_once_with(context, config_required=False)
+        rest_catalog.assert_called_once_with(context, config_required=True)
         self.assertIs(result, dependency_catalog)
 
     def test_blob_view_lookup_loads_dependency_catalog(self):
@@ -273,6 +272,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         target = Identifier.create("db", "target")
         context = CatalogContext.create_from_options(Options({
             CatalogOptions.METASTORE.key(): "rest",
+            CatalogOptions.NATIVE_ENABLED.key(): True,
         }))
         original_loader = RESTCatalogLoader(context)
         environment = CatalogEnvironment(
@@ -284,9 +284,8 @@ class CatalogEnvironmentTest(unittest.TestCase):
         dependency_table = mock.sentinel.dependency_table
         dependency_catalog.get_table.return_value = dependency_table
 
-        with mock.patch.object(
-                CatalogFactory,
-                "create_from_context",
+        with mock.patch(
+                "pypaimon.execution.python.catalog.rest_catalog.RESTCatalog",
                 return_value=dependency_catalog) as create_catalog:
             result = BlobViewLookup(table)._load_table(target)
 
@@ -318,10 +317,8 @@ class CatalogEnvironmentTest(unittest.TestCase):
         dependency_table = mock.sentinel.dependency_table
         dependency_catalog.get_table.return_value = dependency_table
 
-        with mock.patch.object(
-                CatalogFactory,
-                "create_from_context",
-                return_value=dependency_catalog) as create_catalog:
+        create_catalog = mock.Mock(return_value=dependency_catalog)
+        with mock.patch.dict(CatalogFactory.CATALOG_REGISTRY, {"rest": create_catalog}):
             result = BlobViewLookup(table)._load_table(target)
 
         dependency_context = create_catalog.call_args.args[0]
@@ -348,17 +345,12 @@ class CatalogEnvironmentTest(unittest.TestCase):
         dependency_table = mock.sentinel.dependency_table
         dependency_catalog.get_table.return_value = dependency_table
 
-        with mock.patch.object(
-                CatalogFactory,
-                "create_from_context",
+        with mock.patch(
+                "pypaimon.execution.python.catalog.filesystem_catalog.FileSystemCatalog",
                 return_value=dependency_catalog) as create_catalog:
             result = BlobViewLookup(table)._load_table(target)
 
-        dependency_context = create_catalog.call_args.args[0]
-        create_catalog.assert_called_once_with(
-            dependency_context, config_required=False)
-        self.assertIs(dependency_context, context)
-        self.assertEqual(dependency_context.options.get(CatalogOptions.METASTORE), "filesystem")
+        create_catalog.assert_called_once_with(context.options, context)
         dependency_catalog.get_table.assert_called_once_with(target)
         self.assertIs(result, dependency_table)
 
@@ -432,44 +424,55 @@ class CatalogEnvironmentTest(unittest.TestCase):
         subprocess.run([sys.executable, '-c', """
 import sys
 import tempfile
+from unittest.mock import patch
 from pypaimon import CatalogFactory
+
+registry = CatalogFactory.CATALOG_REGISTRY
+assert type(registry) is dict
+assert not registry
+with patch.dict(registry, {"rest": lambda context: context}):
+    CatalogFactory.create({"metastore": "rest", "native.enabled": True})
+assert not any(name.startswith(("pypaimon.execution.native", "pypaimon_rust")) for name in sys.modules)
 with tempfile.TemporaryDirectory() as path:
-    catalog = CatalogFactory.create({'warehouse': path})
+    catalog = CatalogFactory.create({"warehouse": path, "native.enabled": False})
     catalog.list_databases()
-assert 'rest' in CatalogFactory.CATALOG_REGISTRY
-assert 'jdbc' in CatalogFactory.CATALOG_REGISTRY
-for module in ('execution.python.rest.api_response', 'catalog.rest.rest_catalog',
-               'catalog.jdbc_catalog', 'execution.python.rest.rest_api'):
+for module in ("execution.python.catalog.rest_catalog", "execution.python.catalog.jdbc_catalog",
+               "execution.python.rest.rest_api"):
     assert 'pypaimon.' + module not in sys.modules, module
 """], cwd=str(Path(__file__).resolve().parents[2]), check=True)
 
-    def test_catalog_registry_exposes_classes_and_respects_overrides(self):
-        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
-        from pypaimon.execution.python.catalog.jdbc_catalog import JdbcCatalog
-        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
+    def test_custom_catalog_receives_the_original_input(self):
+        options = {"metastore": "custom", "native.enabled": True}
+        context = CatalogContext(options)
+        factory = mock.Mock()
+        with mock.patch.dict(CatalogFactory.CATALOG_REGISTRY, {"custom": factory}):
+            self.assertIs(CatalogFactory.create(options), factory.return_value)
+            self.assertIsInstance(factory.call_args.args[0], Options)
+            self.assertEqual(factory.call_args.args[0].to_map(), options)
+            factory.reset_mock()
+            self.assertIs(CatalogFactory.create_from_context(context), factory.return_value)
+            factory.assert_called_once_with(context)
 
-        registry = CatalogFactory.CATALOG_REGISTRY
-        self.assertIs(registry["filesystem"], FileSystemCatalog)
-        self.assertIs(registry.get("rest"), RESTCatalog)
-        self.assertIs(registry.copy()["jdbc"], JdbcCatalog)
-        self.assertIs(dict(registry)["jdbc"], JdbcCatalog)
-        replacement = mock.Mock()
-        with mock.patch.dict(registry, {"filesystem": replacement}):
-            self.assertIs(CatalogFactory.create({}), replacement.return_value)
-        self.assertIs(registry["filesystem"], FileSystemCatalog)
+    def test_filesystem_override_takes_precedence_and_can_be_removed(self):
+        factory = mock.Mock()
+        options = {"native.enabled": True}
+        context = CatalogContext(options)
+        with mock.patch.dict(CatalogFactory.CATALOG_REGISTRY, {"filesystem": factory}):
+            self.assertIs(CatalogFactory.create(options), factory.return_value)
+            self.assertIsInstance(factory.call_args.args[0], Options)
+            factory.reset_mock()
+            CatalogFactory.create_from_context(context)
+            factory.assert_called_once_with(context.options, context)
+        with mock.patch("pypaimon.execution.native.catalog.rust_catalog.RustCatalog.create") as native:
+            self.assertIs(CatalogFactory.create_from_context(context), native.return_value)
+            native.assert_called_once_with(context.options)
 
-    def test_catalog_registry_shallow_copy_is_independent(self):
-        from copy import copy
-
-        registry = CatalogFactory.CATALOG_REGISTRY
-        with mock.patch.dict(registry, {"custom": mock.sentinel.custom}):
-            copied = copy(registry)
-            self.assertIs(copied["custom"], mock.sentinel.custom)
-            copied["custom"] = mock.sentinel.replacement
-            del copied["jdbc"]
-
-            self.assertIs(registry["custom"], mock.sentinel.custom)
-            self.assertIn("jdbc", registry)
+    def test_unknown_catalog_lists_builtins_and_registrations(self):
+        with mock.patch.dict(CatalogFactory.CATALOG_REGISTRY, {"custom": mock.Mock()}):
+            with self.assertRaisesRegex(ValueError, "Unknown catalog identifier: missing") as error:
+                CatalogFactory.create({"metastore": "missing", "native.enabled": False})
+        for name in ("filesystem", "jdbc", "rest", "hive", "custom"):
+            self.assertIn(name, str(error.exception))
 
     def test_catalog_response_type_hints(self):
         from typing import get_type_hints

@@ -67,6 +67,16 @@ def _read(table):
         return sorted(builder.new_read().to_arrow(splits)['id'].to_pylist())
 
 
+def test_native_catalog_delegates_unsupported_metastores_to_rust(tmp_path):
+    pytest.importorskip('pypaimon_rust.datafusion')
+    db = tmp_path / 'catalog.db'
+    options = {'metastore': 'jdbc', 'native.enabled': True, 'warehouse': str(tmp_path),
+               'uri': 'jdbc:sqlite:' + str(db)}
+    with pytest.raises(ValueError, match="Unknown metastore type: 'jdbc'"):
+        CatalogFactory.create(options)
+    assert not db.exists()
+
+
 def test_hive_requires_native_unless_overridden():
     options = {'metastore': 'hive', 'native.enabled': 'false'}
     with patch.dict(CatalogFactory.CATALOG_REGISTRY, {'hive': lambda opts: opts}):
@@ -118,7 +128,7 @@ def test_native_context_uses_the_regular_catalog_constructor(tmp_path):
     options = {'warehouse': str(tmp_path), 'native.enabled': 'true'}
     context = CatalogContext.create_from_options(options)
     with patch('pypaimon_rust.datafusion.PaimonCatalog', wraps=PaimonCatalog) as create:
-        CatalogFactory.create_from_context(context, config_required=False)
+        CatalogFactory.create_from_context(context)
         create.assert_called_once_with(options)
 
 

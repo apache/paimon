@@ -47,7 +47,8 @@ def requires_native(test):
 def _table(tmp_path, mode='append', backend='filesystem', catalog=None):
     options = {'warehouse': str(tmp_path / 'warehouse')}
     if backend == 'jdbc':
-        options.update({'metastore': 'jdbc', 'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
+        options.update({'metastore': 'jdbc', 'native.enabled': False,
+                        'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
     if catalog is None:
         catalog = CatalogFactory.create(options)
         catalog.create_database('default', True)

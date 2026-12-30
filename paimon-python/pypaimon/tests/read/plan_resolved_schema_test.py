@@ -42,7 +42,8 @@ def source(request, tmp_path):
     else:
         options = {'warehouse': str(tmp_path / 'warehouse')}
         if backend == 'jdbc':
-            options.update({'metastore': 'jdbc', 'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
+            options.update({'metastore': 'jdbc', 'native.enabled': False,
+                            'uri': 'jdbc:sqlite:' + str(tmp_path / 'catalog.db')})
         catalog = CatalogFactory.create(options)
     catalog.create_database('default', True)
     schema = pa.schema([('id', pa.int64()), ('value', pa.string())])

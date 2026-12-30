@@ -113,12 +113,18 @@ they do not inherit either backend. Documented public method signatures, default
 paths and supported subclass/instance hooks remain stable. Shared input/result
 contracts include schemas, predicates, plans, splits and commit messages.
 
-The factory selects the built-in filesystem or REST catalog before importing
-its concrete implementation. Both backends share system table routing and
-catalog-managed branch operations. Each backend owns schema validation, table
-construction, partition operations and conversion between catalog models and
-its transport types. JDBC and custom catalog registrations keep their own
-constructors.
+The public factory selects the backend before loading a built-in catalog.
+`CatalogFactory.CATALOG_REGISTRY` is a dictionary of custom registrations.
+An entry overrides the built-in catalog with the same name. Removing the entry
+restores the default selection based on `native.enabled`. Native passes the
+metastore to Rust, which rejects unsupported types. Set `native.enabled=false`
+for JDBC. Python execution handles Python and custom catalog constructors.
+Only its REST client needs `config_required` to reuse resolved options for
+BLOB dependency reads.
+
+Both backends share system table routing and catalog-managed branch operations.
+Each backend owns schema validation, table construction, partition operations
+and conversion between catalog models and its transport types.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK
