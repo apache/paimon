@@ -30,7 +30,7 @@ from pypaimon.globalindex.vector_search_result import (
     DictBasedScoredIndexResult,
 )
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
-from pypaimon.globalindex.full_text_options import (
+from pypaimon.execution.python.globalindex.full_text_options import (
     FULL_TEXT_IDENTIFIER,
     _FULL_TEXT_OPTION_PREFIX,
     NativeFullTextIndexOptions,

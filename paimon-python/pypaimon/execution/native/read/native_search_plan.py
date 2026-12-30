@@ -222,6 +222,16 @@ class NativeScoredResult(DictBasedScoredIndexResult):
     def _id_to_scores(self):
         return self._native_result.row_ids()
 
+    def is_empty(self):
+        return len(self._native_result) == 0 if self._native_result is not None else super().is_empty()
+
+    def top_k(self, k):
+        if self._native_result is None or k < 0:
+            return super().top_k(k)
+        if len(self._native_result) <= k:
+            return self
+        return NativeScoredResult(self._native_result.top_k(k))
+
     def results(self):
         result = super().results()
         # Exposing the mutable bitmap transfers ownership to the Python caller.

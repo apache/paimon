@@ -38,14 +38,13 @@ from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField
 from pypaimon.read.plan import Plan
-from pypaimon.read.push_down_utils import (
+from pypaimon.execution.python.read.push_down import (
     exclude_predicate_with_fields,
-    predicate_for_physical_fields,
-    remove_row_id_filter,
-    trim_and_transform_predicate)
+    has_non_partition_filter,
+    remove_row_id_filter)
+from pypaimon.read.push_down_utils import predicate_for_physical_fields, trim_and_transform_predicate
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
-    has_non_partition_filter,
     normalize_row_ranges, scan_partition_predicate, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
@@ -762,6 +761,7 @@ class FileScanner:
         """
         self.scan_stats = ScanStats()
         plan = self.scan()
+        self.scan_stats.bucket_filter_applied = self._bucket_selector is not None or self.only_read_real_buckets
         plan._scan_stats = self.scan_stats
         return plan, self.scan_stats
 
@@ -1078,7 +1078,7 @@ def validate_chunk_shuffle_compat(
         *, is_primary_key_table, start_pos_of_this_subtask, limit,
         global_index_result, row_ranges, auth_has_non_partition_filter,
         user_predicate, partition_keys) -> None:
-    from pypaimon.read.push_down_utils import _get_all_fields, predicate_matches_physical_names
+    from pypaimon.read.push_down_utils import predicate_field_names, predicate_matches_physical_names
     if is_primary_key_table:
         raise ValueError("chunk_shuffle only supports append tables")
     if start_pos_of_this_subtask is not None:
@@ -1095,7 +1095,7 @@ def validate_chunk_shuffle_compat(
     # the chunk_size contract expected by DataLoader callers.
     if user_predicate is not None:
         partition_keys = set(partition_keys or [])
-        non_partition_fields = _get_all_fields(user_predicate) - partition_keys
+        non_partition_fields = predicate_field_names(user_predicate) - partition_keys
         if non_partition_fields or not predicate_matches_physical_names(user_predicate):
             raise ValueError(
                 "chunk_shuffle predicate must reference only partition keys; "

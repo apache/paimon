@@ -184,7 +184,7 @@ def test_python_full_text_build_delegates_to_common_native_entry(rest_catalog):
 @pytest.mark.parametrize('stop_words', [['paimon', 'apache'], 'paimon;apache'])
 def test_full_text_options_match_python_list_encoding(rest_catalog, option_source, stop_words):
     import json
-    from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+    from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 
     catalog, _ = rest_catalog
     options = {'full-text.stop-words': stop_words, 'full-text.with-position': True}

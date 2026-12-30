@@ -296,7 +296,7 @@ class DataEvolutionFullTextRead(FullTextRead):
                 "pypaimon[full-text]."
             ) from e
 
-        from pypaimon.globalindex.full_text_options import NativeFullTextIndexOptions
+        from pypaimon.execution.python.globalindex.full_text_options import NativeFullTextIndexOptions
 
         writer = FullTextIndexWriter(
             NativeFullTextIndexOptions.from_options(

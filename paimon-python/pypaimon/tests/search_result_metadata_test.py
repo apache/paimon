@@ -82,6 +82,26 @@ def test_metadata_only_skips_final_lookup(docs, batch, projection, indexed):
         assert result["_score"].to_pylist() == sorted(result["_score"].to_pylist(), reverse=True)
 
 
+def test_top_k_keeps_live_scores_and_respects_edited_selection(docs):
+    single = query(docs).select(["id"]).with_score().order_by_score()._for_execution()
+    hits = single._execute_vector(single)
+    assert not hits.is_empty()
+    assert hits.top_k(4) is hits
+    assert hits.top_k(0).is_empty()
+    with pytest.raises(ValueError, match="non-negative"):
+        hits.top_k(-1)
+    best = hits.top_k(2)
+    if is_rust_table(single._table):
+        assert best._native_result.snapshot_id() == hits._native_result.snapshot_id()
+        assert hits._bitmap is best._bitmap is None
+        assert "_id_to_scores" not in vars(hits)
+    assert single._read_global_index_result(best)["id"].to_pylist() == [1, 3]
+    hits.results().remove_all_inplace(best.results())
+    assert single._read_global_index_result(hits.top_k(1))["id"].to_pylist() == [2]
+    hits.results().clear()
+    assert hits.is_empty()
+
+
 @pytest.mark.parametrize("column", ["id", "_ROW_ID"])
 def test_search_uses_current_hits_after_transport_and_bitmap_edits(docs, column, monkeypatch):
     from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
@@ -109,7 +129,7 @@ def test_search_uses_current_hits_after_transport_and_bitmap_edits(docs, column,
         monkeypatch.setattr(live, "results", unexpected)
         monkeypatch.setattr(transported, "results", unexpected)
         monkeypatch.setattr(RoaringBitmap64, "or_", unexpected)
-        monkeypatch.setattr("pypaimon.globalindex.vector_search_result.vector_score_order", unexpected)
+        monkeypatch.setattr("pypaimon.execution.python.read.search.result.vector_score_order", unexpected)
 
     def check(table, rows, scores):
         assert table[column].to_pylist() == [ids[i] if column == "_ROW_ID" else i for i in rows]

@@ -34,8 +34,8 @@ from pypaimon.execution.python.read.auth_support import latest_auth_fields, vali
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
 from pypaimon.execution.python.read.merge_engine_support import (
     raw_read_allowed, validate_read)
-from pypaimon.read.push_down_utils import (
-    exclude_predicate_with_fields, predicate_field_names, rewrite_predicate_indices)
+from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
+from pypaimon.read.push_down_utils import predicate_field_names, rewrite_predicate_indices
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader, AuthMaskingReader, ColumnProjectReader,

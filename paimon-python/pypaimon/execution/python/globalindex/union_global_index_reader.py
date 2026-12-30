@@ -21,11 +21,11 @@ Each visit_* call dispatches to every underlying reader (which returns Future
 internally) and combines the results via OR once all futures complete.
 """
 
-import threading
 from concurrent.futures import Future
 from typing import Callable, List, Optional
 
-from pypaimon.globalindex.global_index_reader import FieldRef, GlobalIndexReader, _completed_future
+from pypaimon.globalindex.global_index_reader import FieldRef, GlobalIndexReader, _collect_futures
+from pypaimon.execution.python.globalindex.futures import map_future
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 
 
@@ -41,40 +41,17 @@ class UnionGlobalIndexReader(GlobalIndexReader):
             ],
             propagate_unsupported: bool = False,
     ) -> 'Future[Optional[GlobalIndexResult]]':
-        futures = [visitor(reader) for reader in self._readers]
+        def combine(results):
+            merged = None
+            for current in results:
+                if current is None:
+                    if propagate_unsupported:
+                        return None
+                else:
+                    merged = current if merged is None else merged.or_(current)
+            return merged
 
-        if not futures:
-            return _completed_future(None)
-
-        all_done = Future()
-        remaining = [len(futures)]
-        lock = threading.Lock()
-
-        def on_done(_):
-            with lock:
-                remaining[0] -= 1
-                if remaining[0] == 0:
-                    try:
-                        result: Optional[GlobalIndexResult] = None
-                        results = [f.result() for f in futures]
-                        for current in results:
-                            if current is None:
-                                if propagate_unsupported:
-                                    all_done.set_result(None)
-                                    return
-                                continue
-                            if result is None:
-                                result = current
-                            else:
-                                result = result.or_(current)
-                        all_done.set_result(result)
-                    except Exception as e:
-                        all_done.set_exception(e)
-
-        for f in futures:
-            f.add_done_callback(on_done)
-
-        return all_done
+        return map_future(_collect_futures([visitor(reader) for reader in self._readers]), combine)
 
     def _union_scalar_futures(
             self, visitor: Callable[[GlobalIndexReader], 'Future[Optional[GlobalIndexResult]]']

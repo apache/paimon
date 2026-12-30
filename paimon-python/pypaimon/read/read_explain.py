@@ -26,7 +26,6 @@ from pypaimon.read.explain_render import render_predicate
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.split import Split
-from pypaimon.read.table_scan import TableScan
 from pypaimon.table.bucket_mode import BucketMode
 
 
@@ -53,7 +52,6 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
     plan, stats = scan.scan_with_stats()
     return _build_explain_result(
         table=builder.table,
-        scan=scan,
         plan=plan,
         stats=stats,
         predicate=builder._predicate,
@@ -64,7 +62,7 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
     )
 
 
-def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStats],
+def _build_explain_result(table, plan, stats: Optional[ScanStats],
                           predicate, projection, limit, verbose: bool) -> ExplainResult:
     """Translate one (Plan, ScanStats) pair into an ExplainResult."""
     captured = plan._captured_plan()
@@ -73,12 +71,14 @@ def _build_explain_result(table, scan: TableScan, plan, stats: Optional[ScanStat
     bucket_mode_str = _safe_bucket_mode(table)
 
     native_planned = stats is None or stats.native_planned
-    if stats is None or native_planned:
-        partition_pruning = bucket_pruning = file_skipping = None
-    else:
-        partition_pruning = _partition_pruning(stats, scan)
-        bucket_pruning = _bucket_pruning(stats, scan)
-        file_skipping = _file_skipping(stats, scan)
+    partition_pruning = bucket_pruning = file_skipping = None
+    if not native_planned:
+        if predicate is not None:
+            if table.partition_keys:
+                partition_pruning = PruningStat(stats.entries_potential_total, stats.entries_after_partition)
+            file_skipping = PruningStat(stats.entries_after_bucket, stats.entries_after_stats)
+        if stats.bucket_filter_applied:
+            bucket_pruning = PruningStat(stats.entries_after_partition, stats.entries_after_bucket)
 
     return ExplainResult(
         table_identifier=str(table.identifier.get_full_name()),
@@ -207,46 +207,6 @@ def _summarize_splits(splits: List[Split]):
         split_size_p95=sz_p95,
         has_auth=plan_has_auth,
     )
-
-
-def _partition_pruning(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
-    if scan.predicate is None:
-        return None
-    table_partition_keys = scan.table.partition_keys or []
-    if not table_partition_keys:
-        return None
-    # ``entries_potential_total`` is the count from manifest-file metadata
-    # (manifest-level pruning has not been applied yet). The "after" side
-    # is everything that survived both manifest-stats and per-entry
-    # partition filters.
-    return PruningStat(
-        before=stats.entries_potential_total,
-        after=stats.entries_after_partition,
-    )
-
-
-def _bucket_pruning(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
-    # Visible whenever the scan applies any bucket-level filtering — the
-    # HASH_FIXED predicate-driven selector OR the POSTPONE_BUCKET
-    # synthetic-bucket skip. Tables with neither (e.g. BUCKET_UNAWARE
-    # append) leave this counter as ``None``.
-    scanner = scan._planner()._file_scanner()
-    if scanner._bucket_selector is None and not scanner.only_read_real_buckets:
-        return None
-    return PruningStat(before=stats.entries_after_partition, after=stats.entries_after_bucket)
-
-
-def _file_skipping(stats: ScanStats, scan: TableScan) -> Optional[PruningStat]:
-    # Captures the funnel between bucket-stage survivors and the entries
-    # that actually feed the split generator. The drop here includes both
-    # predicate-driven file-stats pruning AND structural skips that fire
-    # in ``_filter_manifest_entry`` once a file is fully decoded (most
-    # notably the "do not read level-0 file" rule for DV-enabled PK
-    # tables, which is an LSM-shape decision rather than a predicate
-    # test).
-    if scan.predicate is None:
-        return None
-    return PruningStat(before=stats.entries_after_bucket, after=stats.entries_after_stats)
 
 
 def _safe_bucket_mode(table) -> str:

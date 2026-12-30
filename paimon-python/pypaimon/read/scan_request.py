@@ -18,15 +18,14 @@
 """Captured scan configuration and metadata-only rules shared by backends."""
 
 from dataclasses import dataclass, replace
-from typing import Any, Optional, Sequence, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 import pyarrow as pa
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.push_down_utils import (
-    _get_all_fields,
-    predicate_for_physical_fields, predicate_matches_physical_names,
-    rewrite_predicate_indices, trim_and_transform_predicate, trim_predicate_by_fields)
+    predicate_for_physical_fields, rewrite_predicate_indices, trim_and_transform_predicate,
+    trim_predicate_by_fields)
 from pypaimon.read.scan_distribution import validate_shard, validate_slice
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_array
@@ -137,16 +136,6 @@ class ScanRequest:
     def with_chunk_shuffle(self, seed, chunk_size):
         validate_chunk_shuffle(seed, chunk_size)
         return replace(self, chunk_shuffle=(seed, chunk_size))
-
-
-def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Sequence[str]) -> bool:
-    """Mirror Java ``SnapshotReaderImpl.hasNonPartitionFilter``."""
-    if predicate is None:
-        return False
-    if not predicate_matches_physical_names(predicate):
-        return True
-    partition_keys = set(partition_keys or [])
-    return not _get_all_fields(predicate).issubset(partition_keys)
 
 
 def scan_partition_predicate(table, predicate, partition_predicate):

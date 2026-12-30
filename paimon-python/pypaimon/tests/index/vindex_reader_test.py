@@ -113,11 +113,15 @@ def test_sparse_filter_allows_fewer_hits_than_limit(index_bytes, batch):
         # Row 2 is a live NULL vector. It counts toward the filter's cardinality,
         # but cannot yield a hit; deleted rows 0 and 3 must never be returned.
         results = reader.search(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
+        selections = reader.search_results(queries, 64, _bitmap([1, 2, 4]).serialize(), _options(kind))
+        assert [result.row_ids() for result in selections] == results
         reference = _reference_scores(kind, data, queries)
         assert [sorted(result) for result in results] == [[1, 4]] * len(queries)
         for result, scores in zip(results, reference):
             assert result == pytest.approx({row_id: scores[row_id] for row_id in [1, 4]})
         for selected in ([], [2]):
+            assert reader.search_results(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
+                None] * len(queries)
             assert reader.search(queries, 64, _bitmap(selected).serialize(), _options(kind)) == [
                 None] * len(queries)
         # Filters and options belong to a call, rather than leaking across calls.
@@ -163,6 +167,12 @@ def test_python_reader_uses_core_without_third_party_search(index_bytes, batch):
             else:
                 query = VectorSearch([1., 1.], 64, 'embedding', options=_options(kind))
                 results = [reader.visit_vector_search(query.with_include_row_ids(include)).result()]
+            for result in results:
+                assert not result.is_empty()
+                best = result.top_k(1)
+                assert result._bitmap is best._bitmap is None
+                assert "_id_to_scores" not in vars(result)
+                assert len(best._native_result) == 1
             assert [sorted(result.results()) for result in results] == [[1, 4]] * len(results)
             assert results[0].score_getter()(1) == pytest.approx(reference[1])
         finally:

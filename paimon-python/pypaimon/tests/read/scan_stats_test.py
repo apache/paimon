@@ -292,6 +292,7 @@ def test_stats_are_readonly_and_normal_planning_stays_lightweight(rest_catalog):
         ordinary = table.new_read_builder().new_scan().plan()
         assert ordinary.snapshot_id == 1
     converted = ordinary.stats()
+    assert converted.planning_counters == stats.to_dict()
     assert converted.planning_counters['manifest_entries_read'] == 1
     assert converted.planning_counters['final_files'] == 1
     assert ordinary.stats() is converted

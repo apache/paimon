@@ -28,8 +28,8 @@ from pyarrow import dataset as pyarrow_dataset
 from pypaimon.execution.python.read.predicate import (
     Like, TESTERS, _timestamp_literal_in_field_units, predicate_to_arrow)
 from pypaimon.common.predicate import Predicate, _unwrap_encoded_scalar
-from pypaimon.read.push_down_utils import (
-    predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices)
+from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
+from pypaimon.read.push_down_utils import predicate_field_names, rewrite_predicate_indices
 from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES
 

@@ -26,7 +26,8 @@ from typing import BinaryIO, Dict, List, Mapping, Optional
 
 from pypaimon.execution.python.globalindex.result_entry import ResultEntry
 from pypaimon.schema.data_types import DataType
-from pypaimon.globalindex.vindex_options import native_options, train_sample_ratio, validate_vector_type
+from pypaimon.execution.python.globalindex.vindex.options import (
+    native_options, train_sample_ratio, validate_vector_type)
 
 
 FILE_NAME_PREFIX = "vector"

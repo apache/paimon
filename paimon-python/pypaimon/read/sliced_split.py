@@ -19,12 +19,12 @@
 SlicedSplit wraps a Split with file index ranges for shard/slice processing.
 """
 
-from typing import Dict, List, Tuple
+from typing import Dict, Tuple
 
-from pypaimon.read.split import Split
+from pypaimon.read.split import Split, _SelectedSplit
 
 
-class SlicedSplit(Split):
+class SlicedSplit(_SelectedSplit):
     """
     Wrapper for Split that adds file-level slicing information.
     
@@ -42,56 +42,17 @@ class SlicedSplit(Split):
         data_split: 'Split',
         shard_file_idx_map: Dict[str, Tuple[int, int]],
     ):
-        self._data_split = data_split
+        super().__init__(data_split)
         self._shard_file_idx_map = shard_file_idx_map
-
-    def data_split(self) -> 'Split':
-        return self._data_split
 
     def shard_file_idx_map(self) -> Dict[str, Tuple[int, int]]:
         return self._shard_file_idx_map
-
-    @property
-    def files(self) -> List['DataFileMeta']:
-        return self._data_split.files
-
-    @property
-    def partition(self) -> 'GenericRow':
-        return self._data_split.partition
-
-    @property
-    def bucket(self) -> int:
-        return self._data_split.bucket
 
     @property
     def row_count(self) -> int:
         if not self._shard_file_idx_map:
             return self._data_split.row_count
         return sum(self._get_sliced_file_row_count(file) for file in self.files)
-
-    @property
-    def file_paths(self):
-        return self._data_split.file_paths
-
-    @property
-    def file_size(self):
-        return self._data_split.file_size
-
-    @property
-    def is_streaming(self):
-        return getattr(self._data_split, 'is_streaming', False)
-
-    @property
-    def snapshot_id(self):
-        return self._data_split.snapshot_id
-
-    @property
-    def raw_convertible(self):
-        return self._data_split.raw_convertible
-
-    @property
-    def data_deletion_files(self):
-        return self._data_split.data_deletion_files
 
     def _get_sliced_file_row_count(self, file: 'DataFileMeta') -> int:
         start, end = self._shard_file_idx_map.get(file.file_name, (0, file.row_count))

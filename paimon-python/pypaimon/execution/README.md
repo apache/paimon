@@ -88,6 +88,7 @@ pypaimon/
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
         predicate.py            Row evaluation, statistics pruning and Arrow expressions
+        push_down.py            Arrow filter eligibility and scanner predicate pruning
         arrow_predicate.py      Arrow predicate and transform helpers
         auth_support.py         Resolve access rules and attach them to planned splits
         query_auth_rules.py     Validate schemas and resolve columns required by access rules
@@ -214,6 +215,13 @@ The public adapters wrap the resulting plans and scores in `table/source`.
 Rust assigns scalar prefilters to raw vector splits and recombines them after
 the caller edits or reorders the splits. Rows requested for scoring by any
 split still participate in the search.
+
+The standalone Vindex reader returns Rust selections for Native queries.
+Checking emptiness and selecting the best scored global row IDs keep the
+selection in Rust, including its read snapshot. Once a caller obtains the
+mutable bitmap, future operations use its current contents. Python execution
+owns the paimon-vindex writer options and the full-text SDK metadata codec.
+The public query types share one conversion from global to shard-local row IDs.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
 metadata text and local time conversions stay in `utils`. Python execution
@@ -396,8 +404,10 @@ algorithms.
 The operation protocols do not imply identical backend capabilities. Python
 Data Evolution reads still reject nested ROW field projections supported by
 Rust. `Plan.stats()` is optional: ordinary Python planning returns no counters,
-while Native planning always records lightweight counters. Python's explicit
-`scan_with_stats()` / explain pass collects additional bookkeeping and can
+while Native planning always records lightweight counters. Rust exports them
+together when requested. The Python scanner records bucket filtering in the
+same pass so explain output can use the captured statistics directly.
+Python's explicit `scan_with_stats()` / explain pass collects additional bookkeeping and can
 change planning concurrency, so it is not enabled by ordinary `plan()` calls.
 
 ## Failure and resource boundaries

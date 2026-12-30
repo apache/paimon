@@ -17,8 +17,8 @@
 
 """Vector index queries delegated to the Rust reader."""
 
-from pypaimon.globalindex.global_index_reader import GlobalIndexReader, _completed_future
-from pypaimon.globalindex.vector_search_result import DictBasedScoredIndexResult
+from pypaimon.globalindex.global_index_reader import _BatchVectorReader
+from pypaimon.execution.native.read.native_search_plan import NativeScoredResult
 from pypaimon.globalindex.vindex_input import VindexReaderResources, _filter_bytes
 from pypaimon.execution.native.table import _options_to_native
 
@@ -33,7 +33,7 @@ def create_native_vindex_reader(file_io, index_path, io_metas, options=None):
     return NativeVindexVectorGlobalIndexReader(file_io, index_path, io_metas, options, reader_type)
 
 
-class NativeVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexReader):
+class NativeVindexVectorGlobalIndexReader(VindexReaderResources, _BatchVectorReader):
     """Rust owns vector validation, filtering, query options and scoring."""
 
     def __init__(self, file_io, index_path, io_metas, options, reader_type):
@@ -45,32 +45,11 @@ class NativeVindexVectorGlobalIndexReader(VindexReaderResources, GlobalIndexRead
             index_input, file_path, self._io_meta.file_size,
             _options_to_native(self._options))
 
-    def visit_vector_search(self, vector_search):
-        results = self._run_search(
-            [vector_search.vector],
-            vector_search.limit,
-            vector_search.include_row_ids,
-            vector_search.options,
-        )
-        return _completed_future(results[0])
-
-    def visit_batch_vector_search(self, batch_vector_search):
-        results = self._run_search(
-            batch_vector_search.vectors,
-            batch_vector_search.limit,
-            batch_vector_search.include_row_ids,
-            batch_vector_search.options,
-        )
-        return _completed_future(results)
-
     def _run_search(self, vectors, limit, include_row_ids, query_options):
-        if include_row_ids is not None and include_row_ids.is_empty():
-            return [None] * len(vectors)
-        self._ensure_loaded()
-        results = self._reader.search(
+        results = self._reader.search_results(
             vectors, limit, filter_bytes=_filter_bytes(include_row_ids),
             options=_options_to_native(query_options or {}))
-        return [DictBasedScoredIndexResult(scores) if scores else None for scores in results]
+        return [NativeScoredResult(hit) if hit is not None else None for hit in results]
 
     def vector_metric(self):
         self._ensure_loaded()
