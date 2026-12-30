@@ -77,6 +77,12 @@ class _MergePlan:
     matched_conditions: List[Optional[str]]
 
 
+def prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge):
+    from pypaimon.execution.common.merge_inputs import _prepare_clauses, required_source_columns
+    updates, appends = _prepare_clauses(table, matched, inserts, target_keys, source_keys, self_merge)
+    return updates, appends, required_source_columns(updates, appends)
+
+
 def plan_merge(target_schema, source_columns, on, matched, inserts, read_columns=()):
     from pypaimon.table.special_fields import SpecialFields
 

@@ -81,6 +81,9 @@ class BatchWriteBuilder(WriteBuilder, sink.BatchWriteBuilder):
         return self._new_writer(self.static_partition, restore_snapshot_id=self.restore_snapshot_id)
 
     def new_update(self) -> BatchTableUpdate:
+        """Create a batch updater. Updates cannot use an overwrite builder."""
+        if self.static_partition is not None:
+            raise ValueError('BatchTableUpdate does not support overwrite')
         return BatchTableUpdate(self.table, self.commit_user)
 
     def new_commit(self) -> BatchTableCommit:

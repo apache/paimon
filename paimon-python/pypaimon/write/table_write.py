@@ -22,16 +22,11 @@ import pyarrow as pa
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.table import sink
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
+from pypaimon.execution.common.row_input import batch_callback
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
 if TYPE_CHECKING:
     from ray.data import Dataset
-
-
-def _batch_callback(writer, default):
-    """Keep per-batch hooks only for callers overriding write_arrow_batch."""
-    callback = writer.write_arrow_batch
-    return None if getattr(callback, '__func__', None) is default else callback
 
 
 class TableWrite:
@@ -41,23 +36,14 @@ class TableWrite:
         self._initialize(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
 
     def _initialize(self, table, commit_user, static_partition=None, **options):
-        self._bind(table._write.create_write_execution(table, commit_user, static_partition, **options))
-
-    @classmethod
-    def _from_execution(cls, execution):
-        writer = cls.__new__(cls)
-        writer._bind(execution)
-        return writer
-
-    def _bind(self, execution):
-        self.table = execution.table
-        self.commit_user = execution.commit_user
-        self.static_partition = execution.static_partition
-        self._execution = execution
+        self._execution = table._write.create_write_execution(table, commit_user, static_partition, **options)
+        self.table = self._execution.table
+        self.commit_user = self._execution.commit_user
+        self.static_partition = self._execution.static_partition
 
     def write_arrow(self, data, bucket: Optional[int] = None):
         """Write Arrow data, optionally to a bucket assigned upstream."""
-        callback = _batch_callback(self, TableWrite.write_arrow_batch)
+        callback = batch_callback(self, TableWrite.write_arrow_batch)
         return self._execution.write_arrow(data, bucket, write_batch=callback)
 
     def write_arrow_batch(self, data: pa.RecordBatch, bucket: Optional[int] = None):
@@ -71,7 +57,7 @@ class TableWrite:
         return self._execution.write_row(row)
 
     def write_pandas(self, dataframe):
-        callback = _batch_callback(self, TableWrite.write_arrow_batch)
+        callback = batch_callback(self, TableWrite.write_arrow_batch)
         return self._execution.write_pandas(dataframe, write_batch=callback)
 
     def with_write_type(self, write_cols: List[str]):

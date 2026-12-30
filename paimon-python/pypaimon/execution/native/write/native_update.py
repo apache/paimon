@@ -31,37 +31,37 @@ from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.execution.common.row_input import normalize_row_ids, row_to_named_values, row_update_values, upsert_input
 
 
-def _new_writer(native, commit_user, stream):
-    builder = native.new_stream_write_builder() if stream else native.new_batch_write_builder()
-    return builder.with_commit_user(commit_user).new_update()
-
-
 class ConfiguredUpdate:
-    """Keep the Rust projection independent of each operation's read view and Blob inputs."""
+    """Snapshot the SDK builder once. Only column updates use the projection."""
 
-    def __init__(self, owner, columns):
-        from pypaimon.write.table_update import StreamTableUpdate
-        self.native = _native_table(owner.table)
-        self.commit_user = owner.commit_user
-        self.stream = isinstance(owner, StreamTableUpdate)
-        self.writer = _new_writer(self.native, self.commit_user, self.stream).with_update_type(list(columns))
+    def __init__(self, context, *, base=None, columns=None):
+        self.context = context
+        self.base = context.builder.new_update() if base is None else base
+        self.writer = self.base if columns is None else copy(self.base).with_update_type(list(columns))
         self.columns = self.writer.update_columns
 
+    def matches(self, native, user, stream):
+        return (self.context.native is native and self.context.user == user
+                and self.context.stream == stream)
+
     def __reduce__(self):
-        # Only the public column names travel to workers.
+        # Workers recreate the SDK handle from the public configuration.
         return type(None), ()
 
 
 def _new_update(table, commit_user, columns=None, *, stream=False, plan=None, configured=None):
-    """Bind one Rust updater to the selected snapshot or captured file groups."""
+    """Bind an independent operation to the selected snapshot or captured file groups."""
     native = _native_table(table)
-    if (configured is not None and native is configured.native and commit_user == configured.commit_user
-            and columns == configured.columns and stream == configured.stream):
+    if configured is None or not configured.matches(native, commit_user, stream):
+        from pypaimon.execution.native.write.builder import _WriteContext
+        update = _WriteContext(native, stream, commit_user).builder.new_update()
+    elif columns == configured.columns:
         update = copy(configured.writer)
+        columns = None
     else:
-        update = _new_writer(native, commit_user, stream)
-        if columns is not None:
-            update.with_update_type(columns)
+        update = copy(configured.base)
+    if columns is not None:
+        update.with_update_type(columns)
     if plan is None:
         return _with_snapshot(table, update)
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
@@ -76,11 +76,11 @@ def create_native_update(table, commit_user, columns, *, configured=None, commit
     return NativeTableUpdate(table, writer, commit_identifier)
 
 
-def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None, *, stream=None):
+def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None, *, stream=None, configured=None):
     """Create a core updater sharing one snapshot across incremental calls."""
     if stream is None:
         stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
-    update = _new_update(table, commit_user, stream=stream, plan=plan)
+    update = _new_update(table, commit_user, stream=stream, plan=plan, configured=configured)
     writer = update.new_update_by_row_id(commit_identifier) if stream else update.new_update_by_row_id()
     return NativeTableUpdateByRowId(table, commit_user, commit_identifier, writer)
 
@@ -141,21 +141,24 @@ class NativeShardTableUpdator:
 def create_native_upsert(table, commit_user, data, keys, columns, *, configured=None, stream=False):
     if isinstance(data, (pa.Table, pa.RecordBatch, dict)) and columns != []:
         first = data
+    elif (isinstance(data, (list, tuple)) and data and columns != []
+          and isinstance(data[0], (dict, pa.RecordBatch))):
+        first = data[0]
     else:
         first, data = upsert_input(data, columns)
     writer = _new_update(table, commit_user, columns, configured=configured, stream=stream)
     return NativeTableUpsert(table, writer, keys, data, first)
 
 
-def create_native_predicate_update(table, commit_user, predicate, *, commit_identifier=None):
+def create_native_predicate_update(table, commit_user, predicate, *, commit_identifier=None, configured=None):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
-    writer = _new_update(table, commit_user, stream=commit_identifier is not None)
+    writer = _new_update(table, commit_user, stream=commit_identifier is not None, configured=configured)
     return NativePredicateTableUpdate(writer, native_predicate, commit_identifier)
 
 
-def create_native_delete(table, commit_user, plan=None, *, commit_identifier=None):
-    writer = _new_update(table, commit_user, plan=plan, stream=commit_identifier is not None)
+def create_native_delete(table, commit_user, plan=None, *, commit_identifier=None, configured=None):
+    writer = _new_update(table, commit_user, plan=plan, stream=commit_identifier is not None, configured=configured)
     return NativeTableUpdate(table, writer, commit_identifier)
 
 

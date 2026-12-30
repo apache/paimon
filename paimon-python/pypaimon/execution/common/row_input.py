@@ -28,6 +28,12 @@ from pypaimon.table.row.vector import Vector
 from pypaimon.write.row_input import RowIdInput
 
 
+def batch_callback(writer, default):
+    """Keep per-batch hooks only for callers overriding write_arrow_batch."""
+    callback = writer.write_arrow_batch
+    return None if getattr(callback, '__func__', None) is default else callback
+
+
 def validate_write_columns(write_cols):
     """Validate field selections before changing a live writer's configuration."""
     names = list(write_cols)
@@ -145,6 +151,8 @@ def row_update_values(table, rows, row_ids_by_row, column_names):
 
 def upsert_input(data, update_cols):
     """Inspect one item for dispatch and keep one-shot inputs iterable."""
+    if update_cols == []:
+        raise ValueError('column_names cannot be empty')
     if isinstance(data, pa.Table):
         return data, data
     if isinstance(data, (InternalRow, pa.RecordBatch, dict)):
@@ -157,6 +165,4 @@ def upsert_input(data, update_cols):
             raise ValueError('rows must not be empty.') from None
         if not isinstance(data, (list, tuple)):
             data = chain((first,), items)
-    if update_cols == []:
-        raise ValueError('column_names cannot be empty')
     return first, data

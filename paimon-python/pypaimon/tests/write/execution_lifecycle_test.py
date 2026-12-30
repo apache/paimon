@@ -387,14 +387,14 @@ def test_merge_does_not_construct_python_writer_or_file_index(tmp_path):
     from pypaimon.write.merge_types import WhenMatched, source_col
 
     table = _data_evolution_table(tmp_path)
-    native_table, builder = _core_builder()
+    _, builder = _core_builder()
     expected = [object()]
     builder.new_update.return_value.merge_into.return_value = expected
     encoded_clause = object()
-    with patch('pypaimon.execution.native.write.native_merge_into._native_table',
-               return_value=native_table), \
-            patch('pypaimon.execution.native.write.native_merge_into.encode_merge_clause',
-                  return_value=encoded_clause), \
+    with patch('pypaimon.execution.native.write.native_merge_into._new_update',
+               return_value=builder.new_update.return_value), \
+            patch('pypaimon.execution.native.write.native_merge_into.compile_actions',
+                  return_value=([encoded_clause], [], set())), \
             patch('pypaimon.execution.python.write.table_write.PythonTableWrite.__init__',
                   side_effect=AssertionError('Python writer was constructed')), \
             patch('pypaimon.execution.python.write.row_id_file_index.RowIdFileIndex.from_table',

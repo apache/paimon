@@ -40,7 +40,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.execution.common.merge_inputs import _normalize_on, _prepare_clauses, _validate_source_columns
+from pypaimon.execution.common.merge_inputs import _normalize_on, _validate_source_columns
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
 from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (
@@ -184,14 +184,15 @@ def _prepare(
 
     full_target_field_names = list(table.field_names)
     is_self_merge = _is_self_merge(target, source, target_on_cols, source_on_cols)
-    matched_specs, not_matched_specs = _prepare_clauses(
+    transforms = table._write.merge_transforms()
+    matched_specs, not_matched_specs, required = transforms.prepare_clauses(
         table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge,
     )
     read_columns = tuple(dict.fromkeys(read_columns or ()))
     has_callable = any(
         callable(value) and not isinstance(value, type)
-        for clause in matched_specs
-        for value in clause.spec.values()
+        for clause in when_matched if not clause.delete and clause.update != '*'
+        for value in clause.update.values()
     )
     if read_columns and not has_callable:
         raise ValueError("read_columns requires a callable SET value.")
@@ -212,11 +213,10 @@ def _prepare(
         else:
             source_ds = _normalize_source(source, catalog_options)
             source_names = list(_source_schema_or_raise(source_ds).names)
-    _validate_source_columns(table, source_names, source_on_cols, matched_specs, not_matched_specs)
+    _validate_source_columns(table, source_names, source_on_cols, required)
 
     from pypaimon.schema.data_types import PyarrowFieldParser
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(table.fields)
-    transforms = table._write.merge_transforms()
     plan = transforms.plan_merge(
         full_pa_schema, source_names, dict(zip(target_on_cols, source_on_cols)),
         matched_specs, not_matched_specs, read_columns,

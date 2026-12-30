@@ -33,14 +33,12 @@ def new_commit_user(table):
 def new_writer(table, commit_user, static_partition=None, stream=False,
                restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     from pypaimon.write.table_write import BatchTableWrite, StreamTableWrite
-    execution = create_write_execution(table, commit_user, static_partition, stream,
-                                       restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket,
-                                       bucket_plan=bucket_plan)
     if fixed_bucket:
         from pypaimon.write.postpone_batch_table_write import PostponeFixedBucketBatchTableWrite
-        return PostponeFixedBucketBatchTableWrite._from_execution(execution)
-    writer = StreamTableWrite if stream else BatchTableWrite
-    return writer._from_execution(execution)
+        return PostponeFixedBucketBatchTableWrite(table, commit_user, static_partition, bucket_plan)
+    if stream:
+        return StreamTableWrite(table, commit_user, restore_snapshot_id=restore_snapshot_id)
+    return BatchTableWrite(table, commit_user, static_partition, restore_snapshot_id=restore_snapshot_id)
 
 
 def create_write_execution(table, commit_user, static_partition=None, stream=False, *,
@@ -91,18 +89,19 @@ def predicate_update(request, predicate, assignments, commit_identifier, read_co
     has_array = any(isinstance(value, (pa.Array, pa.ChunkedArray)) for value in assignments.values())
     _validate_predicate_update(request, assignments, read_columns, has_callable, has_array)
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(request, commit_identifier, predicate,
-                             has_callable=has_callable, has_array=has_array)
+    operation = PythonTableUpdate(request, commit_identifier, predicate,
+                                  has_callable=has_callable, has_array=has_array)
+    return operation.update(assignments, read_columns)
 
 
 def predicate_delete(request, predicate, commit_identifier):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(request, commit_identifier, predicate)
+    return PythonTableUpdate(request, commit_identifier, predicate).delete()
 
 
-def row_id_delete(request, commit_identifier):
+def row_id_delete(request, row_ids, commit_identifier):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
-    return PythonTableUpdate(request, commit_identifier)
+    return PythonTableUpdate(request, commit_identifier).delete_by_row_id(row_ids)
 
 
 def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
@@ -129,7 +128,7 @@ def update_columns_by_row_id(operation, table, source, columns):
     return operation.write_columns(table, source, columns)
 
 
-def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, stream=None):
+def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, stream=None, configured=None):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     _authorize_update(table)
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
@@ -147,30 +146,7 @@ def create_row_id_delete(table, precomputed):
 
 def upsert(request, data, upsert_keys, update_cols, *, commit_identifier, configured=None):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
-    from pypaimon.execution.python.write.update_validation import _validate_inputs, _validate_row_inputs
-    import pyarrow as pa
-    from pypaimon.execution.common.row_input import row_to_named_values, upsert_input
-    first, data = upsert_input(data, update_cols)
-    if isinstance(first, pa.RecordBatch):
-        data = pa.Table.from_batches(data)
-    rows = not isinstance(data, pa.Table)
-    if rows:
-        if isinstance(first, dict):
-            from pypaimon.table.row.generic_row import GenericRow
-
-            def named_row(row):
-                unknown = row.keys() - request.table.field_dict.keys()
-                if unknown:
-                    raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
-                return GenericRow(list(row.values()), [request.table.field_dict[name] for name in row]), row
-            data = [named_row(row) for row in data]
-        else:
-            data = [(row, row_to_named_values(row, request.table.fields)) for row in data]
-        for _, values in data:
-            _validate_row_inputs(request, values, upsert_keys, update_cols)
-    else:
-        _validate_inputs(request, data, upsert_keys, update_cols)
-    return PythonTableUpsert(request, data, upsert_keys, update_cols, rows=rows, commit_identifier=commit_identifier)
+    return PythonTableUpsert(request, data, upsert_keys, update_cols, commit_identifier=commit_identifier).upsert()
 
 
 def create_postpone_bucket_planner(table, known_num_buckets=None):
@@ -234,11 +210,12 @@ def build_global_index_drop(request, partition_filter):
     return execute(request, partition_filter)
 
 
-def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier, *, stream):
+def merge_into(table, source, on, when_matched, when_not_matched, commit_user, commit_identifier, *,
+               stream, configured=None):
     from pypaimon.execution.python.write.merge_into import PythonTableMergeInto
     return PythonTableMergeInto(
         table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
-        commit_user=commit_user, commit_identifier=commit_identifier)
+        commit_user=commit_user, commit_identifier=commit_identifier).prepare_commit()
 
 
 def merge_transforms():

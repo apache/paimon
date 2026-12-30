@@ -242,7 +242,7 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
     callback = Mock(return_value=pa.array([11], pa.int32()))
     source = pa.table({'source_id': pa.array([1], pa.int32()), 'value': pa.array([11], pa.int32())})
     public_builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    with patch('pypaimon.execution.native.write.native_merge_into._native_table',
+    with patch('pypaimon.execution.native.write.native_update._native_table',
                return_value=native_table):
         assert public_builder.new_update().merge_into(
             source, on={'id': 'source_id'}, when_matched=[
@@ -456,10 +456,13 @@ def test_ray_preparation_does_not_require_python_datafusion(
         transform = transforms.for_inserts(not_matched, output_schema)
     batch = (pa.table({'s.id': pa.array([1], pa.int32()), 's.value': pa.array([10], pa.int32())})
              if operation == 'insert' else _joined_batch())
+    transform = pickle.loads(pickle.dumps(transform))
     result = transform(batch)
     assert result.schema == output_schema
     assert result.num_rows == batch.num_rows
     assert (matched or not_matched)[0].condition == 's.value > 0'
+    if self_merge:
+        assert any(c.delete for c in transform.clauses) == (operation == 'delete')
 
 
 @pytest.mark.parametrize('operation', ['update', 'delete', 'insert'])

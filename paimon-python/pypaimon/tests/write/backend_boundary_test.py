@@ -28,13 +28,52 @@ from pypaimon.execution.native.write.native_write import NativeBatchTableWrite
 from pypaimon.write.table_write import BatchTableWrite
 
 
-def _table(tmp_path, options=None, *, native=False):
+def _table(tmp_path, options=None, *, native=False, partition_keys=None):
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.create_database('default', True)
     catalog.create_table('default.data', Schema.from_pyarrow_schema(
         pa.schema([('id', pa.int32()), ('value', pa.string())]),
-        options=options or {}), False)
+        options=options or {}, partition_keys=partition_keys or []), False)
     return catalog.get_table('default.data')
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_overwrite_rejects_updates_before_staging(tmp_path, native):
+    table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'},
+                   native=native, partition_keys=['value'])
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.table({'id': pa.array([1, 2], type=pa.int32()), 'value': ['a', 'b']}))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    before = table.latest_snapshot().id
+    files = set(tmp_path.rglob('*.parquet'))
+    for spec in (None, {}, {'value': 'a'}):
+        with pytest.raises(ValueError, match='does not support overwrite'):
+            table.new_batch_write_builder().overwrite(spec).new_update()
+    assert table.latest_snapshot().id == before
+    assert set(tmp_path.rglob('*.parquet')) == files
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('stream', [False, True])
+def test_empty_upsert_projection_rejected_before_consuming_any_input(tmp_path, native, stream):
+    table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=native)
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update().with_update_type([])
+    source = pa.table({'id': pa.array([1], type=pa.int32()), 'value': ['a']})
+
+    def unread():
+        raise AssertionError('consumed rows before validating projection')
+        yield
+
+    for data in (source, source.to_batches()[0], source.to_pylist()[0], unread()):
+        with pytest.raises(ValueError, match='column_names cannot be empty'):
+            update.upsert_by_key(data, ['id'], **({'commit_identifier': 2} if stream else {}))
+    assert table.latest_snapshot() is None
+    assert not list(tmp_path.rglob('*.parquet'))
 
 
 @pytest.mark.parametrize('as_iterator', [True, False])
@@ -82,17 +121,18 @@ def test_update_selection_is_validated_before_modifying_configuration(tmp_path, 
 @pytest.mark.parametrize('stream', [False, True])
 def test_native_update_reuses_projection_until_public_columns_change(tmp_path, stream):
     import pickle
-    from pypaimon.execution.native.write import native_update
+    from pypaimon.execution.native.write import builder as native_builder
 
     table = _table(tmp_path, {'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'}, native=True)
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    with patch.object(native_update, '_new_writer', wraps=native_update._new_writer) as create:
+    with patch.object(native_builder, '_WriteContext', wraps=native_builder._WriteContext) as create:
         update = builder.new_update().with_update_type(['value', 'value'])
         first = table._write.row_update(update, 1).writer
         second = table._write.row_update(update, 2).writer
         assert first is not second
         assert first.update_columns == second.update_columns == ['value']
-        create.assert_called_once()
+        assert update._configured.context is builder._context
+        create.assert_not_called()
         update.update_cols.append('id')
         assert table._write.row_update(update, 3).writer.update_columns is None
         assert first.update_columns == ['value']

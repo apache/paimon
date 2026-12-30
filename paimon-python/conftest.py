@@ -81,14 +81,14 @@ def _track_operations():
     from pypaimon.execution.native.read.plan import NativeTableScan
     from pypaimon.execution.native.read.streaming_table_scan import StreamTableScan
     from pypaimon.execution.native.read.table_read import NativeTableRead
-    from pypaimon.execution.native.write.native_merge_into import NativeTableMergeInto
+    from pypaimon.execution.native.write import native_merge_into
     from pypaimon.execution.native.write.native_update import (
         NativePredicateTableUpdate, NativeTableUpdateByRowId,
         NativeTableUpsert, NativeShardTableUpdator,
     )
     from pypaimon.execution.native.write.native_write import NativeTableWrite
     from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_update import BatchTableUpdate, TableUpdate
+    from pypaimon.write.table_update import BatchTableUpdate, StreamTableUpdate
 
     def prepared(owner, result, *args, **kwargs):
         return result is not None
@@ -110,12 +110,13 @@ def _track_operations():
     _track(NativeTableRead, 'read_batches', 'read', read)
     _track(NativeTableWrite, 'write_arrow_batch', 'write', written)
     _track(builder, 'prepare_commit', 'commit', prepared)
-    _track(TableUpdate, '_update_by_arrow_with_row_id', 'update.row_id', native_row_update)
+    for cls in (BatchTableUpdate, StreamTableUpdate):
+        _track(cls, 'update_by_arrow_with_row_id', 'update.row_id', native_row_update)
     _track(BatchTableUpdate, 'update_by_arrow_batches_with_row_id', 'update.grouped', native_row_update)
     _track(NativePredicateTableUpdate, 'update', 'update.predicate', updated)
     _track(NativeTableUpsert, 'upsert', 'update.upsert', updated)
     _track(NativeTableUpdateByRowId, 'update_columns', 'update.incremental', updated)
-    _track(NativeTableMergeInto, 'prepare_commit', 'update.merge', updated)
+    _track(native_merge_into, 'create_native_merge_into', 'update.merge', updated)
     _track(NativeShardTableUpdator, 'prepare_commit', 'update.shard', updated)
 
 

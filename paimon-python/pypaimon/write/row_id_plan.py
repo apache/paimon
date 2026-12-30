@@ -23,7 +23,7 @@ The selected backend gives Ray workers complete groups from the original snapsho
 
 from dataclasses import dataclass, field
 
-from pypaimon.execution.common.row_id import capture_row_id_plan
+from pypaimon.execution.common.row_id import capture_row_id_plan, for_group, group_plan
 
 __all__ = ['CapturedRowIdPlan', 'capture_row_id_plan']
 
@@ -80,9 +80,7 @@ class CapturedRowIdPlan:
 
     def for_group(self, group):
         """Select by position, accepting a legacy (start, end, split) tuple as well."""
-        if isinstance(group, tuple):
-            return self.for_split(group[2])
-        return CapturedRowIdPlan(self.table, self._execution.for_group(group))
+        return CapturedRowIdPlan(self.table, for_group(self._execution, group))
 
     def for_split(self, split):
         """Keep one complete logical group and its captured snapshot metadata."""
@@ -94,6 +92,4 @@ class CapturedRowIdPlan:
 
     def group_plan(self, start, end):
         """Return complete groups in [start, end) for a single worker."""
-        if not 0 <= start <= end <= len(self):
-            raise IndexError('Row-ID group range out of bounds')
-        return self._execution.group_plan(start, end)
+        return group_plan(self._execution, start, end)

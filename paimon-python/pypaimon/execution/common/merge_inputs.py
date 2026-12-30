@@ -32,12 +32,12 @@ class _NormalizedClause:
     delete: bool = False
 
 
-def prepare_merge(table, source, on, matched, inserts, user, identifier, *, stream):
+def prepare_merge(table, source, on, matched, inserts, user, identifier, *, stream, configured=None):
     from pypaimon.table.table_factory import is_rust_table
     if _is_table_like(source) and is_rust_table(table) != is_rust_table(source):
         raise ValueError('MERGE source and target tables must use the same execution backend')
     return table._write.merge_into(
-        table, source, on, matched, inserts, user, identifier, stream=stream).prepare_commit()
+        table, source, on, matched, inserts, user, identifier, stream=stream, configured=configured)
 
 
 def _validate_clauses(when_matched, when_not_matched, is_self_merge):
@@ -79,8 +79,13 @@ def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_col
     return matched, inserts
 
 
-def _validate_source_columns(source_table, source_names, source_on_cols, matched_specs, not_matched_specs):
+def required_source_columns(matched_specs, not_matched_specs):
     from pypaimon.write.merge_types import SourceColumnRef
+    return {value.column for clause in matched_specs + not_matched_specs
+            for value in clause.spec.values() if isinstance(value, SourceColumnRef)}
+
+
+def _validate_source_columns(source_table, source_names, source_on_cols, required):
 
     if source_names is None:
         # The table reader resolves ON keys. Only these keys may expose metadata to SET.
@@ -90,8 +95,6 @@ def _validate_source_columns(source_table, source_names, source_on_cols, matched
         missing = [name for name in source_on_cols if name not in names]
         if missing:
             raise ValueError(f"'on' columns {missing} missing from source schema {list(source_names)}.")
-    required = {value.column for clause in matched_specs + not_matched_specs
-                for value in clause.spec.values() if isinstance(value, SourceColumnRef)}
     if not required.issubset(names):
         raise ValueError(f"source is missing columns {sorted(required - names)} referenced by SET spec")
 

@@ -65,14 +65,13 @@ def test_execution_selects_catalog_and_respects_explicit_options(tmp_path, monke
 
 
 @pytest.mark.parametrize('method,operation', [
-    ('_update_by_arrow_with_row_id', 'update.row_id'),
+    ('update_by_arrow_with_row_id', 'update.row_id'),
     ('update_by_arrow_batches_with_row_id', 'update.grouped'),
 ])
 def test_row_update_tracking_counts_only_nonempty_native_results(monkeypatch, instrumentation, method, operation):
     from pypaimon.execution.native.write import builder
-    from pypaimon.write.table_update import BatchTableUpdate, TableUpdate
+    from pypaimon.write.table_update import BatchTableUpdate as cls
 
-    cls = TableUpdate if method.startswith('_') else BatchTableUpdate
     monkeypatch.setattr(cls, method, lambda self, messages: messages)
     instrumentation._track_operations()
     update = getattr(cls, method)

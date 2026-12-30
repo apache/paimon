@@ -73,18 +73,51 @@ def _key_predicate(builder, field, values):
 class PythonTableUpsert:
     """Python partition matching, deduplication and file rewriting."""
 
-    def __init__(self, context, data=None, upsert_keys=None, update_cols=None, *, rows=False, commit_identifier=None):
+    def __init__(self, context, data=None, upsert_keys=None, update_cols=None, *, commit_identifier=None):
         self._context = context
         self._identifier = context.commit_identifier if commit_identifier is None else commit_identifier
         self._data = data
         self._upsert_keys = upsert_keys
         self._update_cols = update_cols
-        self._rows = rows
 
     def upsert(self):
-        if self._rows:
-            return self._upsert_rows(self._data, self._upsert_keys, self._update_cols)
-        return self._upsert_arrow(self._data, self._upsert_keys, self._update_cols)
+        from pypaimon.execution.common.row_input import upsert_input
+        from pypaimon.execution.python.write.update_validation import _validate_inputs
+
+        first, data = upsert_input(self._data, self._update_cols)
+        if isinstance(first, pa.RecordBatch):
+            data = pa.Table.from_batches(data)
+        if isinstance(data, pa.Table):
+            _validate_inputs(self._context, data, self._upsert_keys, self._update_cols)
+            groups = self._group_by_partition(data)
+            apply = self._upsert_partition
+        else:
+            groups = self._group_rows_by_partition([self._named_row(row) for row in data])
+            apply = self._upsert_row_partition
+        partition_keys = set(self._context.table.partition_keys)
+        keys = [key for key in self._upsert_keys if key not in partition_keys]
+        columns = self._context.table.field_names if self._update_cols is None else self._update_cols
+        messages = []
+        for spec, items in groups:
+            messages.extend(apply(items, keys, spec, columns))
+        return messages
+
+    def _named_row(self, row):
+        from pypaimon.execution.common.row_input import row_to_named_values
+        from pypaimon.execution.python.write.update_validation import _validate_row_inputs
+        from pypaimon.table.row.generic_row import GenericRow
+
+        table = self._context.table
+        if isinstance(row, dict):
+            unknown = row.keys() - table.field_dict.keys()
+            if unknown:
+                raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
+            values = row
+            row = GenericRow(list(row.values()), [table.field_dict[name] for name in row])
+        else:
+            values = row_to_named_values(row, table.fields)
+        _validate_row_inputs(self._context, values, self._upsert_keys, self._update_cols)
+        return row, values
 
     def _new_row_id_updater(self):
         context = self._context
@@ -111,86 +144,35 @@ class PythonTableUpsert:
             for part_tuple, items in partition_to_items.items()
         ]
 
-    def _upsert_row_partition(
-            self,
-            row_items: List[Tuple[Any, Dict[str, Any]]],
-            upsert_keys: List[str],
-            partition_spec: Dict[str, Any],
-            update_cols: Optional[List[str]],
-    ) -> List[CommitMessage]:
-        context = self._context
-        partition_key_set = set(context.table.partition_keys)
-        match_keys = [k for k in upsert_keys if k not in partition_key_set]
-        input_key_tuples = [
-            tuple(values_by_name[k] for k in match_keys)
-            for _, values_by_name in row_items
-        ]
-        for key_tuple in input_key_tuples:
-            for value in key_tuple:
-                if isinstance(value, Blob):
-                    raise ValueError("Blob values are not supported as upsert keys.")
+    def _match_partition(self, keys, spec, tuples):
+        """Keep the last source position for each key, in input order, for both input formats."""
+        last = {key: i for i, key in enumerate(tuples)}
+        positions = range(len(tuples))
+        if len(last) != len(tuples):
+            logger.warning("Deduplicated input from %d to %d rows in partition %s "
+                           "(kept last occurrence).", len(tuples), len(last), spec)
+            positions = sorted(last.values())
+        ids = self._build_key_to_row_ids_map(keys, spec, set(last))
+        matched, new = [], []
+        for pos in positions:
+            (matched if tuples[pos] in ids else new).append(pos)
+        return matched, new, ids
 
-        row_items, input_key_tuples = self._dedup_row_items_last_write_wins(
-            row_items, input_key_tuples, partition_spec)
-
-        key_to_row_ids = self._build_key_to_row_ids_map(
-            match_keys, partition_spec, set(input_key_tuples)
-        )
-
-        matched_items: List[Tuple[Any, Dict[str, Any]]] = []
-        matched_row_ids: List[List[int]] = []
-        new_items: List[Tuple[Any, Dict[str, Any]]] = []
-        for item, key_tuple in zip(row_items, input_key_tuples):
-            if key_tuple in key_to_row_ids:
-                matched_items.append(item)
-                matched_row_ids.append(key_to_row_ids[key_tuple])
-            else:
-                new_items.append(item)
-
-        commit_messages: List[CommitMessage] = []
-        if matched_items:
-            cols_to_update = (
-                list(update_cols)
-                if update_cols is not None
-                else list(context.table.field_names)
-            )
-            for _, values_by_name in matched_items:
-                require_columns(values_by_name, cols_to_update, "upsert_by_key")
-            commit_messages.extend(self._new_row_id_updater().update_named_rows(
-                [values for _, values in matched_items],
-                matched_row_ids,
-                cols_to_update,
-            ))
-
-        if new_items:
-            commit_messages.extend(self._append_rows(new_items))
-
-        return commit_messages
-
-    @staticmethod
-    def _dedup_row_items_last_write_wins(
-            row_items: List[Tuple[Any, Dict[str, Any]]],
-            input_key_tuples: List[_KeyTuple],
-            partition_spec: Dict[str, Any],
-    ) -> Tuple[List[Tuple[Any, Dict[str, Any]]], List[_KeyTuple]]:
-        key_to_last_idx: Dict[_KeyTuple, int] = {}
-        for i, key_tuple in enumerate(input_key_tuples):
-            key_to_last_idx[key_tuple] = i
-
-        if len(key_to_last_idx) == len(input_key_tuples):
-            return row_items, input_key_tuples
-
-        original_count = len(input_key_tuples)
-        dedup_indices = sorted(key_to_last_idx.values())
-        logger.warning(
-            "Deduplicated input rows from %d to %d in partition %s "
-            "(kept last occurrence).",
-            original_count, len(dedup_indices), partition_spec,
-        )
-        return (
-            [row_items[i] for i in dedup_indices],
-            [input_key_tuples[i] for i in dedup_indices],
-        )
+    def _upsert_row_partition(self, items, keys, spec, columns):
+        tuples = [tuple(values[key] for key in keys) for _, values in items]
+        if any(isinstance(value, Blob) for key in tuples for value in key):
+            raise ValueError("Blob values are not supported as upsert keys.")
+        matched, new, ids = self._match_partition(keys, spec, tuples)
+        messages = []
+        if matched:
+            values = [items[i][1] for i in matched]
+            for row in values:
+                require_columns(row, columns, "upsert_by_key")
+            messages.extend(self._new_row_id_updater().update_named_rows(
+                values, [ids[tuples[i]] for i in matched], list(columns)))
+        if new:
+            messages.extend(self._append_rows([items[i] for i in new]))
+        return messages
 
     def _group_by_partition(
             self, data: pa.Table
@@ -222,103 +204,16 @@ class PythonTableUpsert:
             for part_tuple, indices in partition_to_indices.items()
         ]
 
-    def _upsert_partition(
-            self,
-            partition_data: pa.Table,
-            upsert_keys: List[str],
-            partition_spec: Dict[str, Any],
-            update_cols: Optional[List[str]],
-    ) -> List[CommitMessage]:
-        """
-        Full upsert cycle scoped to a single partition.
-
-        Partition key columns are stripped from *upsert_keys* before matching
-        because all rows within this partition share the same partition values.
-
-        The scan reads partition data in batches and filters against the input
-        key set on-the-fly, so only matching key → _ROW_ID pairs are kept in
-        memory (instead of the entire partition's key set).
-        """
-        context = self._context
-        # Partition columns are constant inside one partition – drop them
-        # from the key set used for matching.
-        partition_key_set = set(context.table.partition_keys)
-        match_keys = [k for k in upsert_keys if k not in partition_key_set]
-
-        # 1. Build the composite key tuple for every input row.
-        key_columns = [partition_data[k].to_pylist() for k in match_keys]
-        input_key_tuples: List[_KeyTuple] = [
-            tuple(col[i] for col in key_columns)
-            for i in range(partition_data.num_rows)
-        ]
-
-        # 2. Deduplicate – keep the LAST occurrence of every repeated key.
-        partition_data, input_key_tuples = self._dedup_last_write_wins(
-            partition_data, input_key_tuples, partition_spec,
-        )
-
-        # 3. Look up candidate rows using key predicates and available indexes,
-        #    keeping only exact input-key matches.
-        key_to_row_ids = self._build_key_to_row_ids_map(
-            match_keys, partition_spec, set(input_key_tuples),
-        )
-
-        # 4. Partition input rows into matched (update) vs unmatched (append).
-        matched_indices: List[int] = []
-        new_indices: List[int] = []
-        for i, key_tuple in enumerate(input_key_tuples):
-            (matched_indices if key_tuple in key_to_row_ids else new_indices).append(i)
-
-        logger.info(
-            "Upserting partition %s: %d matched, %d new",
-            partition_spec, len(matched_indices), len(new_indices),
-        )
-        total_updates = sum(
-            len(key_to_row_ids[input_key_tuples[i]]) for i in matched_indices)
-        if total_updates > len(matched_indices):
-            logger.info(
-                "Upsert fan-out in partition %s: %d input rows expand to "
-                "%d row updates", partition_spec,
-                len(matched_indices), total_updates,
-            )
-
-        commit_messages: List[CommitMessage] = []
-        if matched_indices:
-            commit_messages.extend(self._do_updates(
-                partition_data, matched_indices,
-                input_key_tuples, key_to_row_ids, update_cols,
-            ))
-        if new_indices:
-            commit_messages.extend(self._do_appends(partition_data, new_indices))
-        return commit_messages
-
-    @staticmethod
-    def _dedup_last_write_wins(
-            partition_data: pa.Table,
-            input_key_tuples: List[_KeyTuple],
-            partition_spec: Dict[str, Any],
-    ) -> Tuple[pa.Table, List[_KeyTuple]]:
-        """Collapse duplicate-key rows in ``partition_data`` to the last
-        occurrence of each key, preserving relative order. No-op when the
-        input has no duplicates."""
-        key_to_last_idx: Dict[_KeyTuple, int] = {}
-        for i, key_tuple in enumerate(input_key_tuples):
-            key_to_last_idx[key_tuple] = i  # last write wins
-
-        if len(key_to_last_idx) == len(input_key_tuples):
-            return partition_data, input_key_tuples
-
-        original_count = len(input_key_tuples)
-        dedup_indices = sorted(key_to_last_idx.values())
-        logger.warning(
-            "Deduplicated input from %d to %d rows in partition %s "
-            "(kept last occurrence).",
-            original_count, len(dedup_indices), partition_spec,
-        )
-        return (
-            partition_data.take(dedup_indices),
-            [input_key_tuples[i] for i in dedup_indices],
-        )
+    def _upsert_partition(self, data, keys, spec, columns):
+        key_columns = [data[key].to_pylist() for key in keys]
+        tuples = [tuple(col[i] for col in key_columns) for i in range(data.num_rows)]
+        matched, new, ids = self._match_partition(keys, spec, tuples)
+        messages = []
+        if matched:
+            messages.extend(self._do_updates(data, matched, tuples, ids, columns))
+        if new:
+            messages.extend(self._do_appends(data, new))
+        return messages
 
     def _build_key_to_row_ids_map(
             self,
@@ -412,7 +307,6 @@ class PythonTableUpsert:
             update_cols: Optional[List[str]]
     ) -> List[CommitMessage]:
         """Update matched rows in-place via :class:`TableUpdateByRowId`."""
-        context = self._context
         expanded_input_indices: List[int] = []
         row_ids: List[int] = []
         for i in matched_indices:
@@ -424,9 +318,7 @@ class PythonTableUpsert:
             SpecialFields.ROW_ID.name, pa.array(row_ids, type=pa.int64()),
         )
 
-        cols_to_update = list(update_cols) if update_cols else list(context.table.field_names)
-        return self._new_row_id_updater().update_columns(
-            update_data, cols_to_update)
+        return self._new_row_id_updater().update_columns(update_data, list(update_cols))
 
     def _do_appends(
             self,
@@ -500,28 +392,3 @@ class PythonTableUpsert:
         return [
             name for name in context.table.field_names if name in first_field_names
         ]
-
-    def _upsert_arrow(self, data, upsert_keys, effective_update_cols):
-        all_commit_messages: List[CommitMessage] = []
-
-        # Process each partition independently
-        for partition_spec, partition_data in self._group_by_partition(data):
-            msgs = self._upsert_partition(
-                partition_data, upsert_keys, partition_spec, effective_update_cols
-            )
-            all_commit_messages.extend(msgs)
-
-        return all_commit_messages
-
-    def _upsert_rows(self, row_items, upsert_keys, effective_update_cols):
-        commit_messages: List[CommitMessage] = []
-        for partition_spec, partition_items in self._group_rows_by_partition(row_items):
-            commit_messages.extend(
-                self._upsert_row_partition(
-                    partition_items,
-                    upsert_keys,
-                    partition_spec,
-                    effective_update_cols,
-                )
-            )
-        return commit_messages

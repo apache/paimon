@@ -31,6 +31,7 @@ from pypaimon.execution.python.write.merge_transform import (
     for_inserts,
     for_updates,
     plan_merge,
+    prepare_clauses,
 )
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.special_fields import SpecialFields
@@ -42,7 +43,6 @@ from pypaimon.execution.common.merge_inputs import (
     _is_self_merge,
     _is_table_like,
     _normalize_on,
-    _prepare_clauses,
     _validate_source_columns,
 )
 from pypaimon.write.merge_types import (
@@ -121,11 +121,11 @@ class PythonTableMergeInto:
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         base_snapshot = TimeTravelUtil.resolve_snapshot(target_table)
         target_table = target_table._copy_with_snapshot(base_snapshot)
-        matched_specs, not_matched_specs = _prepare_clauses(
+        matched_specs, not_matched_specs, required = prepare_clauses(
             target_table, when_matched, when_not_matched, target_on, source_on, self_merge)
         source_table = None if self_merge else _normalize_source(source, source_on)
         source_names = None if self_merge else source_table.schema.names
-        _validate_source_columns(target_table, source_names, source_on, matched_specs, not_matched_specs)
+        _validate_source_columns(target_table, source_names, source_on, required)
         from pypaimon.schema.data_types import PyarrowFieldParser
         schema = PyarrowFieldParser.from_paimon_schema(target_table.fields)
         plan = plan_merge(schema, source_names,

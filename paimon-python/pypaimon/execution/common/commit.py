@@ -17,9 +17,9 @@
 
 """Commit identity, coordinator notifications and shared message contracts."""
 
+import sys
 from itertools import compress
 
-from pypaimon.write import commit_options
 from pypaimon.write.commit_callback import CommitCallback
 
 
@@ -77,8 +77,65 @@ def prepare_publication(owner, messages):
     can advance a checkpoint even if the writer emitted no data.
     """
     from pypaimon.table.sink import BatchTableCommit
+    from pypaimon.write import commit_options
     messages = messages_for_commit(owner.table, messages)
     if (not messages and isinstance(owner, BatchTableCommit) and owner.overwrite_partition is None
             and owner.table.options.get(commit_options.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)):
         return None
     return messages
+
+
+def claim_batch(owner):
+    """Consume the one batch attempt even on an empty or failed publication."""
+    if owner._batch_committed:
+        raise RuntimeError("BatchTableCommit only supports one-time committing.")
+    owner._batch_committed = True
+
+
+def publish(owner, messages, identifier, snapshot_properties):
+    from pypaimon.write.commit_identifier import validate_commit_identifier
+    identifier = validate_commit_identifier(identifier)
+    messages = prepare_publication(owner, messages)
+    if messages is None:
+        return
+    # A failed response can follow a successful publication. Never abort here.
+    execution, messages = owner._prepare(messages)
+    return execution.commit(messages, identifier, snapshot_properties=snapshot_properties)
+
+
+def close_commit(owner):
+    if owner._closed:
+        return
+    owner._closed = True
+    try:
+        if owner._execution is not None:
+            owner._execution.close()
+    finally:
+        for callback in owner._commit_callbacks:
+            try:
+                callback.close()
+            except Exception:
+                pass
+
+
+def commit_timeout(options) -> int:
+    from pypaimon.write import commit_options
+    timeout = options.get(commit_options.COMMIT_TIMEOUT)
+    if timeout is None:
+        return sys.maxsize
+    return int(timeout.total_seconds() * 1000)
+
+
+def min_retry_wait(options):
+    from pypaimon.write import commit_options
+    return int(options.get(commit_options.COMMIT_MIN_RETRY_WAIT).total_seconds() * 1000)
+
+
+def max_retry_wait(options):
+    from pypaimon.write import commit_options
+    return int(options.get(commit_options.COMMIT_MAX_RETRY_WAIT).total_seconds() * 1000)
+
+
+def rewrite_max_size(options):
+    from pypaimon.write import commit_options
+    return options.get(commit_options.DATA_EVOLUTION_ROW_ID_CONFLICT_REWRITE_MAX_SIZE).get_bytes()

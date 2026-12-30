@@ -90,6 +90,27 @@ def test_merge_updates_and_inserts_without_python_join(tmp_path):
                             dict(id=3, value=30, name='insert')]
 
 
+def test_projected_upsert_and_merge_share_builder_but_capture_independent_snapshots(tmp_path):
+    table = _table(tmp_path, [dict(id=1, value=10, name='old'), dict(id=2, value=20, name='keep')])
+    builder = table.new_batch_write_builder().with_commit_user('job')
+    update = builder.new_update().with_update_type(['value'])
+    source = pa.Table.from_pylist([dict(id=1, value=11, name='new'), dict(id=3, value=30, name='insert')],
+                                  schema=_SCHEMA)
+    # MERGE has its own assignment list. It must not inherit the upsert projection.
+    with patch('pypaimon.execution.native.write.builder._WriteContext',
+               side_effect=AssertionError('recreated the configured builder')):
+        messages = update.merge_into(
+            source.rename_columns(['key', 'value', 'name']), on={'id': 'key'},
+            when_matched=[WhenMatched.update({'name': 's.name', 'value': 't.value'})],
+            when_not_matched=[WhenNotMatched({'value': 's.value', 'name': lit('s.name')})])
+        builder.new_commit().commit(messages)
+        assert _rows(table) == [dict(id=1, value=10, name='new'), dict(id=2, value=20, name='keep'),
+                                dict(id=3, value=30, name='s.name')]
+        builder.new_commit().commit(update.upsert_by_key(source, ['id']))
+    assert _rows(table) == [dict(id=1, value=11, name='new'), dict(id=2, value=20, name='keep'),
+                            dict(id=3, value=30, name='s.name')]
+
+
 def test_duplicate_source_is_rejected_before_action_conditions(tmp_path):
     table = _table(tmp_path, [dict(id=1, value=10, name='old')])
     source = pa.Table.from_pylist([dict(id=1, value=11, name='a'), dict(id=1, value=12, name='b')], schema=_SCHEMA)
