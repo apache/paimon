@@ -81,7 +81,7 @@ def _prepare_without_replanning(context, plan):
         from pypaimon_rust.datafusion import RowIdPlan
         assert isinstance(plan, RowIdPlan)
     with patch.object(TableScan, "plan_all", side_effect=AssertionError("worker replanned the table")), \
-            patch("pypaimon.execution.native.write.row_id_plan.capture",
+            patch("pypaimon.ray.compute_columns.capture_row_id_plan",
                   side_effect=AssertionError("worker recaptured a plan")), \
             patch(other, side_effect=AssertionError("worker switched backends")):
         return _prepare_shard(context, plan)
@@ -111,7 +111,7 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
 
     def track_plan(table):
         plan = capture(table)
-        planned.append(plan.snapshot_id)
+        planned.append(plan.snapshot_id())
         return plan
 
     def embed(batch):
@@ -272,11 +272,15 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     ray_get = ray.get
 
     def pause_before_writing(context, plan):
-        from pypaimon.ray.compute_columns import _prepare_shard
-
-        (tmp_path / ("worker-%s" % ray.get_runtime_context().get_task_id())).touch()
-        time.sleep(3)
-        return _prepare_shard(context, plan)
+        worker = ray.get_runtime_context()
+        (tmp_path / ("worker-%s" % worker.get_task_id())).touch()
+        # A reused worker can observe the cancellation before receiving SIGINT.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if worker.is_canceled():
+                return "observed cancellation"
+            time.sleep(0.02)
+        raise AssertionError("running shard was not cancelled")
 
     def interrupt_after_worker_starts(refs):
         if isinstance(refs, list):
@@ -295,8 +299,10 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     assert len(submitted) == 2
     assert not drained
     for ref in submitted:
-        with pytest.raises(ray.exceptions.TaskCancelledError):
-            ray_get(ref, timeout=15)
+        try:
+            assert ray_get(ref, timeout=15) == "observed cancellation"
+        except ray.exceptions.TaskCancelledError:
+            pass
     assert len(list(tmp_path.glob("worker-*"))) == 1
     assert _snapshot(frames) == source
 

@@ -62,11 +62,6 @@ class PythonReadBuilder(ReadBuilder):
 
         return builder, materialize, None
 
-    def plan_for_merge(self):
-        return self.new_scan().plan()
-
-    new_merge_read = ReadBuilder.new_read
-
     @staticmethod
     def indexed_lookup():
         from pypaimon.execution.python.read import indexed_lookup
@@ -82,9 +77,9 @@ class PythonReadBuilder(ReadBuilder):
         return read_system_table(read, splits)
 
     @staticmethod
-    def frame_locator(table, snapshot, splits):
+    def frame_locator(table, snapshot, plan):
         from pypaimon.execution.python.read.lerobot import _FrameLocator
-        return _FrameLocator(table, snapshot, splits)
+        return _FrameLocator(table, snapshot, plan.splits())
 
     @staticmethod
     def episode_reader():
@@ -687,17 +682,6 @@ class FileStoreTableMetadata(TableMetadataReader):
 
     def new_snapshot_commit(self):
         return self._table.catalog_environment.snapshot_commit(self.snapshot_manager())
-
-    def bind_split_stats(self, splits, snapshot_id):
-        """Return additional file statistics from the same snapshot as the scan."""
-        import logging
-        try:
-            snapshot = self._table.snapshot(snapshot_id)
-            entries = self._table.manifest_file_reader().read_snapshot(snapshot, drop_stats=False)
-        except Exception as error:
-            logging.getLogger(__name__).warning("Manifest stats unavailable (%s)", error)
-            return ()
-        return (entry.file for entry in entries)
 
     def consumer_manager(self):
         from pypaimon.execution.python.consumer_manager import PythonConsumerManager

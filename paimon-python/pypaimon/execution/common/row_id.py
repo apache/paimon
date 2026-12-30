@@ -19,30 +19,13 @@
 
 
 def capture_row_id_plan(table, plan=None):
-    """Use the selected planner unless the caller already supplied a scan."""
-    if plan is None:
-        return table._write.capture_row_id_plan(table)
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    snapshot = table.resolve_snapshot()
-    from pypaimon.read.plan import plan_snapshot_id
-    if (snapshot.id if snapshot is not None else None) != plan_snapshot_id(plan):
-        raise ValueError('Row-ID plan does not belong to the captured snapshot')
-    view = table.copy_with_snapshot(snapshot)
-    return CapturedRowIdPlan(view, view._write.create_row_id_plan(plan))
-
-
-def validate_captured_row_id_plan(table, captured):
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    if not isinstance(captured, CapturedRowIdPlan):
-        return
-    from pypaimon.table.table_factory import is_rust_table
-    if is_rust_table(table) != is_rust_table(captured.table):
-        raise ValueError('Captured row-ID plan and table must use the same execution backend')
-    if (table.location() != captured.table.location()
-            or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
-            or table.schema().id != captured.table.schema().id
-            or table.fields != captured.table.fields):
-        raise ValueError('Captured row-ID plan belongs to a different table, branch or schema')
+    """Reuse a matching scan or capture complete file groups in the selected backend."""
+    if plan is not None:
+        from pypaimon.read.plan import plan_snapshot_id
+        snapshot = table.resolve_snapshot()
+        if (snapshot.id if snapshot is not None else None) != plan_snapshot_id(plan):
+            raise ValueError('Row-ID plan does not belong to the captured snapshot')
+    return table._write.create_row_id_plan(table, plan)
 
 
 def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
@@ -59,26 +42,13 @@ def create_shard_update_execution(table, projection, columns, commit_user, shard
 def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None, *,
                                    stream=None, configured=None):
     """Select one incremental updater before capturing target files."""
-    validate_captured_row_id_plan(table, precomputed)
     return table._write.create_row_id_update(
         table, commit_user, commit_identifier, precomputed, stream=stream, configured=configured)
 
 
 def create_row_id_delete_execution(table, precomputed=None):
     """Select one deleter, reusing captured metadata when supplied."""
-    validate_captured_row_id_plan(table, precomputed)
     return table._write.create_row_id_delete(table, precomputed)
-
-
-def for_group(execution, group):
-    # Older clients transport a (start, end, split) tuple.
-    return execution.for_split(group[2]) if isinstance(group, tuple) else execution.for_group(group)
-
-
-def group_plan(execution, start, end):
-    if not 0 <= start <= end <= len(execution):
-        raise IndexError('Row-ID group range out of bounds')
-    return execution.group_plan(start, end)
 
 
 def conflict_message(file_name, first_row_id, row_count, bucket, current_first_row_id, current_row_count):

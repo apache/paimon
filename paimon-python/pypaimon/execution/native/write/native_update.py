@@ -64,8 +64,10 @@ def _new_update(table, commit_user, columns=None, *, stream=False, plan=None, co
         update.with_update_type(columns)
     if plan is None:
         return _with_snapshot(table, update)
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    update.with_plan(plan._execution if isinstance(plan, CapturedRowIdPlan) else plan)
+    from pypaimon_rust import Plan, RowIdPlan
+    if not isinstance(plan, (Plan, RowIdPlan)):
+        raise ValueError('Row-ID plan and table must use the same execution backend')
+    update.with_plan(plan)
     return update
 
 
@@ -219,7 +221,7 @@ class NativeTableUpdateByRowId(TableUpdateByRowId):
             messages = self.writer.update_rows_columns(values, row_ids_by_row, column_names)
         else:
             from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-            blobs = NativeBlobRows()
+            blobs = NativeBlobRows(self.table.file_io)
             encode = blobs.row_encoder(self.table, fields)
             for row, ids in zip(values, row_ids_by_row):
                 if ids:
@@ -256,13 +258,14 @@ class NativeTableUpsert:
                 data = (row.copy() for row in data)
             if fields:
                 from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-                blobs = NativeBlobRows()
+                blobs = NativeBlobRows(self.table.file_io)
                 data = map(blobs.row_encoder(self.table, fields), data)
                 self.writer.with_blob_uri_reader_factory(blobs)
         try:
             return prepare_native(self.writer.upsert_by_key, data, self.keys)
         finally:
-            if blobs:
+            if blobs is not None:
+                self.writer.with_blob_uri_reader_factory(None)
                 blobs.clear()
 
 

@@ -138,7 +138,9 @@ def test_selected_python_row_id_coordinator_reuses_captured_index():
 def test_selected_python_delete_coordinator_keeps_anchor_snapshot():
     table = Mock()
     anchor = Mock(file_name='data.parquet')
-    plan = Mock(snapshot_id=7, groups=[(0, 2, Mock(files=[anchor]))])
+    plan = Mock()
+    plan.snapshot_id.return_value = 7
+    plan.groups.return_value = [(0, 2, Mock(files=[anchor]))]
     with patch.object(PythonTableDeleteByRowId, '_scan_anchor_ranges', side_effect=AssertionError('replanned')):
         snapshot_id, anchors = PythonTableDeleteByRowId(table, plan)._load_anchor_ranges()
         assert snapshot_id == 7

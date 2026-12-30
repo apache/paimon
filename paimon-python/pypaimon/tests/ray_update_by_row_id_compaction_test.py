@@ -39,6 +39,7 @@ pytestmark = pytest.mark.skipif(
     reason="Row-id update recovery requires Ray >= 2.50 with Dataset.join",
 )
 
+from pypaimon.read.split import split_files
 from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import process_row_id_ranges, update_by_row_id
@@ -344,7 +345,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def test_recovery_reuses_scoped_complete_routing_groups(self):
         from pypaimon.common.predicate_builder import PredicateBuilder
         from pypaimon.ray.update_by_row_id import _commit_update_messages
-        from pypaimon.write.row_id_plan import CapturedRowIdPlan
+        from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 
         target = 'default.tbl_' + uuid.uuid4().hex[:8]
         self.catalog.create_table(target, Schema.from_pyarrow_schema(
@@ -386,12 +387,12 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         routed = []
 
         def track_put(value, *args, **kwargs):
-            if isinstance(value, CapturedRowIdPlan):
-                partitions = {tuple(split.partition.values) for _, _, split in value.groups}
-                self.assertEqual(value.snapshot_id, latest)
+            if isinstance(value, PythonRowIdPlan):
+                partitions = {tuple(split.partition.values) for _, _, split in value.groups()}
+                self.assertEqual(value.snapshot_id(), latest)
                 self.assertEqual(len(partitions), 1)
                 partition = next(iter(partitions))
-                names = {file.file_name for _, _, split in value.groups for file in split.files}
+                names = {file.file_name for _, _, split in value.groups() for file in split.files}
                 self.assertEqual(names, expected_files[partition])
                 self.assertGreater(len(names), 1)
                 routed.append(partition)
@@ -508,7 +509,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 current = catalog.get_table('default.nested')
                 history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
                 self.assertTrue(any(
-                    file.write_cols == ['nest.a'] for split in history.splits() for file in split.files))
+                    file.write_cols == ['nest.a'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
                     if overlap:
                         with self.assertRaisesRegex(RuntimeError, "multiple 'MERGE INTO'"):
@@ -555,7 +556,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
                 current = catalog.get_table('default.nested')
                 history = current.copy({'scan.snapshot-id': '3'}).new_read_builder().new_scan().plan_all()
                 self.assertTrue(any(
-                    file.write_cols == ['nest.b'] for split in history.splits() for file in split.files))
+                    file.write_cols == ['nest.b'] for split in history.splits() for file in split_files(split)))
                 with patch('pypaimon.ray.row_id_conflict_rewriter._rewrite_group', wraps=_rewrite_group) as rewrite:
                     if update_row:
                         with self.assertRaisesRegex((RuntimeError, ValueError), 'cannot expand ROW field'):

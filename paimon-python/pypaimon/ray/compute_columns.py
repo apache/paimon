@@ -16,7 +16,6 @@
 
 from types import SimpleNamespace
 
-from pypaimon.read.scan_distribution import shard_range
 from pypaimon.multimodal.columns import _prepare_column_shard
 from pypaimon.read.read_support import close_read_source
 from pypaimon.write.table_update import create_shard_update_execution
@@ -72,13 +71,12 @@ def prepare_ray_column_update(operation, table, commit_user, inputs, schema, fn,
     if not count:
         return [], 0
 
-    context = ray.put((plan.table, commit_user, inputs, schema, fn, batch_size))
+    context = ray.put((table, commit_user, inputs, schema, fn, batch_size))
     pending = []
     try:
         try:
             for index in range(count):
-                start, end = shard_range(len(plan), index, count)
-                pending.append(worker.remote(context, plan._worker_plan(start, end)))
+                pending.append(worker.remote(context, plan.shard(index, count)))
             results = ray.get(pending)
         except Exception as error:
             # Drain dispatched writers and retain their staged files.

@@ -242,18 +242,12 @@ def update_columns_by_row_id(operation, table, source, columns):
 
 
 def create_row_id_update(table, commit_user, commit_identifier, precomputed, *, stream=None, configured=None):
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    if precomputed is not None and not isinstance(precomputed, CapturedRowIdPlan):
-        unsupported_native('row ID update with Python file metadata')
     from pypaimon.execution.native.write.native_update import create_native_update_by_row_id
     return prepare_native(create_native_update_by_row_id, table, commit_user, commit_identifier, precomputed,
                           stream=stream, configured=configured)
 
 
 def create_row_id_delete(table, precomputed):
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    if precomputed is not None and not isinstance(precomputed, CapturedRowIdPlan):
-        unsupported_native('row ID delete with Python file metadata')
     from pypaimon.execution.native.write.native_update import create_native_row_id_delete
     return prepare_native(create_native_row_id_delete, table, precomputed).delete_by_row_id
 
@@ -293,17 +287,12 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
     return assigner
 
 
-def capture_row_id_plan(table):
-    from pypaimon.execution.native.read.plan import native_plan
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-
-    table._require_file_store("snapshots")
-    plan = native_plan(table, all_files=True)
-    return CapturedRowIdPlan(table._with_captured_head(plan.snapshot()), create_row_id_plan(plan))
-
-
-def create_row_id_plan(plan):
+def create_row_id_plan(table, plan):
     from pypaimon_rust import RowIdPlan
+    if plan is None:
+        from pypaimon.execution.native.read.plan import native_plan
+        table._require_file_store("snapshots")
+        plan = native_plan(table, all_files=True)
     return RowIdPlan(plan)
 
 

@@ -16,80 +16,8 @@
 # under the License.
 
 
-"""Serializable routing metadata for a captured row-ID mutation plan.
+"""Row-ID routing for the selected table execution."""
 
-The selected backend gives Ray workers complete groups from the original snapshot.
-"""
+from pypaimon.execution.common.row_id import capture_row_id_plan
 
-from dataclasses import dataclass, field
-
-from pypaimon.execution.common.row_id import capture_row_id_plan, for_group, group_plan
-
-__all__ = ['CapturedRowIdPlan', 'capture_row_id_plan']
-
-
-@dataclass(frozen=True)
-class CapturedRowIdPlan:
-    table: object
-    _execution: object = field(repr=False)
-
-    @property
-    def plan(self):
-        return self._execution.plan()
-
-    def __len__(self):
-        return len(self._execution)
-
-    @property
-    def bucket_count(self):
-        return self._execution.bucket_count()
-
-    @property
-    def groups(self):
-        return self._execution.groups()
-
-    @property
-    def snapshot_id(self):
-        snapshot_id = self._execution.snapshot_id()
-        return snapshot_id if snapshot_id is not None else -1
-
-    @property
-    def first_row_ids(self):
-        return self._execution.first_row_ids()
-
-    def route(self, row_ids):
-        """Return each input row's captured logical file-group owner."""
-        return self._execution.route(row_ids)
-
-    def route_by_bucket(self, row_ids):
-        """Keep each captured partition/bucket under one deletion writer."""
-        return self._execution.route_by_bucket(row_ids)
-
-    def select(self, row_ids):
-        """Select absolute row IDs while retaining complete captured groups."""
-        return self._execution.select(row_ids)
-
-    def iter_groups(self):
-        """Yield self-contained worker plans without exposing the driver's mutable splits."""
-        for index in range(len(self)):
-            yield self.for_group(index)
-
-    def for_first_row_id(self, first_row_id):
-        """Select the complete file group for a routing key returned by route()."""
-        return CapturedRowIdPlan(self.table, self._execution.for_first_row_id(first_row_id))
-
-    def for_group(self, group):
-        """Select by position, accepting a legacy (start, end, split) tuple as well."""
-        return CapturedRowIdPlan(self.table, for_group(self._execution, group))
-
-    def for_split(self, split):
-        """Keep one complete logical group and its captured snapshot metadata."""
-        return CapturedRowIdPlan(self.table, self._execution.for_split(split))
-
-    def _worker_plan(self, start, end):
-        """Transfer complete groups directly to the selected shard writer."""
-        return self._execution.for_groups(start, end)
-
-    def group_plan(self, start, end):
-        """Return complete groups in [start, end) for a single worker."""
-        return group_plan(self._execution, start, end)
+__all__ = ["capture_row_id_plan"]
