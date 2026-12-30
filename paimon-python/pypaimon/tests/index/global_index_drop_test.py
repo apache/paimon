@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.globalindex.drop_global_index import GlobalIndexDropper
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.table import (_native_table)

@@ -24,7 +24,7 @@ from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
 from pypaimon.execution.python.filesystem import oss_user_agent
 from pypaimon.execution.python.filesystem import pyarrow_file_io
-from pypaimon.filesystem.pyarrow_file_io import PyArrowFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
 IDENTITY = "pypaimon/2.2.dev0"
 

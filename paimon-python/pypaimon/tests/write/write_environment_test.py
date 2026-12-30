@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -125,7 +125,7 @@ def test_native_write_commit_and_truncate_keep_rest_binding(tmp_path, rest_clien
     if fuse:
         mount = tmp_path / 'mount'
         (mount / 'default' / 't').mkdir(parents=True)
-        options = table.catalog_loader.context().options.to_map()
+        options = table.catalog_loader.context().options.to_map().copy()
         options.update({'fuse.enabled': 'true', 'fuse.root': str(mount), 'fuse.validation-mode': 'none'})
         table = CatalogFactory.create(options).get_table(table.identifier)
     if copied_branch:

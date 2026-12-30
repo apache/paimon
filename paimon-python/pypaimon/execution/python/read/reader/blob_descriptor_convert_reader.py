@@ -21,7 +21,7 @@ import pyarrow
 from pyarrow import RecordBatch
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import Blob, BlobViewStruct
 from pypaimon.utils.arrow_utils import as_blob_data, clear_blob_data, is_blob_data
 

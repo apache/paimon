@@ -23,7 +23,7 @@ import pyarrow as pa
 from pyarrow import RecordBatch
 
 from pypaimon.common.file_io import FileIO
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
 

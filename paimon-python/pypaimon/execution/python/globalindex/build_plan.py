@@ -22,7 +22,7 @@ from typing import List, Optional, Sequence
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.split import DataSplit
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
 def calc_row_range(split) -> Range:

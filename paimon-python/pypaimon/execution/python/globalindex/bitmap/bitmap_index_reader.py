@@ -286,7 +286,7 @@ class BitmapIndexReader:
             lambda key: infix in key))
 
     def visit_like(self, literal: object) -> Optional[GlobalIndexResult]:
-        from pypaimon.common.predicate import Like
+        from pypaimon.execution.python.read.predicate import Like
         return GlobalIndexResult.create(
             self.like(lambda key: Like().test_by_value(key, [literal])))
 

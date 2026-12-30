@@ -28,8 +28,8 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
-from pypaimon.filesystem.oss_file_io import OssFileIO
-from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 
 TABLE_PATH = "oss://test-bucket/db-uuid.db/tbl-uuid"
 

@@ -17,7 +17,7 @@
 
 from concurrent.futures import wait
 
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.execution.python.read.search.full_text_read import (
     DataEvolutionFullTextRead, _search_raw_full_text)
 from pypaimon.execution.python.read.search.primary_key_full_text_scan import PrimaryKeyFullTextScanPlan

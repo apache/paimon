@@ -36,7 +36,7 @@ def _range_session(dataset):
     if session is not None and session.pid == pid:
         return session
 
-    from pypaimon.common import range_read_session
+    from pypaimon.execution.python.common import range_read_session
     with range_read_session.SESSION_INIT_LOCK:
         session = getattr(dataset, '_io_session', None)
         if session is None or session.pid != pid:
@@ -131,7 +131,7 @@ def _scalar_rows(dataset, read, splits, files, key):
     # The range session has already reset inherited state after a fork.
     # Concurrent first requests must share a single cache and byte budget.
     if dataset._scalar_cache is None:
-        from pypaimon.common import range_read_session
+        from pypaimon.execution.python.common import range_read_session
 
         size = 8 * 1024 * 1024
         # Never widen a restricted split to read an entire file.

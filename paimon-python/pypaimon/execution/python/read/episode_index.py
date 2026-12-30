@@ -32,7 +32,7 @@ from pypaimon.globalindex.sorted_index_file_meta import SortedIndexFileMeta
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.multimodal.lerobot.episode_clips import _VideoSpan, append_video_columns
 from pypaimon.multimodal.video_clip import VideoClipDescriptor
-from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 from pypaimon.utils.range import Range
 
 

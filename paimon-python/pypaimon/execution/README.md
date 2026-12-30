@@ -19,12 +19,13 @@ under the License.
 
 # Python and Native execution backends
 
-`execution` contains the Python and Native implementations of corresponding
-Paimon operations. A module belongs here because it implements one of those
-backends, not merely because it performs work at runtime.
+`execution` contains the Python and Native implementations of Paimon operations
+and the execution logic they share.
 
 Keep this boundary when adding or moving code:
 
+* `execution/common` contains implementations used by both backends. These
+  modules depend only on shared contracts and must load neither backend.
 * `execution/python` implements Paimon scanning, file reading, merging, writing,
   updates, commits and indexes in Python.
 * `execution/native` adapts the corresponding operations to `pypaimon_rust`.
@@ -41,11 +42,12 @@ Keep this boundary when adding or moving code:
 
 ```text
 pypaimon/
+  branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
-    arrow_predicate.py          Standalone Arrow predicate and transform helpers
     external_path_provider.py   Shared external file placement strategies
   read/                         Public read/scan APIs, Arrow output and explain
+    query_auth_split.py         Split and captured authorization result
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
@@ -63,12 +65,24 @@ pypaimon/
   ray/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
+    common/
+      catalog.py                Load data and system tables on the selected branch
+      catalog_branch_manager.py Catalog-managed branches for Python and Native tables
     python/
-      catalog/                  Filesystem and REST catalog implementations
+      filesystem_branch_manager.py Filesystem branches for Python tables
+      catalog/                  Filesystem, JDBC and REST catalogs and loaders
+      common/                   Range reads, blob index cache and transform schema
+      schema/                   Type casts and field defaults
+      snapshot/                 Snapshot loaders, time travel and publication
+      table/                    Format, Object and Iceberg tables and rollback
+      partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
-      read/                     File scanners/readers and merge execution
+      read/                     File scanners, readers, predicate evaluation and merge execution
+        arrow_predicate.py      Arrow predicate and transform helpers
+        auth_support.py         Resolve access rules and attach them to planned splits
+        query_auth_rules.py     Validate schemas and resolve columns required by access rules
         search/                 Vector/text/hybrid search, hit selection and batch lookup
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
@@ -92,17 +106,27 @@ pypaimon/
 
 ## Public APIs and dependencies
 
+Use `CatalogFactory` and table builders to select a backend. Tests of concrete
+implementations import them from `pypaimon.execution.python` or
+`pypaimon.execution.native`. Shared models can be used without loading either backend.
+
 Corresponding Paimon APIs keep configuration, validation and explicit delegation;
 they do not inherit either backend. Documented public method signatures, defaults, class
 paths and supported subclass/instance hooks remain stable. Shared input/result
 contracts include schemas, predicates, plans, splits and commit messages.
 
-The factory selects the built-in filesystem or REST catalog before importing
-its concrete implementation. Both backends share filesystem paths, system
-table routing, REST response conversion and error mapping. Each backend owns
-its table construction, partition operations and external schema resolution.
-Explicit imports of the existing catalog classes remain available. JDBC and
-custom catalog registrations keep their own constructors.
+The public factory selects the backend before loading a built-in catalog.
+`CatalogFactory.CATALOG_REGISTRY` is a dictionary of custom registrations.
+An entry overrides the built-in catalog with the same name. Removing the entry
+restores the default selection based on `native.enabled`. Native passes the
+metastore to Rust, which rejects unsupported types. Set `native.enabled=false`
+for JDBC. Python execution handles Python and custom catalog constructors.
+Only its REST client needs `config_required` to reuse resolved options for
+BLOB dependency reads.
+
+Both backends share system table routing and catalog-managed branch operations.
+Each backend owns schema validation, table construction, partition operations
+and conversion between catalog models and its transport types.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK
@@ -210,11 +234,12 @@ URI reader contract. FileIO supplies streams and locations. Physical Row, Blob
 and Vortex codec construction belongs to the selected Python executor, rather
 than to format-specific FileIO convenience methods.
 
-Standalone Arrow predicate and transform helpers live in `common/arrow_predicate`.
-JSON field-reference extraction and rule/schema validation remain independent
-of that Arrow evaluator. The public authorization result creates an Arrow
-filter lazily when explicitly requested without selecting either backend.
-Python readers use the shared evaluator; Native reads pass the original rules to Rust.
+The catalog returns a `TableQueryAuthResult` containing the original row filters
+and column masks. `QueryAuthSplit` carries that result across serialization.
+Python scans and readers use `QueryAuthRules` to validate schemas and projections.
+Python readers compile row filters in `execution/python/read/arrow_predicate`.
+Lance export shares the JSON mask parser to identify BLOB sources.
+Native execution evaluates the rules in Rust.
 
 Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.

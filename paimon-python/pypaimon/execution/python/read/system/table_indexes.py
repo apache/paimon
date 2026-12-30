@@ -100,7 +100,7 @@ def build_rows(table, predicate) -> pyarrow.Table:
 
 
 def _scan_snapshot_id(meta):
-    from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+    from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
     if meta is None or not DataEvolutionIndexSourceMeta.is_data_evolution_meta(meta.source_meta):
         return None
     try:

@@ -24,7 +24,7 @@ from typing import Optional, TYPE_CHECKING
 from pypaimon.table.table import Table
 
 if TYPE_CHECKING:
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
     from pypaimon.schema.table_schema import TableSchema
@@ -37,11 +37,8 @@ def from_path(table_path: str, file_io_options: Optional[dict] = None) -> Table:
     options = Options(file_io_options or {})
     if options.get(CatalogOptions.NATIVE_ENABLED):
         from pypaimon.common.native_support import unsupported_native
-        from pypaimon.execution.native.catalog.rust_catalog import native_filesystem_supported
         from pypaimon.execution.native.runtime import native_runtime_available
         from pypaimon.execution.native.rust_table import RustTable
-        if not native_filesystem_supported(str(table_path)):
-            unsupported_native('filesystem scheme for table path')
         if not native_runtime_available():
             unsupported_native('pypaimon-rust is unavailable')
         return RustTable.from_path(table_path, file_io_options)

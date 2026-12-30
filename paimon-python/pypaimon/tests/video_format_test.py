@@ -20,7 +20,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.options import Options
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.read.reader.format_blob_reader import FormatBlobReader

@@ -61,7 +61,7 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
         result = getattr(scan, method)()
     plan = result[0] if method == 'scan_with_stats' else result
     assert plan.snapshot_id == 7
-    assert native.call_args[0][1].row_ranges == ((1, 8),)
+    assert native.call_args[0][1].row_ranges == ((1, 4), (3, 8))
     request = native.call_args[0][1]
     assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
 
@@ -232,7 +232,7 @@ from typing import Optional, get_type_hints
 
 import pypaimon.execution.python.read.table_scan
 import pypaimon.execution.python.read.table_read
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 
 assert 'polars' not in sys.modules
 return_type = get_type_hints(RecordBatchReader.read_next_df)['return']

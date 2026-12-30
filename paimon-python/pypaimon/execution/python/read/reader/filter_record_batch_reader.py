@@ -25,9 +25,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.dataset as ds
 
+from pypaimon.execution.python.read.predicate import TESTERS
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate, TimestampLiterals, _timestamp_literal_in_field_units
 from pypaimon.read.push_down_utils import has_array_predicate, predicate_field_names, predicate_supports_arrow_filter
-from pypaimon.read.reader.iface.record_batch_reader import (
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import (
     InternalRowWrapperIterator,
     RecordBatchReader,
     _polars_arrow_table,
@@ -237,7 +238,7 @@ class FilterRecordBatchReader(RecordBatchReader):
         if predicate.method in ('and', 'or'):
             combine = pc.and_kleene if predicate.method == 'and' else pc.or_kleene
             return reduce(combine, (cls.predicate_mask(child, batch) for child in predicate.literals))
-        tester = Predicate.testers[predicate.method]
+        tester = TESTERS[predicate.method]
         column = batch.column(predicate.field)
         if (predicate.method in ARRAY_METHODS
                 and isinstance(column, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray))

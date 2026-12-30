@@ -27,8 +27,9 @@ import pyarrow
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
-from pypaimon.common.predicate_json_parser import (
-    _collect_all_field_refs_from_transform, extract_referenced_fields)
+from pypaimon.common.predicate_json_parser import _collect_all_field_refs_from_transform
+from pypaimon.execution.python.read.arrow_predicate import compile_row_filter
+from pypaimon.execution.python.read.auth_support import latest_auth_fields, validate_auth_rules
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
 from pypaimon.execution.python.read.merge_engine_support import (
     raw_read_allowed, validate_read)
@@ -39,7 +40,7 @@ from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader, AuthMaskingReader, ColumnProjectReader,
     RecordReaderToBatchAdapter, BatchToRecordReaderAdapter,
     apply_auth_masking, compile_auth_masking_rules)
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.execution.python.read.reader.limited_record_reader import LimitedRecordBatchReader
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
 from pypaimon.read.split import Split
@@ -175,10 +176,6 @@ class PythonTableRead:
     def shuffle_batches(batches, buffer_size, seed, *, batch_size=None):
         buffered = batch_utils._sized_record_batches(batches, buffer_size)
         return batch_utils._sized_record_batches(_shuffle_batches(buffered, seed), batch_size)
-
-    @staticmethod
-    def plan_input(plan):
-        return plan.splits()
 
     @staticmethod
     def supports_row_id_projection(read):
@@ -897,26 +894,19 @@ class PythonTableRead:
         post_filter = read.predicate
         filter_read_fields = (file_projection.with_predicate_extra_fields(read, read_fields)
                               if post_filter is not None else read_fields)
-        from pypaimon.execution.python.read.auth_support import latest_auth_fields, validate_auth_rules
         # a split can carry rules without having been planned by a validating scan
-        snapshot = getattr(read, "_auth_schema", None)
-        if snapshot is None:
-            snapshot = read._auth_schema = latest_auth_fields(read.table)
-        latest_fields = validate_auth_rules(read.table, auth_result, snapshot)
-        # bind to the latest schema: a generated alias may since have become a real column
-        auth_result.validate_read_type(
+        latest_fields = getattr(read, "_auth_schema", None)
+        if latest_fields is None:
+            latest_fields = read._auth_schema = latest_auth_fields(read.table)
+        rules = validate_auth_rules(read.table, auth_result, latest_fields)
+        # A generated alias may since have become a real column in the latest schema.
+        rules.validate_read_type(
             latest_fields, filter_read_fields, file_projection.nested_name_paths(read), table_fields)
+        effective_read_type = filter_read_fields + rules.get_extra_fields(filter_read_fields, table_fields)
 
-        extra_fields = auth_result.get_extra_fields(filter_read_fields, table_fields)
-        effective_read_type = filter_read_fields + extra_fields
-
-        filter_fn = auth_result.extract_row_filter()
+        filter_fn = compile_row_filter(auth_result.filter)
         effective_limit = read.limit if limit is None else limit
-        auth_fields = (
-            self._auth_filter_field_names(auth_result, effective_read_type)
-            if filter_fn is not None else set()
-        )
-        eager_blob_fields = set(auth_fields)
+        eager_blob_fields = set(rules.filter_fields)
         if post_filter is not None:
             # Only inputs of the filter and its masks are read eagerly.
             filter_names = predicate_field_names(post_filter)
@@ -936,7 +926,7 @@ class PythonTableRead:
         )
         # If the auth filter references an inline BLOB, run it after inline resolution (in
         # the split read) so it sees resolved payloads while scalar BLOBs still defer.
-        post_filter_after_inline = embed_filter and bool(auth_fields & inline_blob_fields)
+        post_filter_after_inline = embed_filter and bool(rules.filter_fields & inline_blob_fields)
         split_read = self._create_split_read(
             split,
             blob_parallelism=blob_parallelism,
@@ -999,16 +989,6 @@ class PythonTableRead:
             reader = BatchToRecordReaderAdapter(reader)
 
         return reader
-
-    @staticmethod
-    def _auth_filter_field_names(auth_result, read_fields) -> set:
-        filters = getattr(auth_result, "filter", None)
-        if not filters:
-            return {field.name for field in read_fields}
-        names = set()
-        for filter_json in filters:
-            names.update(extract_referenced_fields(filter_json))
-        return names
 
     def _arrow_schema(self):
         read = self._read
@@ -1117,7 +1097,6 @@ def _begin_auth_read(self, splits):
     so a per-split refresh would ask the catalog once per worker; a per-reader one would let
     a later read reuse a schema fetched for an earlier one.
     """
-    from pypaimon.execution.python.read.auth_support import latest_auth_fields
 
     self._auth_schema = None
     for split in splits:

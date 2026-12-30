@@ -22,7 +22,7 @@ from itertools import islice
 
 from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.table.source.primary_key_scored_result import (
     PrimaryKeyScoredResult, PrimaryKeySearchPosition, _partition_bytes, _position_key)
 from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead

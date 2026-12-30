@@ -53,7 +53,7 @@ class DataEvolutionFullTextScan(FullTextScan):
         text_column_ids = {field.id for field in self._text_columns}
         id_to_column = {field.id: field.name for field in self._text_columns}
 
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         snapshot = TimeTravelUtil.resolve_snapshot(self._table)
         if snapshot is None:
             return FullTextScanPlan([])

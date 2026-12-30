@@ -144,7 +144,7 @@ def variant_read_failure(failure):
         return patch('pypaimon.execution.native.read.builder._native_read_builder',
                      side_effect=RuntimeError('Native setup failed'))
     if failure == 'unsupported_split':
-        return patch('pypaimon.execution.native.read.table_read.native_read',
+        return patch('pypaimon.execution.native.read.split_adapter.read_split',
                      side_effect=RuntimeError('Unsupported native split'))
     raise ValueError(failure)
 

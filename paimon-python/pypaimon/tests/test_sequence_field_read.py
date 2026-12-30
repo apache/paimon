@@ -396,6 +396,27 @@ class SequenceFieldReadE2ETest(unittest.TestCase):
             [{'id': 1, 'ts': 100, 'ts2': 0, 'val': 'high'}],
         )
 
+    @pytest.mark.execution_defaults
+    def test_array_sequence_field_across_files(self):
+        from pypaimon.execution.native.runtime import native_runtime_available
+        if not native_runtime_available():
+            self.skipTest("Requires the native comparator")
+        schema = pa.schema([pa.field('id', pa.int64(), nullable=False), ('seq', pa.list_(pa.int64()))])
+        catalog = CatalogFactory.create({'warehouse': self.warehouse, 'native.enabled': 'true'})
+        catalog.create_table('default.array_seq', Schema.from_pyarrow_schema(
+            schema, primary_keys=['id'], options={'bucket': '1', 'sequence.field': 'seq'}), False)
+        table = catalog.get_table('default.array_seq')
+        for seq in ([1, 10], [1, 5]):
+            builder = table.new_batch_write_builder()
+            writer, commit = builder.new_write(), builder.new_commit()
+            try:
+                writer.write_arrow(pa.table({'id': [1], 'seq': [seq]}, schema=schema))
+                commit.commit(writer.prepare_commit())
+            finally:
+                writer.close()
+                commit.close()
+        self.assertEqual(self._read(table), [{'id': 1, 'seq': [1, 10]}])
+
     @pytest.mark.usefixtures("python_catalog")
     def test_complex_type_sequence_field_rejected(self):
         """A complex (non-atomic) sequence field is valid in Java (handled

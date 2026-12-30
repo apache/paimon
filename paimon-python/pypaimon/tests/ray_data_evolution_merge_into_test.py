@@ -172,7 +172,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         """Commit the metadata-only OVERWRITE produced by row-id reassignment."""
         from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-        from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+        from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         latest = table.snapshot_manager().get_latest_snapshot()
         manifest_file = ManifestFileManager(table)
@@ -2459,7 +2459,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
     def test_self_merge_rejects_concurrent_row_id_reassignment(self):
         self._use_python_commit_hooks()
-        from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+        from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         schema = pa.schema([
             ('id', pa.int32()),
@@ -3372,14 +3372,17 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         for root, _, files in os.walk(self.warehouse):
             before.update(os.path.join(root, name) for name in files)
 
-        for data_file in plan.row_id_plan.groups[-1][2].files:
-            data_file.file_path += '.missing'
-
-        with self.assertRaises(Exception):
-            distributed_self_merge_update_apply(
-                plan,
-                num_partitions=_TEST_NUM_PARTITIONS,
-            )
+        # The worker plan captures its paths before the public groups are materialized.
+        path = plan.row_id_plan.groups[-1][2].files[0].file_path
+        os.rename(path, path + '.missing')
+        try:
+            with self.assertRaises(ray.exceptions.RayTaskError):
+                distributed_self_merge_update_apply(
+                    plan,
+                    num_partitions=_TEST_NUM_PARTITIONS,
+                )
+        finally:
+            os.rename(path + '.missing', path)
 
         after = set()
         for root, _, files in os.walk(self.warehouse):
@@ -4434,7 +4437,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
 @contextmanager
 def _denied_merge(catalog, table, policy):
-    from pypaimon.catalog.rust_catalog import RustCatalog
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 
     if isinstance(catalog, RustCatalog):
         expected = ValueError if policy == 'denied' else NotImplementedError

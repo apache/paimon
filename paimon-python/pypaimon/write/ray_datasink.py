@@ -314,8 +314,8 @@ class PaimonDatasink(_DatasinkBase):
             table_commit = self._writer_builder.new_commit()
             recorder = _SnapshotIdRecorder()
             # Only snapshot-producing commits report a snapshot ID.
-            from pypaimon.table.format.format_table import FormatTable
-            if (self.table._table_type_name != FormatTable._table_type_name
+            from pypaimon.table.table import Table
+            if (self.table._table_type_name != Table.FORMAT_TABLE
                     and hasattr(table_commit, "add_commit_callback")):
                 table_commit.add_commit_callback(recorder)
             table_commit.commit(messages)

@@ -24,7 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
 
 
@@ -130,13 +130,12 @@ def test_copy_can_disable_persisted_merge_on_read(tmp_path, override):
 
 
 def test_first_row_streaming_and_overwrite_see_uncompacted_files(tmp_path):
-    from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-
     table = _table(tmp_path, 'first-row', False, False)
     _write(table, [{'id': 1, 'v': 'before'}], 100)
     assert _read(table)[1] == []
-    stream = AsyncStreamingTableScan(table, prefetch_enabled=False)
-    plan = stream._create_initial_plan(table.snapshot_manager().get_latest_snapshot())
+    stream = table.new_stream_read_builder().new_streaming_scan()
+    plan = stream.plan()
+    stream.close()
     assert sum(len(split.files) for split in plan.splits()) == 1
     assert table.new_read_builder().new_read().to_arrow(plan.splits()).to_pylist() == [
         {'id': 1, 'v': 'before'}]

@@ -46,12 +46,12 @@ def _with_bucket_path(table, split):
 
 
 def native_plan(table, plan):
-    from pypaimon.execution.native.read.plan import captured_plan
-    original = captured_plan(plan)
-    if original is not None:
-        return original
     from pypaimon_rust.datafusion import Plan
     from pypaimon.execution.native.read.split_adapter import plan_split
+
+    captured = plan._captured_plan()
+    if captured is not None:
+        return captured
 
     def prepare(split):
         return _with_bucket_path(table, split)

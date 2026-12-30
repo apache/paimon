@@ -24,7 +24,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.branch.branch_manager import BranchManager, DEFAULT_MAIN_BRANCH
-from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
 from pypaimon.common.identifier import Identifier
 
 
@@ -247,7 +247,7 @@ class SnapshotManagerBranchAwarenessTest(unittest.TestCase):
 
     def test_copy_with_branch_rebranches_snapshot_loader(self):
         from pypaimon.common.identifier import Identifier
-        from pypaimon.snapshot.snapshot_loader import SnapshotLoader
+        from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
 
         from pypaimon.execution.python.snapshot_manager import SnapshotManager
 

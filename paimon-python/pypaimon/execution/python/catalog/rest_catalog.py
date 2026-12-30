@@ -29,8 +29,10 @@ from pypaimon.execution.python.rest.rest_exception import (
 )
 from pypaimon.execution.python.rest.rest_permission_management import RESTPermissionManagement
 from pypaimon.execution.python.rest.rest_policy_management import RESTPolicyManagement
-from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_context import CatalogContext
+from pypaimon.execution.common.catalog import load_table
+from pypaimon.execution.python.catalog.catalog import PythonCatalog, list_partitions_from_file_system
+from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_exception import (
     ColumnAlreadyExistException, ColumnNotExistException,
@@ -46,7 +48,6 @@ from pypaimon.catalog.catalog_exception import (
 )
 from pypaimon.catalog.catalog_exception import IllegalArgumentError, IllegalStateError
 from pypaimon.catalog.catalog_utils import check_not_branch, check_not_system_database, check_not_system_table
-from pypaimon.catalog.catalog_utils import load_table
 from pypaimon.catalog.database import Database
 from pypaimon.catalog.model import Model, ModelDefinition
 from pypaimon.catalog.property_change import PropertyChange
@@ -70,20 +71,20 @@ from pypaimon.snapshot.snapshot import Snapshot
 from pypaimon.snapshot.snapshot_commit import PartitionStatistics
 from pypaimon.snapshot.table_snapshot import TableSnapshot
 from pypaimon.table import table_factory
-from pypaimon.table.format.format_table import FormatTable, Format
-from pypaimon.table.iceberg.iceberg_table import IcebergTable
+from pypaimon.execution.python.table.format.format_table import FormatTable, Format
+from pypaimon.execution.python.table.iceberg.iceberg_table import IcebergTable
 from pypaimon.table.instant import Instant
-from pypaimon.table.object.object_table import ObjectTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.table.table import Table
 
 
 ICEBERG_TABLE_TYPE = "iceberg-table"
 
 
-class RESTCatalog(Catalog):
+class RESTCatalog(PythonCatalog):
     def __init__(self, context: CatalogContext, config_required: Optional[bool] = True):
         self.rest_api = RESTApi(context.options, config_required)
-        self.context = context.with_options(self.rest_api.options)
+        self.context = PythonCatalogContext(self.rest_api.options, context)
         self.warehouse = self.context.options.get(CatalogOptions.WAREHOUSE)
         self.data_token_enabled = self.context.options.get(CatalogOptions.DATA_TOKEN_ENABLED)
         self._cache_manager = CachingFileIO.create_cache_manager(self.context.options)
@@ -184,7 +185,7 @@ class RESTCatalog(Catalog):
         try:
             response = self.rest_api.get_database(name)
             options = response.options
-            options[Catalog.DB_LOCATION_PROP] = response.location
+            options[self.DB_LOCATION_PROP] = response.location
             response.put_audit_options_to(options)
             if response is not None:
                 return Database(name, options)
@@ -409,8 +410,6 @@ class RESTCatalog(Catalog):
         except ForbiddenException as e:
             raise TableNoPermissionException(identifier) from e
         except NotImplementedException:
-            from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-
             table = self.get_table(identifier)
             if isinstance(table, (ObjectTable, IcebergTable)):
                 raise

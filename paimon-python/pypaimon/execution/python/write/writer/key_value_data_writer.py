@@ -27,8 +27,8 @@ from pypaimon.execution.python.read.reader.deduplicate_merge_function import (De
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import sparse_update_metadata
 from pypaimon.common.options.core_options import ChangelogProducer, MergeEngine
 from pypaimon.schema.data_types import PyarrowFieldParser
-from pypaimon.schema.default_value import convert_default_value
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.schema.default_value import convert_default_value
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.execution.python.write.writer.data_writer import DataWriter
 from pypaimon.execution.python.write.writer.write_buffer import WriteBuffer

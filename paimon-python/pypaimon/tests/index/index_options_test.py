@@ -69,7 +69,7 @@ def test_schemas_preserve_index_configuration_verbatim(tmp_path, primary_key, de
     table = _table(tmp_path, primary_key, values)
     original = dict(table.table_schema.options)
     read = json.loads(_resolved_schema_json(table))['options']
-    from pypaimon.table.rust_table import RustTable
+    from pypaimon.execution.native.rust_table import RustTable
     if isinstance(table, RustTable):
         write = json.loads(_native_table(table).schema_json())['options']
     else:

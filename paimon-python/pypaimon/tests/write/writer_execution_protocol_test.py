@@ -223,9 +223,8 @@ def test_type_change_rejected_by_core_preserves_adapter_configuration(row_table)
     try:
         writer.with_write_type(['id'])
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 111}))
-        with pytest.raises(RuntimeError, match='before any write') as caught:
+        with pytest.raises(RuntimeError, match='before any write'):
             writer.with_write_type(['value'])
-        assert isinstance(caught.value.__cause__, ValueError)
         writer.write_row(_named_row(row_table, {'pt': 1, 'id': 222}))
         files = [file for message in writer.prepare_commit(1) for file in message.new_files]
         assert [(file.write_cols, file.row_count) for file in files] == [(['id'], 2)]

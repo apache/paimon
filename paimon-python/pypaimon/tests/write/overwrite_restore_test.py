@@ -24,7 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 

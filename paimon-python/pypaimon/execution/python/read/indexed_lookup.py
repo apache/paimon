@@ -72,7 +72,7 @@ class LookupIndex:
         )
         from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.utils.file_type import FileType
 
         # Cache only this scanner's reads, including externally named index files.
         # Scoped scanners still close remote streams after each bounded group.

@@ -32,7 +32,7 @@ import pyarrow.fs as pafs
 
 import pypaimon.multimodal as pmm
 from pypaimon.common.options import Options
-from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+from pypaimon.execution.python.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
 from pypaimon.multimodal.hdf5 import (
     _normalize_source_path,

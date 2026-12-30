@@ -439,7 +439,7 @@ class FileScanner:
 
         from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
-        from pypaimon.table.source.primary_key_sorted_index_result import (
+        from pypaimon.execution.python.table.source.primary_key_sorted_index_result import (
             PrimaryKeySortedIndexResult,
         )
         from pypaimon.execution.python.read.search import primary_key_sorted_index_scan
@@ -744,7 +744,9 @@ class FileScanner:
         return self
 
     def with_row_ranges(self, row_ranges) -> 'FileScanner':
-        self._row_ranges = normalize_row_ranges(row_ranges, self.data_evolution, self._global_index_result)
+        ranges = normalize_row_ranges(row_ranges, self.data_evolution, self._global_index_result)
+        self._row_ranges = (Range.sort_and_merge_overlap(ranges, True)
+                            if isinstance(ranges, list) else Range.to_ranges(ranges.to_pylist()))
         return self
 
     def scan_with_stats(self) -> Tuple[Plan, ScanStats]:

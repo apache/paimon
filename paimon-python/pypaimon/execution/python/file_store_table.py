@@ -17,6 +17,7 @@
 
 from typing import List, Optional, Set
 
+from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -97,7 +98,12 @@ class PythonReadBuilder(ReadBuilder):
         from pypaimon.read.scan_request import scan_partition_predicate
         validate_scan_options(scan.table)
         scan._query_auth_fn = table_query_auth(scan.table)
-        if scan.partition_predicate is None and scan.predicate is not None:
+        if isinstance(scan.partition_predicate, dict):
+            from pypaimon.execution.python.partition_spec import partition_spec_filter
+            scan.partition_predicate = partition_spec_filter(scan.table, scan.partition_predicate)
+            scan._scan_configuration = replace(
+                scan._scan_configuration, partition_key_predicate=scan.partition_predicate)
+        elif scan.partition_predicate is None and scan.predicate is not None:
             scan._scan_configuration = replace(
                 scan._scan_configuration,
                 partition_key_predicate=scan_partition_predicate(scan.table, scan.predicate, None))
@@ -177,7 +183,7 @@ class FileStoreTable(Table):
         return self.snapshot_manager().get_latest_snapshot()
 
     def resolve_snapshot(self):
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         return TimeTravelUtil.resolve_snapshot(self)
 
     def metadata_reader(self):
@@ -196,27 +202,18 @@ class FileStoreTable(Table):
         return IndexManifestFile(self)
 
     def branch_manager(self):
-        """Get the branch manager for this table."""
-        # If catalog environment has a catalog loader, use CatalogBranchManager
-        catalog_loader = self.catalog_environment.catalog_loader
-        if catalog_loader is not None and self.catalog_environment.supports_version_management:
-            from pypaimon.branch.catalog_branch_manager import \
-                CatalogBranchManager
-            return CatalogBranchManager(
-                catalog_loader,
-                self.identifier
-            )
-        # Otherwise, use FileSystemBranchManager
-        from pypaimon.execution.python.filesystem_branch_manager import \
-            FileSystemBranchManager
-        current_branch = self.current_branch() or "main"
+        loader = self.catalog_environment.catalog_loader
+        if loader is not None and self.catalog_environment.supports_version_management:
+            return CatalogBranchManager(loader, self.identifier)
+
+        from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
         return FileSystemBranchManager(
             self.file_io,
             self.table_path,
             self.snapshot_manager(),
             self.tag_manager(),
             self.schema_manager,
-            current_branch
+            self.current_branch()
         )
 
     def create_tag(
@@ -339,7 +336,7 @@ class FileStoreTable(Table):
 
     def rollback_helper(self):
         """Create a RollbackHelper instance for this table."""
-        from pypaimon.table.rollback_helper import RollbackHelper
+        from pypaimon.execution.python.table.rollback_helper import RollbackHelper
         return RollbackHelper(
             self.snapshot_manager(), self.changelog_manager(), self.tag_manager(), self.file_io)
 
@@ -497,7 +494,7 @@ class FileStoreTable(Table):
             return self._copy_with_snapshot(None)
         mode = self.options.startup_mode()
         if mode == StartupMode.FROM_CREATION_TIMESTAMP:
-            from pypaimon.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
+            from pypaimon.execution.python.snapshot.time_travel_util import resolve_creation_timestamp_snapshot
             cutoff = self.options.scan_creation_time_millis()
             start = resolve_creation_timestamp_snapshot(self.snapshot_manager(), cutoff)
             if start is None or start.id > snapshot.id:
@@ -592,7 +589,7 @@ class FileStoreTable(Table):
         return new_table
 
     def _travel_to_snapshot(self, options: Options):
-        from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+        from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         return TimeTravelUtil.try_travel_to_snapshot(options, self.tag_manager(), self.snapshot_manager())
 
     def _try_time_travel(self, options: Options, dynamic_option_keys: Set[str]) -> Optional[TableSchema]:

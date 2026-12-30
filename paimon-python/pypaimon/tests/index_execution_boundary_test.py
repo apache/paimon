@@ -44,34 +44,22 @@ from pypaimon.common.options import Options
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.native.file_io import RustFileIO
 from pypaimon.globalindex.global_index_meta import GlobalIndexMeta
-from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.index.deletion_vector_meta import DeletionVectorMeta
 from pypaimon.index.index_file_meta import IndexFileMeta
 from pypaimon.index.pk.primary_key_index_definition import PrimaryKeyIndexFamily
 from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
-from pypaimon.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
-from pypaimon.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.source.search_types import PrimaryKeyFullTextScanPlan, PrimaryKeyVectorScanPlan
 
-# These are transport contracts, so retaining their original class identity
-# matters independently of where the two executors keep their internal state.
-source = PrimaryKeyIndexSourceFile('data.parquet', 3)
-metadata = (
-    PrimaryKeyIndexSourceMeta(1, [source]),
-    DataEvolutionIndexSourceMeta(7),
-    IndexFileMeta('btree', 'index', 17, 3,
-                  {'data.parquet': DeletionVectorMeta('data.parquet', 4, 9, 1)},
-                  global_index_meta=GlobalIndexMeta(0, 2, 0)),
-)
+metadata = IndexFileMeta('btree', 'index', 17, 3,
+                         {'data.parquet': DeletionVectorMeta('data.parquet', 4, 9, 1)},
+                         global_index_meta=GlobalIndexMeta(0, 2, 0))
 transported = pickle.loads(pickle.dumps(metadata))
-assert all(type(actual) is type(expected) for actual, expected in zip(transported, metadata))
-assert transported[0].source_files == (source,)
-assert transported[1].scan_snapshot_id == 7
-assert transported[2].dv_ranges == metadata[2].dv_ranges
-assert type(transported[2].global_index_meta) is GlobalIndexMeta
+assert type(transported) is IndexFileMeta
+assert transported.dv_ranges == metadata.dv_ranges
+assert type(transported.global_index_meta) is GlobalIndexMeta
 
 schema = TableSchema(fields=[
     DataField(0, 'id', AtomicType('INT')),
@@ -163,3 +151,17 @@ assert not any(name.startswith('pypaimon.execution.python') for name in sys.modu
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_index_sources_retain_their_pickle_identity():
+    import pickle
+    from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+    from pypaimon.execution.python.index.pk.primary_key_index_source_file import PrimaryKeyIndexSourceFile
+    from pypaimon.execution.python.index.pk.primary_key_index_source_meta import PrimaryKeyIndexSourceMeta
+
+    source = PrimaryKeyIndexSourceFile('data.parquet', 3)
+    metadata = (PrimaryKeyIndexSourceMeta(1, [source]), DataEvolutionIndexSourceMeta(7))
+    transported = pickle.loads(pickle.dumps(metadata))
+    assert all(type(actual) is type(expected) for actual, expected in zip(transported, metadata))
+    assert transported[0].source_files == (source,)
+    assert transported[1].scan_snapshot_id == 7

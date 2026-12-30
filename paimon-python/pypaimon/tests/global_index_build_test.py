@@ -276,7 +276,7 @@ class GlobalIndexBuildTest(
         vector_id = table.field_dict['embedding'].id
         status_id = table.field_dict['status'].id
         partition = GenericRow([], [])
-        from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+        from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
         source = DataEvolutionIndexSourceMeta(1, table.table_schema.id).serialize()
 
         def entry(name, rows, metadata, fields=None, size=100):

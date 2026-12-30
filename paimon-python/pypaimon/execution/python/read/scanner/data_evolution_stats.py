@@ -17,6 +17,7 @@
 
 from typing import Callable, Dict, List, Tuple
 
+from pypaimon.execution.python.read.predicate import TESTERS
 from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
@@ -267,7 +268,7 @@ class DataEvolutionGroupStatsFilter:
         if states[index] == _UNKNOWN:
             return True
         if states[index] == _MISSING:
-            tester = Predicate.testers.get(predicate.method)
+            tester = TESTERS.get(predicate.method)
             return True if tester is None else tester.test_by_value(
                 None, predicate.literals)
         field_type = getattr(self.table_fields[index].type, 'type', None)

@@ -43,7 +43,7 @@ from pypaimon.common.options.config import OssOptions
 from pypaimon.execution.python.filesystem import jindo_file_system_handler as jindo_module
 from pypaimon.execution.python.filesystem import oss_user_agent
 from pypaimon.execution.python.filesystem import pyarrow_file_io as pyarrow_file_io_module
-from pypaimon.filesystem.jindo_file_system_handler import (
+from pypaimon.execution.python.filesystem.jindo_file_system_handler import (
     JindoFileSystemHandler,
     JindoInputFile,
     JindoOutputFile,

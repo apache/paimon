@@ -172,7 +172,7 @@ def _inspect_jindo_context(context_refs):
 
 def test_jindo_build_context_reconstructs_on_worker(table, ray_cluster):
     from pypaimon.common.options import Options
-    from pypaimon.filesystem.oss_file_io import OssFileIO
+    from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
     from pypaimon.read.table_read import TableRead
     from pypaimon.table.special_fields import SpecialFields
 

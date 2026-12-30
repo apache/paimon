@@ -40,6 +40,9 @@ def prepare_native(factory, *args, **kwargs):
 def new_writer(table, commit_user, static_partition=None, stream=False, *,
                restore_snapshot_id=None, fixed_bucket=False, bucket_plan=None):
     from pypaimon.execution.native.write.native_write import create_native_write
+    from pypaimon.read.merge_engine_support import check_sequence_field_valid
+    if table.is_primary_key_table:
+        check_sequence_field_valid(table)
     return prepare_native(create_native_write, table, commit_user, static_partition, stream,
                           restore_snapshot_id=restore_snapshot_id, fixed_bucket=fixed_bucket, bucket_plan=bucket_plan)
 
@@ -94,6 +97,20 @@ def shard_update(table, projection, columns, commit_user, shard, count, plan):
     from pypaimon.execution.native.write.native_update import create_native_shard_updator
     return prepare_native(create_native_shard_updator, table, commit_user,
                           projection, columns, shard, count, plan=plan)
+
+
+def update_columns_by_row_id(operation, table, source, columns):
+    from pypaimon.multimodal.columns import _InvalidRowId
+
+    try:
+        return operation.write_columns(table, source, columns)
+    except ValueError as error:
+        code = getattr(error, 'paimon_error_code', None)
+        if code == 'PAIMON_INVALID_ROW_ID':
+            raise _InvalidRowId(str(error)) from error
+        if code == 'PAIMON_ROW_ID_NOT_FOUND':
+            operation.phase = "validate"
+        raise
 
 
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):

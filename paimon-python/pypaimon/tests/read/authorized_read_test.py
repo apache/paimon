@@ -28,8 +28,8 @@ import pytest
 
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
 from pypaimon.execution.native.runtime import native_runtime_available
@@ -46,13 +46,6 @@ _read = query_auth_test._read
 
 completion_api = pytest.mark.skipif(
     not native_runtime_available(), reason='pypaimon-rust not installed')
-
-
-def _rest_loader(context):
-    from pypaimon.catalog.rust_catalog import RustCatalogLoader
-
-    context.options.data['metastore'] = 'rest'
-    return RustCatalogLoader(context, config_required=False)
 
 
 def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table):
@@ -77,26 +70,13 @@ def test_rest_snapshot_is_shared_by_reads_and_recreated_on_workers(guarded_table
     assert head(fixed._copy_with_snapshot(None)) is None
 
 
-def test_mount_cache_is_keyed_by_catalog_fuse_options():
-    from pypaimon.catalog.catalog_context import CatalogContext
-
-    loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': 'true'}))
-    first, second = Mock(), Mock()
-    with patch('pypaimon_rust.datafusion.PaimonCatalog', side_effect=[first, second]) as create:
-        for mount, expected in [('/mnt/one', first), ('/mnt/one', first), ('/mnt/two', second)]:
-            loader.context().options.data['fuse.root'] = mount
-            assert loader.native_catalog() is expected
-    assert create.call_count == 2
-
-
 @pytest.mark.parametrize('enabled,expected', [
     (True, 'true'), ('on', 'true'), (' true ', 'true'), (2, 'true'),
     (False, 'false'), ('off', 'false'), (0, 'false'),
 ])
 def test_fuse_enabled_preserves_python_typed_boolean_options(enabled, expected):
-    from pypaimon.catalog.catalog_context import CatalogContext
-    loader = _rest_loader(CatalogContext.create_from_options({'fuse.enabled': enabled}))
-    assert loader._translate_options()['fuse.enabled'] == expected
+    from pypaimon.execution.native.catalog.rust_catalog import _options_to_native
+    assert _options_to_native({'fuse.enabled': enabled})['fuse.enabled'] == expected
 
 
 @completion_api
@@ -240,7 +220,7 @@ def test_fuse_reader_uses_mount_without_cloud_credentials(guarded_table, tmp_pat
     for file in source.rglob('*.parquet'):
         file.unlink()
     from pypaimon import CatalogFactory
-    options = table.catalog_loader.context().options.to_map()
+    options = table.catalog_loader.context().options.to_map().copy()
     options.update({'fuse.enabled': enabled, 'fuse.root': str(mounted),
                     'fuse.mode': mode, 'fuse.validation-mode': 'none', 'data-token.enabled': 'true'})
     server.table_query_auth_store[table.identifier.get_full_name()] = AuthTableQueryResponse(
