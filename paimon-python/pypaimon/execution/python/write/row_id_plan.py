@@ -27,11 +27,8 @@ from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
-def capture(table):
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    view = table.copy_with_snapshot(table.resolve_snapshot())
-    plan = view.new_read_builder().new_scan().plan_all()
-    return CapturedRowIdPlan(view, PythonRowIdPlan(_mutation_plan(plan)))
+def _table_identity(table):
+    return (table.location(), table.identifier.get_branch_name_or_default(), table.schema().id, table.fields)
 
 
 def _file_groups(split):
@@ -123,11 +120,12 @@ def _mutation_plan(plan):
 class PythonRowIdPlan:
     """Route captured metadata with no file access or mutation state."""
 
-    def __init__(self, plan, groups=None):
+    def __init__(self, plan, groups=None, *, source=None):
         import numpy as np
         from pypaimon.table.row.generic_row import GenericRowSerializer
 
         self._plan = plan
+        self._source = source
         self._groups = row_id_groups(plan) if groups is None else groups
         self._starts = np.asarray([first for first, _, _ in self._groups], dtype=np.int64)
         self._ends = np.asarray([last for _, last, _ in self._groups], dtype=np.int64)
@@ -141,6 +139,16 @@ class PythonRowIdPlan:
         self._bucket_owners = np.asarray(bucket_owners, dtype=np.int64)
         self._bucket_count = len(owners)
 
+    @classmethod
+    def capture(cls, table, plan):
+        if plan is None:
+            plan = table.new_read_builder().new_scan().plan_all()
+        return cls(_mutation_plan(plan), source=_table_identity(table))
+
+    def check_table(self, table):
+        if self._source != _table_identity(table):
+            raise ValueError('Row-ID plan belongs to a different table, branch or schema')
+
     def plan(self):
         return self._plan
 
@@ -151,6 +159,8 @@ class PythonRowIdPlan:
         return self._bucket_count
 
     def group_plan(self, start, end):
+        if not 0 <= start <= end <= len(self):
+            raise IndexError('Row-ID group range out of bounds')
         return self._plan._with_splits(group[2] for group in self._groups[start:end])
 
     def snapshot_id(self):
@@ -213,7 +223,10 @@ class PythonRowIdPlan:
     def shard(self, index, count):
         from pypaimon.read.scan_distribution import shard_range, validate_shard
         validate_shard(index, count)
-        return self.group_plan(*shard_range(len(self), index, count))
+        return self.for_groups(*shard_range(len(self), index, count))
+
+    def for_groups(self, start, end):
+        return PythonRowIdPlan(self.group_plan(start, end), self._groups[start:end], source=self._source)
 
     def for_first_row_id(self, first_row_id):
         index = int(self._starts.searchsorted(first_row_id))
@@ -222,8 +235,7 @@ class PythonRowIdPlan:
         return self.for_group(index)
 
     def for_group(self, index):
-        group = self._groups[index]
-        return PythonRowIdPlan(self._plan._with_splits([group[2]]), [group])
+        return self.for_groups(index, index + 1)
 
     def for_split(self, split):
         """Keep one complete logical group and its captured snapshot metadata."""

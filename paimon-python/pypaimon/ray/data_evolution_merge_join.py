@@ -121,7 +121,7 @@ def build_self_merge_update_plan(
         table.copy_without_time_travel(dynamic_options)
         if dynamic_options else table
     )
-    scan_table = scan_table.copy_with_snapshot(scan_table.resolve_snapshot())
+    scan_table = scan_table.pin_read_view()
     read_builder = scan_table.new_read_builder().with_projection(projection.target_columns)
     if scan_predicate is not None:
         read_builder.with_filter(scan_predicate)
@@ -178,7 +178,7 @@ def _apply_self_merge_update_group(context, group_plan):
         callable_input_columns=context.callable_input_columns,
     )
     update_parts, delete_parts = [], []
-    with table_read._to_managed_arrow_batch_reader(group_plan.plan) as batch_reader:
+    with table_read._to_managed_arrow_batch_reader(group_plan.plan()) as batch_reader:
         for batch in batch_reader:
             if batch.num_rows == 0:
                 continue
@@ -229,7 +229,7 @@ def distributed_self_merge_update_apply(
         if remote_args else ray.remote(_apply_self_merge_update_group)
     )
     context = ray.put(plan.context)
-    group_iter = captured.iter_groups()
+    group_iter = (captured.for_group(i) for i in range(len(captured)))
     max_in_flight = max(1, min(num_partitions, len(captured)))
     pending = set()
     messages = []
@@ -428,6 +428,7 @@ def distributed_update_apply(
     from pypaimon.write.row_id_plan import capture_row_id_plan
     # Recovery can reuse a partition-pruned plan with complete file groups.
     # capture_row_id_plan validates it against the pinned snapshot.
+    scan_table = scan_table.pin_read_view()
     planner = capture_row_id_plan(scan_table, scan_plan)
     group_count = len(planner)
     if not group_count:
@@ -500,7 +501,7 @@ def distributed_update_apply(
         msgs = []
         if for_update.num_rows:
             info = get_plan().for_first_row_id(first_row_id)
-            update = info.table.new_batch_write_builder().new_update()
+            update = scan_table.new_batch_write_builder().new_update()
             worker = update.new_update_by_row_id(_precomputed_files_info=info)
             msgs = worker.update_columns(for_update, list(captured_cols))
         return pa.Table.from_pydict({
@@ -580,6 +581,7 @@ def distributed_read_by_row_id(
 
     # The caller pinned the resolved snapshot, including any retained tag metadata.
     from pypaimon.write.row_id_plan import capture_row_id_plan
+    table = table.pin_read_view()
     planner = capture_row_id_plan(table)
     group_count = len(planner)
     if not group_count:
@@ -605,7 +607,7 @@ def distributed_read_by_row_id(
         first_row_id = group.column(frid_col)[0].as_py()
         info = get_plan().for_first_row_id(first_row_id)
         selected = info.select(group.column(row_id_name))
-        read = info.table.new_read_builder().with_projection(read_cols).new_read()
+        read = table.new_read_builder().with_projection(read_cols).new_read()
         return read.to_arrow(selected)
 
     map_kwargs = _map_kwargs(ray_remote_args)
@@ -641,8 +643,9 @@ def distributed_delete_apply(
     )
 
     from pypaimon.write.row_id_plan import capture_row_id_plan
+    scan_table = scan_table.pin_read_view()
     anchor_info = capture_row_id_plan(scan_table)
-    unique_group_count = anchor_info.bucket_count
+    unique_group_count = anchor_info.bucket_count()
     if not unique_group_count:
         return [], 0
 
@@ -678,8 +681,7 @@ def distributed_delete_apply(
             )
 
         row_ids = group.column(row_id_name)
-        info = get_plan()
-        worker = TableDeleteByRowId(info.table, _precomputed_anchor_ranges=info)
+        worker = TableDeleteByRowId(scan_table, _precomputed_anchor_ranges=get_plan())
         msgs = worker.delete(row_ids)
         return pa.Table.from_pydict({
             "msgs_blob": pa.array([pickle.dumps(msgs)], type=pa.binary()),

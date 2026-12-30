@@ -42,9 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          # Use the combined wheel sources until all eight binding changes land on main.
+          # Use the combined wheel sources until the remaining changes land on main.
           repository: JingsongLi/paimon-rust
-          ref: 93ecf0e58ff0925768be16b2387ab4ffb6bac874
+          ref: e56c309281f2827f0818fb504658cfb8dcfab960
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash

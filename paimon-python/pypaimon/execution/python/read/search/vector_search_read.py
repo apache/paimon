@@ -853,7 +853,7 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return [_scored_result(heap) for heap in heaps]
 
 
-def _raw_read_workers(table_read: "TableRead", splits: "List[Split]") -> int:
+def _raw_read_workers(table_read, splits):
     parallelism = table_read._execution._read_parallelism
     return min(len(splits), py_options.read_parallelism(parallelism, None, len(splits)))
 

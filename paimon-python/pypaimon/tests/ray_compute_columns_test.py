@@ -111,7 +111,7 @@ def test_column_computation_uses_disjoint_groups_and_one_commit(frames, tmp_path
 
     def track_plan(table):
         plan = capture(table)
-        planned.append(plan.snapshot_id)
+        planned.append(plan.snapshot_id())
         return plan
 
     def embed(batch):

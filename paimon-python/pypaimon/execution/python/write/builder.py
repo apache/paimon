@@ -97,8 +97,10 @@ def row_id_delete(request, commit_identifier):
 def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan, configured=None):
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
     _authorize_update(table)
+    if plan is not None:
+        _check_row_id_plan(table, plan)
     return ShardTableUpdator(table, projection, columns, commit_user, shard, count,
-                             splits=None if plan is None else plan.splits())
+                             splits=None if plan is None else plan.plan().splits())
 
 
 def update_columns_by_row_id(operation, table, source, columns):
@@ -118,12 +120,19 @@ def update_columns_by_row_id(operation, table, source, columns):
     return operation.write_columns(table, source, columns)
 
 
+def _check_row_id_plan(table, plan):
+    from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
+    if not isinstance(plan, PythonRowIdPlan):
+        raise ValueError('Row-ID plan and table must use the same execution backend')
+    plan.check_table(table)
+
+
 def create_row_id_update(table, commit_user, commit_identifier, precomputed):
     from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
     _authorize_update(table)
-    from pypaimon.write.row_id_plan import CapturedRowIdPlan
-    if isinstance(precomputed, CapturedRowIdPlan):
-        from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
+    from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
+    if precomputed is not None and not isinstance(precomputed, RowIdFileIndex):
+        _check_row_id_plan(table, precomputed)
         precomputed = RowIdFileIndex.from_captured_plan(precomputed)
     return PythonTableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
 
@@ -131,6 +140,8 @@ def create_row_id_update(table, commit_user, commit_identifier, precomputed):
 def create_row_id_delete(table, precomputed):
     from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
     _authorize_update(table)
+    if precomputed is not None:
+        _check_row_id_plan(table, precomputed)
     return PythonTableDeleteByRowId(table, precomputed).delete
 
 
@@ -187,14 +198,9 @@ def create_dynamic_bucket_assigner(table, num_channels, num_assigners, assign_id
         table, num_channels, num_assigners, assign_id, ignore_existing, base_snapshot_id)
 
 
-def capture_row_id_plan(table):
-    from pypaimon.execution.python.write.row_id_plan import capture
-    return capture(table)
-
-
-def create_row_id_plan(plan):
-    from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan, _mutation_plan
-    return PythonRowIdPlan(_mutation_plan(plan))
+def create_row_id_plan(table, plan):
+    from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
+    return PythonRowIdPlan.capture(table, plan)
 
 
 def plan_row_id_rewrite(table, messages, snapshot):
