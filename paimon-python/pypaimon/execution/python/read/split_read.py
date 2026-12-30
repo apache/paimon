@@ -49,7 +49,7 @@ from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
 from pypaimon.execution.python.read.partition_info import PartitionInfo
 from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter, trim_predicate_by_fields
-from pypaimon.read.push_down_utils import (
+from pypaimon.common.predicate_utils import (
     predicate_field_names,
     predicate_for_physical_fields,
     predicate_matches_physical_names,
@@ -112,10 +112,6 @@ NULL_FIELD_INDEX = -1
 ROW_SIDECAR_FORMAT = py_options.FILE_FORMAT_ROW
 
 _RangeItem = TypeVar("_RangeItem")
-
-
-class _RerankSplit(IndexedSplit):
-    """Single-file physical positions already checked for deletions by vector search."""
 
 
 class _PreloadedDeletionVectorSplit(DataSplit):
@@ -1162,7 +1158,6 @@ class MergeFileSplitRead(SplitRead):
             outer_flat_read_type: Optional[List[DataField]] = None,
             limit: Optional[int] = None,
             _blob_view_prescan: bool = False):
-        self._rerank = isinstance(split, _RerankSplit)
         self.row_ranges = None
         if isinstance(split, IndexedSplit):
             self.row_ranges = split.row_ranges()
@@ -1200,29 +1195,23 @@ class MergeFileSplitRead(SplitRead):
 
     def kv_reader_supplier(self, file: DataFileMeta, dv_factory: Optional[Callable] = None) -> RecordReader:
         physical_ranges = None
-        if (self._rerank and self.row_ranges and dv_factory is None
+        if (self.row_ranges and dv_factory is None
                 and format_identifier(os.path.basename(file.physical_path())) == py_options.FILE_FORMAT_PARQUET):
             physical_ranges = self.row_ranges
         file_batch_reader = self.file_reader_supplier(
             file, True, self._get_final_read_data_fields(), False, physical_row_ranges=physical_ranges)
-        selected_positions = None
-        # A Parquet range read already returns just the selected rows, even without page indexes.
+        # A Parquet range read already returns just the selected physical rows.
         if self.row_ranges is not None and physical_ranges is None:
-            selected_positions = [
-                position
-                for row_range in self.row_ranges
-                for position in range(row_range.from_, row_range.to + 1)
-            ]
-            file_batch_reader = RowIdFilterRecordBatchReader(
-                file_batch_reader, 0, self.row_ranges)
+            file_batch_reader = RowIdFilterRecordBatchReader(file_batch_reader, 0, self.row_ranges)
         dv = dv_factory() if dv_factory else None
         key_arity = len(self.trimmed_primary_key)
         file_value_arity = len(self.read_fields) - key_arity - 2
         kv_reader = KeyValueWrapReader(file_batch_reader, key_arity, file_value_arity)
         if dv:
-            if selected_positions is not None:
+            if self.row_ranges is not None:
                 dv = PositionMappedDeletionVector(
-                    dv, row_positions=selected_positions)
+                    dv, row_positions=[position for r in Range.sort_and_merge_overlap(self.row_ranges)
+                                       for position in range(r.from_, r.to + 1)])
             return ApplyDeletionVectorReader(kv_reader, dv)
         return kv_reader
 

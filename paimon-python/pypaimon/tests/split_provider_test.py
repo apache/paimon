@@ -86,7 +86,12 @@ class SplitProviderTest(unittest.TestCase):
 
         splits = provider.splits()
         self.assertGreater(len(splits), 0)
-        self.assertIs(provider.splits(), splits)  # cached
+        # Native plans materialize new Python handles only on explicit split access.
+        self.assertIs(provider.read_input(), provider._splits_cached)
+        if isinstance(provider.read_input(), list):
+            self.assertIs(provider.splits(), splits)
+        else:
+            self.assertEqual([s.serialize() for s in provider.splits()], [s.serialize() for s in splits])
         self.assertIsNotNone(provider.read_type())
         self.assertIsNone(provider.predicate())
         self.assertFalse(provider.include_row_kind())

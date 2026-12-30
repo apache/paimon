@@ -20,7 +20,7 @@ from typing import List, Optional
 import pyarrow
 
 from pypaimon.common.time_utils import local_datetime_to_millis
-from pypaimon.execution.python.read.system.timestamps import metadata_local_millis
+from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis
 from pypaimon.execution.python.tag_manager import duration_to_iso8601
 
 

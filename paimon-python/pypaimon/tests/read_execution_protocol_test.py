@@ -17,7 +17,10 @@
 
 """Bound scan/read executors share an explicit protocol and live configuration."""
 
+import pickle
+import sys
 from copy import copy
+from dataclasses import replace
 from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -31,8 +34,11 @@ from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
+from pypaimon.read.file_scanner import FileScanner
 from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
+from pypaimon.read.table_read import TableRead
+from pypaimon.utils.range import Range
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -70,6 +76,68 @@ def _table(tmp_path, native, options=None, primary_keys=None):
     return table
 
 
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('scanner_first', [False, True])
+def test_restore_legacy_scan_preserves_projection_and_edited_range(tmp_path, native, scanner_first):
+    table = _table(tmp_path, native, options={
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'bucket': '-1'})
+    builder = table.new_read_builder().with_projection(['id'])
+    scan = builder.new_scan().with_row_ranges([Range(0, 2)])
+    scanner = scan.file_scanner
+    # Older scans kept projection and mutable file ranges outside ScanRequest.
+    vars(scan)['_read_type'] = scan._read_type
+    scan._scan_configuration = replace(scan._scan_configuration, read_type=None)
+    vars(scanner)['_row_ranges'] = [Range(0, 0)]
+    restored = pickle.loads(pickle.dumps(scanner if scanner_first else scan))
+    if scanner_first:
+        restored = restored._scan
+    assert restored._scan_request().read_type == tuple(builder.read_type())
+    assert builder.new_read().to_arrow(restored.plan()).to_pydict() == {'id': [1]}
+    restored.file_scanner._row_ranges[0].to = 1
+    again = pickle.loads(pickle.dumps(restored))
+    assert builder.new_read().to_arrow(again.plan()).to_pydict() == {'id': [1, 2]}
+
+
+def test_scan_uses_the_request_captured_before_authorization(table):
+    builder = table.new_read_builder().with_projection(['id'])
+    scan = builder.new_scan().with_slice(0, 1)
+
+    def authorize(select):
+        # A configuration change during authorization belongs to the next plan.
+        assert list(select) == ['id']
+        assert scan.file_scanner.with_slice(1, 2) is scan.file_scanner
+
+    scan._execution._query_auth_fn = authorize
+    reader = builder.new_read()
+    assert reader.to_arrow(scan.plan()).to_pydict() == {'id': [1]}
+    assert reader.to_arrow(scan.plan()).to_pydict() == {'id': [2]}
+
+
+def test_empty_python_plan_does_not_open_a_native_reader(tmp_path):
+    reader = _table(tmp_path, native=True).new_read_builder().new_read()
+    with patch.object(reader._execution, 'read_batches', side_effect=AssertionError('opened native reader')):
+        assert list(reader.to_iterator(Plan([]))) == []
+
+
+def test_old_native_dataset_restores_lazy_split(tmp_path):
+    from pypaimon.execution.native.read import split_adapter
+
+    table = _table(tmp_path, native=True)
+    builder = table.new_read_builder()
+    source = builder.new_scan().plan().splits()[0]
+    legacy = type('_DataSplit', (), {'__module__': split_adapter.__name__})
+    with patch.object(split_adapter, '_DataSplit', legacy, create=True):
+        split = legacy()
+        split._source = source
+        split._partition_fields = table.partition_keys_fields
+        split._key_fields = table.trimmed_primary_keys_fields
+        data = pickle.dumps(split)
+
+    restored = pickle.loads(data)
+    assert restored.row_count == 3
+    assert builder.new_read().to_arrow([pickle.loads(pickle.dumps(restored))]).to_pydict() == {'id': [1, 2, 3]}
+
+
 def test_python_reader_keeps_the_public_request_and_state_separate(table):
     builder = table.new_read_builder().with_projection(['id'])
     projection = builder.output_projection()
@@ -101,12 +169,155 @@ def test_copied_read_uses_its_own_options(tmp_path, native):
 
 
 @pytest.mark.parametrize('native', [False, True])
+def test_read_reuses_the_bound_executor_and_isolates_copies(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    short = copy(read)
+    short.limit = 1
+    read.limit = 2
+    executor = NativeTableRead if native else PythonTableRead
+    with patch.object(executor, '__init__', side_effect=AssertionError('reader rebuilt')):
+        assert short.to_arrow(plan)['id'].to_pylist() == [1]
+        with read.to_arrow_batch_reader(plan) as batches:
+            assert batches.read_all()['id'].to_pylist() == [1, 2]
+        read.limit = 3
+        assert [row.get_field(0) for row in read.to_iterator(plan)] == [1, 2, 3]
+        assert short.to_arrow(plan)['id'].to_pylist() == [1]
+
+
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('limit', [None, 2])
+def test_open_batch_stream_keeps_its_limit_and_row_kind(tmp_path, native, limit):
+    builder = _table(tmp_path, native).new_read_builder()
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    read.limit = limit
+    read.include_row_kind = True
+    with read.to_arrow_batch_reader(plan) as first:
+        read.limit = 1
+        read.include_row_kind = False
+        assert read.to_arrow(plan).to_pydict() == {'id': [1]}
+        ids = [1, 2, 3][:limit]
+        assert first.read_all().to_pydict() == {'_row_kind': ['+I'] * len(ids), 'id': ids}
+
+
+class _TaggedRead(TableRead):
+    __slots__ = ('tag',)
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_read_restores_previously_pickled_executor_state(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    read = _TaggedRead(builder.table, None, builder.read_type())
+    read.tag = 'legacy'
+    del read.update_read
+    # Older datasets serialized a prepared layout without a back-reference to TableRead.
+    module = sys.modules[type(read._execution).__module__]
+    name = 'NativeReadState' if native else 'PythonReadState'
+    legacy = type(name, (), {'__module__': module.__name__})
+    with patch.object(module, name, legacy, create=True):
+        state = legacy()
+        vars(state).update({k: v for k, v in vars(read._execution).items() if k != 'request'})
+        read._execution = state
+        # A shallow copy formerly shared this same layout with the original.
+        other = _TaggedRead(builder.table, None, builder.read_type(), limit=1)
+        other._execution = state
+        del other.update_read
+        from pypaimon.common.options.options import Options
+        # Before TableOptions inherited Options, its pickle wrapped an Options instance.
+        options = read.table.options
+        with patch.dict(vars(options), {'options': Options(options.to_map())}, clear=True):
+            data = pickle.dumps((read, other))
+
+    restored, short = pickle.loads(data)
+    restored.limit = 2
+    plan = builder.new_scan().plan()
+    assert copy(restored).tag == 'legacy'
+    assert not restored.update_read
+    legacy_merge = copy(restored)
+    del legacy_merge.update_read
+    legacy_merge._for_merge = True
+    assert pickle.loads(pickle.dumps(legacy_merge)).update_read
+    assert restored.to_arrow(plan).to_pydict() == {'id': [1, 2]}
+    assert short.to_arrow(plan).to_pydict() == {'id': [1]}
+
+
+@pytest.mark.parametrize('native', [False, True])
 def test_copied_scan_applies_slice_independently(tmp_path, native):
     builder = _table(tmp_path, native).new_read_builder()
     scan = builder.new_scan()
     sliced = copy(scan).with_slice(0, 1)
     assert builder.new_read().to_arrow(sliced.plan())['id'].to_pylist() == [1]
     assert builder.new_read().to_arrow(scan.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_scanner_keeps_update_mode_on_the_receiver(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    ordinary = builder.new_scan()
+    update = builder.for_update().new_scan()
+    update.file_scanner = ordinary.file_scanner
+    assert update._scan_request().update_read
+    assert update.with_shard(0, 1)._scan_request().update_read
+    ordinary.file_scanner = update.file_scanner
+    assert not ordinary._scan_request().update_read
+    assert builder.new_read().update_read
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_scanner_applies_local_distribution(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    owner = builder.new_scan()
+    read = builder.new_read()
+
+    def borrow():
+        scan = builder.new_scan()
+        scan.file_scanner = owner.file_scanner
+        return scan
+
+    shards = [read.to_arrow(borrow().with_shard(i, 2).plan())['id'].to_pylist() for i in range(2)]
+    assert shards == [[1, 2], [3]]
+    assert read.to_arrow(borrow().with_slice(0, 1).plan())['id'].to_pylist() == [1]
+    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_scanner_keeps_row_selection_local(tmp_path, native):
+    table = _table(tmp_path, native, options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    builder = table.new_read_builder()
+    owner = builder.new_scan()
+    scan = builder.new_scan()
+    scan.file_scanner = owner.file_scanner
+    scan.with_row_ranges([Range(0, 0)])
+    read = builder.new_read()
+    assert read.to_arrow(scan.plan())['id'].to_pylist() == [1]
+    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+def test_detached_scan_does_not_call_a_hook_bound_to_the_owner(table):
+    builder = table.new_read_builder()
+    owner = builder.new_scan()
+    base = owner.file_scanner.scan
+    owner.file_scanner.scan = lambda: base()
+    scan = builder.new_scan()
+    scan.file_scanner = owner.file_scanner
+    read = builder.new_read()
+    assert read.to_arrow(scan.with_slice(0, 1).plan())['id'].to_pylist() == [1]
+    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+def test_copied_scan_rebinds_its_scanner_subclass(table):
+    class SlicedScanner(FileScanner):
+        def scan(self):
+            self.with_slice(0, 1)
+            return super().scan()
+
+    builder = table.new_read_builder()
+    scan = builder.new_scan()
+    scan.file_scanner = SlicedScanner(scan)
+    assert builder.new_read().to_arrow(copy(scan).plan())['id'].to_pylist() == [1]
+    assert scan.file_scanner.start_pos_of_this_subtask is None
 
 
 def test_cached_scanner_does_not_modify_previous_plan_statistics(table):
@@ -161,14 +372,14 @@ def test_bound_read_uses_live_configuration_and_selected_executor(tmp_path, back
     table = _table(tmp_path, native=backend == 'native')
     splits = table.new_read_builder().new_scan().plan().splits()
     read = table.new_read_builder().new_read()
-    execution = (NativeTableRead if backend == 'native' else PythonTableRead)(read)
+    execution = read._execution
     read.limit = 2
     closed = []
 
     def native_batches(config, splits, **kwargs):
         values = [1, 2, 3][:config.limit]
         batch = pa.record_batch([pa.array(values, type=pa.int32())], names=['id'])
-        if config.include_row_kind:
+        if config.include_row_kind or kwargs['internal_rows']:
             batch = pa.record_batch(
                 [pa.array(['+I'] * len(values)), batch.column(0)], names=['rowkind', 'id'])
 

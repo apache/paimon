@@ -615,11 +615,10 @@ class GlobalIndexBuildTest(
         self.assertEqual({0}, {e.index_file.global_index_meta.row_range_start for e in entries})
         self.assertEqual({3}, {e.index_file.global_index_meta.row_range_end for e in entries})
 
-        index_path_factory = table.path_factory().global_index_path_factory()
+        paths = table.path_factory()
         for entry in entries:
             index_file = entry.index_file
-            index_path = index_file.external_path or index_path_factory.to_path(
-                index_file.file_name)
+            index_path = paths.index_file_path(index_file)
             footer_bytes = table.file_io.read_file_range(
                 index_path,
                 index_file.file_size - BTreeFileFooter.ENCODED_LENGTH,
@@ -1043,8 +1042,7 @@ class GlobalIndexBuildTest(
         self.assertEqual(3, entry.index_file.row_count)
         self.assertEqual(b'{}', bytes(entry.index_file.global_index_meta.index_meta))
         self.assertTrue(table.file_io.exists(
-            table.path_factory().global_index_path_factory().to_path(
-                entry.index_file.file_name)))
+            table.path_factory().index_file_path(entry.index_file)))
 
     @pytest.mark.python_only
     def test_create_vindex_streaming_failure_cleans_resources(self):
@@ -1346,8 +1344,7 @@ class GlobalIndexBuildTest(
                 },
                 index_options.to_native_options(),
             )
-            file_path = table.path_factory().global_index_path_factory().to_path(
-                entry.index_file.file_name)
+            file_path = table.path_factory().index_file_path(entry.index_file)
             self.assertEqual(
                 b"fake-ftindex",
                 table.file_io.new_input_stream(file_path).read(),
@@ -1817,10 +1814,11 @@ class GenericIndexStreamingTest(unittest.TestCase):
         self.events = []
 
     def _index_paths(self, roots=None):
-        paths = self.builder._table.path_factory.return_value
-        paths.index_path.return_value = '/unused'
-        self.builder._table.options = CoreOptions.from_dict({'global-index.external-paths': ','.join(roots or [])})
-        return IndexPathProvider(self.builder._table)
+        from pypaimon.table.paths import TablePaths
+        table = self.builder._table
+        table.options = CoreOptions.from_dict({'global-index.external-paths': ','.join(roots or [])})
+        table.path_factory.return_value = TablePaths('/unused', table.options)
+        return IndexPathProvider(table)
 
     def _batch(self, values, row_ids):
         return pa.RecordBatch.from_arrays([

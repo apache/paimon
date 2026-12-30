@@ -19,7 +19,9 @@ import logging
 import os
 import time
 from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
@@ -40,9 +42,9 @@ from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleSta
 from pypaimon.schema.data_types import DataField
 from pypaimon.execution.python.read.plan import Plan
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields, remove_row_id_filter
-from pypaimon.read.push_down_utils import (
+from pypaimon.common.predicate_utils import (
     bind_key_predicate, predicate_field_names, predicate_for_physical_fields, predicate_matches_physical_names)
-from pypaimon.read.scan_stats import ScanStats
+from pypaimon.diagnostics.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
     normalize_row_ranges, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
@@ -68,10 +70,14 @@ from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
 
 
-def new_scan_stats() -> ScanStats:
-    """Only Python tracks partition and bucket identities during manifest filtering."""
-    return ScanStats(partition_keys_before=set(), partition_keys_after=set(),
-                     buckets_seen=set(), buckets_after_pruning=set())
+@dataclass
+class PythonScanStats(ScanStats):
+    """Only the Python scanner tracks identities while filtering manifests."""
+
+    partition_keys_before: Set[Tuple] = field(default_factory=set)
+    partition_keys_after: Set[Tuple] = field(default_factory=set)
+    buckets_seen: Set[Tuple[Tuple, int]] = field(default_factory=set)
+    buckets_after_pruning: Set[Tuple[Tuple, int]] = field(default_factory=set)
 
 
 class _GlobalIndexPlanningResult(NamedTuple):
@@ -441,17 +447,21 @@ class FileScanner:
         if (not self.table.options.get(py_options.GLOBAL_INDEX_ENABLED)
                 or predicate is None
                 or snapshot is None
-                or not splits):
+                or not any(split.raw_convertible for split in splits)):
             return splits
 
         from pypaimon.index.index_file_handler import IndexFileHandler
-        from pypaimon.execution.python.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
+        from pypaimon.execution.python.index.pk.primary_key_index_definitions import (
+            PrimaryKeyIndexDefinitions, PrimaryKeyIndexFamily)
         from pypaimon.execution.python.table.source.primary_key_sorted_index_result import (
             PrimaryKeySortedIndexResult,
         )
         from pypaimon.execution.python.read.search import primary_key_sorted_index_scan
 
-        definitions = PrimaryKeyIndexDefinitions.create(self.table.table_schema).definitions
+        definitions = [
+            d for d in PrimaryKeyIndexDefinitions.create(self.table.table_schema).definitions
+            if d.family in (PrimaryKeyIndexFamily.BTREE, PrimaryKeyIndexFamily.BITMAP)
+        ]
         if not definitions:
             return splits
         field_ids = {definition.field_id for definition in definitions}
@@ -466,13 +476,10 @@ class FileScanner:
         )
         index_plan = primary_key_sorted_index_scan.plan(
             snapshot.id, splits, definitions, entries)
-        evaluated = primary_key_sorted_index_scan.evaluate(
-            index_plan,
-            self.table.fields,
-            predicate,
-            definitions,
-            primary_key_sorted_index_scan.reader_factory(self.table),
-        )
+        with ThreadPoolExecutor(max_workers=self.table.options.get(py_options.GLOBAL_INDEX_THREAD_NUM)) as executor:
+            evaluated = primary_key_sorted_index_scan.evaluate(
+                index_plan, self.table.fields, predicate, definitions,
+                primary_key_sorted_index_scan.reader_factory(self.table, executor))
         return list(PrimaryKeySortedIndexResult(evaluated).splits)
 
     def _filter_data_evolution_window(self, entries, deletion_files, row_ranges):
@@ -763,7 +770,7 @@ class FileScanner:
         manifest reads. Restore ordinary planning even when a hook fails.
         """
         previous = self.scan_stats
-        self.scan_stats = stats = new_scan_stats()
+        self.scan_stats = stats = PythonScanStats()
         try:
             plan = self.scan()
             plan._scan_stats = stats

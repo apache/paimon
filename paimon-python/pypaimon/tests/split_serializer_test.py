@@ -145,6 +145,8 @@ class SplitSerializerTest(unittest.TestCase):
                 frame = serialize_split_v1(QueryAuthSplit(inner, auth))
                 copy = deserialize_split_v1(frame, self._partition_fields())
                 self.assertEqual(serialize_split_v1(copy), frame)
+                expected = None if auth is not None and auth.filter else inner.merged_row_count()
+                self.assertEqual(copy.merged_row_count(), expected)
                 if auth is None:
                     self.assertIsNone(copy.auth_result)
                 else:

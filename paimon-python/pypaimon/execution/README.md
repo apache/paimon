@@ -47,19 +47,23 @@ pypaimon/
   common/
     binary_io.py                Java data streams and Paimon BinaryArray encodings
     data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
+    split_serializer.py         Cross-language SplitSerializer frames
     file_io.py                  Storage contract and filesystem factory entry point
     options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
-    uri_reader.py               HTTP and file readers for BLOB references
-  read/                         Public read/scan APIs, Arrow output and explain
+    predicate_utils.py          Literal normalization and predicate binding
     projection_parser.py        Column paths, aliases and projection expressions
-    read_type.py                Reader layout, result projection and typed field indices
+    read_projection.py          Reader fields, projected names and Arrow result schemas
+    uri_reader.py               HTTP and file readers for BLOB references
+  diagnostics/                  EXPLAIN results, rendering and scan counters
+  schema/
+    variant_read_type.py        Typed Variant projection metadata
+  read/                         Public read and scan APIs, plans and Arrow output
+    read_type.py                Typed field indices and compatibility exports
     scan_request.py             Scan options shared by TableScan and FileScanner
     query_auth_split.py         Split and captured authorization result
-    split_serializer.py         Cross-language SplitSerializer frames
     read_support.py             Shared output, schema and reader ownership
-    read_explain.py             ExplainResult construction and rendering
-    datasource/                 Public Ray/Torch framework adapters
+    datasource/                 Compatibility imports for serialized datasets
   write/                        Public write/update/commit APIs and compatibility imports
     input_adapter.py            Distributed bucket routing factories
     merge_transform.py          Update schema and MERGE callback entry points
@@ -70,7 +74,12 @@ pypaimon/
   manifest/                     Reader contracts, manifest entries and schemas
   table/source/
   table/system/                 System table schemas, SystemSplit and Arrow output
+  torch/
+    dataset.py                  Map-style and streaming PyTorch datasets
+    factory.py                  Dataset construction and option validation
   ray/
+    datasource.py               Ray read tasks
+    split_provider.py           Catalog and preplanned split providers
     write.py                    Write planning, group tasks and partition statistics
     write_schema.py             Conversion from Ray blocks to the target Arrow schema
     write_task.py               Worker writes, coordinator commits and snapshot reporting
@@ -78,6 +87,7 @@ pypaimon/
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
+      stream_cursor.py          Open, restore and close checks for both streaming backends
       commit.py                 Commit identity, callbacks and file increment filtering
       commit_rows.py            Java v14 commit message encoding and binary metadata rows
       merge_arrow.py            Arrow schemas, sources and qualified MERGE callback columns
@@ -198,18 +208,23 @@ direct construction.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
 
-`TableRead` keeps the requested projection. Each backend prepares its reader
-and Arrow schema mapping once. Python also prepares the file layout and caches,
-then binds live options and authorization for each read. Only Python collects
-partition and bucket identities. The native adapter converts Rust counters
-when a caller requests statistics or serializes the plan. A split selection
-preserves the original planning work and updates the output counts on demand.
+Each `TableRead` binds one executor and keeps its requested projection. Python
+prepares the file layout and caches once. Each Arrow stream captures its limit
+and row kind when opened. Workers in one read share the authorization schema
+for that read. Only the Python scanner collects partition and bucket identities.
+Each backend accepts plans and explicit splits. Rust consumes SDK plans directly.
+Python resolves nested selections before applying authorization and preserves
+the row kind captured when the stream opened.
 
 `TableScan` and its file scanner share one request. A scan that borrows another
-scanner keeps its own projection. Each scan retains its executor across changes.
-A shallow copy binds a new executor and copies its own mutable ranges.
-The Python executor compares captured requests before reusing its private file scanner,
-so in-place changes to range containers refresh planning. Instance and subclass
+scanner keeps its own projection and follows the scanner's live settings until
+the receiving scan changes its configuration. This captures the current request,
+including mutable ranges and partition specs. Scanner hooks stay on the original
+view. Each scan retains its executor across changes. A shallow copy captures
+the same settings and binds a new executor.
+Python uses the same captured request for authorization and file planning.
+It compares requests before reusing a private file scanner, so in-place changes
+to range containers refresh planning. Instance and subclass
 hooks require a Python table. The executor binds them after authorization and
 restores the scanner's methods when the operation finishes. Statistics are
 collected for one scan, including when the scanner is reused.
@@ -410,8 +425,10 @@ Both batch scanners expose `plan()`, `plan_all()` and `scan_with_stats()`.
 Each backend obtains the authorization for its own scan. Both readers expose
 `read_rows(splits)`, `to_arrow_batch_reader(splits, parallelism=None,
 blob_parallelism=None)` and `managed_arrow_batch_reader` with the same
-batch arguments. The public streaming scans and the Python scanner share
-polling, cancellation and checkpoint acknowledgement.
+batch arguments. The public streaming scans and both cursors share polling,
+cancellation and checkpoint acknowledgement. Each cursor owns its generation
+and close flag. Restoring a checkpoint invalidates an in-flight plan, and a
+late restore cannot reopen a closed cursor.
 
 Writer executors take an explicit identifier in `prepare_commit(identifier)`.
 The public batch facade exposes only `prepare_commit()`, with a one-time guard;

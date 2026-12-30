@@ -21,12 +21,25 @@ from abc import ABC, abstractmethod
 import datetime
 from decimal import Context, Decimal, ROUND_HALF_UP
 import math
+import numbers
 import re
 from typing import Callable, Tuple
 import struct
 
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.data_types import DataType
+
+
+INTEGER_KEY_BITS = {'TINYINT': 8, 'SMALLINT': 16, 'INT': 32, 'INTEGER': 32, 'BIGINT': 64}
+
+
+def integer_literal_supported(type_name, literal):
+    # Both the serializer and its comparator call int(), which can silently
+    # truncate a fractional bound before the data predicate is applied.
+    if not isinstance(literal, numbers.Integral) or isinstance(literal, bool):
+        return False
+    limit = 1 << (INTEGER_KEY_BITS[type_name] - 1)
+    return -limit <= int(literal) < limit
 
 
 class KeySerializer(ABC):

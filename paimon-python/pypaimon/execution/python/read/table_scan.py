@@ -33,7 +33,7 @@ from pypaimon.execution.python.read.auth_support import (
     authorization_columns, authorize, prune_scanner_by_auth, wrap_plan_with_auth)
 
 from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
-from pypaimon.read.push_down_utils import predicate_field_names
+from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.execution.python.read.scan_config import resolve_incremental_snapshot_range
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
 from pypaimon.utils.range import Range
@@ -60,12 +60,17 @@ class PythonTableScan:
         self._file_scanner_cache = None
         self._configuration = None
 
-    def _authorize(self, all_columns=False):
+    def __getstate__(self):
+        # Cached scanners close over local manifest loaders. Rebuild from the request.
+        return dict(vars(self), _file_scanner_cache=None, _configuration=None)
+
+    def _authorize(self, all_columns=False, *, request=None):
         scan = self._scan
         if self._query_auth_fn is None:
             return None
-        request = scan._scan_request()
-        return authorize(scan.table, self._query_auth_fn, None if all_columns else scan._read_type,
+        if request is None:
+            request = scan._scan_request()
+        return authorize(scan.table, self._query_auth_fn, None if all_columns else request.read_type,
                          request.read_predicate, request.partition_filter)
 
     def _create_file_scanner(self, request) -> FileScanner:
@@ -175,17 +180,16 @@ class PythonTableScan:
                     return delegate(method)
         # Calling a different public operation is a new authorization boundary:
         # a projected-row grant must never authorize an explicit raw-file request.
-        if method == 'plan_files':
-            return self._scan_files(scanner, base=True)
-        return self._run_file_scan(method, self._authorize(), base=True)
+        return self._run_file_scan(method, base=True, file_view=scanner)
 
-    def _file_scanner(self):
+    def _file_scanner(self, request=None):
         """Return the private Python scanner without entering public dispatch."""
         scan = self._scan
         public_scanner = getattr(scan, '_file_scanner', None)
         if public_scanner is not None and not isinstance(public_scanner, PublicFileScanner):
             return public_scanner
-        request = scan._scan_request()
+        if request is None:
+            request = scan._scan_request()
         scanner = self._file_scanner_cache
         # Mutable public range/configuration containers can change without a
         # facade setter. Refresh this backend's scanner from the captured values
@@ -220,12 +224,16 @@ class PythonTableScan:
         scanner.only_read_real_buckets = (self._default_real_buckets if request.only_read_real_buckets is None
                                           else request.only_read_real_buckets)
 
-    def _run_file_scan(self, method, auth_result, *, base=False, all_files=False):
+    def _run_file_scan(self, method, *, base=False, all_files=False, file_view=None):
         scan = self._scan
-        scanner = self._file_scanner()
+        request = scan._scan_request()
+        unrestricted = all_files or method == 'plan_files'
+        auth_result = self._authorize(all_columns=unrestricted, request=request)
+        if unrestricted and auth_result is not None:
+            raise TableNoPermissionException(scan.table.identifier)
+        scanner = self._file_scanner(request)
         configuration = scan._file_scanner
         public = isinstance(configuration, PublicFileScanner)
-        unrestricted = all_files or method == 'plan_files'
 
         def auth_scope(request):
             if self._query_auth_fn is None or unrestricted:
@@ -236,7 +244,7 @@ class PythonTableScan:
                     frozenset(predicate_field_names(request.partition_filter))
                     if request.partition_filter is not None else None)
 
-        authorized_scope = auth_scope(self._configuration) if public else None
+        authorized_scope = auth_scope(request) if public else None
 
         skip_level0 = scanner.skip_level0 if all_files else None
 
@@ -247,7 +255,7 @@ class PythonTableScan:
             request = scan._scan_request()
             scope = auth_scope(request)
             if scope != authorized_scope:
-                auth_result = self._authorize()
+                auth_result = self._authorize(request=request)
                 authorized_scope = scope
             if self._configuration != request:
                 # Nested hooks share the scanner already executing scan()/stats;
@@ -269,9 +277,10 @@ class PythonTableScan:
             if all_files:
                 scanner.skip_level0 = False
             result = getattr(FileScanner, method)(scanner) if base else getattr(scanner, method)()
-            if configuration is not None and method == 'plan_files':
-                configuration._scanned_snapshot = scanner._scanned_snapshot
-                configuration._scanned_snapshot_id = scanner._scanned_snapshot_id
+            if method == 'plan_files':
+                target = configuration if file_view is None else file_view
+                target._scanned_snapshot = scanner._scanned_snapshot
+                target._scanned_snapshot_id = scanner._scanned_snapshot_id
             return result
 
         try:
@@ -288,7 +297,7 @@ class PythonTableScan:
         return result
 
     def plan(self):
-        return self._run_file_scan('scan', self._authorize())
+        return self._run_file_scan('scan')
 
     def group_by_bucket(self):
         bucket_count = self._scan.table.options.get(CoreOptions.BUCKET)
@@ -316,12 +325,10 @@ class PythonTableScan:
                        for group in groups), key=lambda item: item.from_)
 
     def plan_all(self):
-        if self._authorize(all_columns=True) is not None:
-            raise TableNoPermissionException(self._scan.table.identifier)
-        return self._run_file_scan('scan', None, all_files=True)
+        return self._run_file_scan('scan', all_files=True)
 
     def scan_with_stats(self):
-        return self._run_file_scan('scan_with_stats', self._authorize())
+        return self._run_file_scan('scan_with_stats')
 
     def explain(self):
         from pypaimon.execution.python.read.explain import explain
@@ -332,16 +339,7 @@ class PythonTableScan:
         return partition_entries(self._scan.table, self.scan_files(self._scan.file_scanner))
 
     def scan_files(self, scanner):
-        return self._scan_files(scanner, base=False)
-
-    def _scan_files(self, scanner, *, base):
-        if self._authorize(all_columns=True) is not None:
-            raise TableNoPermissionException(self._scan.table.identifier)
-        entries = self._run_file_scan('plan_files', None, base=base)
-        source = self._file_scanner()
-        scanner._scanned_snapshot = source._scanned_snapshot
-        scanner._scanned_snapshot_id = source._scanned_snapshot_id
-        return entries
+        return self._run_file_scan('plan_files', file_view=scanner)
 
 
 _file_scanner_calls = local()

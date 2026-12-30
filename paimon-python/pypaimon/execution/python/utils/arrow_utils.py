@@ -19,12 +19,9 @@
 
 import pyarrow as pa
 
+from pypaimon.utils.arrow_utils import zero_column_batch
 
-def zero_column_batch(num_rows: int, metadata=None) -> pa.RecordBatch:
-    """Build a zero-column batch without losing its logical row count."""
-    empty_struct = pa.Array.from_buffers(
-        pa.struct([]), num_rows, [None], children=[])
-    return pa.RecordBatch.from_struct_array(empty_struct).replace_schema_metadata(metadata)
+__all__ = ['as_blob_data', 'clear_blob_data', 'is_blob_data', 'zero_column_batch']
 
 
 # Internal provenance: Arrow represents BlobData and BlobRef as the same bytes

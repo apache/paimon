@@ -32,7 +32,7 @@ from pypaimon.multimodal.lerobot.episode_clips import (
 )
 from pypaimon.multimodal.lerobot.metadata import _companion_identifier, _validate_tag_name
 from pypaimon.read.query_auth_split import column_masking
-from pypaimon.read.read_type import output_schema
+from pypaimon.common.read_projection import output_schema
 from pypaimon.schema.arrow_schema import cast_arrow_read_table
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.multimodal.arrow_utils import reader_from_generator

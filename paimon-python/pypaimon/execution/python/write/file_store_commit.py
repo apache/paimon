@@ -39,7 +39,6 @@ from pypaimon.snapshot.snapshot_commit import (PartitionStatistics,
                                                SnapshotCommit)
 from pypaimon.table.row.generic_row import GenericRow, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.execution.python.write.commit.commit_scanner import CommitScanner
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
@@ -873,10 +872,11 @@ class FileStoreCommit:
                             entries.extend(self.manifest_file_manager.read(
                                 manifest.file_name, drop_stats=False,
                                 file_size=manifest.file_size))
+                        paths = self.table.path_factory()
                         for entry in entries:
                             file = entry.file
-                            file.file_path = file.physical_path() if file.external_path else canonical_data_file_path(
-                                self.table, tuple(entry.partition.values), entry.bucket, file.file_name)
+                            file.file_path = file.physical_path() if file.external_path else (
+                                paths.physical_data_file_path(entry.partition.values, entry.bucket, file.file_name))
                         self._notify_commit_callbacks(
                             snapshot, entries, commit_identifier)
                     return True
@@ -1037,8 +1037,8 @@ class FileStoreCommit:
                 path = None
                 try:
                     if not file.physical_path():
-                        file.file_path = canonical_data_file_path(
-                            self.table, tuple(message.partition), message.bucket, file.file_name)
+                        file.file_path = self.table.path_factory().physical_data_file_path(
+                            message.partition, message.bucket, file.file_name)
                     for path in file.collect_files():
                         self.table.file_io.delete_quietly(path)
                 except Exception as error:
@@ -1056,12 +1056,7 @@ class FileStoreCommit:
                         path = self.table.path_factory().bucket_index_path(
                             tuple(entry.partition.values), entry.bucket, index_file)
                     else:
-                        path = (
-                            index_file.external_path
-                            or self.table.path_factory()
-                            .global_index_path_factory()
-                            .to_path(file_name)
-                        )
+                        path = self.table.path_factory().index_file_path(index_file)
                     self.table.file_io.delete_quietly(path)
                 except Exception as error:
                     logger.warning(
@@ -1105,7 +1100,6 @@ class FileStoreCommit:
             # Java PartitionEntry.toPartitionStatistics reuses the path value
             # computer, without path escaping. Group by serialized partition rows:
             # NULL and whitespace remain distinct even if their names coincide.
-            partition_spec = dict(zip(self.table.partition_keys, path_factory._canonical_partition(partition_value)))
             partition_key = GenericRowSerializer.to_bytes(entry.partition)
 
             file_meta = entry.file
@@ -1114,7 +1108,7 @@ class FileStoreCommit:
 
             if partition_key not in partition_stats:
                 partition_stats[partition_key] = {
-                    'partition_spec': partition_spec,
+                    'partition_spec': path_factory.partition_spec(partition_value),
                     'record_count': 0,
                     'file_count': 0,
                     'file_size_in_bytes': 0,

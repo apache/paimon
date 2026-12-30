@@ -22,10 +22,9 @@ import pyarrow
 from pypaimon.utils import path_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
-from pypaimon.execution.python.read.system.files import _render_object, _render_value
-from pypaimon.execution.python.read.system.timestamps import metadata_local_millis, metadata_epoch_millis
+from pypaimon.execution.python.utils.string_utils import is_null_or_whitespace_only, render_object, render_value
+from pypaimon.execution.python.utils.temporal_utils import metadata_local_millis, metadata_epoch_millis
 from pypaimon.table.row.generic_row import GenericRowSerializer
-from pypaimon.utils.file_store_path_factory import _is_null_or_whitespace_only
 
 
 _TIMESTAMP_TYPE = pyarrow.timestamp("ms")
@@ -161,8 +160,8 @@ def _render_partition(partition, default_name) -> str:
     parts = []
     for index, field in enumerate(partition.fields):
         value = partition.get_field(index)
-        text = default_name if value is None else _render_value(value, field.type)
-        if _is_null_or_whitespace_only(text):
+        text = default_name if value is None else render_value(value, field.type)
+        if is_null_or_whitespace_only(text):
             text = default_name
         parts.append("{}={}".format(field.name, text))
     return "/".join(parts)
@@ -177,8 +176,8 @@ def _normalize_partition(partition, default_name, legacy):
     for index, field in enumerate(partition.fields):
         value = partition.get_field(index)
         if value is not None:
-            text = _render_object(value, field.type) if legacy else _render_value(value, field.type)
-            if text == default_name or _is_null_or_whitespace_only(text):
+            text = render_object(value, field.type) if legacy else render_value(value, field.type)
+            if text == default_name or is_null_or_whitespace_only(text):
                 value = None
             elif isinstance(value, (bytes, bytearray, memoryview)):
                 value = text.encode('utf-8')

@@ -214,7 +214,7 @@ class DataEvolutionFullTextRead(FullTextRead):
             )
 
         index_type = full_text_index_files[0].index_type
-        index_path = self._table.path_factory().global_index_path_factory().index_path()
+        index_path = self._table.path_factory().index_path()
         file_io = self._table.file_io
 
         reader = _create_full_text_reader(

@@ -18,7 +18,7 @@
 from dataclasses import dataclass
 from typing import Dict
 
-from pypaimon.execution.python.read.system.timestamps import metadata_epoch_millis
+from pypaimon.execution.python.utils.temporal_utils import metadata_epoch_millis
 from pypaimon.table.row.generic_row import GenericRowSerializer
 
 

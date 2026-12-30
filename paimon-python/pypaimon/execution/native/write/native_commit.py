@@ -50,7 +50,7 @@ def validate_file_store_messages(table, messages):
     for message in messages:
         _check_compaction(message)
         _validate_file_paths(message, lambda: table.path_factory().bucket_path(
-            message.partition, message.bucket, canonical_partition=True))
+            message.partition, message.bucket))
 
 
 def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False, context=None):

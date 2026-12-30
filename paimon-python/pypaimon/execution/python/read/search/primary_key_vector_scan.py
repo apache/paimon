@@ -307,7 +307,7 @@ def _live_positions(vector, selected):
 def _residual_row_ranges(table, predicate, split, candidate_ranges):
     """Evaluate the residual predicate on physical rows before ANN search."""
     from pypaimon.execution.python.read.split_read import _PreloadedDeletionVectorSplit
-    from pypaimon.read.push_down_utils import (
+    from pypaimon.common.predicate_utils import (
         predicate_field_names, rewrite_predicate_indices)
 
     field_names = predicate_field_names(predicate)

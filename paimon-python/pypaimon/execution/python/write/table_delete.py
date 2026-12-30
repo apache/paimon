@@ -36,7 +36,6 @@ from pypaimon.execution.python.read.scanner.data_evolution_split_generator impor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
-from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 from pypaimon.utils.range import Range
 from pypaimon.write.commit_message import CommitMessage
 
@@ -278,7 +277,7 @@ class PythonTableDeleteByRowId:
             bucket: int,
             deletion_vectors: Dict[str, DeletionVector],
     ) -> IndexManifestEntry:
-        file_name = f"{FileStorePathFactory.INDEX_PREFIX}{uuid.uuid4()}-1"
+        file_name = f"index-{uuid.uuid4()}-1"
         if self._index_paths is None:
             self._index_paths = IndexPathProvider(self.table)
         path, external = self._index_paths.new_bucket_index_path(

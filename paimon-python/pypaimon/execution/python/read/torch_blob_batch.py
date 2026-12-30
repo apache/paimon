@@ -98,7 +98,7 @@ def _payloads(read, files, name, parallelism, session):
     budget = session.capacity
     if session.auto_oss:
         parallelism = budget
-    workers = min(budget, len(files), py_options.read_parallelism(read._execution._read_parallelism, None, len(files)))
+    workers = min(budget, len(files), read._execution.read_parallelism(len(files)))
 
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
@@ -171,7 +171,7 @@ def _scalar_rows(dataset, read, splits, files, key):
     jobs = zip(splits, files)
     if len(splits) == 1:
         return gather(next(jobs))
-    workers = py_options.read_parallelism(read._execution._read_parallelism, None, len(splits))
+    workers = read._execution.read_parallelism(len(splits))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return [row for group in pool.map(gather, jobs) for row in group]
 

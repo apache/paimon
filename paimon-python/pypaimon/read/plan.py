@@ -18,13 +18,30 @@
 """Read inputs shared by Python and Native execution."""
 
 import sys
-from typing import TYPE_CHECKING, Union
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, List, Optional, Union
 
 if TYPE_CHECKING:
-    from pypaimon.execution.python.read.plan import Plan as PythonPlan
+    from pypaimon.diagnostics.scan_stats import ScanStats
+    from pypaimon.read.split import Split
     from pypaimon_rust import Plan as NativePlan
 
-ScanPlan = Union['PythonPlan', 'NativePlan']
+
+@dataclass
+class SplitPlan:
+    """Materialized split list shared by system tables and Python scans."""
+    _splits: List['Split']
+    snapshot_id: Optional[int] = None
+    _scan_stats: Optional['ScanStats'] = field(default=None, repr=False, compare=False)
+
+    def splits(self):
+        return self._splits
+
+    def stats(self):
+        return self._scan_stats
+
+
+ScanPlan = Union[SplitPlan, 'NativePlan']
 
 
 def is_native_plan(plan):

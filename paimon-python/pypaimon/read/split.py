@@ -94,8 +94,48 @@ class Split(ABC):
 PlannedSplit = Union[Split, 'NativeSplit']
 
 
-class _SelectedSplit(Split):
-    """A row selection shares the physical split's files and metadata."""
+class _DelegatingSplit(Split):
+    """Selectors and authorization wrappers share the underlying file metadata."""
+
+    @property
+    def files(self) -> List[DataFileMeta]:
+        return self._split.files
+
+    @property
+    def partition(self) -> GenericRow:
+        return self._split.partition
+
+    @property
+    def bucket(self) -> int:
+        return self._split.bucket
+
+    @property
+    def file_paths(self):
+        return self._split.file_paths
+
+    @property
+    def file_size(self):
+        return self._split.file_size
+
+    @property
+    def is_streaming(self):
+        return getattr(self._split, 'is_streaming', False)
+
+    @property
+    def snapshot_id(self):
+        return self._split.snapshot_id
+
+    @property
+    def raw_convertible(self):
+        return self._split.raw_convertible
+
+    @property
+    def data_deletion_files(self):
+        return self._split.data_deletion_files
+
+
+class _SelectedSplit(_DelegatingSplit):
+    """A row selector retains the original split and its selection coordinates."""
 
     def __init__(self, data_split: Split):
         self._data_split = data_split
@@ -103,41 +143,8 @@ class _SelectedSplit(Split):
     def data_split(self) -> Split:
         return self._data_split
 
-    @property
-    def files(self) -> List[DataFileMeta]:
-        return self._data_split.files
-
-    @property
-    def partition(self) -> GenericRow:
-        return self._data_split.partition
-
-    @property
-    def bucket(self) -> int:
-        return self._data_split.bucket
-
-    @property
-    def file_paths(self):
-        return self._data_split.file_paths
-
-    @property
-    def file_size(self):
-        return self._data_split.file_size
-
-    @property
-    def is_streaming(self):
-        return getattr(self._data_split, 'is_streaming', False)
-
-    @property
-    def snapshot_id(self):
-        return self._data_split.snapshot_id
-
-    @property
-    def raw_convertible(self):
-        return self._data_split.raw_convertible
-
-    @property
-    def data_deletion_files(self):
-        return self._data_split.data_deletion_files
+    # Keep the serialized _data_split attribute of existing selectors.
+    _split = property(data_split)
 
 
 class DataSplit(Split):

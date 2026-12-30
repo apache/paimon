@@ -23,7 +23,7 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.read.push_down_utils import predicate_field_names
+from pypaimon.common.predicate_utils import predicate_field_names
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.range import Range
 

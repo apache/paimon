@@ -30,7 +30,8 @@ from pypaimon.execution.python.read.scanner.data_evolution_stats import (DataEvo
 from pypaimon.schema.data_types import AtomicType, DataField, VectorType
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.common.options import CoreOptions
+from pypaimon.execution.python.table_paths import PythonTablePaths
 
 
 def _empty_stats():
@@ -411,16 +412,14 @@ class DataEvolutionGroupStatsPlanningTest(unittest.TestCase):
             file=file,
         ) for file in files]
 
-        class _Options:
-            options = {}
-
         class _Table:
             table_path = '/tmp/table'
-            options = _Options()
+            options = CoreOptions.from_dict({})
+
+            partition_keys_fields = []
 
             def path_factory(self):
-                return FileStorePathFactory(
-                    self.table_path, [], '__DEFAULT_PARTITION__', False)
+                return PythonTablePaths(self)
 
         predicate = PredicateBuilder(fields).equal('id', 5)
         group_filter = DataEvolutionGroupStatsFilter(

@@ -143,7 +143,7 @@ def cmd_table_read(args):
     # are included in the projection so the filter can work correctly.
     if user_columns:
         if predicate is not None:
-            from pypaimon.read.push_down_utils import predicate_field_names
+            from pypaimon.common.predicate_utils import predicate_field_names
             extra_where_columns = sorted(predicate_field_names(predicate).difference(user_columns))
         read_builder = read_builder.with_projection(user_columns + extra_where_columns)
 

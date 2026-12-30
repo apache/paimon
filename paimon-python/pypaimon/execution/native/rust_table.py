@@ -24,7 +24,7 @@ from pypaimon.snapshot import time_travel_util
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
 from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex, read_split, read_splits
-from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot
+from pypaimon.execution.native.metadata import RustTableMetadata, RustTablePaths, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.table.bucket_mode import BucketMode
@@ -85,8 +85,8 @@ class NativeReadBuilder(ReadBuilder):
 
     @staticmethod
     def prepare_read(read):
-        from pypaimon.execution.native.read.table_read import NativeReadState
-        return NativeReadState(read)
+        from pypaimon.execution.native.read.table_read import NativeTableRead
+        return NativeTableRead(read)
 
     @staticmethod
     def create_scan(scan):
@@ -309,6 +309,10 @@ class RustTable(Table):
         from pypaimon.execution.native.manifest import IndexManifests
         self._require_file_store("index manifest reads")
         return IndexManifests(self)
+
+    def path_factory(self):
+        self._require_file_store("physical metadata inspection")
+        return RustTablePaths(self)
 
     def metadata_reader(self):
         self._require_file_store("physical metadata inspection")

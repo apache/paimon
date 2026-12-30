@@ -37,6 +37,19 @@ from pypaimon.read.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 
 
+@pytest.mark.parametrize('rows,names,expected', [
+    ([(1, 2), (3, 4)], ['id', 'id'], [[1, 3], [2, 4]]),
+    ([(), ()], [], []),
+    ([], ['id'], [[]]),
+])
+def test_convert_rows_preserves_positional_columns_and_shape(rows, names, expected):
+    schema = pa.schema([(name, pa.int32()) for name in names], metadata={'source': 'test'})
+    batch = TableRead.convert_rows_to_arrow_batch(rows, schema)
+    assert batch.schema.equals(schema, check_metadata=True)
+    assert batch.num_rows == len(rows)
+    assert [column.to_pylist() for column in batch.columns] == expected
+
+
 class _Split:
     def __init__(self, file_name='data.parquet', file_size=1):
         self.files = [Mock(file_name=file_name, file_size=file_size, row_count=1, extra_files=[], write_cols=None)]
@@ -44,7 +57,7 @@ class _Split:
 
 def _table_read(limit=None):
     read = TableRead.__new__(TableRead)
-    read._execution = Mock(reader_type=NativeTableRead)
+    read._execution = NativeTableRead(read)
     read.table = Mock()
     read.table.is_primary_key_table = False
     read.table.options.get.side_effect = CoreOptions.from_dict({}).get
@@ -230,7 +243,7 @@ def test_read_consumes_retained_rust_splits_and_transports_limit():
         result = read.to_arrow([first, second])
 
     assert result.to_pydict() == {'id': [1, 2]}
-    reader.assert_called_once_with(read, None)
+    reader.assert_called_once_with(read, None, internal_rows=False)
     reader.return_value.read_arrow.assert_called_once_with(
         [first, second], parallelism=None, ordered=True)
 
@@ -327,7 +340,7 @@ def test_read_bridges_python_planned_split():
 
     assert result[0].column('id').to_pylist() == [1]
     bridge.assert_called_once_with(read.table, split)
-    native.assert_called_once_with(read, 1)
+    native.assert_called_once_with(read, 1, internal_rows=False)
     native.return_value.read_arrow.assert_called_once_with([converted], parallelism=None, ordered=False)
 
 
@@ -879,7 +892,7 @@ def test_read_pruning_descriptor_limit_allows_non_blob_predicate():
     batch = pa.record_batch(
         [pa.array([b'selected'], type=pa.large_binary())], names=['payload'])
 
-    with patch('pypaimon.read.push_down_utils.predicate_field_names',
+    with patch('pypaimon.common.predicate_utils.predicate_field_names',
                return_value={'id'}):
         with patch('pypaimon.execution.native.read.table_read.native_read',
                    return_value=_stream(batch)) as native:

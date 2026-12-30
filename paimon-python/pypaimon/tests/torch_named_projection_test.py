@@ -144,7 +144,7 @@ def test_lazy_named_columns_preserve_output_projection(projected_table):
     assert dataset._data is None
     with patch.object(TableRead, 'to_arrow', autospec=True, side_effect=TableRead.to_arrow) as fetch:
         assert dataset.__getitems__([3, 1, 3]) == [expected[i] for i in [3, 1, 3]]
-    if read._reader_type is PythonTableRead:
+    if isinstance(read._execution, PythonTableRead):
         fetch.assert_called_once()
         selected = fetch.call_args[0][1]
         assert all(isinstance(split, IndexedSplit) for split in selected)

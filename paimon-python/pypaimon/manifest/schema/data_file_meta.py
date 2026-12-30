@@ -24,7 +24,6 @@ from pypaimon.data.timestamp import Timestamp
 from pypaimon.manifest.schema.simple_stats import (KEY_STATS_SCHEMA, VALUE_STATS_SCHEMA,
                                                    SimpleStats)
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import _is_null_or_whitespace_only
 
 
 @dataclass
@@ -79,13 +78,8 @@ class DataFileMeta:
     def creation_time_epoch_millis(self) -> Optional[int]:
         if self.creation_time is None:
             return None
-        from pypaimon.utils.temporal_utils import _local_to_utc_seconds
-
-        # Java stores Timestamp.now() as local wall-clock fields, then resolves
-        # LocalDateTime.atZone(systemDefault()) when an epoch instant is needed.
-        # Preserve the millisecond remainder, including for pre-epoch values.
-        seconds, millis = divmod(self.creation_time.get_millisecond(), 1000)
-        return _local_to_utc_seconds(seconds) * 1000 + millis
+        from pypaimon.common.time_utils import local_to_epoch_millis
+        return local_to_epoch_millis(self.creation_time.get_millisecond())
 
     def creation_time_as_datetime(self) -> Optional[datetime]:
         if self.creation_time is None:
@@ -168,21 +162,6 @@ class DataFileMeta:
             path = to_file_io_path(resolve_path(bucket_path, self.file_name))
         return ([path] if path else []) + [
             self.aligned_file_path(name, bucket_path) for name in self.extra_files]
-
-    def set_file_path(
-            self, table_path: str, partition: GenericRow, bucket: int,
-            default_part_value: str = "__DEFAULT_PARTITION__",
-            data_file_path_directory: Optional[str] = None):
-        from pypaimon.utils.path import resolve_path, to_file_io_path
-        path_builder = resolve_path(table_path, data_file_path_directory)
-        if data_file_path_directory is not None:
-            path_builder = to_file_io_path(path_builder)
-        partition_dict = partition.to_dict()
-        for field_name, field_value in partition_dict.items():
-            part_value = default_part_value if _is_null_or_whitespace_only(field_value) else str(field_value)
-            path_builder = f"{path_builder}/{field_name}={part_value}"
-        path_builder = f"{path_builder}/bucket-{str(bucket)}/{self.file_name}"
-        self.file_path = path_builder
 
     def copy_without_stats(self) -> 'DataFileMeta':
         """Create a new DataFileMeta without value statistics."""

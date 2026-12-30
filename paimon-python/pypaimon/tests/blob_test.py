@@ -3034,24 +3034,25 @@ class BlobTest(unittest.TestCase):
         lookup = BlobViewLookup(object())
         lookup._store_chunk_results({view_struct: descriptor}, set())
 
-        state = SimpleNamespace(_blob_as_descriptor=True, _blob_view_output_indices=(1,))
-        table_read = SimpleNamespace(_execution=state)
+        state = PythonTableRead.__new__(PythonTableRead)
+        state._blob_as_descriptor = True
+        state._blob_view_output_indices = (1,)
         reader = SimpleNamespace(blob_view_lookup=lookup)
         row = OffsetRow((view_bytes, view_bytes), 0, 2)
 
-        converted = PythonTableRead(table_read)._serialize_blob_view_row_tuple(row, reader)
+        converted = state._serialize_blob_view_row_tuple(row, reader)
 
         self.assertEqual(converted[0], view_bytes)
         self.assertEqual(converted[1], descriptor.serialize())
 
         state._blob_view_output_indices = ()
-        skipped = PythonTableRead(table_read)._serialize_blob_view_row_tuple(
+        skipped = state._serialize_blob_view_row_tuple(
             row, SimpleNamespace())
         self.assertEqual(skipped, (view_bytes, view_bytes))
 
         state._blob_view_output_indices = (1,)
         state._blob_as_descriptor = False
-        not_descriptor = PythonTableRead(table_read)._serialize_blob_view_row_tuple(row, reader)
+        not_descriptor = state._serialize_blob_view_row_tuple(row, reader)
         self.assertEqual(not_descriptor, (view_bytes, view_bytes))
 
     def test_offset_row_get_blob_v1_resolved_blob_view_field(self):

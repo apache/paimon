@@ -88,8 +88,8 @@ class PythonReadBuilder(ReadBuilder):
 
     @staticmethod
     def prepare_read(read):
-        from pypaimon.execution.python.read.table_read import PythonReadState
-        return PythonReadState(read)
+        from pypaimon.execution.python.read.table_read import PythonTableRead
+        return PythonTableRead(read)
 
     @staticmethod
     def _partition_selector(table, selector):
@@ -112,8 +112,6 @@ class PythonReadBuilder(ReadBuilder):
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
         from pypaimon.execution.python.read.streaming_table_scan import AsyncStreamingTableScan
-        if scan.table.options.get(CoreOptions.SCAN_MODE) == StartupMode.LATEST_DELTA:
-            raise ValueError("scan.mode 'latest-delta' is only supported for batch reads.")
         execution = AsyncStreamingTableScan(
             table=scan.table,
             predicate=scan.predicate,
@@ -187,6 +185,10 @@ class FileStoreTable(Table):
     def resolve_snapshot(self):
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
         return TimeTravelUtil.resolve_snapshot(self)
+
+    def path_factory(self):
+        from pypaimon.execution.python.table_paths import PythonTablePaths
+        return PythonTablePaths(self)
 
     def metadata_reader(self):
         return FileStoreTableMetadata(self)
@@ -662,13 +664,8 @@ class FileStoreTable(Table):
 
 
 class FileStoreTableMetadata(TableMetadataReader):
-    def _new_path_factory(self):
-        from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
-        return FileStorePathFactory.from_table(self._table)
-
     def partition_spec(self, partition) -> dict:
-        values = self.path_factory()._canonical_partition(tuple(partition.values))
-        return dict(zip(self._table.partition_keys, values))
+        return self.path_factory().partition_spec(tuple(partition.values))
 
     def data_file_path(self, entry) -> str:
         if entry.file.external_path is not None:
@@ -676,7 +673,7 @@ class FileStoreTableMetadata(TableMetadataReader):
         # Display the logical bucket path before filesystem URI conversions.
         from pypaimon.utils.path import resolve_path
         relative = self.path_factory().relative_bucket_path(
-            tuple(entry.partition.values), int(entry.bucket), canonical_partition=True)
+            tuple(entry.partition.values), int(entry.bucket))
         bucket = resolve_path(self._table.location(), relative)
         return bucket.rstrip('/') + '/' + entry.file.file_name
 
