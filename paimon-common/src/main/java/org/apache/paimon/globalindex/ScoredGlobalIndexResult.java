@@ -39,15 +39,10 @@ public interface ScoredGlobalIndexResult extends GlobalIndexResult {
         if (offset == 0) {
             return this;
         }
-        RoaringNavigableMap64 roaringNavigableMap64 = results();
-        final RoaringNavigableMap64 roaringNavigableMap64Offset = new RoaringNavigableMap64();
-        final ScoreGetter thisScoreGetter = scoreGetter();
-
-        for (long rowId : roaringNavigableMap64) {
-            roaringNavigableMap64Offset.add(rowId + offset);
-        }
-
-        return create(roaringNavigableMap64Offset, rowId -> thisScoreGetter.score(rowId - offset));
+        RoaringNavigableMap64 shifted = new RoaringNavigableMap64();
+        shifted.orWithOffset(results(), offset);
+        ScoreGetter getter = scoreGetter();
+        return create(shifted, rowId -> getter.score(rowId - offset));
     }
 
     @Override
@@ -82,6 +77,12 @@ public interface ScoredGlobalIndexResult extends GlobalIndexResult {
     }
 
     default ScoredGlobalIndexResult topK(int k) {
+        if (k < 0) {
+            throw new IllegalArgumentException("k must be non-negative");
+        }
+        if (k == 0) {
+            return createEmpty();
+        }
         RoaringNavigableMap64 rowIds = results();
         if (rowIds.getIntCardinality() <= k) {
             return this;

@@ -95,7 +95,7 @@ public class PrimaryKeyIndexedSplitRead implements SplitRead<InternalRow> {
         int scoreIndex = 0;
         for (Range range : indexedSplit.rowRanges()) {
             checkArgument(
-                    range.from >= 0 && range.to < dataFile.rowCount(),
+                    range.from >= 0 && range.from <= range.to && range.to < dataFile.rowCount(),
                     "Indexed row range %s is outside data file %s row count %s.",
                     range,
                     dataFile.fileName(),
@@ -104,9 +104,13 @@ public class PrimaryKeyIndexedSplitRead implements SplitRead<InternalRow> {
                     range.to <= Integer.MAX_VALUE,
                     "Indexed row range %s exceeds supported physical positions.",
                     range);
-            for (long position = range.from; position <= range.to; position++) {
-                rowPositions.add((int) position);
-                if (scoreByPosition != null) {
+            if (range.from == range.to) {
+                rowPositions.add((int) range.from);
+            } else {
+                rowPositions.addRange(range.from, range.to + 1);
+            }
+            if (scoreByPosition != null) {
+                for (long position = range.from; position <= range.to; position++) {
                     checkArgument(
                             scoreIndex < scores.length,
                             "Scores length does not match row ranges in indexed split.");

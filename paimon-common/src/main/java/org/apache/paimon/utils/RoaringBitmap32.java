@@ -58,6 +58,11 @@ public class RoaringBitmap32 {
         roaringBitmap.add(x);
     }
 
+    /** Adds the half-open range [start, end). */
+    public void addRange(long start, long end) {
+        roaringBitmap.add(start, end);
+    }
+
     public void and(RoaringBitmap32 other) {
         roaringBitmap.and(other.roaringBitmap);
     }
