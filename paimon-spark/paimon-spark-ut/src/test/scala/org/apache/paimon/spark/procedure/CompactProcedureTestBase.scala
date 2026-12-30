@@ -666,11 +666,11 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
       }
   }
 
-  Seq((1, false), (2, false), (2, true)).foreach {
-    case (fileNumLimit, writeOnly) =>
-      val writeOnlySuffix = if (writeOnly) " with write-only" else ""
+  Seq((1, false, false), (2, false, false), (2, true, false), (2, false, true)).foreach {
+    case (fileNumLimit, writeOnly, strict) =>
+      val suffix = if (writeOnly) " with write-only" else if (strict) " in strict mode" else ""
       test(
-        s"Paimon Procedure: compact unaware bucket append table across batches with limit $fileNumLimit$writeOnlySuffix") {
+        s"Paimon Procedure: compact unaware bucket append table across batches with limit $fileNumLimit$suffix") {
         withTable("T") {
           spark.sql(s"""
                        |CREATE TABLE T (id INT)
@@ -700,10 +700,15 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
           table.setManifestSidecarCache(null)
           val enableMultiBatch =
             if (fileNumLimit == 1) "compaction.multi-batch.enabled=true," else ""
-          val writeOnlyOption = if (writeOnly) ",write-only=true" else ""
+          // With only one snapshot retained, the third strict commit still needs the first.
+          val commitOptions =
+            if (strict)
+              s",commit.strict-mode.enabled=true,commit.last-safe-snapshot=$snapshotBefore"
+            else if (writeOnly) ",write-only=true"
+            else ""
           spark.sql(
             s"CALL sys.compact(table => 'T', options => '${enableMultiBatch}compaction.file-num-limit=$fileNumLimit," +
-              s"manifest.target-file-size=8 MB$writeOnlyOption')")
+              s"manifest.target-file-size=8 MB$commitOptions')")
 
           Assertions
             .assertThat(
@@ -721,6 +726,31 @@ abstract class CompactProcedureTestBase extends PaimonSparkTestBase with StreamT
           checkAnswer(spark.sql("SELECT * FROM T"), (0 until 6).map(Row(_)))
         }
       }
+  }
+
+  test("Paimon Procedure: append compaction leaves concurrent appends for the next call") {
+    withTable("T") {
+      spark.sql("""
+                  |CREATE TABLE T (id INT)
+                  |TBLPROPERTIES (
+                  |  'bucket'='-1',
+                  |  'write-only'='true',
+                  |  'compaction.min.file-num'='2')
+                  |""".stripMargin)
+      (0 until 6).foreach(id => spark.sql(s"INSERT INTO T VALUES ($id)"))
+      val table = loadTable("T")
+      val before = lastSnapshotId(table)
+      val callback = classOf[AppendAfterFirstCompactCallback].getName
+
+      spark.sql("CALL sys.compact(table => 'T', options => " +
+        s"'compaction.multi-batch.enabled=true,compaction.file-num-limit=2,commit.callbacks=$callback')")
+
+      // Three compact commits and two concurrent appends. The new files could form another batch.
+      Assertions.assertThat(lastSnapshotId(table)).isEqualTo(before + 5)
+      val files = table.newSnapshotReader.read.dataSplits.asScala.flatMap(_.dataFiles.asScala)
+      assert(files.map(_.rowCount()).sorted == Seq(1L, 1L, 2L, 2L, 2L))
+      checkAnswer(spark.sql("SELECT * FROM T"), ((0 until 6) ++ Seq(998, 999)).map(Row(_)))
+    }
   }
 
   Seq(false, true).foreach {
@@ -4091,7 +4121,7 @@ class CheckedAppendCompactFailureCallback extends CommitCallback {
   override def close(): Unit = {}
 }
 
-class AppendThenFailCompactCallback extends CommitCallback {
+class AppendAfterFirstCompactCallback extends CommitCallback {
 
   private var table: FileStoreTable = _
 
@@ -4100,28 +4130,44 @@ class AppendThenFailCompactCallback extends CommitCallback {
   }
 
   override def call(context: CommitCallback.Context): Unit = {
-    if (context.snapshot.commitKind() == CommitKind.COMPACT) {
-      val builder = table
-        .copy(Map("write-only" -> "true", "commit.callbacks" -> "").asJava)
-        .newBatchWriteBuilder()
-      val write = builder.newWrite()
+    if (
+      context.snapshot.commitKind() == CommitKind.COMPACT &&
+      context.snapshot.commitIdentifier() == 0L
+    ) {
+      append(998)
+      append(999)
+    }
+  }
+
+  protected def append(id: Int): Unit = {
+    val builder = table
+      .copy(Map("write-only" -> "true", "commit.callbacks" -> "").asJava)
+      .newBatchWriteBuilder()
+    val write = builder.newWrite()
+    try {
+      write.write(GenericRow.of(Integer.valueOf(id)))
+      val messages = write.prepareCommit()
+      val commit = builder.newCommit()
       try {
-        write.write(GenericRow.of(Integer.valueOf(999)))
-        val messages = write.prepareCommit()
-        val commit = builder.newCommit()
-        try {
-          commit.commit(messages)
-        } finally {
-          commit.close()
-        }
+        commit.commit(messages)
       } finally {
-        write.close()
+        commit.close()
       }
-      throw new RuntimeException("Injected append compact failure after another writer committed")
+    } finally {
+      write.close()
     }
   }
 
   override def retry(committable: ManifestCommittable): Unit = {}
 
   override def close(): Unit = {}
+}
+
+class AppendThenFailCompactCallback extends AppendAfterFirstCompactCallback {
+  override def call(context: CommitCallback.Context): Unit = {
+    if (context.snapshot.commitKind() == CommitKind.COMPACT) {
+      append(999)
+      throw new RuntimeException("Injected append compact failure after another writer committed")
+    }
+  }
 }

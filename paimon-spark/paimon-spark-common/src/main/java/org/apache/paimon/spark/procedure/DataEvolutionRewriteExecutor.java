@@ -59,6 +59,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static org.apache.paimon.CoreOptions.createCommitUser;
+import static org.apache.paimon.spark.procedure.CompactTaskUtils.deserializeCommitMessagesAndReleaseSerializedBytes;
 import static org.apache.paimon.spark.utils.SparkProcedureUtils.readParallelism;
 import static org.apache.paimon.utils.Preconditions.checkArgument;
 
@@ -137,110 +138,124 @@ final class DataEvolutionRewriteExecutor {
             @Nullable Consumer<List<CommitMessage>> commitObserver) {
         CommitMessageSerializer messageSerializer = new CommitMessageSerializer();
         String commitUser = createCommitUser(table.coreOptions().toConfiguration());
-        Snapshot preparationSnapshot = initialSnapshot;
-        int round = 0;
-        boolean scanFinished = false;
+        RewriteProgress progress = new RewriteProgress(initialSnapshot);
         try {
-            while (!scanFinished) {
-                PlanResult plan = taskPlanner.apply(preparationSnapshot);
-                List<DataEvolutionCompactTask> compactionTasks = plan.tasks();
-                // Finish the last batch before stopping, without chasing a newer snapshot.
-                scanFinished = plan.scanFinished();
-                round++;
-                if (compactionTasks.isEmpty()) {
-                    LOG.info(
-                            "No data evolution rewrite task planned in round {} for table {}, "
-                                    + "scan finished {}.",
-                            round,
-                            table.fullName(),
-                            scanFinished);
-                    continue;
-                }
-                boolean containsMaterializeDeletion =
-                        compactionTasks.stream()
-                                .anyMatch(
-                                        task ->
-                                                task.type()
-                                                        == DataEvolutionCompactTask.TaskType
-                                                                .MATERIALIZE_DELETION);
-
-                DataEvolutionCompactTaskSerializer serializer =
-                        new DataEvolutionCompactTaskSerializer();
-                List<byte[]> serializedTasks = new ArrayList<>();
-                try {
-                    for (DataEvolutionCompactTask compactionTask : compactionTasks) {
-                        serializedTasks.add(serializer.serialize(compactionTask));
-                    }
-                } catch (IOException e) {
-                    throw new RuntimeException("Serialize data evolution rewrite task failed.", e);
-                }
-
-                int readParallelism = readParallelism(serializedTasks, sparkSession);
-                LOG.info(
-                        "Starting to execute {} data evolution rewrite tasks of table {} in round {} "
-                                + "with read parallelism {}, contains materialize deletion {}.",
-                        serializedTasks.size(),
-                        table.fullName(),
-                        round,
-                        readParallelism,
-                        containsMaterializeDeletion);
-                JavaRDD<byte[]> commitMessageJavaRDD =
-                        javaSparkContext
-                                .parallelize(serializedTasks, readParallelism)
-                                .mapPartitions(
-                                        (FlatMapFunction<Iterator<byte[]>, byte[]>)
-                                                taskIterator -> {
-                                                    DataEvolutionCompactTaskSerializer ser =
-                                                            new DataEvolutionCompactTaskSerializer();
-                                                    List<byte[]> messagesBytes = new ArrayList<>();
-                                                    CommitMessageSerializer messageSer =
-                                                            new CommitMessageSerializer();
-                                                    while (taskIterator.hasNext()) {
-                                                        DataEvolutionCompactTask task =
-                                                                ser.deserialize(
-                                                                        ser.getVersion(),
-                                                                        taskIterator.next());
-                                                        messagesBytes.add(
-                                                                messageSer.serialize(
-                                                                        task.doCompact(
-                                                                                table,
-                                                                                commitUser)));
-                                                    }
-                                                    return messagesBytes.iterator();
-                                                });
-
-                List<byte[]> serializedMessages = new ArrayList<>(commitMessageJavaRDD.collect());
-                try {
-                    List<CommitMessage> compactMessages =
-                            deserializeCommitMessagesAndReleaseSerializedBytes(
-                                    messageSerializer, serializedMessages);
-                    Snapshot committedSnapshot =
-                            commitWithMergeConflictRetry(
-                                    table,
-                                    preparationSnapshot,
-                                    compactMessages,
-                                    commitUser,
-                                    sparkSession,
-                                    commitConfigurer,
-                                    commitMessageRewriter,
-                                    commitObserver);
-                    checkArgument(
-                            committedSnapshot.id() > preparationSnapshot.id(),
-                            "Committed data evolution rewrite snapshot %s must be newer than preparation snapshot %s.",
-                            committedSnapshot.id(),
-                            preparationSnapshot.id());
-                    preparationSnapshot = committedSnapshot;
-                } catch (Exception e) {
-                    throw new RuntimeException("Execute data evolution rewrite failed.", e);
-                }
-            }
+            CompactTaskUtils.executeInBatches(
+                    () -> progress.plan(table, taskPlanner),
+                    tasks -> {
+                        List<byte[]> serializedMessages =
+                                executeTasks(
+                                        table,
+                                        tasks,
+                                        commitUser,
+                                        javaSparkContext,
+                                        sparkSession,
+                                        progress.round);
+                        try {
+                            List<CommitMessage> compactMessages =
+                                    deserializeCommitMessagesAndReleaseSerializedBytes(
+                                            messageSerializer, serializedMessages);
+                            Snapshot committedSnapshot =
+                                    commitWithMergeConflictRetry(
+                                            table,
+                                            progress.snapshot,
+                                            compactMessages,
+                                            commitUser,
+                                            sparkSession,
+                                            commitConfigurer,
+                                            commitMessageRewriter,
+                                            commitObserver);
+                            progress.advance(committedSnapshot);
+                        } catch (Exception e) {
+                            throw new RuntimeException("Execute data evolution rewrite failed.", e);
+                        }
+                    });
         } catch (EndOfScanException e) {
             LOG.info(
                     "Catching EndOfScanException, the data evolution rewrite job of table {} is "
                             + "finishing after {} plan rounds.",
                     table.fullName(),
-                    round);
+                    progress.round);
         }
+    }
+
+    private static final class RewriteProgress {
+        private Snapshot snapshot;
+        private int round;
+
+        private RewriteProgress(Snapshot snapshot) {
+            this.snapshot = snapshot;
+        }
+
+        private PlanResult plan(FileStoreTable table, Function<Snapshot, PlanResult> taskPlanner) {
+            PlanResult plan = taskPlanner.apply(snapshot);
+            round++;
+            if (plan.tasks().isEmpty()) {
+                LOG.info(
+                        "No data evolution rewrite task planned in round {} for table {}, "
+                                + "scan finished {}.",
+                        round,
+                        table.fullName(),
+                        plan.scanFinished());
+            }
+            return plan;
+        }
+
+        private void advance(Snapshot committedSnapshot) {
+            checkArgument(
+                    committedSnapshot.id() > snapshot.id(),
+                    "Committed data evolution rewrite snapshot %s must be newer than preparation snapshot %s.",
+                    committedSnapshot.id(),
+                    snapshot.id());
+            snapshot = committedSnapshot;
+        }
+    }
+
+    private static List<byte[]> executeTasks(
+            FileStoreTable table,
+            List<DataEvolutionCompactTask> compactionTasks,
+            String commitUser,
+            JavaSparkContext javaSparkContext,
+            SparkSession sparkSession,
+            int round) {
+        boolean containsMaterializeDeletion =
+                compactionTasks.stream()
+                        .anyMatch(
+                                task ->
+                                        task.type()
+                                                == DataEvolutionCompactTask.TaskType
+                                                        .MATERIALIZE_DELETION);
+
+        List<byte[]> serializedTasks;
+        try {
+            serializedTasks =
+                    CompactTaskUtils.serializeTasks(
+                            compactionTasks, new DataEvolutionCompactTaskSerializer());
+        } catch (IOException e) {
+            throw new RuntimeException("Serialize data evolution rewrite task failed.", e);
+        }
+
+        int readParallelism = readParallelism(serializedTasks, sparkSession);
+        LOG.info(
+                "Starting to execute {} data evolution rewrite tasks of table {} in round {} "
+                        + "with read parallelism {}, contains materialize deletion {}.",
+                serializedTasks.size(),
+                table.fullName(),
+                round,
+                readParallelism,
+                containsMaterializeDeletion);
+        JavaRDD<byte[]> commitMessageJavaRDD =
+                javaSparkContext
+                        .parallelize(serializedTasks, readParallelism)
+                        .mapPartitions(
+                                (FlatMapFunction<Iterator<byte[]>, byte[]>)
+                                        taskIterator ->
+                                                CompactTaskUtils.executePartition(
+                                                        taskIterator,
+                                                        new DataEvolutionCompactTaskSerializer(),
+                                                        task -> task.doCompact(table, commitUser)));
+
+        return new ArrayList<>(commitMessageJavaRDD.collect());
     }
 
     static void commitSorted(
@@ -546,33 +561,9 @@ final class DataEvolutionRewriteExecutor {
         }
     }
 
-    private static List<CommitMessage> deserializeCommitMessagesAndReleaseSerializedBytes(
-            CommitMessageSerializer serializer, List<byte[]> serializedMessages)
-            throws IOException {
-        List<CommitMessage> messages = new ArrayList<>(serializedMessages.size());
-        for (int i = 0; i < serializedMessages.size(); i++) {
-            byte[] serializedMessage = serializedMessages.set(i, null);
-            messages.add(serializer.deserialize(serializer.getVersion(), serializedMessage));
-        }
-        return messages;
-    }
-
-    static final class PlanResult {
-
-        private final List<DataEvolutionCompactTask> tasks;
-        private final boolean scanFinished;
-
+    static final class PlanResult extends CompactTaskUtils.PlanResult<DataEvolutionCompactTask> {
         PlanResult(List<DataEvolutionCompactTask> tasks, boolean scanFinished) {
-            this.tasks = tasks;
-            this.scanFinished = scanFinished;
-        }
-
-        List<DataEvolutionCompactTask> tasks() {
-            return tasks;
-        }
-
-        boolean scanFinished() {
-            return scanFinished;
+            super(tasks, scanFinished);
         }
     }
 
