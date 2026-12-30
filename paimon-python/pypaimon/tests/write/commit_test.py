@@ -223,6 +223,25 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
 
 
 @requires_native
+def test_inspected_commit_reuses_serialized_partition_for_target_and_files(tmp_path):
+    import pickle
+    from pypaimon.execution.native.metadata import RustTablePaths
+    from pypaimon.execution.native.write import native_commit
+
+    table = _table(tmp_path)
+    [message] = _prepare(table.new_batch_write_builder(), [{"id": 1, "pt": "a/b"}])
+    assert message.new_files
+    message = pickle.loads(pickle.dumps(message))
+    with patch.object(RustTablePaths, '_partition_bytes', side_effect=AssertionError('re-encoded partition')), \
+            patch.object(native_commit, '_native_bucket_path', wraps=native_commit._native_bucket_path) as bucket:
+        [native] = native_commit.to_native_commit_messages(table, [message])
+        bucket.assert_called_once_with(table, native)
+        message.new_files[0].file_path = '/other/data.parquet'
+        with pytest.raises(NotImplementedError, match='non-canonical'):
+            native_commit.to_native_commit_messages(table, [message])
+
+
+@requires_native
 def test_transported_partition_cannot_commit_to_unpartitioned_table_with_same_bucket_path(tmp_path):
     import pickle
 

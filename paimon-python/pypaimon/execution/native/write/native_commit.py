@@ -26,21 +26,29 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_message_serializer import serialize_commit_message
 
 
+def _check_compaction(message):
+    if (message.compact_before or message.compact_after
+            or message.compact_changelog_files
+            or message.compact_index_adds or message.compact_index_deletes):
+        unsupported_native("compaction commit messages")
+
+
+def _validate_file_paths(message, bucket_path):
+    parent = None
+    for file in message.new_files + message.changelog_files:
+        if file.external_path or not file.file_path:
+            continue
+        if parent is None:
+            parent = bucket_path()
+        if str(file.file_path) != to_file_io_path(parent + "/" + file.file_name):
+            unsupported_native("non-canonical data file path")
+
+
 def validate_file_store_messages(table, messages):
     for message in messages:
-        if (message.compact_before or message.compact_after
-                or message.compact_changelog_files
-                or message.compact_index_adds or message.compact_index_deletes):
-            unsupported_native("compaction commit messages")
-        parent = None
-        for file in message.new_files + message.changelog_files:
-            if file.external_path or not file.file_path:
-                continue
-            if parent is None:
-                parent = table.path_factory().bucket_path(
-                    message.partition, message.bucket, canonical_partition=True)
-            if str(file.file_path) != to_file_io_path(parent + "/" + file.file_name):
-                unsupported_native("non-canonical data file path")
+        _check_compaction(message)
+        _validate_file_paths(message, lambda: table.path_factory().bucket_path(
+            message.partition, message.bucket, canonical_partition=True))
 
 
 def _native_bucket_path(table, message):
@@ -67,14 +75,26 @@ def to_native_commit_messages(table, messages):
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
 
     def convert(message):
-        if isinstance(message, _PreparedMessage) and message._table_location is not None:
-            if message._table is not table:
-                message._validate_target(table)
-            if message._native is not None:
-                return message._native
-        validate_file_store_messages(table, [message])
-        payload = serialize_commit_message(message, table.partition_keys_fields)
-        return NativeCommitMessage.deserialize(payload, version=14)
+        prepared = isinstance(message, _PreparedMessage) and message._table_location is not None
+        check_target = prepared and message._table is not table
+        if check_target and resolve_path(message._table_location, ".") != resolve_path(table.location(), "."):
+            raise ValueError("Commit message belongs to a different table")
+
+        native = message._native if prepared else None
+        materialized = native is None
+        if materialized:
+            _check_compaction(message)
+            payload = serialize_commit_message(message, table.partition_keys_fields)
+            native = NativeCommitMessage.deserialize(payload, version=14)
+
+        parent = None
+        if check_target:
+            parent = _native_bucket_path(table, native)
+            if parent != message._message_bucket(native):
+                raise ValueError("Commit message was prepared for a different bucket path")
+        if materialized:
+            _validate_file_paths(message, lambda: parent or _native_bucket_path(table, native))
+        return native
 
     return [convert(message) for message in messages]
 
@@ -97,14 +117,6 @@ class _PreparedMessage(CommitMessage):
         prepared._table_location = table.location()
         prepared._native = message
         return prepared
-
-    def _validate_target(self, table):
-        # Different tables can share a data directory. Conversely, dynamic
-        # partition options can change the bucket path under the same root.
-        if resolve_path(self._table_location, ".") != resolve_path(table.location(), "."):
-            raise ValueError("Commit message belongs to a different table")
-        if self._message_bucket() != self._bucket_for(table):
-            raise ValueError("Commit message was prepared for a different bucket path")
 
     def _materialize(self):
         if self._native is None:
@@ -142,15 +154,14 @@ class _PreparedMessage(CommitMessage):
         vars(self).update(vars(converted))
         self._native = None
 
-    def _message_bucket(self):
+    def _message_bucket(self, native=None):
         if self._table is None:
             return self._bucket_path
-        return self._bucket_for(self._table)
-
-    def _bucket_for(self, table):
-        if self._native is not None:
-            return _native_bucket_path(table, self._native)
-        return to_file_io_path(table.path_factory().bucket_path(
+        if native is None:
+            native = self._native
+        if native is not None:
+            return _native_bucket_path(self._table, native)
+        return to_file_io_path(self._table.path_factory().bucket_path(
             self.partition, self.bucket, canonical_partition=True))
 
     def __getattribute__(self, name):

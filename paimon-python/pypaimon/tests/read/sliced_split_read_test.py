@@ -32,7 +32,8 @@ from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
-from pypaimon.globalindex.indexed_split import IndexedSplit, normalize_file_slices
+from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
+from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.execution.native.read.split_adapter import plan_split, read_split
@@ -141,6 +142,69 @@ def test_slice_and_index_count_the_same_intersection_as_the_reader(rest_catalog,
     assert rows.column('id').to_pylist() == ([2, 3] if deleted else [2, 3, 8])
     # A file-wide deletion count can't tell which selected rows were removed.
     assert _chunk_metadata([split], table)[0] == (None if deleted else rows.num_rows)
+
+
+@pytest.mark.parametrize("tracked", [False, True], ids=["positions", "row-ids"])
+@pytest.mark.parametrize("kind", ["index", "slice", "mixed"])
+def test_nested_selection_counts_match_reader_and_row_id_index(rest_catalog, tracked, kind):
+    from pypaimon.read.datasource.split_provider import _chunk_metadata
+
+    table = _table(rest_catalog[0], tracked)
+    [sliced] = _plan(table, 'slice')
+    data = sliced.data_split()
+    first, second = data.files
+    start = 8 if tracked else 4
+    if kind == "index":
+        inner = IndexedSplit(data, [Range(start + 1, start + 1)])
+        selected = IndexedSplit(inner, [Range(0, start + 3)])
+    else:
+        inner = SlicedSplit(data, {first.file_name: (0, 0), second.file_name: (1, 2)})
+        if kind == "mixed":
+            inner = IndexedSplit(inner, [Range(start, start + 2), Range(0, 2)])
+        selected = SlicedSplit(inner, {second.file_name: (0, 4)})
+    assert selected.merged_row_count() is None
+    rows = table.new_read_builder().with_projection(['id']).new_read().to_arrow([selected])
+    assert rows.column('id').to_pylist() == [9]
+    assert _chunk_metadata([selected], table)[0] == rows.num_rows
+    if tracked:
+        index = table._read_builder_type.row_id_index([selected])
+        assert 9 in index and 8 not in index
+        assert pa.array(index.positions().take([0])).to_pylist() == [9]
+
+
+def test_nested_selection_does_not_apply_split_positions_to_each_primary_key_run(rest_catalog):
+    from pypaimon.read.datasource.split_provider import _chunk_metadata
+
+    catalog, _ = rest_catalog
+    catalog.create_table('default.sliced', Schema.from_pyarrow_schema(
+        _SCHEMA, primary_keys=['id'], options={'bucket': '1', 'write-only': 'true'}), False)
+    table = catalog.get_table('default.sliced')
+    _append(table, 0, 'a')
+    _append(table, 0, 'b')
+    builder = table.new_read_builder()
+    [data] = builder.new_scan().plan().splits()
+    first, second = data.files
+    assert not data.raw_convertible
+    sliced = SlicedSplit(data, {first.file_name: (0, 0), second.file_name: (0, 1)})
+    selected = IndexedSplit(sliced, [Range(0, 7)])
+    for selection in [sliced, selected, IndexedSplit(data, [Range(4, 4)])]:
+        with pytest.raises(NotImplementedError, match='primary-key merge'):
+            builder.new_read().to_arrow([selection])
+        assert _chunk_metadata([selection], table)[0] is None
+    assert builder.new_read().to_arrow([data]).column('p').to_pylist() == ['b'] * 4
+
+
+@pytest.mark.skipif(not native_runtime_available(), reason='requires native split selection')
+def test_reselecting_scored_split_preserves_wire_scores():
+    from pypaimon_rust import Split
+
+    data = IndexedSplit(_data_split(), [Range(100, 102)], [0.25, 0.5, 0.75])
+    original = Split.deserialize(serialize_split_v1(data))
+    for start, scores in [(100, [0.25, 0.5, 0.75]), (101, [0.5, 0.75])]:
+        selected = original.with_selection(row_ranges=[(start, 102)]).resolve(_native_table(True))
+        restored = deserialize_split_v1(selected.serialize(), [])
+        assert restored.row_ranges() == [Range(start, 102)]
+        assert restored.scores() == scores
 
 
 @pytest.mark.parametrize('tracked', [False, True], ids=['positions', 'row-ids'])

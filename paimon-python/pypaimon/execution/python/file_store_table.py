@@ -18,6 +18,7 @@
 from typing import List, Optional, Set
 
 from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex
+from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
 from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
@@ -36,6 +37,11 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 class PythonReadBuilder(ReadBuilder):
     row_id_index = PythonRowIdReadIndex
+
+    @staticmethod
+    def selected_row_count(table, split):
+        use_ids = table.options.row_tracking_enabled() or table.options.data_evolution_enabled()
+        return normalize_file_slices(split, use_ids).merged_row_count()
 
     @staticmethod
     def prepare_blob_read(query, names, parallelism):

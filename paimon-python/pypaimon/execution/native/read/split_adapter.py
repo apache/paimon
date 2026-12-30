@@ -20,7 +20,7 @@
 from functools import cached_property
 
 from pypaimon.execution.native.file_metadata import data_file
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.globalindex.indexed_split import IndexedSplit, split_selections
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
@@ -143,36 +143,20 @@ def plan_split(split, prepare=None):
 
 def native_split_from_python(split):
     """Send the physical split and its authorization once. Rust narrows the selection."""
-    from pypaimon.read.query_auth_split import QueryAuthSplit
     from pypaimon.read.sliced_split import SlicedSplit
     from pypaimon.table.format.format_data_split import FormatDataSplit
     from pypaimon.table.object.object_split import ObjectSplit
 
-    selectors = []
-
-    def physical(value):
-        if isinstance(value, QueryAuthSplit):
-            return QueryAuthSplit(physical(value.split), value.auth_result)
-        if isinstance(value, SlicedSplit):
-            key, selection = 'file_slices', value.shard_file_idx_map()
-        elif isinstance(value, IndexedSplit):
-            key, selection = 'row_ranges', [(r.from_, r.to) for r in value.row_ranges()]
-        else:
-            return value
-        # Intersect a slice and an index in one Rust call. Nested selectors
-        # of the same kind need another intersection.
-        if not selectors or key in selectors[-1]:
-            selectors.append({})
-        selectors[-1][key] = selection
-        return physical(value.data_split())
-
-    base = physical(split)
+    base, selectors = split_selections(split)
     if isinstance(base, (FormatDataSplit, ObjectSplit)):
         raise ValueError("Native reads require splits planned by the native table")
     # Reuse untouched native files. Scores stay on the original Python selection.
     native = plan_split(base)
-    for selector in reversed(selectors):
-        native = native.with_selection(**selector)
+    for selector in selectors:
+        if isinstance(selector, SlicedSplit):
+            native = native.with_selection(file_slices=selector.shard_file_idx_map())
+        else:
+            native = native.with_selection(row_ranges=[(r.from_, r.to) for r in selector.row_ranges()])
     return native
 
 
