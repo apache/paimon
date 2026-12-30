@@ -100,8 +100,6 @@ class VindexReaderResources:
         self._stream = None
         self._index_input = None
         self._reader = None
-        self._metadata = None
-        self._search_params_type = None
         self._load_lock = threading.Lock()
 
     def _ensure_loaded(self):

@@ -96,6 +96,7 @@ pypaimon/
       schema/                   Type casts, field defaults, column directives and physical schemas
       snapshot/                 Snapshot loaders, time travel and publication
       table/                    Format, Object and Iceberg tables and rollback
+      utils/                    Typed paths, numeric and calendar conversions, batches and 32-bit bitmaps
       partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
@@ -239,11 +240,24 @@ Python builds primary-key index definitions and selects index sources in
 `execution/python/index`. Native search builders ask Rust whether a query
 uses primary-key file positions or global row IDs, even when the plan is empty.
 The public adapters wrap the resulting plans and scores in `table/source`.
+Each raw vector split carries its scalar-only ranges through edits, reordering
+and serialization. Rust recomputes the plan's filter from these ranges. Rows
+requested for scoring by any raw split still participate in the search.
+
+The Vindex adapter calls `search_scored` to keep shard-local hits in Rust as
+`ScoredRowIds`. The SDK's `search` method still returns dictionaries.
+`OffsetGlobalIndexReader` applies the shard offset once for single and batch
+queries. `ScoredRowIds.to_global` converts the hits to a `GlobalIndexResult`,
+including for a shard starting at zero. Emptiness checks, offsets and top-k
+selection stay in Rust and preserve the read snapshot. Once a caller obtains the
+mutable bitmap, future operations use its current contents. Python execution
+owns the paimon-vindex writer options and the full-text SDK metadata codec.
+The public query types share one conversion from global to shard-local row IDs.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
-numeric, calendar and metadata text helpers stay in `utils`; Native read and
-commit adapters use them without importing Python cast executors. Array value
-conversion belongs to Python execution. The schema manager validates local
+metadata text and local time conversions stay in `utils`. Python execution
+owns numeric formatting, calendar arithmetic, array value conversion and
+batch construction for its readers. The schema manager validates local
 type changes using the shared static executable-cast rules. Python commit
 partition-spec parsing also belongs to its
 executor; Native commits pass the spec to Rust.
@@ -278,7 +292,10 @@ aggregate and MAP field helpers. Python formats tag retention for display.
 Both backends parse durations in nanoseconds.
 Only callers that ask for milliseconds round the result.
 
-Shared path factories resolve existing files using their recorded locations.
+Shared table paths cover metadata directories and recorded locations.
+Each backend resolves typed partition values and canonical bucket paths.
+Native commits pass the serialized partition directly to Rust, including
+when transporting a prepared message from a worker.
 Python writers select external data and index paths in
 `execution/python/common/external_path_provider.py`. Each Python index build
 or bucket index writer owns its directory rotation. Native writes use Rust
@@ -344,6 +361,15 @@ Native search results carry the Rust selection through pickle. Workers reuse
 the snapshot, scores and physical positions with their own table scan. Accessing
 mutable splits or row IDs transfers the selection to the caller, whose edits
 must be reflected by the next scan.
+For unscored selections the Native adapter passes a serialized 64-bit Roaring
+bitmap to Rust. Rust reads contiguous runs directly. `Table.select_split`
+intersects inclusive row ranges and half-open file slices with the captured
+files and any existing selection. The table determines whether the ranges
+use physical positions or tracked row IDs. The result is a new `Split` that
+can be read, counted, serialized or passed to `Plan` and `RowIdReadIndex`
+directly. The original split stays unchanged. File order, scores for retained
+rows, deletion vectors and authorization are preserved. Multi-file primary-key
+merges reject nonempty split-wide ranges because each run uses file-local positions.
 Readers own the table, schema, query and filter. Native selection is retained
 after transport, and source subsets never add missing indexes or raw ranges.
 For Native, a plan without a captured snapshot must have no sources and never

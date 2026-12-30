@@ -19,10 +19,8 @@
 
 import pyarrow as pa
 
-from pypaimon.utils.temporal_utils import (
-    _epoch_day_to_java_date, _java_date_to_epoch_day,
-    _local_offset, _local_to_utc_seconds, _signed,
-)
+from pypaimon.utils.temporal_utils import _local_offset, _local_to_utc_seconds
+from pypaimon.execution.python.utils.temporal_utils import _epoch_day_to_java_date, _java_date_to_epoch_day, _signed
 from pypaimon.table.row.generic_row import _parse_type_precision_scale
 
 

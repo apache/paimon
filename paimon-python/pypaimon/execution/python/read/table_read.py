@@ -38,6 +38,8 @@ from pypaimon.execution.python.read.merge_engine_support import (
     check_supported, raw_read_allowed)
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
 from pypaimon.read.push_down_utils import predicate_field_names, rewrite_predicate_indices
+from pypaimon.execution.python.read.scan_distribution import normalize_file_slices
+from pypaimon.globalindex.indexed_split import has_nested_selection
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader, AuthMaskingReader, ColumnProjectReader,
@@ -56,7 +58,7 @@ from pypaimon.schema.data_types import DataField, MapType, is_blob_file_field, i
 from pypaimon.table.row.offset_row import OffsetRow
 
 from pypaimon.read.constants import ROW_KIND_COLUMN
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 logger = logging.getLogger(__name__)
 _DEFAULT_PREDICATE = object()
@@ -839,6 +841,9 @@ class PythonTableRead:
 
     def _create_reader_for_split(
             self, split, blob_parallelism=1, limit: Optional[int] = None):
+        if has_nested_selection(split):
+            options = self._read.table.options
+            split = normalize_file_slices(split, options.row_tracking_enabled() or options.data_evolution_enabled())
         auth_result = None
         if isinstance(split, QueryAuthSplit):
             auth_result = split.auth_result

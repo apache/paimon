@@ -20,7 +20,7 @@
 from functools import cached_property
 
 from pypaimon.execution.native.file_metadata import data_file
-from pypaimon.globalindex.indexed_split import IndexedSplit, normalize_file_slices
+from pypaimon.globalindex.indexed_split import IndexedSplit, split_selections
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
@@ -141,45 +141,60 @@ def plan_split(split, prepare=None):
     return Split.deserialize(split_serializer.serialize_split_v1(prepare(split) if prepare else split))
 
 
-def native_split_from_python(split, *, ranges_use_row_ids=None):
-    """Convert a Python-planned split for the Rust reader.
-
-    Vector scores intentionally stay on the Python IndexedSplit. Rust needs
-    only its row ranges to perform the physical read. File slices need the
-    reader's tracking mode to map their local offsets to those ranges.
-    """
+def read_split(table, split):
+    """Return a native Split with all selectors applied in the table's coordinates."""
+    from pypaimon_rust import Split
+    from pypaimon.read.sliced_split import SlicedSplit
     from pypaimon.table.format.format_data_split import FormatDataSplit
     from pypaimon.table.object.object_split import ObjectSplit
-    if isinstance(split, (FormatDataSplit, ObjectSplit)):
-        raise ValueError("Native reads require splits planned by the native table")
-    data = split_serializer.serialize_split_v1(normalize_file_slices(split, ranges_use_row_ids), include_scores=False)
-    from pypaimon_rust.datafusion import Split as NativeSplit
-    return NativeSplit.deserialize(data)
 
+    # Stop at the first intact native split. Rebuilding it from the physical
+    # files would discard scores, authorization or the before-image of a diff.
+    selectors = []
+    while True:
+        native = split if isinstance(split, Split) else _captured_split(split)
+        if native is not None:
+            break
+        if isinstance(split, (IndexedSplit, SlicedSplit)):
+            selectors.append(split)
+            split = split.data_split()
+            continue
+        # Python authorization wrappers must travel with the physical files.
+        base, inner = split_selections(split)
+        if isinstance(base, (FormatDataSplit, ObjectSplit)):
+            raise ValueError("Native reads require splits planned by the native table")
+        selectors.extend(inner)
+        native = plan_split(base)
+        break
 
-def read_split(split, ranges_use_row_ids):
-    # Inspecting files does not change a read selection. Re-encoding a native
-    # diff as a Java DataSplit would discard the before-image of the bucket.
-    native = _captured_split(split)
-    if native is not None:
+    if not selectors:
         return native
-    from pypaimon_rust import Split
-    if isinstance(split, Split):
-        return split
-    return native_split_from_python(split, ranges_use_row_ids=ranges_use_row_ids)
+    select = table._native_table().select_split
+    for selector in selectors:
+        if isinstance(selector, SlicedSplit):
+            native = select(native, file_slices=selector.shard_file_idx_map())
+        else:
+            native = select(native, row_ranges=[(r.from_, r.to) for r in selector.row_ranges()])
+    return native
+
+
+def read_splits(table, splits):
+    """Pass captured plans through and adapt explicit split lists once per read."""
+    from pypaimon_rust import Plan
+    from pypaimon.read.plan import resolve_read_input
+
+    splits = resolve_read_input(splits)
+    if isinstance(splits, Plan):
+        return splits
+    return [read_split(table, split) for split in splits]
 
 
 class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
     def __init__(self, splits):
-        from pypaimon.read.plan import resolve_read_input
-        from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
-
-        plan = resolve_read_input(splits)
-        if not isinstance(plan, NativePlan):
-            plan = [read_split(split, True) for split in plan]
-        self._index = RowIdReadIndex(plan)
+        from pypaimon_rust import RowIdReadIndex
+        self._index = RowIdReadIndex(splits)
         self._count = self._index.position_count()
 
     @staticmethod

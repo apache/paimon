@@ -178,7 +178,7 @@ class TorchDataset(Dataset):
         if cache_blob_descriptors and not lazy:
             raise ValueError("cache_blob_descriptors requires a lazy Data Evolution read")
         if lazy:
-            self._row_id_index = table_read.table._read_builder_type.row_id_index(splits)
+            self._row_id_index = table_read.table._row_id_index(splits)
             self._row_ids = self._compact_row_id_index()
             if cache_blob_descriptors:
                 if self._row_ids is None:

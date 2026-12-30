@@ -31,7 +31,7 @@ from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.table.row.generic_row import GenericRow
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 from pypaimon.execution.python.write.commit.conflict_detection import (
     ConflictDetection,
     RowIdColumnConflictChecker,
@@ -369,7 +369,7 @@ class TestFileDeletionConflictDiagnostics(unittest.TestCase):
 
     def test_partition_formatting_failure_preserves_conflict(self):
         table = Mock()
-        table.path_factory.return_value._canonical_partition.side_effect = ValueError("invalid partition")
+        table.path_factory.return_value.partition_path_components.side_effect = ValueError("invalid partition")
 
         result = self._missing_file_conflict(
             table, [DataField(0, "dt", AtomicType("STRING"))], ["2026-10-26"])

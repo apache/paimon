@@ -20,7 +20,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
-from pypaimon.utils.arrow_utils import zero_column_batch
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 
 class _BatchReader(RecordBatchReader):

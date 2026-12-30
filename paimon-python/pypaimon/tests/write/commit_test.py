@@ -212,11 +212,13 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
             assert messages[0].bucket == 0
             assert not messages[0].is_empty()
             assert messages[0].written_files()
-            transported = pickle.loads(pickle.dumps(messages))
-            assert messages[0]._native is not None
-            assert transported[0]._native is not None
-            assert transported[0]._table is None
-            assert native_commit.to_native_commit_messages(table, transported) == [transported[0]._native]
+            with patch('pypaimon.table.row.generic_row.GenericRowDeserializer.from_bytes',
+                       side_effect=AssertionError('decoded partition during transport')):
+                transported = pickle.loads(pickle.dumps(messages))
+                assert messages[0]._native is not None
+                assert transported[0]._native is not None
+                assert transported[0]._table is None
+                assert native_commit.to_native_commit_messages(table, transported) == [transported[0]._native]
             target = _table(tmp_path / 'other')
             with pytest.raises(ValueError, match='different table'):
                 native_commit.to_native_commit_messages(target, transported)
@@ -239,6 +241,48 @@ def test_commit_keeps_prepared_messages_until_access(tmp_path):
     assert message.new_files[0].file_path == '/wrong/path'
     with pytest.raises(NotImplementedError, match='non-canonical'):
         native_commit.to_native_commit_messages(table, [message])
+
+
+@requires_native
+def test_inspected_commit_reuses_serialized_partition_for_target_and_files(tmp_path):
+    import pickle
+    from pypaimon.execution.native.metadata import RustTablePaths
+    from pypaimon.execution.native.write import native_commit
+
+    table = _table(tmp_path)
+    [message] = _prepare(table.new_batch_write_builder(), [{"id": 1, "pt": "a/b"}])
+    assert message.new_files
+    message = pickle.loads(pickle.dumps(message))
+    with patch.object(RustTablePaths, '_partition_bytes', side_effect=AssertionError('re-encoded partition')), \
+            patch.object(native_commit, '_native_bucket_path', wraps=native_commit._native_bucket_path) as bucket:
+        [native] = native_commit.to_native_commit_messages(table, [message])
+        bucket.assert_called_once_with(table, native)
+        message.new_files[0].file_path = '/other/data.parquet'
+        with pytest.raises(NotImplementedError, match='non-canonical'):
+            native_commit.to_native_commit_messages(table, [message])
+
+
+@requires_native
+def test_transported_partition_cannot_commit_to_unpartitioned_table_with_same_bucket_path(tmp_path):
+    import pickle
+
+    source = _table(tmp_path)
+    messages = _prepare(source.new_batch_write_builder(), [{'id': 1, 'pt': 'a'}])
+    transported = pickle.loads(pickle.dumps(messages))
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'other')})
+    catalog.create_database('default', True)
+    options = {'data-file.path-directory': source.location() + '/pt=a'}
+    catalog.create_table('default.target', Schema.from_pyarrow_schema(
+        pa.schema([('id', pa.int64()), ('pt', pa.string())]), options=options), False)
+    target = catalog.get_table('default.target')
+    assert target.path_factory().bucket_path((), 0, True) == source.path_factory().bucket_path(('a',), 0, True)
+    commit = target.new_batch_write_builder().new_commit()
+    try:
+        with pytest.raises(ValueError, match='different table'):
+            commit.commit(transported)
+    finally:
+        commit.close()
+    assert target.latest_snapshot() is None
 
 
 @requires_native

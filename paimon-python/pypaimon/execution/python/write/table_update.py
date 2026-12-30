@@ -53,7 +53,8 @@ from pypaimon.write.commit_message import CommitMessage
 from pypaimon.common.predicate import predicate_fields
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.utils.arrow_utils import cast_arrow, zero_column_batch
+from pypaimon.utils.arrow_utils import cast_arrow
+from pypaimon.execution.python.utils.arrow_utils import zero_column_batch
 
 from pypaimon.execution.python.read.auth_support import _authorize_update
 
