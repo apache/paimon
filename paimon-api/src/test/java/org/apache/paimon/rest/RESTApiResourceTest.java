@@ -1144,15 +1144,16 @@ class RESTApiResourceTest {
     void testOnly200WithAValueSucceeds() {
         for (int status : Arrays.asList(201, 202, 204, 206)) {
             reply(status, status == 204 ? null : LOGICAL);
-            assertThrows(RESTException.class, () -> api.getResource(ID));
+            assertThat(assertThrows(RESTException.class, () -> api.getResource(ID)))
+                    .hasMessageNotContaining(UNKNOWN);
             reply(status, status == 204 ? null : SNAPSHOT);
             assertThrows(RESTException.class, () -> api.getResourceVersion(ID, 0));
             reply(status, status == 204 ? null : SNAPSHOT);
             assertThrows(RESTException.class, () -> api.getLatestResourceVersion(ID));
             reply(status, status == 204 ? null : LOGICAL);
-            assertThrows(RESTException.class, () -> api.createResource(RESOURCE));
+            assertUnknownWrite(RESOURCES, () -> api.createResource(RESOURCE));
             reply(status, status == 204 ? null : SNAPSHOT);
-            assertThrows(RESTException.class, () -> api.createResourceVersion(ID, FILE));
+            assertUnknownWrite(VERSIONS, () -> api.createResourceVersion(ID, FILE));
         }
         for (String body : Arrays.asList(null, "", "null", " ", "{}")) {
             assertInvalidLookup(body, () -> api.getResourceVersion(ID, 0));
@@ -1194,6 +1195,7 @@ class RESTApiResourceTest {
         assertThat(conflict.resourceName()).isEqualTo("item");
         assertThat(conflict)
                 .hasMessageContaining("requestId:resource-test")
+                .hasMessageNotContaining(UNKNOWN)
                 .hasMessageNotContaining("private detail");
     }
 
@@ -1205,6 +1207,7 @@ class RESTApiResourceTest {
         assertThatThrownBy(() -> api.createResourceVersion(ID, FILE))
                 .isInstanceOf(ServiceUnavailableException.class)
                 .hasMessageContaining("503")
+                .hasMessageContaining(UNKNOWN)
                 .hasMessageContaining("resource-test");
         for (String body :
                 Arrays.asList(
@@ -1308,14 +1311,19 @@ class RESTApiResourceTest {
                         409, AlreadyExistsException.class, () -> api.createResource(RESOURCE));
         assertThat(conflict.resourceType()).isEmpty();
         assertThat(conflict.resourceName()).isEmpty();
-        assertReadFailure(
-                503, ServiceUnavailableException.class, () -> api.createResourceVersion(ID, FILE));
+        assertThat(conflict).hasMessageNotContaining(UNKNOWN);
+        ServiceUnavailableException unavailable =
+                assertReadFailure(
+                        503,
+                        ServiceUnavailableException.class,
+                        () -> api.createResourceVersion(ID, FILE));
+        assertThat(unavailable.getMessage()).containsOnlyOnce(UNKNOWN);
         assertThat(
                         assertReadFailure(
                                 200,
                                 RESTException.class,
                                 () -> api.createResourceVersion(ID, FILE)))
-                .hasMessageContaining("outcome of the write is unknown");
+                .hasMessageContaining(UNKNOWN);
         assertTargets(
                 0,
                 "GET " + VERSIONS + "/latest",
@@ -1530,7 +1538,7 @@ class RESTApiResourceTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {429, 503, 301, 302, 303, 307, 308, 401, 407, 0})
+    @ValueSource(ints = {429, 500, 502, 503, 504, 301, 302, 303, 307, 308, 401, 407, 0})
     void testNoReplayAfterServerReceivesWrite(int status) {
         assertAll(
                 () ->
@@ -1563,7 +1571,11 @@ class RESTApiResourceTest {
                                         status == 401 ? "WWW-Authenticate" : "Proxy-Authenticate",
                                         "Basic realm=\"catalog\"");
                     }
-                    respond(exchange, status, null);
+                    String body =
+                            status == 500
+                                    ? toJson(new ErrorResponse(null, null, FILE.uri(), status))
+                                    : null;
+                    respond(exchange, status, body);
                 });
         // Any retry or redirect (including a GET) would receive a valid success response.
         reply(200, success);
@@ -1582,6 +1594,16 @@ class RESTApiResourceTest {
                     .hasMessageNotContaining("requestId:")
                     .hasMessageNotContaining("HTTP ");
             assertThat(failure.getMessage()).containsOnlyOnce(UNKNOWN);
+        } else if (Arrays.asList(429, 500, 502, 503, 504).contains(status)) {
+            assertThat(failure.getMessage())
+                    .contains("HTTP " + status, "requestId:resource-test")
+                    .containsOnlyOnce(UNKNOWN);
+            if (status == 500) {
+                assertThat(failure)
+                        .isExactlyInstanceOf(ServiceFailureException.class)
+                        .hasMessageNotContaining("bucket")
+                        .hasNoCause();
+            }
         } else {
             assertThat(failure).hasMessageNotContaining(UNKNOWN);
         }

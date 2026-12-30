@@ -231,7 +231,7 @@ public class HttpClient implements RESTClient {
                                 mode == RequestMode.STRICT
                                         ? status == HttpStatus.SC_OK
                                         : RESTUtil.isSuccessful(response);
-                        boolean writeReceipt = strictPost && successful;
+                        boolean unknownOnFailure = strictPost && mayHaveCommitted(status);
                         String requestId =
                                 mode == RequestMode.DEFAULT && successful
                                         ? LoggingInterceptor.DEFAULT_REQUEST_ID
@@ -265,14 +265,16 @@ public class HttpClient implements RESTClient {
                                             + status
                                             + ").";
                             if (mode == RequestMode.STRICT && !successful) {
+                                String detail = withWriteOutcome(message, unknownOnFailure);
                                 errorHandler.accept(
-                                        new ErrorResponse("", "", message, status), requestId);
+                                        new ErrorResponse("", "", detail, status), requestId);
                             }
-                            throw invalidResponse(message, requestId, writeReceipt);
+                            throw invalidResponse(message, requestId, unknownOnFailure);
                         }
                         if (!successful) {
                             ErrorResponse error = parseError(responseBodyStr, status, mode);
-                            errorHandler.accept(buildErrorResponse(error, status), requestId);
+                            errorHandler.accept(
+                                    buildErrorResponse(error, status, unknownOnFailure), requestId);
                         }
                         if (responseType != null && responseBodyStr != null) {
                             try {
@@ -281,7 +283,7 @@ public class HttpClient implements RESTClient {
                                     throw invalidResponse(
                                             "Expected a non-null REST response.",
                                             requestId,
-                                            writeReceipt);
+                                            unknownOnFailure);
                                 }
                                 return new Response<>(value, status, requestId, configBody);
                             } catch (JsonProcessingException e) {
@@ -292,13 +294,13 @@ public class HttpClient implements RESTClient {
                                         "Failed to parse REST response into "
                                                 + responseType.getName(),
                                         requestId,
-                                        writeReceipt);
+                                        unknownOnFailure);
                             }
                         } else if (responseType == null) {
                             return new Response<>(null, status, requestId, null);
                         } else {
                             throw invalidResponse(
-                                    "response body is null.", requestId, writeReceipt);
+                                    "response body is null.", requestId, unknownOnFailure);
                         }
                     };
             return context == null
@@ -317,10 +319,22 @@ public class HttpClient implements RESTClient {
         }
     }
 
-    static RESTException invalidResponse(String message, String requestId, boolean writeReceipt) {
-        if (writeReceipt) {
-            message += " The outcome of the write is unknown.";
-        }
+    private static boolean mayHaveCommitted(int status) {
+        // A gateway can return an error after the server has committed the write.
+        return (status >= HttpStatus.SC_SUCCESS && status < HttpStatus.SC_REDIRECTION)
+                || status == HttpStatus.SC_TOO_MANY_REQUESTS
+                || status == HttpStatus.SC_INTERNAL_SERVER_ERROR
+                || status == HttpStatus.SC_BAD_GATEWAY
+                || status == HttpStatus.SC_SERVICE_UNAVAILABLE
+                || status == HttpStatus.SC_GATEWAY_TIMEOUT;
+    }
+
+    private static String withWriteOutcome(String message, boolean unknown) {
+        return unknown ? message + " The outcome of the write is unknown." : message;
+    }
+
+    static RESTException invalidResponse(String message, String requestId, boolean unknown) {
+        message = withWriteOutcome(message, unknown);
         return LoggingInterceptor.DEFAULT_REQUEST_ID.equals(requestId)
                 ? new RESTException("%s", message)
                 : new RESTException("%s requestId:%s", message, requestId);
@@ -469,7 +483,8 @@ public class HttpClient implements RESTClient {
         }
     }
 
-    private static ErrorResponse buildErrorResponse(ErrorResponse error, int errorCode) {
+    private static ErrorResponse buildErrorResponse(
+            ErrorResponse error, int errorCode, boolean unknownOnFailure) {
         String resourceType =
                 (error != null && error.getResourceType() != null) ? error.getResourceType() : "";
         String resourceName =
@@ -486,6 +501,7 @@ public class HttpClient implements RESTClient {
             // Parsed as an ErrorResponse but with no message.
             message = "Empty error message (HTTP " + code + ").";
         }
-        return new ErrorResponse(resourceType, resourceName, message, code);
+        return new ErrorResponse(
+                resourceType, resourceName, withWriteOutcome(message, unknownOnFailure), code);
     }
 }

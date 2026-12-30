@@ -2983,9 +2983,11 @@ components:
         parameter disagrees. Only HTTP 200 with a complete, non-null JSON object
         indicates success. If reading the body fails, retain the HTTP status and
         available request ID without inferring a business error from partial data.
-        An unreadable write receipt leaves the outcome unknown. Do not replay the
-        write or use latest to infer the result. Other failures include 401, 403,
-        429 and 5xx, including 501 for unsupported operations.
+        For either resource POST, treat the write outcome as unknown if no response
+        arrives or HTTP 200 lacks a valid receipt. The same applies to any other
+        2xx status and to 429, 500, 502, 503 and 504. The server may already have
+        committed the write. Do not replay it or use latest to infer the result.
+        Other failures include 401 and 403. HTTP 501 indicates an unsupported operation.
         The HTTP status takes precedence. Omit code or send the matching integer
         token. Clients may treat a null code as absent for compatibility.
         Ignore conflicting error details.
