@@ -62,6 +62,7 @@ import java.util.Map;
 
 import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
@@ -139,6 +140,51 @@ class PrimaryKeyVectorSearchTest extends TableTestBase {
                         .readBatch(raw);
         assertThat(readIds(table, batch.get(0))).containsExactly(2);
         assertThat(readIds(table, batch.get(1))).containsExactly(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFastModeSkipsUnindexedDataAndDeletionFiles(boolean filtered) throws Exception {
+        createTableDefault();
+        FileStoreTable table =
+                getTableDefault()
+                        .copy(Collections.singletonMap("vector-index.search-mode", "fast"));
+        write(table, ioManager, GenericRow.of(1, vector(0, 0)), GenericRow.of(2, vector(1, 0)));
+        VectorScan scan =
+                table.newVectorSearchBuilder().withVectorColumn("embedding").newVectorScan();
+        BucketVectorSearchSplit first = (BucketVectorSearchSplit) scan.scan().splits().get(0);
+        DataFileMeta unindexed = first.dataSplit().dataFiles().get(0);
+
+        // Updating id 1 leaves a DV on the first file. Keep only the new level's ANN segment.
+        write(table, ioManager, GenericRow.of(1, vector(2, 0)), GenericRow.of(3, vector(3, 0)));
+        BucketVectorSearchSplit bucket = (BucketVectorSearchSplit) scan.scan().splits().get(0);
+        DataSplit data = bucket.dataSplit();
+        List<IndexFileMeta> payloads = new ArrayList<>(bucket.payloadFiles());
+        payloads.removeAll(first.payloadFiles());
+        assertThat(payloads).hasSize(1);
+        int fileIndex = data.dataFiles().indexOf(unindexed);
+        DeletionFile dv = data.deletionFiles().get().get(fileIndex);
+        PrimaryKeyVectorScan.Plan plan =
+                new PrimaryKeyVectorScan.Plan(
+                        data.snapshotId(),
+                        Collections.singletonList(new BucketVectorSearchSplit(data, payloads)));
+
+        FileIO fileIO = spy(table.fileIO());
+        FileStoreTable tracked =
+                FileStoreTableFactory.create(fileIO, table.location(), table.schema());
+        VectorSearchBuilder builder =
+                tracked.newVectorSearchBuilder()
+                        .withVectorColumn("embedding")
+                        .withVector(new float[] {0, 0})
+                        .withLimit(1);
+        if (filtered) {
+            builder.withFilter(new PredicateBuilder(table.rowType()).greaterOrEqual(0, 2));
+        }
+        // The closest live row (id 2) is unindexed. The filter also excludes indexed id 1.
+        GlobalIndexResult result = builder.newVectorRead().read(plan);
+        assertThat(readIds(table, result)).containsExactly(filtered ? 3 : 1);
+        verify(fileIO, never()).newInputStream(new Path(data.bucketPath(), unindexed.fileName()));
+        verify(fileIO, never()).newInputStream(new Path(dv.path()));
     }
 
     @ParameterizedTest

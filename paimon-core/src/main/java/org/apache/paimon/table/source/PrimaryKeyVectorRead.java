@@ -380,7 +380,8 @@ public class PrimaryKeyVectorRead implements VectorRead, Serializable {
             List<Range> ranges = rowRanges.get(name);
             boolean indexed = state.sourceFileToAnnSegment().containsKey(name);
             if (!indexed
-                    && ((ranges != null && ranges.isEmpty())
+                    && (context.searchMode == GlobalIndexSearchMode.FAST
+                            || (ranges != null && ranges.isEmpty())
                             || (cardinality != null && cardinality == file.rowCount()))) {
                 continue;
             }
