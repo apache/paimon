@@ -17,6 +17,7 @@
 
 from typing import List, Optional, Set
 
+from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -201,27 +202,18 @@ class FileStoreTable(Table):
         return IndexManifestFile(self)
 
     def branch_manager(self):
-        """Get the branch manager for this table."""
-        # If catalog environment has a catalog loader, use CatalogBranchManager
-        catalog_loader = self.catalog_environment.catalog_loader
-        if catalog_loader is not None and self.catalog_environment.supports_version_management:
-            from pypaimon.branch.catalog_branch_manager import \
-                CatalogBranchManager
-            return CatalogBranchManager(
-                catalog_loader,
-                self.identifier
-            )
-        # Otherwise, use FileSystemBranchManager
-        from pypaimon.execution.python.filesystem_branch_manager import \
-            FileSystemBranchManager
-        current_branch = self.current_branch() or "main"
+        loader = self.catalog_environment.catalog_loader
+        if loader is not None and self.catalog_environment.supports_version_management:
+            return CatalogBranchManager(loader, self.identifier)
+
+        from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
         return FileSystemBranchManager(
             self.file_io,
             self.table_path,
             self.snapshot_manager(),
             self.tag_manager(),
             self.schema_manager,
-            current_branch
+            self.current_branch()
         )
 
     def create_tag(

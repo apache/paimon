@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Execution packages hold paired Paimon backends, not common adapters."""
+"""Execution packages contain the two backends and their shared implementations."""
 
 from pathlib import Path
 import subprocess
@@ -24,13 +24,13 @@ import sys
 import pytest
 
 
-def test_execution_package_contains_only_backend_implementations():
+def test_execution_package_layout():
     root = Path(__file__).resolve().parents[1] / 'execution'
     modules = {path.name for path in root.iterdir() if path.is_file() and path.suffix == '.py'}
     packages = {path.name for path in root.iterdir()
                 if path.is_dir() and any(path.glob('*.py'))}
     assert modules == {'__init__.py'}
-    assert packages == {'python', 'native'}
+    assert packages == {'common', 'python', 'native'}
 
 
 @pytest.mark.skipif(sys.version_info < (3, 7), reason='Python 3.6 retains eager package exports')
@@ -63,7 +63,7 @@ modules = [
     'pypaimon.index.dynamic_bucket', 'pypaimon.data.map_shared_shredding',
     'pypaimon.data.variant_shredding', 'pypaimon.data.variant_path',
     'pypaimon.tag.tag_manager', 'pypaimon.consumer.consumer_manager',
-    'pypaimon.changelog.changelog_manager', 'pypaimon.branch.filesystem_branch_manager',
+    'pypaimon.changelog.changelog_manager', 'pypaimon.branch.branch_manager',
     'pypaimon.snapshot.time_travel_util',
     'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
     'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',

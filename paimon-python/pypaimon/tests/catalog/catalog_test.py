@@ -198,7 +198,7 @@ def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     assert isinstance(table, RustTable)
     assert isinstance(loader, RustCatalogLoader)
     if catalog.supports_version_management():
-        from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
+        from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
         assert isinstance(table.branch_manager(), CatalogBranchManager)
     assert loader.load()._native is catalog._native
     assert loader.load().catalog_loader() is loader
@@ -682,7 +682,7 @@ def test_filesystem_create_validates_sequence_field(tmp_path):
 
 
 def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
-    from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+    from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
     from pypaimon_rust import CatalogError
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -714,7 +714,7 @@ def test_filesystem_creates_siblings_from_the_selected_native_branch(tmp_path):
 
 
 def test_filesystem_fast_forward_reuses_native_table(tmp_path):
-    from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+    from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
 
     cat = CatalogFactory.create({'warehouse': str(tmp_path), 'local-cache.enabled': 'true',
                                  'local-cache.dir': str(tmp_path / 'cache')})

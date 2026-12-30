@@ -19,12 +19,13 @@ under the License.
 
 # Python and Native execution backends
 
-`execution` contains the Python and Native implementations of corresponding
-Paimon operations. A module belongs here because it implements one of those
-backends, not merely because it performs work at runtime.
+`execution` contains the Python and Native implementations of Paimon operations
+and the execution logic they share.
 
 Keep this boundary when adding or moving code:
 
+* `execution/common` contains implementations used by both backends. These
+  modules depend only on shared contracts and must load neither backend.
 * `execution/python` implements Paimon scanning, file reading, merging, writing,
   updates, commits and indexes in Python.
 * `execution/native` adapts the corresponding operations to `pypaimon_rust`.
@@ -41,9 +42,9 @@ Keep this boundary when adding or moving code:
 
 ```text
 pypaimon/
+  branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
-    arrow_predicate.py          Standalone Arrow predicate and transform helpers
     external_path_provider.py   Shared external file placement strategies
   read/                         Public read/scan APIs, Arrow output and explain
     read_support.py             Shared output, schema and reader ownership
@@ -63,7 +64,10 @@ pypaimon/
   ray/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
+    common/
+      catalog_branch_manager.py Catalog-managed branches for Python and Native tables
     python/
+      filesystem_branch_manager.py Filesystem branches for Python tables
       catalog/                  Filesystem, JDBC and REST catalogs and loaders
       common/                   Range reads, blob index cache and transform schema
       schema/                   Type casts and field defaults
@@ -74,6 +78,7 @@ pypaimon/
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
+        arrow_predicate.py      Arrow predicate and transform helpers
         search/                 Vector/text/hybrid search, hit selection and batch lookup
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
@@ -218,11 +223,11 @@ URI reader contract. FileIO supplies streams and locations. Physical Row, Blob
 and Vortex codec construction belongs to the selected Python executor, rather
 than to format-specific FileIO convenience methods.
 
-Standalone Arrow predicate and transform helpers live in `common/arrow_predicate`.
-JSON field-reference extraction and rule/schema validation remain independent
-of that Arrow evaluator. The public authorization result creates an Arrow
-filter lazily when explicitly requested without selecting either backend.
-Python readers use the shared evaluator; Native reads pass the original rules to Rust.
+Python readers evaluate Arrow predicates and transforms in
+`execution/python/read/arrow_predicate`. JSON field-reference extraction and
+rule/schema validation remain independent of that evaluator. The public
+authorization result imports it only when a caller requests an Arrow filter.
+Native reads pass the original rules to Rust.
 
 Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.

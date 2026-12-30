@@ -24,7 +24,7 @@ import pyarrow as pa
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.branch.branch_manager import BranchManager, DEFAULT_MAIN_BRANCH
-from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
+from pypaimon.execution.python.filesystem_branch_manager import FileSystemBranchManager
 from pypaimon.common.identifier import Identifier
 
 
