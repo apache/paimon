@@ -117,6 +117,10 @@ public class PartitionsTable implements ReadonlyTable {
         this.storeTable = storeTable;
     }
 
+    public FileStoreTable table() {
+        return storeTable;
+    }
+
     @Override
     public String name() {
         return storeTable.name() + SYSTEM_TABLE_SPLITTER + PARTITIONS;

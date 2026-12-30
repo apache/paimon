@@ -22,7 +22,7 @@ import org.apache.paimon.catalog.{CatalogContext, DelegateCatalog, Identifier}
 import org.apache.paimon.fs.Path
 import org.apache.paimon.hive.HiveCatalog
 import org.apache.paimon.options.Options
-import org.apache.paimon.spark.{PaimonFormatTableScan, PaimonHiveTestBase, PaimonInputPartition}
+import org.apache.paimon.spark.{PaimonFormatTableScan, PaimonHiveTestBase, PaimonInputPartition, SparkCatalog}
 import org.apache.paimon.spark.PaimonHiveTestBase.hiveUri
 import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.table.FormatTable
@@ -53,6 +53,85 @@ abstract class FormatTableTestBase extends PaimonHiveTestBase with AdaptiveSpark
   override protected def beforeEach(): Unit = {
     sql(s"USE $paimonHiveCatalogName")
     sql(s"USE $hiveDbName")
+  }
+
+  test("Format table: non-atomic RTAS reading the cached table keeps the table") {
+    for (implementation <- Seq("paimon", "engine")) {
+      withSparkSQLConf("spark.paimon.format-table.implementation" -> implementation) {
+        withTable("t") {
+          sql("CREATE TABLE t (id INT) USING csv")
+          sql("INSERT INTO t VALUES (1), (2)")
+          sql("CACHE TABLE t")
+          try {
+            // A format table is never replaced in place.
+            val e = intercept[Exception](sql("REPLACE TABLE t USING csv AS SELECT * FROM t"))
+            assert(
+              Iterator
+                .iterate[Throwable](e)(_.getCause)
+                .takeWhile(_ != null)
+                .exists {
+                  t =>
+                    val message = String.valueOf(t.getMessage)
+                    message.contains("Cannot replace table") &&
+                    message.contains("requires a non-atomic drop-and-create")
+                },
+              s"$implementation: $e"
+            )
+          } finally {
+            sql("UNCACHE TABLE IF EXISTS t")
+          }
+
+          checkAnswer(sql("SELECT * FROM t ORDER BY id"), Row(1) :: Row(2) :: Nil)
+        }
+      }
+    }
+  }
+
+  test(
+    "Format table: non-atomic RTAS reading an engine table through a catalog alias is rejected") {
+    val alias = "paimon_engine_alias"
+    val conf = s"spark.sql.catalog.$alias"
+    val warehouse = spark.conf.get(s"spark.sql.catalog.$paimonHiveCatalogName.warehouse")
+    withSparkSQLConf(
+      conf -> classOf[SparkCatalog].getName,
+      s"$conf.metastore" -> "hive",
+      s"$conf.uri" -> hiveUri,
+      s"$conf.warehouse" -> ("file://" + warehouse),
+      "spark.paimon.format-table.implementation" -> "engine"
+    ) {
+      withTable("t") {
+        sql("CREATE TABLE t (id INT) USING parquet")
+        sql("INSERT INTO t VALUES (1), (2)")
+        val source = s"SELECT * FROM $alias.$hiveDbName.t"
+        val rows = Row(1) :: Row(2) :: Nil
+        checkAnswer(sql(source), rows)
+        def checkSelfRead(input: String): Unit = {
+          val e = intercept[Exception](sql(s"REPLACE TABLE t USING parquet AS $input"))
+          assert(
+            Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists {
+              t => String.valueOf(t.getMessage).contains("requires a non-atomic drop-and-create")
+            },
+            e.toString
+          )
+          checkAnswer(sql("SELECT * FROM t"), rows)
+        }
+
+        checkSelfRead(source)
+        withSparkSQLConf(
+          s"spark.paimon.$paimonHiveCatalogName.$hiveDbName.t.format-table.implementation" -> "paimon") {
+          checkSelfRead(source)
+          withTempView("v") {
+            val cached = sql(source).cache()
+            cached.createOrReplaceTempView("v")
+            try {
+              checkSelfRead("SELECT * FROM v")
+            } finally {
+              cached.unpersist()
+            }
+          }
+        }
+      }
+    }
   }
 
   test("Format table: LEGACY casts strings without changing the SQL or schema") {

@@ -87,6 +87,10 @@ public class RowRangesTable implements ReadonlyTable {
         this.table = table;
     }
 
+    public FileStoreTable table() {
+        return table;
+    }
+
     @Override
     public String name() {
         return table.name() + SYSTEM_TABLE_SPLITTER + ROW_RANGES;

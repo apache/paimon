@@ -19,10 +19,42 @@
 package org.apache.paimon.spark.sql
 
 import org.apache.paimon.Snapshot
+import org.apache.paimon.spark.SparkCatalog
 
 import org.apache.spark.sql.Row
 
 class DataEvolutionMaterializedCascadeTest extends DataEvolutionMaterializedQueryTestBase {
+  test("reject RTAS reading the materialized view through another catalog") {
+    val alias = "materialized_alias"
+    val catalogConf = s"spark.sql.catalog.$alias"
+    withSparkSQLConf(
+      catalogConf -> classOf[SparkCatalog].getName,
+      s"$catalogConf.warehouse" -> ("file://" + tempDBDir.getCanonicalPath)) {
+      withTable("events", "pose_mv") {
+        sql(s"CREATE TABLE events (id INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")
+        insertEvents("(1, 10), (2, 20)")
+        createView("SELECT id, value FROM events")
+        val before = targetSnapshot.id()
+        val source = s"SELECT * FROM $alias.test.pose_mv"
+        val rows = Seq(Row(1, 10), Row(2, 20))
+        checkAnswer(sql(source), rows)
+
+        val rejected = intercept[Exception] {
+          sql(s"REPLACE TABLE pose_mv USING paimon AS $source")
+        }
+        assert(
+          Iterator.iterate[Throwable](rejected)(_.getCause).takeWhile(_ != null).exists {
+            cause =>
+              Option(cause.getMessage).exists(_.contains("requires a non-atomic drop-and-create"))
+          },
+          rejected.toString
+        )
+        checkAnswer(sql("SELECT * FROM pose_mv"), rows)
+        assert(targetSnapshot.id() == before)
+      }
+    }
+  }
+
   test("refresh a projection from another materialized view") {
     withTable("events", "event_values", "pose_mv") {
       sql(s"CREATE TABLE events (id INT, value INT) TBLPROPERTIES ($dataEvolutionOptions)")

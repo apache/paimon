@@ -545,8 +545,7 @@ public abstract class AbstractCatalog implements Catalog {
         }
         checkNotLakeStreamTable(existing, identifier, "replaceTable");
 
-        TableType targetTableType = Options.fromMap(newSchema.options()).get(TYPE);
-        if (!(existing instanceof FileStoreTable) || !targetTableType.equals(TableType.TABLE)) {
+        if (CatalogUtils.replaceDropsTable(existing, newSchema.options())) {
             dropAndCreateTable(identifier, newSchema);
             return;
         }

@@ -83,6 +83,10 @@ public class StatisticTable implements ReadonlyTable {
         this.dataTable = dataTable;
     }
 
+    public FileStoreTable table() {
+        return dataTable;
+    }
+
     @Override
     public String name() {
         return dataTable.name() + SYSTEM_TABLE_SPLITTER + STATISTICS;

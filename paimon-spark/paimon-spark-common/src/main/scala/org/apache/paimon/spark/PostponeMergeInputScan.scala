@@ -23,8 +23,9 @@ import org.apache.paimon.data.serializer.InternalRowSerializer
 import org.apache.paimon.reader.{RecordReader, RecordReaderIterator}
 import org.apache.paimon.spark.PostponeMergeInputScan._
 import org.apache.paimon.spark.PostponeMergeOnRead.MergePlan
+import org.apache.paimon.spark.read.PaimonTableScan
 import org.apache.paimon.spark.util.SplitUtils
-import org.apache.paimon.table.BucketMode
+import org.apache.paimon.table.{BucketMode, Table}
 import org.apache.paimon.table.PostponeUtils.PostponeBucketRouter
 import org.apache.paimon.table.source.{DataSplit, DeletionFile, PostponeMergePlan, PostponeMergeReadBuilder, SplitSerializer}
 import org.apache.paimon.types.RowType
@@ -33,7 +34,7 @@ import org.apache.paimon.utils.SerializationUtils
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomTaskMetric}
-import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReader, PartitionReaderFactory, Scan}
+import org.apache.spark.sql.connector.read.{Batch, InputPartition, PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.types.{BinaryType, ByteType, IntegerType, LongType, StructField, StructType}
 
 import java.util.concurrent.TimeUnit.NANOSECONDS
@@ -41,7 +42,8 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
 import scala.collection.JavaConverters._
 
 /** Internal DSv2 scan which materializes real-split markers and routed postpone records. */
-private[spark] case class PostponeMergeInputScan(mergePlan: MergePlan) extends Scan {
+private[spark] case class PostponeMergeInputScan(table: Table, mergePlan: MergePlan)
+  extends PaimonTableScan {
 
   override def readSchema(): StructType = CARRIER_SCHEMA
 

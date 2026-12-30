@@ -114,6 +114,10 @@ public class ManifestsTable implements ReadonlyTable {
         this.dataTable = dataTable;
     }
 
+    public FileStoreTable table() {
+        return dataTable;
+    }
+
     @Override
     public InnerTableScan newScan() {
         return new ManifestsScan();
