@@ -40,7 +40,7 @@ rjmod = importlib.import_module("pypaimon.ray.range_join")
 def test_orc_char_bounds_keep_matching_range():
     from types import SimpleNamespace
 
-    from pypaimon.execution.python.read.split_bounds import _split_key_range
+    from pypaimon.execution.python.read.split_min_max import _split_key_range
     from pypaimon.schema.data_types import AtomicType, DataField
 
     row = SimpleNamespace(fields=[DataField(0, "k", AtomicType("CHAR(4)"))], get_field=lambda i: "AB  ")
@@ -516,7 +516,7 @@ class RayRangeJoinTest(unittest.TestCase):
             None, {"k": "CAST(0 AS BIGINT)"})
         masked = [QueryAuthSplit(split, auth) for split in splits]
 
-        from pypaimon.execution.python.read.split_bounds import _range_stats_trusted
+        from pypaimon.execution.python.read.split_min_max import _range_stats_trusted
         self.assertFalse(_range_stats_trusted(table, masked, "k"))
 
     def test_partition_key_validation(self):

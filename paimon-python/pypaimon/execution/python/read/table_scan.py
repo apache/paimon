@@ -304,8 +304,8 @@ class PythonTableScan:
         return {bucket: plan._with_splits(splits) for bucket, splits in buckets.items()}
 
     def ranged_splits(self, column):
-        from pypaimon.execution.python.read.split_bounds import split_bounds
-        return split_bounds(self._scan.table, self.plan(), column)
+        from pypaimon.execution.python.read.split_min_max import split_min_max
+        return split_min_max(self._scan.table, self.plan(), column)
 
     def file_group_ranges(self):
         from pypaimon.execution.python.utils.range_helper import RangeHelper

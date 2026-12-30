@@ -116,7 +116,8 @@ class NativeTableScan:
 
     def ranged_splits(self, column):
         plan = self.plan()
-        return [(split, *(bounds or (None, None))) for split, bounds in zip(plan.splits(), plan.split_bounds(column))]
+        min_max = plan.split_min_max(column)
+        return [(split, *(pair or (None, None))) for split, pair in zip(plan.splits(), min_max)]
 
     def file_group_ranges(self):
         from pypaimon.utils.range import Range

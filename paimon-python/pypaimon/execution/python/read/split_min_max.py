@@ -15,12 +15,12 @@
 #  specific language governing permissions and limitations
 #  under the License.
 
-"""Resolve inclusive file bounds from the captured Python scan and manifest."""
+"""Resolve the minimum and maximum column values for each planned split."""
 
 from pypaimon.schema.data_types import PyarrowFieldParser
 
 
-def split_bounds(table, plan, column):
+def split_min_max(table, plan, column):
     splits = plan.splits()
     if not _range_stats_trusted(table, splits, column):
         return [(split, None, None) for split in splits]
