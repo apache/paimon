@@ -22,8 +22,8 @@ import pyarrow as pa
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.common.table_options import ChangelogProducer, MergeEngine
-from pypaimon.schema.arrow_schema import (
-    arrow_schemas_compatible, normalize_arrow_strings, normalize_arrow_write_nullability, project_arrow_batch)
+from pypaimon.execution.python.schema.arrow_schema import normalize_arrow_strings, project_arrow_batch
+from pypaimon.schema.arrow_schema import arrow_schemas_compatible, normalize_arrow_write_nullability
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.table.row.blob import BlobConsumer
 from pypaimon.write.row_utils import (

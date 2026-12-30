@@ -204,6 +204,21 @@ def test_pin_resolves_scan_version_before_checking_selectors(catalog, version, k
     assert view.options()["scan.version"] == version
 
 
+def test_pin_uses_the_same_timestamp_view_as_the_scan(catalog):
+    import time
+
+    table = catalog.get_table("db.events")
+    _write(table)
+    view = table.copy({"scan.timestamp-millis": str(int(time.time() * 1000) + 60000)})
+    _write(table)
+    assert table.resolve_snapshot().id == 2
+    selected = view.new_read_builder().new_scan().plan().snapshot_id
+    assert view.resolve_snapshot().id == selected
+    assert view.pin_read_view().new_read_builder().new_scan().plan().snapshot_id == selected
+    if is_rust_table(view):
+        assert selected == 1
+
+
 def test_restored_incremental_tag_scan_respects_captured_snapshot(catalog):
     table = catalog.get_table("db.events")
     _write(table)

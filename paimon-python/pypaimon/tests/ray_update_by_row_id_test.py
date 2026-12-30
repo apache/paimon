@@ -94,6 +94,15 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         tab = self._read(target, ["_ROW_ID", "id"])
         return dict(zip(tab.column("id").to_pylist(), tab.column("_ROW_ID").to_pylist()))
 
+    def test_row_id_identity_is_checked_before_casting(self):
+        target = self._create()
+        self._write(target, pa.table({"id": [1], "name": ["one"], "age": [37]}, schema=self.pa_schema))
+        for value in ["0", False, 0.0]:
+            source = pa.table({"_ROW_ID": [value], "age": [99]})
+            with self.subTest(value=value), self.assertRaisesRegex(Exception, "integer Arrow array"):
+                update_by_row_id(target, source, self.catalog_options, update_cols=["age"], num_partitions=1)
+            self.assertEqual(self._read(target).column("age").to_pylist(), [37])
+
     def test_update_by_row_id_basic(self):
         target = self._create()
         self._write(target, pa.Table.from_pydict(

@@ -27,7 +27,7 @@ import pyarrow.parquet as pq
 
 from pypaimon import CatalogFactory, Schema
 from pypaimon.tests.commit_utils import message_files
-from pypaimon.data.map_shared_shredding import (
+from pypaimon.execution.python.schema.map_shared_shredding import (
     is_shared_shredding,
     parse_shared_shredding_metadata,
 )

@@ -113,7 +113,7 @@ class DataWriter(ABC):
         if self.file_format == py_options.FILE_FORMAT_PARQUET:
             shredding_json = py_options.variant_shredding_schema(self.options)
             if shredding_json:
-                from pypaimon.data.variant_shredding import (
+                from pypaimon.execution.python.schema.variant_shredding import (
                     parse_shredding_schema_option, shredding_schema_to_arrow_type)
                 col_schemas = parse_shredding_schema_option(shredding_json)
                 for col_name, obj_fields in col_schemas.items():

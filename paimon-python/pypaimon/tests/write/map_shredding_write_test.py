@@ -29,7 +29,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.data.map_shared_shredding import is_shared_shredding, parse_shared_shredding_metadata
+from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding, parse_shared_shredding_metadata
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 from pypaimon.table.row.generic_row import GenericRow
 

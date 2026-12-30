@@ -28,15 +28,13 @@ from pypaimon.data._variant_binary import (
     _primitive_header, _read_unsigned,
 )
 
-from pypaimon.data.variant_shredding import (
+from pypaimon.execution.python.schema.variant_shredding import (
     VARIANT_ARROW_TYPE,
     ObjectField,
     VariantSchema,
-    _build_array_value,
-    _build_object_value,
-    _encode_scalar_to_value_bytes,
     parse_metadata_dict,
 )
+from pypaimon.data.variant_shredding import _build_array_value, _build_object_value, _encode_scalar_to_value_bytes
 
 
 _NULL_TYPE_ID = 0

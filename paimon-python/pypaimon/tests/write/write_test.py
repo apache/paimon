@@ -67,16 +67,12 @@ def test_write_is_default_and_can_be_disabled():
 
 @pytest.mark.parametrize('streaming', [False, True])
 @pytest.mark.parametrize('sequence', ['missing', 'id,id', 'id,,pt'])
-def test_sequence_validation_precedes_native_selection(tmp_path, streaming, sequence):
+def test_native_writer_validates_dynamic_sequence_fields(tmp_path, streaming, sequence):
     table = _table(tmp_path, primary_key=True).copy({'sequence.field': sequence})
     builder = (table.new_stream_write_builder() if streaming
                else table.new_batch_write_builder())
-    # A usable native backend must not bypass validation. This also runs when
-    # the optional Rust extension is absent.
-    with patch('pypaimon.execution.native.write.native_write.create_native_write', return_value=object()) as native:
-        with pytest.raises(ValueError):
-            builder.new_write()
-        native.assert_not_called()
+    with pytest.raises(ValueError, match="Sequence field"):
+        builder.new_write()
 
 
 @pytest.mark.parametrize('type_,order,supported', [

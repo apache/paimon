@@ -114,5 +114,9 @@ class NativeRowIdPlan:
         # Workers can select groups without restoring the driver's full scan.
         return self._template._with_splits(_NativeSplits(self._native.select(row_ids)))
 
+    def for_first_row_id(self, first_row_id):
+        group = self._native.for_first_row_id(first_row_id)
+        return NativeRowIdPlan(self._template._with_splits([]), group)
+
     def for_group(self, index):
         return NativeRowIdPlan(self._template._with_splits([]), self._native.for_group(index))

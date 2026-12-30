@@ -28,16 +28,15 @@ Mirrors Java's ColumnDirectiveUtils. Supported directives:
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from pypaimon.execution.python.common import table_options as py_options
-from pypaimon.schema.schema import VIDEO_FRAME_FIELD_DIRECTIVE
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.schema.data_types import (ArrayType, AtomicType, DataField,
                                         DataType, MapType, VectorType)
 
-BLOB_FIELD_DIRECTIVE = "__BLOB_FIELD"
-BLOB_DESCRIPTOR_FIELD_DIRECTIVE = "__BLOB_DESCRIPTOR_FIELD"
-BLOB_VIEW_FIELD_DIRECTIVE = "__BLOB_VIEW_FIELD"
-VECTOR_FIELD_DIRECTIVE = "__VECTOR_FIELD"
+from pypaimon.schema.column_directive_utils import (
+    BLOB_DESCRIPTOR_FIELD_DIRECTIVE, BLOB_FIELD_DIRECTIVE, BLOB_VIEW_FIELD_DIRECTIVE,
+    VECTOR_FIELD_DIRECTIVE, VIDEO_FRAME_FIELD_DIRECTIVE,
+)
 
 _BLOB_DIRECTIVES = [
     (VIDEO_FRAME_FIELD_DIRECTIVE, CoreOptions.VIDEO_FRAME_FIELD.key()),

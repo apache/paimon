@@ -26,9 +26,6 @@ from pypaimon.common.json_util import json_field
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser, VectorType
 
 
-VIDEO_FRAME_FIELD_DIRECTIVE = "__VIDEO_FRAME_FIELD"
-
-
 @dataclass
 class Schema:
     FIELD_FIELDS = "fields"

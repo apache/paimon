@@ -77,6 +77,7 @@ def test_native_partition_predicate_is_bound_by_rust(table):
     _append(table, [{'id': 1, 'pt': 'a'}, {'id': 2, 'pt': 'b'}])
     builder = table.new_read_builder()
     selector = builder.new_predicate_builder().equal('pt', 'b')
+    builder = builder.with_projection(['id'])
     assert selector.index == 1
     with patch('pypaimon.read.push_down_utils.bind_predicate_indices',
                side_effect=AssertionError('bound partition indices in Python')):
@@ -85,6 +86,7 @@ def test_native_partition_predicate_is_bound_by_rust(table):
         assert [entry.partition.values[0] for entry in scan.file_scanner.plan_files()] == ['b']
         assert builder.new_read().to_arrow(scan.plan())['id'].to_pylist() == [2]
     assert scan.file_scanner.partition_key_predicate == selector.new_index(0)
+    assert builder.new_read().to_arrow(scan.plan()).to_pydict() == {'id': [2]}
 
 
 @pytest.mark.parametrize('method', ['scan', 'scan_with_stats', 'plan_files'])

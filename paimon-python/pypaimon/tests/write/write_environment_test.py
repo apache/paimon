@@ -276,7 +276,7 @@ def test_merge_callable_validates_complete_clause_result(tmp_path, result_kind):
 
 
 def test_merge_callback_aliases_use_coalesced_key_type():
-    from pypaimon.ray.data_evolution_merge_transform import _merge_callable_input
+    from pypaimon.write.merge_transform import _merge_callable_input
     dictionary = pa.array([1, 2], pa.int32()).dictionary_encode()
     batch = pa.table({'t.id': pa.array([1, 2], pa.int32()), 's.source_id': dictionary,
                       's.value': [10, 20], '_scratch': [0, 0]})
@@ -290,7 +290,7 @@ def test_merge_callback_aliases_use_coalesced_key_type():
 
 def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
     from pypaimon.execution.python.write.merge_transform import plan_merge
-    from pypaimon.ray.data_evolution_merge_transform import _NormalizedClause
+    from pypaimon.write.merge_types import _NormalizedClause
     clauses = [_NormalizedClause({'value': lambda rows: rows['value']})]
     fields = ['id', 'value', 'large_blob']
     schema = pa.schema([(field, pa.int64()) for field in fields])

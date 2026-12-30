@@ -35,7 +35,6 @@ from pypaimon.multimodal.arrow_utils import strict_arrow_table
 from pypaimon.multimodal.hdf5 import _SnapshotRecorder
 from pypaimon.multimodal.lerobot.schema import _feature_shape
 from pypaimon.multimodal.table import _target_schema
-from pypaimon.table.row.blob import VideoFrameDescriptor
 
 
 _DECLARED_NUMERIC_RANGES = {
@@ -177,6 +176,7 @@ def _prepare_dataset(
                 source_schema,
                 episode=source_episode,
                 video_sources=video_sources,
+                file_io=table.file_io,
             )
             seen_tasks = _validate_frame_controls(
                 batch,
@@ -392,7 +392,7 @@ def _control_integer(value, name, frame_index):
 
 def _read_batch(
         dataset, info, begin, end, schema, episode=None,
-        video_sources=None):
+        video_sources=None, file_io=None):
     read_batch = getattr(dataset, "read_batch", None)
     if callable(read_batch):
         raw = read_batch(begin, end)
@@ -427,8 +427,11 @@ def _read_batch(
                 begin,
                 end,
                 video_sources if video_sources is not None else {},
-                video_timestamp_type,
+                video_timestamp_type, file_io,
             )
+            arrays.append(values.cast(field.type))
+            fields.append(field)
+            continue
         elif name not in raw.column_names:
             raise ValueError(
                 "LeRobot data is missing metadata feature %s." % name)
@@ -452,7 +455,7 @@ def _read_batch(
 
 def _video_frame_descriptors(
         dataset, info, episode, video_rows, name, feature, begin, end, cache,
-        timestamp_type):
+        timestamp_type, file_io=None):
     if episode is None:
         raise ValueError("LeRobot video import requires Episode metadata.")
     episode_begin = _nonnegative_integer(
@@ -504,12 +507,13 @@ def _video_frame_descriptors(
         last_timestamp = from_timestamp + (episode_length - 1) / dataset_fps
         descriptors = cache.descriptors(
             uri, from_timestamp, to_timestamp,
-            [sample_timestamps[ordinal] for ordinal in ordinals], source_length=length,
+            [sample_timestamps[ordinal] for ordinal in ordinals], source_length=length, file_io=file_io,
             required_timestamps=_video_timestamps_for_remux(sample_timestamps, from_timestamp, last_timestamp),
             task_key=source_key, task_timestamps=partial(_task_remux_timestamps, sample_timestamps, dataset_fps))
         if descriptors is not None:
             return descriptors
-    return [VideoFrameDescriptor(uri, 0, length, ordinal).serialize() for ordinal in ordinals]
+    from pypaimon.multimodal.blob_read import blob_codec
+    return blob_codec(file_io).video_frame_descriptors(uri, 0, length, pa.array(ordinals, type=pa.int64()))
 
 
 def _video_timestamps_for_remux(samples, start, last, extra_slack=0):

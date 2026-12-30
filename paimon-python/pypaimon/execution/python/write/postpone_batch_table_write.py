@@ -24,11 +24,8 @@ from pypaimon.execution.python.write.file_store_write import PostponeFixedBucket
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner as PostponeBucketPlanner
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
-from pypaimon.write.row_utils import (
-    normalize_inline_blob_row,
-    require_columns,
-    row_values_to_arrow_table,
-)
+from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
+from pypaimon.write.row_utils import require_columns
 
 
 class PythonPostponeFixedBucketWrite(PythonTableWrite):
