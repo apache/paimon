@@ -29,7 +29,7 @@ from pypaimon.execution.common.row_input import row_to_named_values
 
 
 def create_native_write(table, commit_user, static_partition=None, stream=False,
-                        *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None, builder=None):
+                        *, fixed_bucket=False, bucket_plan=None, restore_snapshot_id=None, context=None):
     """Wrap the selected Rust writer once, keeping the public batch and stream signatures."""
     if fixed_bucket:
         native_table = _native_table(table)
@@ -40,12 +40,11 @@ def create_native_write(table, commit_user, static_partition=None, stream=False,
             builder = builder.with_overwrite(static_partition)
         return NativePostponeFixedBucketTableWrite(
             table, commit_user, static_partition, bucket_plan, builder.new_write())
-    if builder is None:
+    if context is None:
         from pypaimon.execution.native.write.builder import _WriteContext
         context = _WriteContext(_native_table(table), stream, commit_user, static_partition, restore_snapshot_id)
-        builder = context.builder
     writer = NativeStreamTableWrite if stream else NativeBatchTableWrite
-    return writer(table, commit_user, static_partition, builder.new_write())
+    return writer(table, commit_user, static_partition, context.builder.new_write())
 
 
 class NativeTableWrite:

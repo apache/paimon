@@ -249,7 +249,7 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
     assert sink._writer_builder is None
 
 
-def test_ray_filters_each_file_store_message_once(tmp_path):
+def test_ray_filters_each_file_store_message_once(tmp_path, monkeypatch):
     from pypaimon import CatalogFactory
 
     catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
@@ -259,9 +259,11 @@ def test_ray_filters_each_file_store_message_once(tmp_path):
     sink = PaimonDatasink(table)
     messages = sink.write([pa.table({'id': [1]})], None)
     message, = messages
-    message.is_empty = Mock(wraps=message.is_empty)
+    # Rust commit messages are immutable. Observe dispatch on both message types.
+    is_empty = Mock(wraps=type(message).is_empty)
+    monkeypatch.setattr(type(message), 'is_empty', lambda item: is_empty(item))
     sink.on_write_complete([messages])
-    message.is_empty.assert_called_once_with()
+    is_empty.assert_called_once_with(message)
     assert sink.commit_result.row_count == 1
 
 

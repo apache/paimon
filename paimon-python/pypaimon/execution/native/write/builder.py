@@ -17,6 +17,8 @@
 
 """Construct writers and mutation operations for RustTable."""
 
+from functools import cached_property
+
 from pypaimon.execution.native.runtime import propagate_fork_safety_error, unsupported_native
 from pypaimon.write.write_builder import BatchWriteBuilder, StreamWriteBuilder
 
@@ -26,16 +28,25 @@ class _WriteContext:
 
     def __init__(self, native, stream, user=None, overwrite=None, restore=None):
         self.native = native
+        self.stream = stream
         self.overwrite = None if overwrite is None else dict(overwrite)
         self.restore = restore
-        self.builder = native.new_stream_write_builder() if stream else native.new_batch_write_builder()
-        if user is not None:
-            self.builder = self.builder.with_commit_user(user)
-        self.user = user if user is not None else self.builder.commit_user()
-        if overwrite is not None:
-            self.builder.with_overwrite(self.overwrite)
-        if restore is not None:
-            self.builder.with_restore_snapshot(restore)
+        self.user = user
+        if user is None:
+            self.user = self.builder.commit_user()
+
+    @cached_property
+    def builder(self):
+        # Capture the configuration at new_commit(), but validate partition
+        # values only when a writer or publisher actually uses the builder.
+        builder = self.native.new_stream_write_builder() if self.stream else self.native.new_batch_write_builder()
+        if self.user is not None:
+            builder = builder.with_commit_user(self.user)
+        if self.overwrite is not None:
+            builder.with_overwrite(self.overwrite)
+        if self.restore is not None:
+            builder.with_restore_snapshot(self.restore)
+        return builder
 
     def __reduce__(self):
         return type(None), ()
@@ -64,7 +75,7 @@ class _NativeWriteBuilder:
         from pypaimon.execution.native.write.native_write import create_native_write
         context = prepare_native(self._configured_builder)
         return prepare_native(create_native_write, self.table, context.user, context.overwrite,
-                              isinstance(self, StreamWriteBuilder), builder=context.builder)
+                              context.stream, context=context)
 
     def new_commit(self):
         context = prepare_native(self._configured_builder)
