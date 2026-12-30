@@ -189,7 +189,12 @@ class Execution:
         assert row_ids == [3]
         return self.commit_messages
 
-native_update.create_native_update_by_row_id = lambda *args: Execution()
+def create_update(table, user, identifier, plan, *, stream, configured):
+    assert user == 'user' and identifier == BATCH_COMMIT_IDENTIFIER
+    assert plan is None and stream is None and configured is None
+    return Execution()
+
+native_update.create_native_update_by_row_id = create_update
 native_update.create_native_row_id_delete = lambda *args: Execution()
 from pypaimon.execution.native.write import builder
 table = SimpleNamespace(_write=builder, identifier=object(),
