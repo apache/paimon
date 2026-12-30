@@ -58,14 +58,11 @@ def bind_file_stats(table, files):
     layouts = {}
     for file in files:
         if file.schema_id not in layouts:
-            schema, default = metadata.file_layout(file.schema_id)
-            by_name = {field.name: field for field in schema.fields}
-            keys = [by_name[name] for name in schema.primary_keys if name not in schema.partition_keys]
-            layouts[file.schema_id] = keys, default, by_name, {f.name: f for f in default + schema.fields}
+            layouts[file.schema_id] = metadata.file_layout(file.schema_id)
 
-        keys, default, by_name, stats_fields = layouts[file.schema_id]
+        keys, default, by_name = layouts[file.schema_id]
         if file.value_stats_cols is not None:
-            values = [stats_fields[name] for name in file.value_stats_cols]
+            values = [by_name[name] for name in file.value_stats_cols]
         elif file.write_cols is not None:
             values = [by_name[name] for name in file.write_cols if name in by_name]
         else:

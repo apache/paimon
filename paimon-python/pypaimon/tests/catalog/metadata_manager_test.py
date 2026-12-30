@@ -105,6 +105,30 @@ def test_native_implicit_value_fields_use_file_schema(tmp_path):
     assert values.value_stats.min_values.get_field(0) == 1
 
 
+def test_native_layout_uses_each_files_schema_version(tmp_path):
+    from pypaimon.schema.data_types import AtomicType
+    from pypaimon.schema.schema_change import SchemaChange
+
+    original = _write_table(tmp_path, pa.table({"id": [1]}))
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    catalog.alter_table("db.t", [SchemaChange.add_column("v", AtomicType("INT"))], False)
+    current = catalog.get_table("db.t")
+    metadata = current.metadata_reader()
+    assert [f.name for f in metadata.data_file_fields(original.schema().id)] == ["id"]
+    assert [f.name for f in metadata.data_file_fields(current.schema().id)] == ["id", "v"]
+    entry, = current.manifest_file_reader().read_snapshot(current.latest_snapshot(), drop_stats=False)
+    assert [f.name for f in entry.file.value_stats.min_values.fields] == ["id"]
+
+
+def test_native_sparse_metadata_is_not_a_logical_column(tmp_path):
+    from pypaimon.table.special_fields import SpecialFields
+
+    table = _write_table(tmp_path, pa.table({"id": [1], "v": [5]}), primary_keys=["id"],
+                         options={"bucket": "1", "merge-engine": "sparse-update"})
+    assert table.field_names == ["id", "v"]
+    assert table.metadata_reader().data_file_fields(table.schema().id) == table.fields + [SpecialFields.SPARSE_UPDATE]
+
+
 def test_manifest_paths_are_resolved_in_one_batch(tmp_path):
     data = pa.table({"pt": ["a/b", "plain"], "id": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], options={"bucket": "-1"})
