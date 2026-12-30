@@ -37,10 +37,30 @@ from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
 from pypaimon.read.read_support import close_read_source
+from pypaimon.read.read_type import OutputProjection
 from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.table_read import TableRead
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.utils.arrow_utils import as_array
+
+
+def _with_row_id(read):
+    """Read the physical row ID last, independently of the user's visible columns."""
+    fields = list(read.read_type)
+    names = [field.name for field in fields]
+    row_id = SpecialFields.ROW_ID
+    if row_id.name not in names:
+        fields.append(row_id)
+    columns = ([(name, [name]) for name in names] if read.output_projection is None
+               else list(read.output_projection.columns))
+    # Keep the physical ID separate even if a projection aliases another field to _ROW_ID.
+    hidden = row_id.name
+    aliases = {name for name, _ in columns}
+    while hidden in aliases:
+        hidden = '_' + hidden
+    columns.append((hidden, [row_id.name]))
+    return TableRead(read.table, read.predicate, fields, include_row_kind=read.include_row_kind,
+                     output_projection=OutputProjection(columns, named=True))
 
 
 def _row_id(value):
@@ -359,8 +379,7 @@ class TorchDataset(Dataset):
 
     def _read_row_ids(self, row_ids):
         if self._row_id_read is None:
-            from pypaimon.read.read_type import with_row_id
-            self._row_id_read = with_row_id(self.table_read)
+            self._row_id_read = _with_row_id(self.table_read)
         return self.table_read._reader_type.read_torch_rows(self, row_ids)
 
     def _normalize_index(self, index) -> int:

@@ -65,7 +65,7 @@ class QueryAuthSplit(Split):
         return self._split.raw_convertible
 
     def merged_row_count(self):
-        if self._auth_result.filter:
+        if self._auth_result is not None and self._auth_result.filter:
             return None
         return self._split.merged_row_count()
 

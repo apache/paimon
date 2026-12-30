@@ -26,7 +26,7 @@ from typing import Dict, Iterator, List, Optional
 import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism
+from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism, deferred_blob_field_names
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
@@ -1019,8 +1019,6 @@ class PythonReadState:
     schema_for_read = staticmethod(read_arrow_schema)
 
     def __init__(self, request):
-        from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
-
         self.table = request.table
         self.read_type = request.read_type
         self.output_projection = request.output_projection
@@ -1039,15 +1037,6 @@ class PythonReadState:
             if field.name in blob_view_fields
         )
         self._blob_as_descriptor = bool(self.table.options.blob_as_descriptor())
-        self._deferred_blob_fields = (
-            deferred_blob_field_names(
-                self.table,
-                self._scan_read_type,
-                self.predicate,
-                request.limit,
-            )
-            if self.table.options.data_evolution_enabled() else set()
-        )
 
     def configure_lance_export(self, columns, validate):
         # Check legacy video descriptors before resolving ordinary BLOB columns.
@@ -1089,7 +1078,7 @@ def _should_run_parallel(read, splits, effective):
 
 
 def _deferred_blob_limit_may_prune(read, splits):
-    if read.limit is None or not (read._deferred_blob_fields or _resolved_blob_fields(read)):
+    if read.limit is None or not _has_blob_payloads(read):
         return False
     remaining = read.limit
     for split in splits:
@@ -1100,22 +1089,18 @@ def _deferred_blob_limit_may_prune(read, splits):
     return False
 
 
-def _resolved_blob_fields(read) -> set:
-    """Projected BLOB fields materialized before emitting a batch."""
+def _has_blob_payloads(read) -> bool:
+    """Check the bound request because a copied reader can have a different limit."""
     options = read.table.options
     if options.blob_as_descriptor():
-        return set()
+        return False
     if read.table.is_primary_key_table:
-        return {field.name for field in read._scan_read_type if is_blob_file_field(field)}
-    inline_fields = (
-        options.blob_descriptor_fields()
-        | options.blob_view_fields()
-    )
-    read_names = {
-        field.name
-        for field in getattr(read, '_scan_read_type', read._adapter_read_type)
-    }
-    return inline_fields & read_names
+        return any(is_blob_file_field(field) for field in read._scan_read_type)
+    if options.data_evolution_enabled() and deferred_blob_field_names(
+            read.table, read._scan_read_type, read.predicate, read.limit):
+        return True
+    inline_fields = options.blob_descriptor_fields() | options.blob_view_fields()
+    return any(field.name in inline_fields for field in read._scan_read_type)
 
 
 def _begin_auth_read(self, splits):

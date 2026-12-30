@@ -164,7 +164,7 @@ def render_explain(result: ExplainResult) -> str:
 
     _line(out, "Predicate", result.predicate if result.predicate else "<none>")
     _line(out, "Projection",
-          "[{}]".format(", ".join(result.projection)) if result.projection else "<all columns>")
+          "[{}]".format(", ".join(result.projection)) if result.projection is not None else "<all columns>")
     _line(out, "Limit", str(result.limit) if result.limit is not None else "<none>")
 
     out.write("\n")

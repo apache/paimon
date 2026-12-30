@@ -88,7 +88,6 @@ class AsyncStreamingTableScan(_StreamPolling):
         # Prefetching configuration
         self._prefetch_enabled = prefetch_enabled
         self._prefetch_future: Optional[Future] = None
-        self._prefetch_snapshot_id: Optional[int] = None
         self._lookahead_skips = 0
         self._prefetch_executor = ThreadPoolExecutor(max_workers=1) if prefetch_enabled else None
         self._lookahead_size = 10  # How many snapshots to look ahead
@@ -180,7 +179,6 @@ class AsyncStreamingTableScan(_StreamPolling):
             if self._prefetch_future is not None:
                 future = self._prefetch_future
                 self._prefetch_future = None
-                self._prefetch_snapshot_id = None
                 result = future.result()
             else:
                 result = self._fetch_plan_with_lookahead(self._next_snapshot_id)
@@ -231,7 +229,6 @@ class AsyncStreamingTableScan(_StreamPolling):
     def _discard_prefetch(self):
         future = self._prefetch_future
         self._prefetch_future = None
-        self._prefetch_snapshot_id = None
         if future is not None:
             future.cancel()
 
@@ -260,7 +257,6 @@ class AsyncStreamingTableScan(_StreamPolling):
         if self._prefetch_future is not None or self._prefetch_executor is None:
             return  # Already prefetching or executor not available
 
-        self._prefetch_snapshot_id = snapshot_id
         # Submit to thread pool - this starts immediately, not when event loop runs
         self._prefetch_future = self._prefetch_executor.submit(
             self._fetch_plan_with_lookahead,

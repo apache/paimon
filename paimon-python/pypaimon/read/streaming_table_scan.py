@@ -126,7 +126,7 @@ class _StreamingScan(_StreamPolling):
         self._read_type = read_type
         self._bucket_filter = bucket_filter
         self._consumer_id = consumer_id
-        self._execution = create_streaming_scan(
+        self._execution = table._read_builder_type.stream_scan(
             self, poll_interval_ms, prefetch_enabled, diff_threshold)
 
     def checkpoint(self):
@@ -196,7 +196,3 @@ class StreamTableScan(_StreamingScan):
 
 
 __all__ = ['AsyncStreamingTableScan', 'StreamTableScan']
-
-
-def create_streaming_scan(scan, poll_interval_ms=1000, prefetch_enabled=True, diff_threshold=10):
-    return scan.table._read_builder_type.stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold)

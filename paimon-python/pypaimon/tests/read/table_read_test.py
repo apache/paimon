@@ -34,6 +34,19 @@ from pypaimon.read.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 
 
+@pytest.mark.parametrize('rows,names,expected', [
+    ([(1, 2), (3, 4)], ['id', 'id'], [[1, 3], [2, 4]]),
+    ([(), ()], [], []),
+    ([], ['id'], [[]]),
+])
+def test_convert_rows_preserves_positional_columns_and_shape(rows, names, expected):
+    schema = pa.schema([(name, pa.int32()) for name in names], metadata={'source': 'test'})
+    batch = TableRead.convert_rows_to_arrow_batch(rows, schema)
+    assert batch.schema.equals(schema, check_metadata=True)
+    assert batch.num_rows == len(rows)
+    assert [column.to_pylist() for column in batch.columns] == expected
+
+
 class _Split:
     def __init__(self, file_name='data.parquet', file_size=1):
         self.files = [Mock(file_name=file_name, file_size=file_size, row_count=1, extra_files=[], write_cols=None)]

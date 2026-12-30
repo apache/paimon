@@ -52,9 +52,8 @@ class FileScanner:
     def _scan_configuration(self):
         return self._scan._scan_configuration
 
-    @_scan_configuration.setter
-    def _scan_configuration(self, request):
-        self._scan._configure(request)
+    def _configure(self, **options):
+        self._scan._configure(**options)
 
     @property
     def _explicit_partition_filter(self):

@@ -195,8 +195,11 @@ when a caller requests statistics or serializes the plan. A split selection
 preserves the original planning work and updates the output counts on demand.
 
 `TableScan` and its file scanner share one request. A scan that borrows another
-scanner keeps its own projection. Each scan retains its executor across changes.
-A shallow copy binds a new executor and copies its own mutable ranges.
+scanner keeps its own projection and follows the scanner's live settings until
+the receiving scan changes its configuration. This captures the current request,
+including mutable ranges and partition specs. Scanner hooks stay on the original
+view. Each scan retains its executor across changes. A shallow copy captures
+the same settings and binds a new executor.
 The Python executor compares captured requests before reusing its private file scanner,
 so in-place changes to range containers refresh planning. Instance and subclass
 hooks require a Python table. The executor binds them after authorization and

@@ -34,7 +34,7 @@ def scan_option(name):
         return getattr(view._scan_configuration, name)
 
     def set_value(view, value):
-        view._scan_configuration = replace(view._scan_configuration, **{name: value})
+        view._configure(**{name: value})
 
     return property(get, set_value)
 

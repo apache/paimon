@@ -27,7 +27,9 @@ from pypaimon.table.bucket_mode import BucketMode
 def explain(builder, verbose: bool = False) -> ExplainResult:
     table = builder.table
     plan, summary = builder.new_scan()._execution.explain()
-    projection = builder.output_projection()
+    projection = None
+    if builder.output_projection() is not None or builder.read_type() != table.fields:
+        projection = [field.name for field in builder._output_fields()]
     return ExplainResult(
         table_identifier=str(table.identifier.get_full_name()),
         is_primary_key_table=bool(table.is_primary_key_table),
@@ -37,7 +39,7 @@ def explain(builder, verbose: bool = False) -> ExplainResult:
         snapshot_id=plan.snapshot_id,
         schema_id=table.schema().id if plan.snapshot_id is not None else None,
         predicate=render_predicate(builder._predicate) if builder._predicate is not None else None,
-        projection=[alias for alias, _ in projection.columns] if projection and projection.columns else None,
+        projection=projection,
         limit=builder._limit,
         splits=[_split_info(split, table) for split in plan._explain_splits()] if verbose else None,
         **summary,

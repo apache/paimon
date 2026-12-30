@@ -166,9 +166,9 @@ def test_polling_honors_public_control_overrides_and_cancellation(public, synchr
         def notify_checkpoint_complete(self, next_snapshot):
             acknowledgements.append(next_snapshot)
 
-    execution = Mock()
-    with patch('pypaimon.read.streaming_table_scan.create_streaming_scan', return_value=execution):
-        scan = CustomScan(object())
+    table = Mock()
+    execution = table._read_builder_type.stream_scan.return_value
+    scan = CustomScan(table)
 
     async def consume():
         iterator = scan.stream()

@@ -57,10 +57,14 @@ class TableScan(source.TableScan):
     def __copy__(self):
         scan = type(self).__new__(type(self))
         scan.__dict__ = vars(self).copy()
-        if isinstance(self._file_scanner, FileScanner) and self._file_scanner._scan is self:
-            scan._file_scanner = copy(self._file_scanner)
-            scan._file_scanner._scan = scan
-            scan._file_scanner._set_row_ranges(capture_row_ranges(self._file_scanner._row_ranges))
+        if isinstance(self._file_scanner, FileScanner):
+            scan._scan_configuration = self._capture_configuration()
+            if self._file_scanner._scan is self:
+                scan._file_scanner = copy(self._file_scanner)
+                scan._file_scanner._scan = scan
+                scan._file_scanner._set_row_ranges(scan._scan_configuration.row_ranges)
+            else:
+                scan._file_scanner = None
         scan._execution = scan.table._read_builder_type.create_scan(scan)
         return scan
 
@@ -75,12 +79,20 @@ class TableScan(source.TableScan):
     def file_scanner(self, scanner):
         self._file_scanner = scanner
 
-    def _scan_request(self) -> ScanRequest:
+    def _capture_configuration(self) -> ScanRequest:
         scanner = self._file_scanner
-        # A shared scanner contributes filters and ranges, but not its projection.
-        request = self._scan_configuration
-        if isinstance(scanner, FileScanner):
-            request = replace(scanner._scan_configuration, row_ranges=capture_row_ranges(scanner._row_ranges))
+        local = self._scan_configuration
+        if not isinstance(scanner, FileScanner):
+            return local
+        # The receiving scan owns the table constraints and projection.
+        request = scanner._scan_configuration
+        selector = request.partition_filter
+        return replace(request, is_primary_key_table=local.is_primary_key_table,
+                       data_evolution=local.data_evolution, row_ranges=capture_row_ranges(scanner._row_ranges),
+                       partition_filter=dict(selector) if isinstance(selector, dict) else selector)
+
+    def _scan_request(self) -> ScanRequest:
+        request = self._capture_configuration()
         return replace(request, read_type=tuple(self._read_type)) if self._read_type is not None else request
 
     def plan(self) -> Plan:
@@ -110,28 +122,35 @@ class TableScan(source.TableScan):
         """
         return self._execution.scan_with_stats()
 
-    def _configure(self, request):
-        self._scan_configuration = request
+    def _configure(self, update=replace, *args, **options):
+        scanner = self._file_scanner
+        # Validate against the borrowed settings before taking an independent copy.
+        borrowed = isinstance(scanner, FileScanner) and scanner._scan is not self
+        current = self._capture_configuration() if borrowed else self._scan_configuration
+        self._scan_configuration = update(current, *args, **options)
+        if borrowed:
+            # Recreate the view lazily. Its execution hooks belong to the original scan.
+            self._file_scanner = None
         return self
 
     def with_shard(self, idx_of_this_subtask, number_of_para_subtasks) -> 'TableScan':
-        return self._configure(self._scan_configuration.with_shard(idx_of_this_subtask, number_of_para_subtasks))
+        return self._configure(ScanRequest.with_shard, idx_of_this_subtask, number_of_para_subtasks)
 
     def with_slice(self, start_pos, end_pos) -> 'TableScan':
-        return self._configure(self._scan_configuration.with_slice(start_pos, end_pos))
+        return self._configure(ScanRequest.with_slice, start_pos, end_pos)
 
     def with_global_index_result(self, result) -> 'TableScan':
-        return self._configure(self._scan_configuration.with_global_index_result(result))
+        return self._configure(ScanRequest.with_global_index_result, result)
 
     def with_row_ranges(self, row_ranges) -> 'TableScan':
         """Select inclusive Range objects or an Arrow int64 array of individual row IDs."""
-        request = self._scan_configuration.with_row_ranges(row_ranges)
+        self._configure(ScanRequest.with_row_ranges, row_ranges)
         if self._file_scanner is not None:
-            self._file_scanner._set_row_ranges(request.row_ranges)
-        return self._configure(request)
+            self._file_scanner._set_row_ranges(self._scan_configuration.row_ranges)
+        return self
 
     def with_chunk_shuffle(self, seed: int, chunk_size: int) -> 'TableScan':
-        return self._configure(self._scan_configuration.with_chunk_shuffle(seed, chunk_size))
+        return self._configure(ScanRequest.with_chunk_shuffle, seed, chunk_size)
 
     def _create_file_scanner(self) -> FileScanner:
         return FileScanner(self)

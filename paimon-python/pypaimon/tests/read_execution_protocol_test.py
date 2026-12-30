@@ -30,8 +30,10 @@ from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.execution.native.read.table_read import NativeTableRead
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.execution.python.read.table_scan import PythonTableScan
+from pypaimon.read.file_scanner import FileScanner
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
+from pypaimon.utils.range import Range
 
 pytestmark = pytest.mark.execution_defaults
 
@@ -106,6 +108,61 @@ def test_copied_scan_applies_slice_independently(tmp_path, native):
     sliced = copy(scan).with_slice(0, 1)
     assert builder.new_read().to_arrow(sliced.plan())['id'].to_pylist() == [1]
     assert builder.new_read().to_arrow(scan.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_scanner_applies_local_distribution(tmp_path, native):
+    builder = _table(tmp_path, native).new_read_builder()
+    owner = builder.new_scan()
+    read = builder.new_read()
+
+    def borrow():
+        scan = builder.new_scan()
+        scan.file_scanner = owner.file_scanner
+        return scan
+
+    shards = [read.to_arrow(borrow().with_shard(i, 2).plan())['id'].to_pylist() for i in range(2)]
+    assert shards == [[1, 2], [3]]
+    assert read.to_arrow(borrow().with_slice(0, 1).plan())['id'].to_pylist() == [1]
+    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_borrowed_scanner_keeps_row_selection_local(tmp_path, native):
+    table = _table(tmp_path, native, options={'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    builder = table.new_read_builder()
+    owner = builder.new_scan()
+    scan = builder.new_scan()
+    scan.file_scanner = owner.file_scanner
+    scan.with_row_ranges([Range(0, 0)])
+    read = builder.new_read()
+    assert read.to_arrow(scan.plan())['id'].to_pylist() == [1]
+    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+def test_detached_scan_does_not_call_a_hook_bound_to_the_owner(table):
+    builder = table.new_read_builder()
+    owner = builder.new_scan()
+    base = owner.file_scanner.scan
+    owner.file_scanner.scan = lambda: base()
+    scan = builder.new_scan()
+    scan.file_scanner = owner.file_scanner
+    read = builder.new_read()
+    assert read.to_arrow(scan.with_slice(0, 1).plan())['id'].to_pylist() == [1]
+    assert read.to_arrow(owner.plan())['id'].to_pylist() == [1, 2, 3]
+
+
+def test_copied_scan_rebinds_its_scanner_subclass(table):
+    class SlicedScanner(FileScanner):
+        def scan(self):
+            self.with_slice(0, 1)
+            return super().scan()
+
+    builder = table.new_read_builder()
+    scan = builder.new_scan()
+    scan.file_scanner = SlicedScanner(scan)
+    assert builder.new_read().to_arrow(copy(scan).plan())['id'].to_pylist() == [1]
+    assert scan.file_scanner.start_pos_of_this_subtask is None
 
 
 def test_cached_scanner_does_not_modify_previous_plan_statistics(table):
