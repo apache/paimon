@@ -24,23 +24,14 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import DataField
 
 
-def trim_and_transform_predicate(predicate, keys):
-    """Bind by name, including predicates already built against the key layout."""
-    if not keys:
+def bind_key_predicate(predicate, keys):
+    """Keep complete conjuncts on the key layout and bind them by name."""
+    if not keys or predicate is None:
         return None
-    trimmed = trim_predicate_by_fields(predicate, keys)
-    if trimmed is None:
-        return None
-    return bind_predicate_indices(trimmed, {name: i for i, name in enumerate(keys)})
-
-
-def trim_predicate_by_fields(input_predicate: Predicate, trimmed_keys: List[str]):
-    if not input_predicate or trimmed_keys is None:
-        return None
-
-    predicates: list[Predicate] = _split_and(input_predicate)
-    predicates = [element for element in predicates if predicate_field_names(element).issubset(trimmed_keys)]
-    return PredicateBuilder.and_predicates(predicates)
+    positions = {name: i for i, name in enumerate(keys)}
+    return PredicateBuilder.and_predicates([
+        bind_predicate_indices(part, positions) for part in _split_and(predicate)
+        if predicate_field_names(part).issubset(positions)])
 
 
 def _split_and(input_predicate: Predicate):
@@ -57,19 +48,7 @@ def rewrite_predicate_indices(
     input_predicate: Optional[Predicate],
     read_fields: List[DataField],
 ) -> Optional[Predicate]:
-    """Rewrite predicate leaf indices to match positions in ``read_fields``.
-
-    Predicate leaves are built against the original table schema (via
-    PredicateBuilder), so their ``index`` field encodes that schema's column
-    order. When the same predicate is later evaluated row-by-row against a
-    projected scan (read_type narrower or reordered), those indices no longer
-    match the OffsetRow layout the reader hands to FilterRecordReader, and
-    ``OffsetRow.get_field(idx)`` raises IndexError.
-
-    Returns a new predicate where every leaf's ``index`` is rebound to its
-    column's position in ``read_fields``. The caller is responsible for
-    ensuring that every leaf field is present in ``read_fields``.
-    """
+    """Bind table predicate leaves to a reordered or narrowed reader layout."""
     if input_predicate is None:
         return None
     return bind_predicate_indices(input_predicate, {f.name: i for i, f in enumerate(read_fields)})

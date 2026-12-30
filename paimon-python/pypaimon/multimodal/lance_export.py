@@ -27,6 +27,7 @@ from pypaimon.read.predicate_json_parser import _collect_all_field_refs_from_tra
 from pypaimon.multimodal.blob_read import contains_header, fetch_blob_bodies
 from pypaimon.read.push_down_utils import rewrite_predicate_indices
 from pypaimon.read.read_support import close_read_source
+from pypaimon.read.read_type import table_read_fields
 from pypaimon.schema.data_types import (
     ArrayType,
     AtomicType,
@@ -64,7 +65,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
     if query._table.fields != table.fields:
         # Predicates were bound before the read schema was refreshed.
         query._predicate = rewrite_predicate_indices(
-            query._predicate, query._table.new_read_builder()._table_read_fields())
+            query._predicate, table_read_fields(query._table))
     builder = query._configured_read_builder()
     fields = builder._output_fields()
     names = [field.name for field in fields]
@@ -94,13 +95,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
         query._table, fields, splits, read_payloads)
     read = builder.new_read()
     if read_payloads and descriptor_columns:
-        # Python can also resolve legacy video descriptors in ordinary BLOB fields.
-        # Check before materialization, without changing the predicate or mask inputs.
-        def validate_descriptors(name, values):
-            if name in descriptor_columns:
-                _check_descriptor_column(name, values)
-
-        read._validate_blob_descriptors = validate_descriptors
+        read._execution.configure_lance_export(descriptor_columns, _check_descriptor_column)
     reader = read._to_managed_arrow_batch_reader(
         splits, blob_parallelism=blob_parallelism if read_payloads else None)
     batches = None
@@ -140,7 +135,7 @@ def _check_descriptor_column(name, values):
 
 
 def _blob_reference_columns(table, fields, splits, materialized):
-    by_name = {field.name: field for field in table.new_read_builder()._table_read_fields()}
+    by_name = {field.name: field for field in table_read_fields(table)}
     by_id = {field.id: field for field in table.fields}
     descriptor_fields = table.options.blob_descriptor_fields()
     video_fields = table.options.video_frame_fields()

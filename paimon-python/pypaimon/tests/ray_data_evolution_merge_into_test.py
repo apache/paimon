@@ -3571,9 +3571,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             )
 
     def test_self_merge_callable_rejects_invalid_result(self):
-        from pypaimon.execution.python.write.merge_transform import (
-            _resolve_spec_array,
-        )
+        from pypaimon.execution.python.write.merge_assignment import _resolve_spec_array
 
         batch = pa.table({'t.age': pa.array([10], type=pa.int32())})
         callable_input = pa.table({
@@ -3603,9 +3601,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             )
 
     def test_self_merge_callable_preserves_chunked_result(self):
-        from pypaimon.execution.python.write.merge_transform import (
-            _resolve_spec_array,
-        )
+        from pypaimon.execution.python.write.merge_assignment import _resolve_spec_array
 
         batch = pa.table({'t.age': pa.array([10, 20], type=pa.int32())})
         callable_input = pa.table({

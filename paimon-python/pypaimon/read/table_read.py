@@ -20,7 +20,6 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING,
 import pandas
 import pyarrow
 
-from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import ScanPlan, resolve_read_input
@@ -40,7 +39,7 @@ if TYPE_CHECKING:
 class TableRead(source.TableRead):
     """Public read facade selecting the configured execution backend."""
 
-    _schema_for_read = staticmethod(read_arrow_schema)
+    _row_kind_column = ROW_KIND_COLUMN
 
     def __init__(
         self,
@@ -56,9 +55,12 @@ class TableRead(source.TableRead):
         self.read_type = read_type
         self.output_projection = output_projection
         self.include_row_kind = include_row_kind
-        self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
-        self._reader_type = table._read_builder_type.reader_type(self)
+        self._execution = table._read_builder_type.prepare_read(self)
+
+    @property
+    def _reader_type(self):
+        return self._execution.reader_type
 
     def to_iterator(self, splits: Union[ScanPlan, List[PlannedSplit]]) -> Iterator:
         """Lazily read InternalRows from a scan Plan or its list of splits.
@@ -101,8 +103,6 @@ class TableRead(source.TableRead):
         """Close the input on early exit, including retained Python generators."""
         return self._reader_type(self).managed_arrow_batch_reader(
             resolve_read_input(splits), parallelism, blob_parallelism)
-
-    _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
 
     def to_arrow(
         self,
@@ -148,9 +148,7 @@ class TableRead(source.TableRead):
 
     def _output_arrow_schema(self):
         """Describe the logical projection without opening a reader."""
-        return output_schema(self._schema_for_read(self.read_type), self.output_projection)
-
-    _resolve_blob_parallelism = staticmethod(read_support._resolve_blob_parallelism)
+        return output_schema(self._execution.schema_for_read(self.read_type), self.output_projection)
 
     def to_pandas(
         self,

@@ -77,7 +77,6 @@ def _scan(planner, file_scanner):
     """Build a TableScan without running its heavy __init__."""
     scan = TableScan.__new__(TableScan)
     scan.table = Mock()
-    scan._planner_type = planner
     scan.table.options.contains_key.return_value = False   # no time-travel
     scan.table.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
@@ -103,10 +102,16 @@ def _scan(planner, file_scanner):
     file_scanner.skip_level0 = False
     file_scanner.only_read_real_buckets = False    # not postpone bucket
     file_scanner._explicit_partition_filter = False
-    scan.file_scanner = file_scanner
+    scan._scan_configuration = ScanRequest()
+    if planner is NativeTableScan:
+        scan._file_scanner = None
+        scan.file_scanner.scan = file_scanner.scan
+        scan.file_scanner.scan_with_stats = file_scanner.scan_with_stats
+    else:
+        scan.file_scanner = file_scanner
     scan.predicate = None
     scan.partition_predicate = None
-    scan._query_auth_fn = None      # no query-auth restrictions
+    scan._execution = planner(scan)
     scan._read_type = None
     scan.limit = None               # no row limit
     return scan
@@ -115,6 +120,7 @@ def _scan(planner, file_scanner):
 def test_injected_scanner_keeps_its_partition_filter():
     scanner = Mock(partition_key_predicate=Mock())
     scan = _scan(NativeTableScan, file_scanner=scanner)
+    scan.file_scanner = scanner
     with pytest.raises(NotImplementedError, match='native.enabled=false'):
         scan.plan()
     scanner.scan.assert_not_called()
@@ -352,8 +358,8 @@ class PlanTest(unittest.TestCase):
     def test_plan_forwards_global_index_result(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, file_scanner=fs)
-        fs.data_evolution = True
-        fs._global_index_result = GlobalIndexResult.from_ranges([
+        scan.file_scanner.data_evolution = True
+        scan.file_scanner._global_index_result = GlobalIndexResult.from_ranges([
             Range(1, 2), Range(5, 5)])
         split = Mock(partition=Mock(values=[]), snapshot_id=3)
 
@@ -367,8 +373,8 @@ class PlanTest(unittest.TestCase):
     def test_empty_global_index_result_does_not_fall_back(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, file_scanner=fs)
-        fs.data_evolution = True
-        fs._global_index_result = GlobalIndexResult.create_empty()
+        scan.file_scanner.data_evolution = True
+        scan.file_scanner._global_index_result = GlobalIndexResult.create_empty()
 
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=_mock_plan([], 1)) as np:
             plan = scan.plan()
@@ -383,13 +389,13 @@ class PlanTest(unittest.TestCase):
 
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, file_scanner=fs)
-        fs.data_evolution = True
+        scan.file_scanner.data_evolution = True
         bitmap = GlobalIndexResult.from_range(Range(1, 1)).results()
-        fs._global_index_result = ScoredGlobalIndexResult.create(bitmap, lambda _: 0.75)
+        scan.file_scanner._global_index_result = ScoredGlobalIndexResult.create(bitmap, lambda _: 0.75)
         split = IndexedSplit(DataSplit([], None, 0), [Range(1, 1)], [0.75])
         with patch('pypaimon.execution.native.read.plan.native_plan', return_value=_mock_plan([split], 9)) as np:
             plan = scan.plan()
-        self.assertIs(np.call_args[0][1].global_index_result, fs._global_index_result)
+        self.assertIs(np.call_args[0][1].global_index_result, scan.file_scanner._global_index_result)
         self.assertIsNone(np.call_args[0][1].row_ranges)
         self.assertEqual(plan.splits()[0].scores(), [0.75])
         self.assertEqual(plan.snapshot_id(), 9)
@@ -797,7 +803,7 @@ class PlanTest(unittest.TestCase):
             with self.subTest(ranges=ranges):
                 fs = Mock(partition_key_predicate=None)
                 scan = _scan(NativeTableScan, fs)
-                fs._row_ranges = ranges
+                scan.file_scanner._row_ranges = ranges
                 with patch('pypaimon.execution.native.read.plan.native_plan',
                            return_value=_mock_plan([], 3)) as native:
                     result = scan.plan()
@@ -811,7 +817,7 @@ class PlanTest(unittest.TestCase):
             with self.subTest(selection=selection):
                 fs = Mock(partition_key_predicate=None)
                 scan = _scan(NativeTableScan, fs)
-                setattr(fs, selection, 0)
+                setattr(scan.file_scanner, selection, 0)
                 with patch('pypaimon.execution.native.read.plan.native_plan',
                            return_value=_mock_plan([], 3)) as native:
                     self.assertEqual(scan.plan().snapshot_id(), 3)
@@ -837,7 +843,7 @@ class PlanTest(unittest.TestCase):
                                   merge_on_read=merge_on_read):
                     fs = Mock(partition_key_predicate=None)
                     scan = _scan(NativeTableScan, fs)
-                    fs.deletion_vectors_enabled = True
+                    scan.file_scanner.deletion_vectors_enabled = True
                     scan.table.options = Options({
                         'index-file-in-data-file-dir': str(bucket_local).lower(),
                         'deletion-vectors.merge-on-read': str(merge_on_read).lower(),
@@ -901,7 +907,7 @@ class PlanTest(unittest.TestCase):
         scan.table.is_primary_key_table = True
         scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'false'})
         scan.limit = 1
-        fs.idx_of_this_subtask, fs.number_of_para_subtasks = 1, 2
+        scan.file_scanner.idx_of_this_subtask, scan.file_scanner.number_of_para_subtasks = 1, 2
         # A file-name shard may own files from any bucket; never filter the
         # already-selected Rust splits again using a Python bucket rule.
         splits = [Mock(bucket=0)]
@@ -919,7 +925,7 @@ class PlanTest(unittest.TestCase):
         scan.table.is_primary_key_table = True
         scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'true'})
         scan.limit = 1
-        fs.idx_of_this_subtask, fs.number_of_para_subtasks = 1, 2
+        scan.file_scanner.idx_of_this_subtask, scan.file_scanner.number_of_para_subtasks = 1, 2
         scan.predicate = Mock()
         splits = [Mock(bucket=0), Mock(bucket=0)]
         # Rust receives the predicate and owns refinement before LIMIT.

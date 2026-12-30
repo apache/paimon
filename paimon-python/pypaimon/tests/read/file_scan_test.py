@@ -258,7 +258,7 @@ def test_changed_file_predicate_is_included_in_query_authorization(table):
         requested.append(set(columns))
         return None
 
-    scan._query_auth_fn = authorize
+    scan._execution._query_auth_fn = authorize
     scan.file_scanner._set_predicate(table.new_read_builder().new_predicate_builder().equal('pt', 'a'))
     scan.plan()
     assert requested == [{'id', 'pt'}]
@@ -273,7 +273,7 @@ def test_changed_file_partition_selection_is_included_in_query_authorization(tab
         requested.append(set(columns))
         return None
 
-    scan._query_auth_fn = authorize
+    scan._execution._query_auth_fn = authorize
     scanner = scan.file_scanner
     scanner.partition_key_predicate = table.new_read_builder().new_predicate_builder().equal('pt', 'b').new_index(0)
     scan.plan()
@@ -304,7 +304,7 @@ def test_clearing_partition_selector_restores_derived_pruning_without_native_fal
         requested.append(set(columns))
         return None
 
-    scan._query_auth_fn = authorize
+    scan._execution._query_auth_fn = authorize
     with patch('pypaimon.execution.native.read.plan.native_plan',
                return_value=expected) as native, \
             patch('pypaimon.execution.python.read.table_scan.FileScanner',
@@ -445,7 +445,7 @@ def test_file_metadata_bridge_keeps_partition_sequence_and_path(table):
 
 def test_raw_metadata_never_falls_back_past_restricted_authorization(table):
     scan = table.new_read_builder().new_scan()
-    scan._query_auth_fn = object()
+    scan._execution._query_auth_fn = object()
     with patch.object(NativeTableScan, 'plan_files', side_effect=PermissionError('access denied')), \
             patch('pypaimon.execution.python.read.table_scan.authorize', return_value=object()) as authorize, \
             patch.object(PythonTableScan, '_file_scanner', side_effect=AssertionError('Raw metadata leaked')):

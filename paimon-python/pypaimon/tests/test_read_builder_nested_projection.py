@@ -286,14 +286,14 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         projection = OutputProjection([(field.name, [field.name]) for field in fields])
         read = TableRead(table, None, fields, output_projection=projection)
         batch = pa.record_batch([pa.array(['x']), pa.array([7], type=pa.int64())], names=['val', 'pk'])
-        self.assertIs(file_projection.project_batch_to_output(read, batch), batch)
+        self.assertIs(file_projection.project_batch_to_output(read._execution, batch), batch)
 
         builder = table.new_read_builder().with_projection(['mv.latest_version'])
         fields = builder.read_type()
         projection = OutputProjection([('mv', ['mv'])])
         read = TableRead(table, None, fields, output_projection=projection)
         self.assertEqual(projection, read.output_projection)
-        self.assertEqual([['mv', 'latest_version']], file_projection.nested_name_paths(read))
+        self.assertEqual([['mv', 'latest_version']], file_projection.nested_name_paths(read._execution))
 
     def test_named_ordinary_columns_keep_aliases_without_native_read(self):
         read = python_table(self.table).new_read_builder().with_projection({
@@ -302,7 +302,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
         batch = pa.record_batch([
             pa.array(['x']), pa.array([7], type=pa.int64()),
         ], names=['val', 'pk'])
-        projected = file_projection.project_batch_to_output(read, batch)
+        projected = file_projection.project_batch_to_output(read._execution, batch)
         self.assertEqual(['value', 'key'], projected.schema.names)
         self.assertEqual(['x'], projected.column('value').to_pylist())
         self.assertEqual([7], projected.column('key').to_pylist())

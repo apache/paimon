@@ -22,11 +22,11 @@ from typing import List
 import pyarrow
 import pyarrow.compute as pc
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
+from pypaimon.read.constants import ROW_KIND_COLUMN
 from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.data.map_shared_shredding import is_map_selected_keys_field
-from pypaimon.read.read_type import OutputProjection, output_schema
+from pypaimon.read.read_type import OutputProjection, output_schema, table_read_fields
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.schema.data_types import DataField, MapType, RowType
 from pypaimon.utils.projection import MapKey, Projection
@@ -34,11 +34,13 @@ from pypaimon.utils.arrow_utils import zero_column_batch
 
 
 def configure(read):
+    read._table_fields = table_read_fields(read.table)
     read_type = read.read_type
     output_projection = read.output_projection
+    physical_names = {field.name for field in read._table_fields}
     adapter = (read_type, [[field.name] for field in read_type])
     if output_projection is not None:
-        plain_adapter = reader_adapter(read_type, table_read_fields(read))
+        plain_adapter = reader_adapter(read_type, read._table_fields)
         # A pruned ROW or selected MAP can still need a flat adapter.
         # Elide only when the reader already supplies the complete output.
         if (not output_projection.named
@@ -46,14 +48,13 @@ def configure(read):
                 and plain_adapter == adapter):
             read.output_projection = None
         else:
-            adapter = _reader_adapter(read, plain_adapter)
+            adapter = _reader_adapter(read, plain_adapter, physical_names)
     read._adapter_read_type, read._adapter_paths = adapter
-    physical_names = {field.name for field in table_read_fields(read)}
     read.predicate = _bind_predicate_to_adapter(read.predicate, *adapter, physical_names)
     # Split readers may need predicate-only columns that are absent from
     # the requested output. Read the widened schema internally, then use
     # ``_output_column_names`` to project batches back to ``read_type``.
-    read._predicate_extra_fields = _predicate_fields_outside_read_type(read)
+    read._predicate_extra_fields = _predicate_fields_outside_read_type(read, physical_names)
     read._scan_read_type = read._adapter_read_type + read._predicate_extra_fields
     read._output_column_names = [f.name for f in read._adapter_read_type]
 
@@ -134,7 +135,7 @@ def reader_adapter(read_type, table_fields, projection=None):
     return flat_fields, paths
 
 
-def _reader_adapter(read, adapter):
+def _reader_adapter(read, adapter, physical_names):
     if (read.predicate is None or read.output_projection is None
             or read.output_projection.named):
         return adapter
@@ -142,7 +143,6 @@ def _reader_adapter(read, adapter):
     # requested whole columns and the additional top-level filter inputs.
     columns = list(read.output_projection.columns)
     paths = [path for _, path in columns]
-    physical_names = {field.name for field in table_read_fields(read)}
     has_physical_path = False
     # Predicates carrying physical paths were built against a flat view.
     # Keep that layout stable when a projection change rebinds their
@@ -162,7 +162,7 @@ def _reader_adapter(read, adapter):
                     # together with the user outputs, preventing collisions.
                     columns.append((path[0], path))
                     paths.append(path)
-    projected = reader_adapter(read.read_type, table_read_fields(read), OutputProjection(columns))
+    projected = reader_adapter(read.read_type, read._table_fields, OutputProjection(columns))
     extra_names = {field.name for field in projected[0]} - {field.name for field in adapter[0]}
     if has_physical_path:
         return projected
@@ -206,7 +206,7 @@ def with_predicate_extra_fields(read, fields: List[DataField]) -> List[DataField
     return fields + extras
 
 
-def _predicate_fields_outside_read_type(read) -> List[DataField]:
+def _predicate_fields_outside_read_type(read, physical_names) -> List[DataField]:
     if read.predicate is None:
         return []
     read_names = {f.name for f in read._adapter_read_type}
@@ -214,20 +214,11 @@ def _predicate_fields_outside_read_type(read) -> List[DataField]:
     missing = predicate_fields - read_names
     if not missing:
         return []
-    table_fields = table_read_fields(read)
-    unknown = missing - {field.name for field in table_fields}
+    unknown = missing - physical_names
     if unknown:
         raise ValueError(
             "Predicate fields %r are not in the table schema or the reader projection" % sorted(unknown))
-    return [f for f in table_fields if f.name in missing]
-
-
-def table_read_fields(read) -> List[DataField]:
-    from pypaimon.table.special_fields import SpecialFields
-    fields = read.table.fields
-    if read.table.options.get(CoreOptions.ROW_TRACKING_ENABLED):
-        fields = SpecialFields.row_type_with_row_tracking(fields)
-    return fields
+    return [f for f in read._table_fields if f.name in missing]
 
 
 def _declared_output_schema(read):
@@ -273,7 +264,8 @@ def adapter_output_paths(projection, adapter_fields, adapter_paths):
     return outputs
 
 
-def project_batch_to_output(read, batch: pyarrow.RecordBatch) -> pyarrow.RecordBatch:
+def project_batch_to_output(read, batch: pyarrow.RecordBatch, include_row_kind=False) -> pyarrow.RecordBatch:
+    keep_row_kind = include_row_kind and ROW_KIND_COLUMN in batch.schema.names
     if read.output_projection is not None:
         paths = read._adapter_paths
         outputs = adapter_output_paths(read.output_projection, read._adapter_read_type, paths)
@@ -283,9 +275,9 @@ def project_batch_to_output(read, batch: pyarrow.RecordBatch) -> pyarrow.RecordB
         actual = output_schema(batch.schema, adapted_projection)
         declared = _declared_output_schema(read)
         fields = [field.with_nullable(field.nullable or actual[i].nullable) for i, field in enumerate(declared)]
-        if read.include_row_kind and read._row_kind_column in batch.schema.names:
-            arrays.insert(0, batch.column(read._row_kind_column))
-            fields.insert(0, batch.schema.field(read._row_kind_column))
+        if keep_row_kind:
+            arrays.insert(0, batch.column(ROW_KIND_COLUMN))
+            fields.insert(0, batch.schema.field(ROW_KIND_COLUMN))
         if not arrays:
             return zero_column_batch(batch.num_rows, batch.schema.metadata)
         return pyarrow.RecordBatch.from_arrays(
@@ -293,8 +285,8 @@ def project_batch_to_output(read, batch: pyarrow.RecordBatch) -> pyarrow.RecordB
     if not needs_output_projection(read):
         return batch
     output_names = list(read._output_column_names)
-    if read.include_row_kind and read._row_kind_column in batch.schema.names:
-        output_names.insert(0, read._row_kind_column)
+    if keep_row_kind:
+        output_names.insert(0, ROW_KIND_COLUMN)
     if batch.schema.names == output_names:
         return batch
     name_to_pos = {name: i for i, name in enumerate(batch.schema.names)}

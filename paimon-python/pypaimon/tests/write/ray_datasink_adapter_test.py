@@ -249,6 +249,37 @@ def test_ray_worker_write_retains_public_hook_and_serializable_row_count():
     assert sink._writer_builder is None
 
 
+def test_ray_filters_each_file_store_message_once(tmp_path):
+    from pypaimon import CatalogFactory
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    catalog.create_table('default.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())])), False)
+    table = catalog.get_table('default.t')
+    sink = PaimonDatasink(table)
+    messages = sink.write([pa.table({'id': [1]})], None)
+    message, = messages
+    message.is_empty = Mock(wraps=message.is_empty)
+    sink.on_write_complete([messages])
+    message.is_empty.assert_called_once_with()
+    assert sink.commit_result.row_count == 1
+
+
+def test_ray_skips_empty_increments_even_when_table_allows_empty_snapshots(tmp_path):
+    from pypaimon import CatalogFactory
+    from pypaimon.write.commit_message import CommitMessage
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path)})
+    catalog.create_database('default', True)
+    schema = Schema.from_pyarrow_schema(pa.schema([('id', pa.int64())]),
+                                        options={'snapshot.ignore-empty-commit': 'false'})
+    catalog.create_table('default.t', schema, False)
+    sink = PaimonDatasink(catalog.get_table('default.t'))
+    sink.on_write_complete([[CommitMessage(partition=(), bucket=0, new_files=[])]])
+    assert sink._writer_builder is None
+    assert sink.commit_result is None
+
+
 def test_ray_commit_retains_public_hooks_and_reports_committed_snapshot():
     class HookedSink(PaimonDatasink):
         def on_write_start(self, schema=None):

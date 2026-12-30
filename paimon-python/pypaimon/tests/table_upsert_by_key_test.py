@@ -420,6 +420,11 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
     def test_row_upsert_mixed_update_and_append(self):
         from pypaimon.table.row.generic_row import GenericRow
 
+        class CountedRow(GenericRow):
+            def get_field(self, pos):
+                self.reads.append(pos)
+                return super().get_field(pos)
+
         table = self._create_table()
         self._write_arrow(table, pa.Table.from_pydict({
             'id': [1, 2],
@@ -429,10 +434,14 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
         }, schema=self.pa_schema))
 
         rows = [
-            GenericRow([2, 'Bob_row', 31, 'LA2'], table.fields),
-            GenericRow([3, 'Carol', 35, 'Chicago'], table.fields),
+            CountedRow([2, 'Bob_row', 31, 'LA2'], table.fields),
+            CountedRow([3, 'Carol', 35, 'Chicago'], table.fields),
         ]
+        for row in rows:
+            row.reads = []
         self._upsert(table, rows, upsert_keys=['id'])
+        for row in rows:
+            self.assertEqual(sorted(row.reads), [0, 1, 2, 3])
 
         result = self._read_all(table)
         actual = {
@@ -704,7 +713,7 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
                 snapshot_id = table.snapshot_manager().get_latest_snapshot().id
                 prepared_paths = []
                 calls = []
-                original_update = TableUpdateByRowId.update_columns
+                original_update = PythonTableUpdateByRowId.update_columns
 
                 def fail_second_group(updater, data, columns):
                     calls.append(columns)
@@ -718,7 +727,9 @@ class _TableUpsertByKeyTestBase(DataEvolutionTestBase):
 
                 commit = wb.new_commit()
                 try:
-                    with mock.patch.object(TableUpdateByRowId, 'update_columns', fail_second_group):
+                    with mock.patch.object(TableUpdateByRowId, '__init__',
+                                           side_effect=AssertionError('re-entered public update')), \
+                            mock.patch.object(PythonTableUpdateByRowId, 'update_columns', fail_second_group):
                         with self.assertRaisesRegex(RuntimeError, 'second rewrite group failed'):
                             self._apply_commit(commit, messages, cid)
                     # Preserve messages for retry; do not explicitly discard them after a failed commit.

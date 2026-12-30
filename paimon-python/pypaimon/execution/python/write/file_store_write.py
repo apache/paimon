@@ -25,8 +25,8 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import is_blob_file_field, is_blob_type
 from pypaimon.write.commit_message import CommitMessage
+from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
-from pypaimon.write.row_utils import require_columns
 from pypaimon.execution.python.schema.arrow_schema import project_arrow_batch
 from pypaimon.execution.python.write.writer.append_only_data_writer import AppendOnlyDataWriter
 from pypaimon.execution.python.write.writer.dedicated_format_writer import DedicatedFormatWriter
@@ -135,32 +135,23 @@ class FileStoreWrite:
         if self._has_blob_columns():
             descriptor_fields = CoreOptions.blob_descriptor_fields(self.options)
             view_fields = CoreOptions.blob_view_fields(self.options)
-            inline_columns = [name for name in column_names if name in descriptor_fields or name in view_fields]
             row, values_by_name = normalize_inline_blob_row(
-                row,
-                values_by_name,
-                self.table.field_dict,
-                column_names,
-                descriptor_fields,
-                view_fields,
-            )
+                self.table, row, values_by_name, column_names, descriptor_fields, view_fields)
             if not self.table.is_primary_key_table:
                 if writer is None:
+                    inline_columns = descriptor_fields | view_fields
                     ordinary_columns = [
                         name for name in column_names
                         if name in inline_columns or not is_blob_file_field(self.table.field_dict[name])
                     ]
                     if ordinary_columns:
-                        row_values_to_arrow_table(
-                            values_by_name, self.table.table_schema.fields, ordinary_columns)
+                        row_values_to_arrow_table(self.table, values_by_name, ordinary_columns)
             else:
-                data = row_values_to_arrow_table(
-                    values_by_name, self.table.table_schema.fields, column_names)
+                data = row_values_to_arrow_table(self.table, values_by_name, column_names)
                 from pypaimon.execution.python.write.row_kind import with_row_kind
                 data = with_row_kind(self.table, data, row)
         elif writer is None or not hasattr(writer, 'write_row'):
-            data = row_values_to_arrow_table(
-                values_by_name, self.table.table_schema.fields, column_names)
+            data = row_values_to_arrow_table(self.table, values_by_name, column_names)
             from pypaimon.execution.python.write.row_kind import with_row_kind
             data = with_row_kind(self.table, data, row)
 
@@ -168,12 +159,12 @@ class FileStoreWrite:
         if writer is None:
             self._new_bucket_writer(partition, bucket)
         writer = self.data_writers[key]
-        if hasattr(writer, 'write_row'):
+        if isinstance(writer, DedicatedFormatWriter):
+            writer.write_named_row(values_by_name)
+        elif hasattr(writer, 'write_row'):
             writer.write_row(row)
-            self._written_buckets.add(key)
-            return
-
-        writer.write(data.to_batches()[0])
+        else:
+            writer.write(data.to_batches()[0])
         self._written_buckets.add(key)
 
     def roll_before_group_if_needed(self, row_count: int):
@@ -588,8 +579,7 @@ class FileStoreWrite:
                                   else predicate_builder.equal(key, value))
         partition_filter = predicate_builder.and_predicates(sub_predicates)
 
-        from pypaimon.execution.python.read.table_scan import PythonTableScan
-        scanner = PythonTableScan(read_builder.with_filter(partition_filter).new_scan())._file_scanner()
+        scanner = read_builder.with_filter(partition_filter).new_scan()._execution._file_scanner()
         # Sequence restoration reads file metadata, not query results. As in
         # Java's writer scan, include L0 and do not require SELECT or apply row
         # filters/masks to internal state. Public plan_all stays guarded.

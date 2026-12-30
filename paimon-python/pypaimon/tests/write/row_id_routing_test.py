@@ -93,12 +93,10 @@ def test_python_routing_rejects_foreign_ids_and_gaps(captured, operation, row_id
     (pa.array([10, None], type=pa.int64()), ValueError),
     (pa.array([1 << 63], type=pa.uint64()), ValueError), ([10], TypeError),
 ])
-def test_public_routing_validates_ids_before_backend_execution(captured, operation, row_ids, error):
-    execution = Mock()
-    captured = replace(captured, _execution=execution)
-    with pytest.raises(error):
-        getattr(captured, operation)(row_ids)
-    getattr(execution, operation).assert_not_called()
+def test_python_routing_validates_ids_before_index_lookup(captured, operation, row_ids, error):
+    with patch('numpy.searchsorted', side_effect=AssertionError('invalid IDs reached routing')):
+        with pytest.raises(error):
+            getattr(captured, operation)(row_ids)
 
 
 def test_chunked_integer_input_is_normalized_without_float_coercion(captured):
@@ -165,8 +163,8 @@ def test_routing_is_arrow_transport_and_never_replays_python(captured, operation
         if operation == 'select':
             expected.splits.assert_not_called()
     transported = getattr(core, operation).call_args.args[0]
-    assert transported.type == pa.int64()
-    assert transported.to_pylist() == [12, 20]
+    assert transported is source
+    assert decode.call_count == int(operation == 'select')
     failure = PermissionError('injected Core routing error')
     getattr(core, operation).side_effect = failure
     with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')):

@@ -30,12 +30,9 @@ from ray.data.datasource import datasink as ray_datasink
 from ray.data.extensions import ArrowTensorArray
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.tests.commit_utils import message_files, python_messages
-from pypaimon.write.ray_datasink import (
-    PaimonDatasink,
-    _cast_to_table_schema,
-    _consume_write_results,
-)
+from pypaimon.write.ray_datasink import PaimonDatasink
+from pypaimon.ray.write import _consume_write_results
+from pypaimon.ray.write_schema import _cast_to_table_schema
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.table_write import TableWrite
 

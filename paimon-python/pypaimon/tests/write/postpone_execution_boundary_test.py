@@ -97,9 +97,9 @@ def test_ray_planning_uses_native_metadata_and_input_routing(
                   return_value=native_table), \
             patch('pypaimon.execution.native.write.postpone_bucket.NativePostponeBucketPlanner.plan',
                   return_value=PostponeBucketPlan(expected)), \
-            patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(
+            patch('pypaimon.ray.write._collect_partition_stats', return_value=(
                 dataset, {('existing',): (2, 0), ('new',): (9, 0), ('pending',): (1, 0)})), \
-            patch('pypaimon.write.ray_datasink._write_primary_key_groups') as write:
+            patch('pypaimon.ray.write._write_primary_key_groups') as write:
         writer.write_ray(dataset, overwrite=overwrite)
         args = write.call_args[1]
         assert args['postpone_bucket_plan'].as_dict() == expected
@@ -130,8 +130,8 @@ def test_ray_explicit_plan_does_not_load_metadata(tmp_path, forbid_python_execut
                return_value=native_table), \
             patch('pypaimon.execution.native.write.input_routing._native_table',
                   return_value=_native_table(table)), \
-            patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
-            patch('pypaimon.write.ray_datasink._write_primary_key_groups') as write:
+            patch('pypaimon.ray.write._collect_partition_stats', return_value=(dataset, {})), \
+            patch('pypaimon.ray.write._write_primary_key_groups') as write:
         with patch.object(explicit, 'as_dict', side_effect=AssertionError('converted Arrow plan to dict')):
             writer.write_ray(dataset)
         assert write.call_args[1]['postpone_bucket_plan'].as_dict() == expected
@@ -168,8 +168,8 @@ def test_ray_execution_failure_does_not_replay_python_planning(tmp_path, forbid_
                return_value=_native_table(table)), \
             patch('pypaimon.execution.native.write.input_routing._native_table',
                   return_value=_native_table(table)), \
-            patch('pypaimon.write.ray_datasink._collect_partition_stats', return_value=(dataset, {})), \
-            patch('pypaimon.write.ray_datasink._write_primary_key_groups', side_effect=failure) as write:
+            patch('pypaimon.ray.write._collect_partition_stats', return_value=(dataset, {})), \
+            patch('pypaimon.ray.write._write_primary_key_groups', side_effect=failure) as write:
         with pytest.raises(TimeoutError) as raised:
             writer.write_ray(dataset)
         assert raised.value is failure

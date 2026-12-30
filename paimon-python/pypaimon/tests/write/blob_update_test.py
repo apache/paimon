@@ -168,6 +168,20 @@ def test_upsert_updates_normal_columns_and_appends_blob_rows(tmp_path, stream, r
     assert [row['payload'] for row in after[:4]] == [row['payload'] for row in before]
 
 
+def test_upsert_accepts_one_shot_blob_mappings_without_editing_them(tmp_path):
+    from pypaimon.tests.blob_table_test import _StreamingOnlyBlob
+
+    table, _ = _table(tmp_path)
+    builder = table.new_batch_write_builder()
+    blob = _StreamingOnlyBlob(b'streamed')
+    row = {'id': 4, 'pt': 'b', 'value': 400, 'payload': blob}
+    with _native_only():
+        messages = builder.new_update().upsert_by_key(iter([row]), ['id'])
+    assert row['payload'] is blob and blob.opened
+    _commit(builder, messages, False)
+    assert _read(table)[-1]['payload'] == b'streamed'
+
+
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('predicate_delete', [False, True])
 def test_blob_table_delete_preserves_remaining_rows(tmp_path, stream, predicate_delete):
@@ -543,6 +557,25 @@ def test_row_update_streams_blob_objects_without_materializing(tmp_path, kind):
     expected = b'streamed' if kind == 'scalar' else (
         [b'streamed', None] if kind == 'array' else [('a', b'streamed'), ('null', None)])
     assert [row['payload'] for row in _read(table)] == [original[0], expected, original[2], original[3]]
+
+
+def test_one_live_blob_can_update_multiple_file_groups(tmp_path):
+    from pypaimon.tests.blob_table_test import _StreamingOnlyBlob
+
+    table, _ = _table(tmp_path)
+    ids = {row['id']: row['_ROW_ID'] for row in _read(table, projection=['id', '_ROW_ID'])}
+    fields = [table.field_dict['payload']]
+    value = _StreamingOnlyBlob(b'shared')
+    unused = _StreamingOnlyBlob(b'unused')
+    builder = table.new_batch_write_builder()
+    with _native_only():
+        updater = builder.new_update().new_update_by_row_id()
+        messages = updater.update_rows_columns(
+            [GenericRow([value], fields), GenericRow([unused], fields)],
+            [[ids[3], ids[0]], []], ['payload'])
+    assert value.opened and not unused.opened
+    _commit(builder, messages, False)
+    assert [row['payload'] for row in _read(table)] == [b'shared', None, b'', b'shared']
 
 
 def test_blob_row_failure_preserves_prepared_columns_and_can_retry(tmp_path):

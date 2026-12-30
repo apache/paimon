@@ -5860,10 +5860,10 @@ class DedicatedFormatWriterTest(unittest.TestCase):
             [field.name for field in table_read.read_type],
             ['picture', 'id'])
         self.assertEqual(
-            [field.name for field in table_read._scan_read_type],
+            [field.name for field in table_read._execution._scan_read_type],
             ['picture', 'id', 'grp'])
-        self.assertEqual(table_read._blob_view_output_indices, (0,))
-        self.assertTrue(table_read._blob_as_descriptor)
+        self.assertEqual(table_read._execution._blob_view_output_indices, (0,))
+        self.assertTrue(table_read._execution._blob_as_descriptor)
 
         result = table_read.to_arrow(read_builder.new_scan().plan().splits())
         self.assertEqual(list(result.column_names), ['picture', 'id'])

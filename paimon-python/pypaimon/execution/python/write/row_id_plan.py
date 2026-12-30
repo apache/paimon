@@ -27,6 +27,13 @@ from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
+def capture(table):
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan
+    view = table.copy_with_snapshot(table.resolve_snapshot())
+    plan = view.new_read_builder().new_scan().plan_all()
+    return CapturedRowIdPlan(view, PythonRowIdPlan(_mutation_plan(plan)))
+
+
 def _file_groups(split):
     if isinstance(split, QueryAuthSplit):
         for group in _file_groups(split.split):
@@ -143,7 +150,7 @@ class PythonRowIdPlan:
     def bucket_count(self):
         return self._bucket_count
 
-    def plan_for_groups(self, start, end):
+    def group_plan(self, start, end):
         return self._plan._with_splits(group[2] for group in self._groups[start:end])
 
     def snapshot_id(self):
@@ -155,6 +162,13 @@ class PythonRowIdPlan:
     def _positions(self, row_ids):
         import numpy as np
 
+        from pypaimon.execution.common.row_input import normalize_row_ids
+
+        if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
+            raise TypeError('_ROW_ID input must be an integer Arrow array')
+        row_ids = normalize_row_ids(row_ids)
+        if isinstance(row_ids, pa.ChunkedArray):
+            row_ids = row_ids.combine_chunks()
         values = row_ids.to_numpy(zero_copy_only=False)
         positions = np.searchsorted(self._starts, values, side='right') - 1
         if len(values) == 0:
@@ -192,6 +206,11 @@ class PythonRowIdPlan:
             else:
                 splits.append(IndexedSplit(split, ranges))
         return self._plan._with_splits(splits)
+
+    def first_row_ids(self):
+        return self._starts.tolist()
+
+    for_groups = group_plan
 
     def for_first_row_id(self, first_row_id):
         index = int(self._starts.searchsorted(first_row_id))

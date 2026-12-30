@@ -29,7 +29,7 @@ from pypaimon.table.bucket_mode import BucketMode
 
 def explain(builder, verbose: bool = False) -> ExplainResult:
     table = builder.table
-    plan, summary = builder.new_scan()._planner().explain()
+    plan, summary = builder.new_scan()._execution.explain()
     snapshot_id = plan_snapshot_id(plan)
     projection = builder.output_projection()
     return ExplainResult(

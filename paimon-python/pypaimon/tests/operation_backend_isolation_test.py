@@ -304,7 +304,7 @@ def test_scanner_hook_never_bypasses_authorization(search_table, method):
     from pypaimon.read.file_scanner import plan_files
 
     scan = search_table.new_read_builder().new_scan()
-    scan._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))
+    scan._execution._query_auth_fn = Mock(side_effect=TableNoPermissionException(search_table.identifier))
     scanner = scan.file_scanner
     name = 'scan' if method in ('plan', 'plan_all') else method
     hook = Mock(side_effect=AssertionError('Unauthorized scanner hook ran'))

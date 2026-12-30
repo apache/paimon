@@ -75,7 +75,7 @@ def test_raw_scope_clears_cached_query_rules(table, restriction):
         selects.append(select)
         return state['rules']
 
-    scan._query_auth_fn = authorize
+    scan._execution._query_auth_fn = authorize
     scan.plan()
     source = scan._execution._file_scanner()
     state['rules'] = None
@@ -93,7 +93,7 @@ def test_raw_scope_clears_cached_query_rules(table, restriction):
 @pytest.mark.parametrize('operation', ['raw-files', 'all-files'])
 def test_restricted_raw_scope_does_not_clear_cached_rules(table, operation):
     scan = table.new_read_builder().new_scan()
-    scan._query_auth_fn = lambda select: TableQueryAuthResult([_partition_filter()], None)
+    scan._execution._query_auth_fn = lambda select: TableQueryAuthResult([_partition_filter()], None)
     scan.plan()
     source = scan._execution._file_scanner()
     prior_partition_filter = source.auth_partition_predicate

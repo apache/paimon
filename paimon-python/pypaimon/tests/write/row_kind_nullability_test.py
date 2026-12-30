@@ -156,16 +156,19 @@ def test_pandas_facade_preserves_null_payload_for_core_filtering(tmp_path):
     import pandas as pd
 
     table, schema = _table(tmp_path, native=True)
-    native = Mock()
-    writer = NativeBatchTableWrite(table, 'user', None, native)
+    writer = table.new_batch_write_builder().new_write()
     rows = [dict(id=1, op='-D', seq=1, value=None), dict(id=2, op='+I', seq=2, value=42)]
-    writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names))
-    native.write_arrow.assert_called_once()
-    transported = native.write_arrow.call_args[0][0]
+    receive = Mock()
+    try:
+        writer.write_pandas(pd.DataFrame.from_records(rows, columns=schema.names), write_batch=receive)
+        receive.assert_called_once()
+        transported = receive.call_args[0][0]
+        assert writer._native_writer is not None
+    finally:
+        writer.close()
     assert transported.to_pylist() == rows
     assert transported.schema.field('value').nullable
     assert not writer._schema.field('value').nullable
-    assert writer._native_writer is not None
 
 
 @pytest.mark.parametrize('primary_key', [False, True], ids=['append', 'pk-without-filter'])
@@ -178,12 +181,13 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
                         pa.field('value', pa.int32(), nullable=False)])
     catalog.create_table('default.t', Schema.from_pyarrow_schema(
         schema, primary_keys=['id'] if primary_key else [], options={
-            'bucket': '1'}), False)
+            'bucket': '1' if primary_key else '-1'}), False)
     table = catalog.get_table('default.t')
     data = pd.DataFrame([dict(id=1, value=None)])
     writer = table.new_batch_write_builder().new_write()
     native = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': True})
-    facade = NativeBatchTableWrite(native.get_table('default.t'), 'native-user', None, Mock())
+    facade = native.get_table('default.t').new_batch_write_builder().new_write()
+    receive = Mock()
     try:
         with pytest.raises(ValueError, match='non-null column|non-nullable'):
             writer.write_pandas(data)
@@ -191,18 +195,19 @@ def test_pandas_non_filtering_writers_keep_not_null_validation(tmp_path, primary
             # The native facade preserves nullable KV transport; the actual
             # core writer enforces logical INSERT nullability, covered by the
             # retained DELETE integration tests.
-            facade.write_pandas(data)
-            transported = facade._native_writer.write_arrow.call_args[0][0]
+            facade.write_pandas(data, write_batch=receive)
+            transported = receive.call_args[0][0]
             assert transported.column('value').to_pylist() == [None]
             assert transported.schema.field('value').nullable
             assert not facade._schema.field('value').nullable
         else:
             with pytest.raises(ValueError, match='non-nullable'):
-                facade.write_pandas(data)
-            facade._native_writer.write_arrow.assert_not_called()
+                facade.write_pandas(data, write_batch=receive)
+            receive.assert_not_called()
         assert not writer._execution.file_store_write.data_writers
     finally:
         writer.close()
+        facade.close()
 
 
 def test_delete_null_exception_is_limited_to_non_cross_partition_deduplicate(tmp_path):

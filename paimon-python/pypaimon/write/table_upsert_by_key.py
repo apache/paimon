@@ -17,8 +17,6 @@
 
 from typing import List, Optional
 
-import pyarrow as pa
-
 from pypaimon.table.table import Table
 from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
@@ -35,19 +33,9 @@ class TableUpsertByKey:
 
     def upsert(self, data, upsert_keys: List[str], update_cols: Optional[List[str]] = None) -> List[BatchCommitMessage]:
         """Update all matching rows and append unmatched keys."""
-        return self._upsert(data, upsert_keys, update_cols)
+        return self.table._write.upsert(self, data, upsert_keys, update_cols).upsert()
 
     def upsert_rows(self, rows, upsert_keys: List[str],
                     update_cols: Optional[List[str]] = None) -> List[BatchCommitMessage]:
         """Backward-compatible row entry point for upsert."""
-        return self._upsert(rows, upsert_keys, update_cols)
-
-    def _upsert(self, data, upsert_keys, update_cols):
-        if not isinstance(data, pa.Table):
-            from pypaimon.table.row.internal_row import InternalRow
-            data = [data] if isinstance(data, (InternalRow, pa.RecordBatch, dict)) else list(data)
-            if not data:
-                raise ValueError('rows must not be empty.')
-            if update_cols == []:
-                raise ValueError('column_names cannot be empty')
-        return self.table._write.upsert(self, data, upsert_keys, update_cols).upsert()
+        return self.table._write.upsert(self, rows, upsert_keys, update_cols).upsert()

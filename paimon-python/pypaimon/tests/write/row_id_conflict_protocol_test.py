@@ -172,17 +172,23 @@ def test_check_rejects_invalid_message_transport_before_io(baseline, backend):
     from importlib import import_module
     table = Mock(_write=import_module(f'pypaimon.execution.{backend}.write.builder'))
     message = CommitMessage((), 0, [], check_from_snapshot=baseline)
-    with patch.object(table._write, 'check_row_id_conflicts') as check, pytest.raises(ValueError):
+    with patch('pypaimon.execution.native.write.native_commit.create_native_commit') as create, \
+            patch('pypaimon.execution.python.read.auth_support._authorize_update') as authorize, \
+            pytest.raises(ValueError, match='Invalid row-ID conflict check snapshot'):
         check_row_id_conflicts(table, [message], 1, 1)
-    check.assert_not_called()
+    create.assert_not_called()
+    authorize.assert_not_called()
     table.snapshot_manager.assert_not_called()
 
 
 def test_check_preserves_message_iterator_after_transport_validation():
-    table = Mock()
-    message = CommitMessage((), 0, [], check_from_snapshot=1)
-    check_row_id_conflicts(table, iter([message]), 2, 1)
-    table._write.check_row_id_conflicts.assert_called_once_with(table, [message], 2, 1)
+    from pypaimon.execution.python.write import builder
+    table = Mock(_write=builder)
+    message = CommitMessage((), 0, [], check_from_snapshot=1, compact_before=[Mock()])
+    with patch('pypaimon.execution.python.read.auth_support._authorize_update'), \
+            pytest.raises(NotImplementedError, match='compact increments'):
+        check_row_id_conflicts(table, iter([message]), 2, 1)
+    table.snapshot_manager.assert_not_called()
 
 
 @pytest.mark.parametrize('baseline', [None, 2])

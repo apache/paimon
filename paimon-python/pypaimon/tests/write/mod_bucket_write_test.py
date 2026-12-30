@@ -111,6 +111,7 @@ def test_hive_single_bucket_retains_existing_row_and_arrow_routing():
     extractor = _extractor(_schema(pa.int32(), {'bucket-function.type': 'hive', 'bucket': '1'}))
     batch = pa.record_batch([pa.array([-3, 0, 17], pa.int32())], names=['id'])
     assert extractor.extract_partition_bucket_batch(batch)[1] == [0, 0, 0]
+    assert extractor.extract_partition_bucket_row({})[1] == 0
     for value in [-3, 0, 17]:
         assert extractor.extract_partition_bucket_row({'id': value})[1] == 0
 

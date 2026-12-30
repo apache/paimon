@@ -78,7 +78,7 @@ def prepare_ray_column_update(operation, table, commit_user, inputs, schema, fn,
         try:
             for index in range(count):
                 start, end = shard_range(len(plan), index, count)
-                pending.append(worker.remote(context, plan.plan_for_groups(start, end)))
+                pending.append(worker.remote(context, plan._worker_plan(start, end)))
             results = ray.get(pending)
         except Exception as error:
             # Drain dispatched writers and retain their staged files.

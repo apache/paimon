@@ -98,7 +98,7 @@ def _payloads(read, files, name, parallelism, session):
     budget = session.capacity
     if session.auto_oss:
         parallelism = budget
-    workers = min(budget, len(files), py_options.read_parallelism(read._read_parallelism, None, len(files)))
+    workers = min(budget, len(files), py_options.read_parallelism(read._execution._read_parallelism, None, len(files)))
 
     def fetch(refs, limit):
         ids, blobs = zip(*refs)
@@ -148,7 +148,7 @@ def _scalar_rows(dataset, read, splits, files, key):
 
     cache = dataset._scalar_cache
     if isinstance(cache, _DecodedRowGroupCache):
-        read._parquet_row_group_cache = cache
+        read._execution._parquet_row_group_cache = cache
         return read.to_arrow(splits, blob_parallelism=dataset._blob_parallelism).to_pylist()
 
     def gather(item):
@@ -171,7 +171,8 @@ def _scalar_rows(dataset, read, splits, files, key):
     jobs = zip(splits, files)
     if len(splits) == 1:
         return gather(next(jobs))
-    with ThreadPoolExecutor(max_workers=py_options.read_parallelism(read._read_parallelism, None, len(splits))) as pool:
+    workers = py_options.read_parallelism(read._execution._read_parallelism, None, len(splits))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         return [row for group in pool.map(gather, jobs) for row in group]
 
 
@@ -182,14 +183,14 @@ def try_read_blob_batch(dataset, splits, row_ids):
     options = read.table.options
     fields = read.read_type
     if (options.query_auth_enabled or options.get(py_options.READ_PARALLELISM) is not None
-            or read.output_projection is not None
+            or read._execution.output_projection is not None
             or any(not isinstance(f.type, AtomicType) for f in fields)
             or read.predicate is not None or read.limit is not None
             or options.get(CoreOptions.BLOB_AS_DESCRIPTOR) or options.blob_descriptor_fields()
             or options.blob_view_fields() or options.video_frame_fields()
             or len({f.name for f in fields}) != len(fields)):
         return None
-    from pypaimon.read.reader.field_indices import blob_field_indices
+    from pypaimon.read.read_type import blob_field_indices
     blobs = blob_field_indices(fields)
     if len(blobs) != 1 or len(fields) < 2:
         return None
@@ -229,7 +230,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
 def preload_torch_descriptors(dataset, max_bytes):
     """Store one path per managed file and one compact location per Dataset position."""
     import pyarrow as pa
-    from pypaimon.read.reader.field_indices import blob_field_indices
+    from pypaimon.read.read_type import blob_field_indices
     from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde
 
     read = dataset.table_read
@@ -238,7 +239,7 @@ def preload_torch_descriptors(dataset, max_bytes):
     names = [f.name for f in fields]
     blobs = blob_field_indices(fields)
     if (len(blobs) != 1 or len(set(names)) != len(names)
-            or read.limit is not None or read.output_projection is not None
+            or read.limit is not None or read._execution.output_projection is not None
             or options.query_auth_enabled or options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
             or set(names) & (options.blob_descriptor_fields() | options.blob_view_fields()
                              | options.video_frame_fields())
