@@ -154,8 +154,16 @@ class NativeTableWrite:
         for name in self._blob_fields:
             if values.get(name) is not None:
                 values[name] = self._blob_rows.column(self.table, name, values[name])
+        pending = len(self._blob_rows.readers) if self._blob_rows is not None else 0
         try:
             self._native_writer.write_row(values, row.get_row_kind().value)
+        except BaseException:
+            # Validation may reject this row after encoding its descriptors.
+            # Keep sources belonging to previously buffered rows.
+            if self._blob_rows is not None:
+                while len(self._blob_rows.readers) > pending:
+                    self._blob_rows.readers.popitem()
+            raise
         finally:
             # The writer may still need unconsumed sources for automatic
             # bucket planning. Release each source when Rust actually reads it.
