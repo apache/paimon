@@ -26,7 +26,7 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
-from pypaimon.read.split import is_native_split
+from pypaimon.read.plan import is_native_plan, plan_snapshot_id
 from pypaimon.write import commit_options
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.row_id_conflict import RowIdExistenceConflict, RowIdRewriteGroup, message_snapshot
@@ -238,15 +238,16 @@ def _rewrite_group(
 
     from pypaimon.schema.data_types import PyarrowFieldParser
 
-    splits = group.staged.splits()
     read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
-    provider = PreResolvedSplitProvider(
-        table,
-        splits,
-        read_type,
-    )
-    estimated_size_bytes = sum(s.total_size() if is_native_split(s) else s.file_size for s in splits)
-    estimated_num_rows = sum(s.row_count() if is_native_split(s) else s.row_count for s in splits)
+    provider = PreResolvedSplitProvider(table, group.staged, read_type)
+    splits = provider.read_input()
+    if is_native_plan(splits):
+        summary = splits.summary()
+        estimated_size_bytes = summary.total_file_size
+        estimated_num_rows = summary.estimated_row_count
+    else:
+        estimated_size_bytes = sum(s.file_size for s in splits)
+        estimated_num_rows = sum(s.row_count for s in splits)
     parallelism = max(1, min(
         _resolve_num_partitions(num_partitions, estimated_size_bytes), len(splits)))
     staged_updates = ray.data.read_datasource(
@@ -261,7 +262,7 @@ def _rewrite_group(
         PyarrowFieldParser.from_paimon_schema(read_type),
         num_partitions=num_partitions,
         ray_remote_args=ray_remote_args,
-        base_snapshot_id=group.current.snapshot_id,
+        base_snapshot_id=plan_snapshot_id(group.current),
         estimated_size_bytes=estimated_size_bytes,
         estimated_num_rows=estimated_num_rows,
         scan_plan=group.current,

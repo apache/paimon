@@ -36,6 +36,7 @@ from pypaimon.write import commit_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.table.table_factory import is_rust_table
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
+from pypaimon.read.split import split_files
 from pypaimon.tests.write import authorized_update_test as auth_test
 from pypaimon.tests.commit_utils import message_files, python_commit, python_messages
 from pypaimon.ray import (
@@ -281,7 +282,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         self._write(source, source_data)
         source_table = self.catalog.get_table(source)
         splits = source_table.new_read_builder().new_scan().plan().splits()
-        compressed_size = sum(split.file_size for split in splits)
+        compressed_size = sum(file.file_size for split in splits for file in split_files(split))
         self.assertLess(compressed_size * 10, source_data.nbytes)
 
         real_resolve = m._resolve_num_partitions
@@ -3383,7 +3384,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
             before.update(os.path.join(root, name) for name in files)
 
         # The worker plan captures its paths before the public groups are materialized.
-        path = plan.row_id_plan.groups[-1][2].files[0].file_path
+        path = split_files(plan.row_id_plan.groups[-1][2])[0].file_path
         os.rename(path, path + '.missing')
         try:
             with self.assertRaises(ray.exceptions.RayTaskError):
