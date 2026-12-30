@@ -6085,12 +6085,11 @@ class BlobParallelismTest(unittest.TestCase):
 
 class CapBlobParallelismTest(unittest.TestCase):
     """Peak blob threads on the parallel path (workers * blob_parallelism)
-    must stay within TableRead._MAX_TOTAL_BLOB_WORKERS."""
+    must stay within the shared BLOB budget."""
 
     def test_cap(self):
-        from pypaimon.read.table_read import TableRead
-        cap = TableRead._MAX_TOTAL_BLOB_WORKERS
-        f = TableRead._cap_blob_parallelism
+        from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism as f
+        from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS as cap
         self.assertEqual(f(1, 1), 1)             # serial blobs, untouched
         self.assertEqual(f(16, 1), 1)            # B<=1 untouched
         self.assertEqual(f(4, 8), 8)             # 32 <= cap, untouched

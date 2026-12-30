@@ -29,7 +29,8 @@ from pypaimon import Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.read import push_down_utils
+from pypaimon.execution.python.read.push_down import remove_row_id_filter
+from pypaimon.read.push_down_utils import trim_predicate_by_fields
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -548,7 +549,7 @@ class ReaderPredicateTest(unittest.TestCase):
         p1 = predicate_builder.between('pt', 1002, 1003)
         p2 = predicate_builder.and_predicates([predicate_builder.equal('pt', 1003), predicate_builder.equal('a', 3)])
         predicate = predicate_builder.and_predicates([p1, p2])
-        pred = push_down_utils.trim_predicate_by_fields(predicate, self.table.partition_keys)
+        pred = trim_predicate_by_fields(predicate, self.table.partition_keys)
         self.assertEqual(len(pred.literals), 2)
         self.assertEqual(pred.literals[0].field, 'pt')
         self.assertEqual(pred.literals[1].field, 'pt')
@@ -560,7 +561,7 @@ class ReaderPredicateTest(unittest.TestCase):
         ]
         pb = PredicateBuilder(fields)
         and_pred = pb.and_predicates([pb.equal('_ROW_ID', 1), pb.greater_than('f0', 5)])
-        result = push_down_utils.remove_row_id_filter(and_pred)
+        result = remove_row_id_filter(and_pred)
         self.assertIsNotNone(result)
         self.assertEqual(result.field, 'f0')
         self.assertEqual(result.method, 'greaterThan')
@@ -568,7 +569,7 @@ class ReaderPredicateTest(unittest.TestCase):
             pb.equal('_ROW_ID', 1),
             pb.greater_than('f0', 5),
         ])
-        result = push_down_utils.remove_row_id_filter(or_mixed)
+        result = remove_row_id_filter(or_mixed)
         self.assertIsNotNone(result)
         self.assertEqual(result.method, 'or')
         self.assertEqual(len(result.literals), 2)
@@ -578,12 +579,12 @@ class ReaderPredicateTest(unittest.TestCase):
             pb.equal('_ROW_ID', 1),
             pb.equal('_ROW_ID', 2),
         ])
-        self.assertIsNone(push_down_utils.remove_row_id_filter(or_row_id))
+        self.assertIsNone(remove_row_id_filter(or_row_id))
         or_no_row_id = pb.or_predicates([
             pb.greater_than('f0', 5),
             pb.less_than('f0', 10),
         ])
-        result = push_down_utils.remove_row_id_filter(or_no_row_id)
+        result = remove_row_id_filter(or_no_row_id)
         self.assertIsNotNone(result)
         self.assertEqual(result.method, 'or')
         self.assertEqual(len(result.literals), 2)

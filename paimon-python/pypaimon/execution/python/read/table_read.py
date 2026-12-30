@@ -25,6 +25,7 @@ from typing import Dict, Iterator, List, Optional
 import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
@@ -34,8 +35,8 @@ from pypaimon.execution.python.read.auth_support import latest_auth_fields, vali
 from pypaimon.data.map_shared_shredding import map_selected_keys_field
 from pypaimon.execution.python.read.merge_engine_support import (
     raw_read_allowed, validate_read)
-from pypaimon.read.push_down_utils import (
-    exclude_predicate_with_fields, predicate_field_names, rewrite_predicate_indices)
+from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
+from pypaimon.read.push_down_utils import predicate_field_names, rewrite_predicate_indices
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.auth_masking_reader import (
     AuthFilterReader, AuthMaskingReader, ColumnProjectReader,
@@ -45,7 +46,6 @@ from pypaimon.execution.python.read.reader.iface.record_batch_reader import Reco
 from pypaimon.execution.python.read.reader.limited_record_reader import LimitedRecordBatchReader
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
 from pypaimon.read.split import Split
-from pypaimon.read.read_type import adapter_output_paths
 from pypaimon.execution.python.read.arrow_batch_reader import _ClosableArrowBatchReader
 from pypaimon.execution.python.read import batches as batch_utils
 from pypaimon.read.read_support import close_read_source
@@ -284,7 +284,8 @@ class PythonTableRead:
                     from pypaimon.execution.python.read.reader.outer_projection_record_reader import (
                         OuterProjectionRecordReader)
                     paths = read._adapter_paths
-                    outputs = adapter_output_paths(read.output_projection, read._adapter_read_type, paths)
+                    outputs = file_projection.adapter_output_paths(
+                        read.output_projection, read._adapter_read_type, paths)
                     reader = OuterProjectionRecordReader(
                         reader, [field.name for field in read._adapter_read_type],
                         [path for _, path in outputs], file_io=getattr(reader, 'file_io', None),
@@ -400,7 +401,7 @@ class PythonTableRead:
         remaining_state = _RemainingRows(read.limit)
         results: List[Optional[List[pyarrow.RecordBatch]]] = [None] * len(splits)
         workers = min(effective, len(splits))
-        blob_parallelism = read._cap_blob_parallelism(workers, blob_parallelism)
+        blob_parallelism = cap_blob_parallelism(workers, blob_parallelism)
         with ThreadPoolExecutor(
             max_workers=workers,
             thread_name_prefix="pypaimon-read",
@@ -1029,7 +1030,7 @@ class PythonTableRead:
         workers = read._resolve_parallelism(parallelism, len(splits))
         effective = _limit_parallelism(read, workers)
         if _should_run_parallel(read, splits, effective):
-            blob_parallelism = read._cap_blob_parallelism(
+            blob_parallelism = cap_blob_parallelism(
                 min(effective, len(splits)), blob_parallelism)
         schema = self._arrow_schema()
         batches = self._arrow_batch_generator(splits, schema, blob_parallelism)

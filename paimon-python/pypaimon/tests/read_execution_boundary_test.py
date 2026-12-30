@@ -119,7 +119,10 @@ def test_read_scan_and_stream_preparation_do_not_import_python_execution():
             assert isinstance(table, RustTable)
             builder = table.new_read_builder()
             assert table.file_io.to_filesystem_path('file:///tmp/a%20b').endswith('a b')
-            assert builder.new_scan().plan().splits() == []
+            plan = builder.new_scan().plan()
+            assert list(builder.new_read().to_iterator(plan)) == []
+            assert builder.explain().native_planned
+            assert plan.splits() == []
             with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)):
                 assert builder.new_scan().plan().snapshot_id == 7
                 assert builder.new_scan().plan_all().snapshot_id == 7
@@ -157,7 +160,10 @@ def test_python_read_entrypoints_do_not_import_native_execution():
             catalog.create_database('default', True)
             catalog.create_table('default.lazy', Schema.from_pyarrow_schema(
                 pa.schema([('id', pa.int32())])), False)
-            read = catalog.get_table('default.lazy').new_read_builder().new_read()
+            builder = catalog.get_table('default.lazy').new_read_builder()
+            read = builder.new_read()
+            assert list(read.to_iterator(builder.new_scan().plan())) == []
+            assert not builder.explain().native_planned
             assert read.to_arrow([]).num_rows == 0
             reader = read.to_arrow_batch_reader([])
             assert reader.read_all().num_rows == 0
