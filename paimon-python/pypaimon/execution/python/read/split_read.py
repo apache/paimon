@@ -99,7 +99,7 @@ from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
 from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file, row_id_groups
 
 KEY_PREFIX = "_KEY_"
@@ -982,6 +982,8 @@ class RawFileSplitRead(SplitRead):
             limit: Optional[int] = None,
             _blob_view_prescan: bool = False):
         self._physical_row_ranges = {}
+        if has_indexed_slice(split):
+            split = normalize_file_slices(split, row_tracking_enabled)
         actual_split = split
         if isinstance(split, IndexedSplit):
             self._physical_row_ranges = _row_ranges_by_file(

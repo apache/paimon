@@ -28,7 +28,7 @@ from pypaimon.common.predicate import Predicate
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
-from pypaimon.execution.python.read.scanner.file_scanner import apply_push_down_limit, validate_chunk_shuffle_compat
+from pypaimon.execution.python.read.scanner.file_scanner import FileScanner, apply_push_down_limit
 from pypaimon.read.table_scan import TableScan
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
@@ -64,25 +64,21 @@ def _scan():
     return scan
 
 
-def test_request_recaptures_external_configuration_and_authorization_changes():
+def test_request_captures_mutable_ranges_and_keeps_authorization_changes_on_custom_scanner():
     scan = _scan()
     before = scan._scan_request()
     scanner = scan.file_scanner
     scanner._row_ranges[0].to = 8
     scanner.limit = 2
     scanner.predicate = None
-    scanner.auth_has_non_partition_filter = True
     scanner.idx_of_this_subtask, scanner.number_of_para_subtasks = 1, 3
     scan._read_type.append(DataField(1, 'extra', AtomicType('STRING')))
     after = scan._scan_request()
 
     assert before.row_ranges == ((1, 3),)
     assert after.row_ranges == ((1, 8),)
-    assert before.limit == 10 and after.limit == 2
-    assert after.read_limit == 10
-    assert after.predicate is None and after.read_predicate is scan.predicate
-    assert after.user_predicate is scan.predicate
-    assert not before.auth_has_non_partition_filter and after.auth_has_non_partition_filter
+    assert scanner.limit == 2 and before.read_limit == after.read_limit == 10
+    assert scanner.predicate is None and before.read_predicate is after.read_predicate is scan.predicate
     assert (after.idx_of_this_subtask, after.number_of_para_subtasks) == (1, 3)
     assert len(before.read_type) == 1 and len(after.read_type) == 2
 
@@ -111,7 +107,7 @@ def test_planner_receives_limit_with_shard_and_keeps_the_result():
             raise AssertionError('Native planning touched a Python scanner')
 
         def _scan_request(self):
-            return ScanRequest(limit=2, read_limit=2, idx_of_this_subtask=0, number_of_para_subtasks=2)
+            return ScanRequest(read_limit=2, idx_of_this_subtask=0, number_of_para_subtasks=2)
 
     result = Plan([_Split(2), _Split(8)], 7)
     with patch('pypaimon.execution.native.read.plan.native_plan', return_value=result) as native:
@@ -152,10 +148,16 @@ def test_metadata_limit_waits_for_row_filters_and_deletion_vectors(changes):
 
 
 def test_chunk_validation_keeps_the_original_filter_and_empty_range_selection():
-    options = dict(is_primary_key_table=False, start_pos_of_this_subtask=None, limit=None,
-                   global_index_result=None, auth_has_non_partition_filter=False, partition_keys=('pt',))
+    scan = _scan()
+    scanner = scan.file_scanner
+    scanner.table = scan.table
+    scanner.limit = None
+    scanner.predicate = None
+    scanner._user_predicate = Predicate('equal', 0, 'payload', [1])
+    scanner._row_ranges = None
     with pytest.raises(ValueError, match='only partition keys'):
-        validate_chunk_shuffle_compat(
-            user_predicate=Predicate('equal', 0, 'payload', [1]), row_ranges=None, **options)
+        FileScanner._validate_chunk_shuffle_compat(scanner)
+    scanner._user_predicate = None
+    scanner._row_ranges = []
     with pytest.raises(ValueError, match='row ranges'):
-        validate_chunk_shuffle_compat(user_predicate=None, row_ranges=(), **options)
+        FileScanner._validate_chunk_shuffle_compat(scanner)

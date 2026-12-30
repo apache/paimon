@@ -24,7 +24,10 @@ tracking.
 
 from typing import List, Optional
 
+from pypaimon.read.query_auth_split import QueryAuthSplit
+from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.read.split import Split, _SelectedSplit
+from pypaimon.utils.range import Range
 
 
 class IndexedSplit(_SelectedSplit):
@@ -52,6 +55,9 @@ class IndexedSplit(_SelectedSplit):
         return sum(r.count() for r in self._row_ranges)
 
     def merged_row_count(self):
+        # A file slice and an index can use different coordinates.
+        if isinstance(self._data_split, SlicedSplit):
+            return None
         # The selected ranges can overlap deletions. Their intersection is unknown.
         if any(file is not None for file in self.data_deletion_files or ()):
             return None
@@ -99,3 +105,37 @@ class IndexedSplit(_SelectedSplit):
     def __repr__(self):
         return (f"IndexedSplit(data_split={self._data_split}, "
                 f"row_ranges={self._row_ranges}, scores={self._scores})")
+
+
+def has_indexed_slice(split):
+    """Does this read need to intersect file-local slices and index ranges?"""
+    if isinstance(split, QueryAuthSplit):
+        split = split.split
+    return ((isinstance(split, SlicedSplit) and isinstance(split.data_split(), IndexedSplit))
+            or (isinstance(split, IndexedSplit) and isinstance(split.data_split(), SlicedSplit)))
+
+
+def normalize_file_slices(split, ranges_use_row_ids):
+    """Intersect file slices and index ranges for physical reads and row counts.
+
+    Scores belong to the original index result. Readers only need its ranges.
+    """
+    def select_rows(base, ranges):
+        if isinstance(base, QueryAuthSplit):
+            return QueryAuthSplit(select_rows(base.split, ranges), base.auth_result)
+        if isinstance(base, IndexedSplit):
+            return select_rows(base.data_split(), Range.and_(base.row_ranges(), ranges))
+        return IndexedSplit(base, ranges)
+
+    if isinstance(split, QueryAuthSplit):
+        base = normalize_file_slices(split.split, ranges_use_row_ids)
+        return split if base is split.split else QueryAuthSplit(base, split.auth_result)
+    if isinstance(split, IndexedSplit):
+        base = normalize_file_slices(split.data_split(), ranges_use_row_ids)
+        return split if base is split.data_split() else select_rows(base, split.row_ranges())
+    if not isinstance(split, SlicedSplit):
+        return split
+    if ranges_use_row_ids is None:
+        raise ValueError('File-slice conversion requires the reader row-tracking mode')
+    return select_rows(normalize_file_slices(split.data_split(), ranges_use_row_ids),
+                       split.to_row_ranges(ranges_use_row_ids))

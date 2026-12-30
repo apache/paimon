@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Bind shared scan predicates to the requested schema and partition layout."""
+"""Field references and index binding for public predicates."""
 
 from typing import Dict, List, Optional, Set
 
@@ -24,16 +24,14 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import DataField
 
 
-def trim_and_transform_predicate(input_predicate: Predicate, all_fields: List[str], trimmed_keys: List[str]):
-    if not trimmed_keys:
+def trim_and_transform_predicate(predicate, keys):
+    """Bind by name, including predicates already built against the key layout."""
+    if not keys:
         return None
-    new_predicate = trim_predicate_by_fields(input_predicate, trimmed_keys)
-    part_to_index = {element: idx for idx, element in enumerate(trimmed_keys)}
-    mapping: Dict[int, int] = {
-        i: part_to_index.get(all_fields[i], -1)
-        for i in range(len(all_fields))
-    }
-    return _change_index(new_predicate, mapping)
+    trimmed = trim_predicate_by_fields(predicate, keys)
+    if trimmed is None:
+        return None
+    return bind_predicate_indices(trimmed, {name: i for i, name in enumerate(keys)})
 
 
 def trim_predicate_by_fields(input_predicate: Predicate, trimmed_keys: List[str]):
@@ -98,18 +96,6 @@ def bind_predicate_indices(input_predicate: Predicate, name_to_pos: Dict[str, in
                 "are projected.".format(predicate, predicate.field, list(name_to_pos))
             )
     return result[0]
-
-
-def _change_index(input_predicate: Predicate, mapping: Dict[int, int]):
-    if input_predicate is None or input_predicate.constant_value() is not None:
-        return input_predicate
-
-    if input_predicate.method == 'and' or input_predicate.method == 'or':
-        predicates: list[Predicate] = input_predicate.literals
-        new_predicates = [_change_index(element, mapping) for element in predicates]
-        return input_predicate.new_literals(new_predicates)
-
-    return input_predicate.new_index(mapping[input_predicate.index])
 
 
 def predicate_field_names(predicate: Predicate) -> Set[str]:

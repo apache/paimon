@@ -21,6 +21,7 @@ from typing import List, Optional
 
 import pyarrow as pa
 
+from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.read.read_support import close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
@@ -121,7 +122,7 @@ class NativeTableRead:
 
     @staticmethod
     def read_cached_blobs(dataset, refs):
-        limit = min(dataset.table_read._MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
+        limit = min(MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
         return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
 
     @staticmethod

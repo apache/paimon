@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.execution.python.write.bucket_metadata import dynamic_bucket_data_buckets
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
@@ -42,7 +43,7 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
     builder.new_predicate_builder.return_value = SimpleNamespace(and_predicates=lambda values: None)
     table = SimpleNamespace(
         partition_keys=[], new_read_builder=lambda: builder,
-        options=SimpleNamespace(scan_manifest_parallelism=lambda: 4))
+        options=CoreOptions.from_dict({'scan.manifest.parallelism': '4'}))
     entries = [SimpleNamespace(
         bucket=bucket, total_buckets=8, partition=SimpleNamespace(values=['a']),
         file=SimpleNamespace(max_sequence_number=sequence))
@@ -57,7 +58,7 @@ def test_trusted_metadata_lookup_uses_private_python_scanner(operation):
     scanner.manifest_scanner.return_value = (['manifest'], None)
     scanner.manifest_file_manager.read_entries_parallel.return_value = entries
     with patch.object(PythonTableScan, '_file_scanner', return_value=scanner) as private, \
-            patch.object(PythonTableScan, '_scanner', side_effect=AssertionError('SELECT authorization')):
+            patch.object(PythonTableScan, '_authorize', side_effect=AssertionError('SELECT authorization')):
         if operation == 'sequence':
             writer = object.__new__(FileStoreWrite)
             writer.table = table

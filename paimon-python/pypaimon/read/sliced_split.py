@@ -19,9 +19,10 @@
 SlicedSplit wraps a Split with file index ranges for shard/slice processing.
 """
 
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
-from pypaimon.read.split import Split, _SelectedSplit
+from pypaimon.read.split import DataSplit, Split, _SelectedSplit
+from pypaimon.utils.range import Range
 
 
 class SlicedSplit(_SelectedSplit):
@@ -52,22 +53,39 @@ class SlicedSplit(_SelectedSplit):
     def row_count(self) -> int:
         if not self._shard_file_idx_map:
             return self._data_split.row_count
-        return sum(self._get_sliced_file_row_count(file) for file in self.files)
+        return sum(end - start for _, start, end in self._file_slices())
 
-    def _get_sliced_file_row_count(self, file: 'DataFileMeta') -> int:
-        start, end = self._shard_file_idx_map.get(file.file_name, (0, file.row_count))
-        return max(0, min(end, file.row_count) - max(0, start))
+    def _file_slices(self):
+        for file in self.files:
+            start, end = self._shard_file_idx_map.get(file.file_name, (0, file.row_count))
+            start = max(0, start)
+            yield file, start, max(start, min(file.row_count, end))
+
+    def to_row_ranges(self, use_row_ids: bool) -> List[Range]:
+        ranges = []
+        offset = 0
+        for file, start, end in self._file_slices():
+            if start < end:
+                base = file.first_row_id if use_row_ids else offset
+                if base is None:
+                    raise ValueError("Row-tracked file '%s' is missing first_row_id" % file.file_name)
+                ranges.append(Range(base + start, base + end - 1))
+            offset += file.row_count
+        return ranges
 
     def merged_row_count(self):
-        merged = self._data_split.merged_row_count()
-        if not self._shard_file_idx_map or merged is None:
-            return merged
-        if any(deletion is not None for deletion in self.data_deletion_files or ()):
-            # File-wide deletion counts cannot locate deletions inside a slice.
-            if any(self._get_sliced_file_row_count(file) != file.row_count for file in self.files):
-                return None
-        original = self._data_split.row_count
-        return merged * self.row_count // original if original else 0
+        if not self._shard_file_idx_map:
+            return self._data_split.merged_row_count()
+        # Only raw append files have one output row per physical row. A
+        # second selector needs the reader's coordinate system to intersect.
+        if not isinstance(self._data_split, DataSplit):
+            return None
+        count = self.row_count
+        if count == self._data_split.row_count:
+            return self._data_split.merged_row_count()
+        if not self.raw_convertible or any(d is not None for d in self.data_deletion_files or ()):
+            return None
+        return count
 
     def __eq__(self, other):
         if not isinstance(other, SlicedSplit):

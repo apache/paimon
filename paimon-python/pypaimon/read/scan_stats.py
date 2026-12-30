@@ -56,8 +56,6 @@ class ScanStats:
     # to reconstruct the Python scanner's before/after funnel.
     planning_counters: Optional[Dict[str, Any]] = None
 
-    bucket_filter_applied: bool = False
-
     @classmethod
     def from_native(cls, stats):
         counters = stats.to_dict()

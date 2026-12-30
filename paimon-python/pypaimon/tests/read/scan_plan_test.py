@@ -167,8 +167,8 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(actual['planned_data_file_bytes'], 2 ** 64 - 1)
         self.assertEqual(actual['limit'], 1)
         zero = Plan([], 7, _native_stats=object())
-        zero_stats = ScanStats(native_planned=True, planning_counters={'limit': 0})
-        with patch.object(ScanStats, 'from_native', return_value=zero_stats):
+        empty = ScanStats(native_planned=True, planning_counters={'limit': 0})
+        with patch.object(ScanStats, 'from_native', return_value=empty):
             self.assertEqual(zero.stats().planning_counters['limit'], 0)
 
     def test_variant_read_type_matches_java_interop_fixture(self):

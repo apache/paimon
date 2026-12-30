@@ -38,14 +38,15 @@ from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
 from pypaimon.schema.data_types import DataField
 from pypaimon.read.plan import Plan
-from pypaimon.execution.python.read.push_down import (
-    exclude_predicate_with_fields,
-    has_non_partition_filter,
-    remove_row_id_filter)
-from pypaimon.read.push_down_utils import predicate_for_physical_fields, trim_and_transform_predicate
+from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields, remove_row_id_filter
+from pypaimon.read.push_down_utils import (
+    predicate_field_names,
+    predicate_for_physical_fields,
+    predicate_matches_physical_names,
+    trim_and_transform_predicate)
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
-    normalize_row_ranges, scan_partition_predicate, validate_chunk_shuffle,
+    normalize_row_ranges, validate_chunk_shuffle,
     validate_global_index_selection, validate_shard_selection, validate_slice_selection)
 from pypaimon.execution.python.read.scanner.append_table_split_generator import \
     AppendTableSplitGenerator
@@ -294,8 +295,9 @@ class FileScanner:
         self.predicate_for_stats = exclude_predicate_with_fields(
             self.predicate_for_stats, SpecialFields.SYSTEM_FIELD_NAMES | set(self.table.partition_keys))
         self.primary_key_predicate = trim_and_transform_predicate(
-            physical, self.table.field_names, self.table.trimmed_primary_keys)
-        self.partition_key_predicate = scan_partition_predicate(self.table, predicate, self._partition_predicate)
+            physical, self.table.trimmed_primary_keys)
+        self.partition_key_predicate = trim_and_transform_predicate(
+            self._partition_predicate if self._explicit_partition_filter else physical, self.table.partition_keys)
         self._bucket_selector = self._init_bucket_selector()
 
     def _schema_fields(self, schema_id: int):
@@ -761,7 +763,6 @@ class FileScanner:
         """
         self.scan_stats = ScanStats()
         plan = self.scan()
-        self.scan_stats.bucket_filter_applied = self._bucket_selector is not None or self.only_read_real_buckets
         plan._scan_stats = self.scan_stats
         return plan, self.scan_stats
 
@@ -800,7 +801,9 @@ class FileScanner:
         )
 
     def _has_non_partition_filter(self) -> bool:
-        return has_non_partition_filter(self.predicate, self.table.partition_keys)
+        return self.predicate is not None and (
+            not predicate_matches_physical_names(self.predicate)
+            or not predicate_field_names(self.predicate).issubset(self.table.partition_keys or ()))
 
     def _filter_manifest_file(self, file: ManifestFileMeta) -> bool:
         # explain() counts bucket rejections at entry level, as with the early
@@ -1078,7 +1081,6 @@ def validate_chunk_shuffle_compat(
         *, is_primary_key_table, start_pos_of_this_subtask, limit,
         global_index_result, row_ranges, auth_has_non_partition_filter,
         user_predicate, partition_keys) -> None:
-    from pypaimon.read.push_down_utils import predicate_field_names, predicate_matches_physical_names
     if is_primary_key_table:
         raise ValueError("chunk_shuffle only supports append tables")
     if start_pos_of_this_subtask is not None:

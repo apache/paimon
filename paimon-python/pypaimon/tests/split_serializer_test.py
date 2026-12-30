@@ -20,12 +20,11 @@ import struct
 import unittest
 from pathlib import Path
 
+from pypaimon.common.binary_io import decode_modified_utf8, decode_str_array, encode_modified_utf8
 from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.split_serializer import (
-    _decode_modified_utf8, _decode_str_array, _encode_modified_utf8,
-    deserialize_split_v1, serialize_split_v1)
+from pypaimon.read.split_serializer import deserialize_split_v1, serialize_split_v1
 from pypaimon.schema.data_types import AtomicType, DataField
 
 # Hand-built BinaryArray<string> == ["id", "longcolumn12"]: hits both the inline
@@ -251,7 +250,7 @@ class SplitSerializerTest(unittest.TestCase):
     def test_decode_modified_utf8_supplementary_char(self):
         # Java writeUTF encodes U+1F600 as a CESU-8 surrogate pair; must recombine.
         self.assertEqual(
-            _decode_modified_utf8(bytes([0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80])),
+            decode_modified_utf8(bytes([0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80])),
             '\U0001F600')
 
     def test_deserialize_v9_data_and_indexed_splits(self):
@@ -354,16 +353,16 @@ class SplitSerializerTest(unittest.TestCase):
     def test_modified_utf8_roundtrip_nul_bmp_and_supplementary(self):
         value = 'a\x00\u07ff\u0800\U0001f600'
         self.assertEqual(
-            _decode_modified_utf8(_encode_modified_utf8(value)), value)
+            decode_modified_utf8(encode_modified_utf8(value)), value)
 
     def test_modified_utf8_roundtrip_unpaired_surrogates(self):
         value = '\ud800x\udc00'
         self.assertEqual(
-            _decode_modified_utf8(_encode_modified_utf8(value)), value)
+            decode_modified_utf8(encode_modified_utf8(value)), value)
 
     def test_modified_utf8_rejects_oversized_value(self):
         with self.assertRaisesRegex(ValueError, 'too long'):
-            _encode_modified_utf8('\u0800' * 21846)
+            encode_modified_utf8('\u0800' * 21846)
 
     def test_serializer_rejects_mismatched_deletion_files(self):
         split = deserialize_split_v1(
@@ -387,10 +386,10 @@ class SplitSerializerTest(unittest.TestCase):
 
     def test_decode_str_array_inline_and_pointer(self):
         # Covers both element encodings: inline (<=7 bytes) and var pointer (>7).
-        self.assertEqual(_decode_str_array(_BINARY_ARRAY_STR), ['id', 'longcolumn12'])
-        self.assertIsNone(_decode_str_array(None))
+        self.assertEqual(decode_str_array(_BINARY_ARRAY_STR), ['id', 'longcolumn12'])
+        self.assertIsNone(decode_str_array(None))
         # Empty array: count 0 + empty null bitset.
-        self.assertEqual(_decode_str_array(bytes([0, 0, 0, 0])), [])
+        self.assertEqual(decode_str_array(bytes([0, 0, 0, 0])), [])
 
     def test_bad_magic_and_version_raise(self):
         good = _GOLDEN_DATA_SPLIT_V1

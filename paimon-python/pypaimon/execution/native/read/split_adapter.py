@@ -20,6 +20,7 @@
 from functools import cached_property
 
 from pypaimon.execution.native.file_metadata import data_file
+from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
 from pypaimon.table.row.generic_row import GenericRowDeserializer
@@ -78,7 +79,6 @@ class _DataSplit(DataSplit):
 
 
 def from_native_split(table, native):
-    from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.utils.range import Range
 
     split = _DataSplit(table, native)
@@ -102,7 +102,6 @@ def _with_auth(split, native):
 
 def _captured_split(split):
     """Share the reuse check between reads and row ID routing."""
-    from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.query_auth_split import QueryAuthSplit
 
     native = getattr(split, '_native_split', None)
@@ -144,7 +143,6 @@ def plan_split(split, prepare=None):
 
 def native_split_from_python(split, *, ranges_use_row_ids=None):
     """Send the physical split and its authorization once. Rust narrows the selection."""
-    from pypaimon.globalindex.indexed_split import IndexedSplit
     from pypaimon.read.query_auth_split import QueryAuthSplit
     from pypaimon.read.sliced_split import SlicedSplit
     from pypaimon.table.format.format_data_split import FormatDataSplit
@@ -192,10 +190,10 @@ class NativeRowIdReadIndex:
     """Keep the captured files and authorization in Rust between batches."""
 
     def __init__(self, splits):
-        from pypaimon.read.plan import Plan
+        from pypaimon.read.plan import resolve_read_input
         from pypaimon_rust import Plan as NativePlan, RowIdReadIndex
 
-        plan = splits._read_input() if isinstance(splits, Plan) else splits
+        plan = resolve_read_input(splits)
         if not isinstance(plan, NativePlan):
             plan = [read_split(split, True) for split in plan]
         self._index = RowIdReadIndex(plan)

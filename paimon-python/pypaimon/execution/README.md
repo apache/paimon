@@ -45,12 +45,15 @@ pypaimon/
   branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
+    binary_io.py                Java data streams and Paimon BinaryArray encodings
+    data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
     file_io.py                  Storage contract and filesystem factory entry point
     options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
     uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
     query_auth_split.py         Split and captured authorization result
+    split_serializer.py         Cross-language SplitSerializer frames
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
@@ -87,8 +90,10 @@ pypaimon/
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
       read/                     File scanners, readers, predicate evaluation and merge execution
+        explain.py              Split summaries and pruning counts from Python scans
+        projection.py           Flat file-reader fields and nested Arrow extraction
+        push_down.py            Predicate pruning and Arrow filter eligibility
         predicate.py            Row evaluation, statistics pruning and Arrow expressions
-        push_down.py            Arrow filter eligibility and scanner predicate pruning
         arrow_predicate.py      Arrow predicate and transform helpers
         auth_support.py         Resolve access rules and attach them to planned splits
         query_auth_rules.py     Validate schemas and resolve columns required by access rules
@@ -313,7 +318,8 @@ For unscored selections the Native adapter passes a serialized 64-bit Roaring
 bitmap to Rust. Rust reads contiguous runs directly. For Python-planned file
 slices it converts half-open file offsets to split positions or tracked row IDs
 and intersects them with existing ranges. File order, deletion vectors and
-the captured authorization stay with the physical split.
+the captured authorization stay with the physical split. Multi-file primary-key
+merges reject nonempty split-wide ranges because each run uses file-local positions.
 Readers own the table, schema, query and filter. Native selection is retained
 after transport, and source subsets never add missing indexes or raw ranges.
 For Native, a plan without a captured snapshot must have no sources and never
@@ -404,10 +410,8 @@ algorithms.
 The operation protocols do not imply identical backend capabilities. Python
 Data Evolution reads still reject nested ROW field projections supported by
 Rust. `Plan.stats()` is optional: ordinary Python planning returns no counters,
-while Native planning always records lightweight counters. Rust exports them
-together when requested. The Python scanner records bucket filtering in the
-same pass so explain output can use the captured statistics directly.
-Python's explicit `scan_with_stats()` / explain pass collects additional bookkeeping and can
+while Native planning always records lightweight counters. Python's explicit
+`scan_with_stats()` / explain pass collects additional bookkeeping and can
 change planning concurrency, so it is not enabled by ordinary `plan()` calls.
 
 ## Failure and resource boundaries

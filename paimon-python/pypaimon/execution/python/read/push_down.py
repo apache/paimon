@@ -15,14 +15,15 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Python scanner pruning and Arrow filter eligibility."""
+"""Predicate pruning and Arrow filter eligibility for Python readers."""
 
 from datetime import datetime
-from typing import Dict, List, Optional, Sequence, Set, Union
+from typing import Dict, List, Optional, Set, Union
 
 from pypaimon.common.predicate import ARRAY_METHODS, Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
-from pypaimon.read.push_down_utils import _split_and, predicate_field_names, predicate_matches_physical_names
+from pypaimon.read.push_down_utils import _split_and, predicate_field_names
+
 
 _UNSAFE_ARROW_FILTER_METHODS = frozenset([
     'startsWith',
@@ -54,16 +55,6 @@ def extract_partition_spec_from_predicate(
     if set(spec.keys()) == set(partition_keys):
         return spec
     return None
-
-
-def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Sequence[str]) -> bool:
-    """Mirror Java ``SnapshotReaderImpl.hasNonPartitionFilter``."""
-    if predicate is None:
-        return False
-    if not predicate_matches_physical_names(predicate):
-        return True
-    partition_keys = set(partition_keys or [])
-    return not predicate_field_names(predicate).issubset(partition_keys)
 
 
 def has_array_predicate(predicate):

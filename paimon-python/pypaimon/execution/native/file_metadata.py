@@ -17,7 +17,7 @@
 
 """Adapt Rust file metadata to the public Python value types."""
 
-from pypaimon.read import split_serializer
+from pypaimon.common.data_file_meta_serializer import decode_key
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -34,8 +34,8 @@ def data_file(value, key_fields, bucket_path=None, *, file_path=None, drop_stats
     created = value.creation_time
     file = DataFileMeta(
         value.file_name, value.file_size, value.row_count,
-        split_serializer._decode_key(value.min_key, key_fields),
-        split_serializer._decode_key(value.max_key, key_fields),
+        decode_key(value.min_key, key_fields),
+        decode_key(value.max_key, key_fields),
         stats(value.key_stats, key_fields), value_stats, value.min_sequence_number,
         value.max_sequence_number, value.schema_id, value.level, value.extra_files,
         creation_time=None if created is None else Timestamp(round(created.timestamp() * 1000)),

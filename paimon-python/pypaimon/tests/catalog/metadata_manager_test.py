@@ -238,16 +238,16 @@ def test_tag_manager_keeps_the_supplied_snapshot_across_branches(tmp_path):
 
 
 def test_explain_expands_splits_only_for_details(tmp_path):
-    from pypaimon.read.read_explain import _summarize_splits
+    from pypaimon.execution.python.read.explain import summarize_splits
 
     table = _write_table(tmp_path, pa.table({"id": [10, 20, 30]}))
     builder = table.new_read_builder()
     with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
                side_effect=AssertionError("materialized Python splits")):
         result = builder.explain()
-    expected = _summarize_splits(builder.new_scan().plan().splits())
+    expected = summarize_splits(builder.new_scan().plan().splits())
     verbose = builder.explain(verbose=True)
-    for field, value in vars(expected).items():
+    for field, value in expected.items():
         assert getattr(result, field) == getattr(verbose, field) == value
     assert result.splits is None
     assert verbose.splits[0].data_files
