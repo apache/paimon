@@ -25,9 +25,11 @@ reopen the catalog or table with `native.enabled=false`. PyPaimon never
 retries a failed native operation through the Python backend.
 
 Use `table.tag_manager()`, `table.consumer_manager()`, `table.changelog_manager()`
-and `table.branch_manager()` to share the table's backend and branch. The existing
-manager imports and direct constructors remain available for compatibility.
-Constructing a manager directly from a Python `FileIO` uses the Python implementation.
+and `table.branch_manager()` to share the table's backend and branch.
+`ChangelogManager` is the shared interface. To open changelogs directly with a
+Python `FileIO`, import `PythonChangelogManager` from
+`pypaimon.execution.python.changelog_manager` and pass the FileIO, table path
+and optional branch.
 
 Python filesystem implementations live in `pypaimon.execution.python.filesystem`.
 The documented `from pypaimon.filesystem.local_file_io import LocalFileIO`
