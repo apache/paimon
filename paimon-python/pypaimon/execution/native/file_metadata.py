@@ -21,23 +21,27 @@ from pypaimon.read import split_serializer
 from pypaimon.utils.path import to_file_io_path
 
 
-def data_file(value, key_fields=None, *, bucket_path=None, file_path=None, drop_stats=False):
+def partition_row(data, fields):
+    from pypaimon.schema.data_types import DataField
+    from pypaimon.table.row.generic_row import GenericRowDeserializer
+
+    return GenericRowDeserializer.from_bytes(data, [DataField.from_dict(field) for field in fields])
+
+
+def data_file(value, *, bucket_path=None, file_path=None, drop_stats=False):
     from pypaimon.data.timestamp import Timestamp
     from pypaimon.manifest.schema.data_file_meta import DataFileMeta
     from pypaimon.manifest.schema.simple_stats import SimpleStats
     from pypaimon.table.row.binary_row import BinaryRow
 
-    def stats(raw, fields=None):
+    def stats(raw):
         from pypaimon.schema.data_types import DataField
-        columns = raw.fields
-        if columns is not None:
-            fields = [DataField.from_dict(field) for field in columns]
-        fields = fields or []
+        fields = [DataField.from_dict(field) for field in raw.fields or ()]
         low, high = BinaryRow(raw.min_values, fields), BinaryRow(raw.max_values, fields)
         nulls = raw.null_counts
         return SimpleStats(low, high, None if fields and len(low) and not nulls else nulls)
 
-    key_stats = stats(value.key_stats, key_fields)
+    key_stats = stats(value.key_stats)
     key_fields = key_stats.min_values.fields
     value_stats = SimpleStats.empty_stats() if drop_stats else stats(value.value_stats)
     created = value.creation_time

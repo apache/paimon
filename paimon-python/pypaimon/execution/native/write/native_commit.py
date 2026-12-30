@@ -19,6 +19,7 @@
 
 
 from pypaimon.common.json_util import JSON
+from pypaimon.execution.native.file_metadata import data_file, index_file, partition_row
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
@@ -62,11 +63,6 @@ def to_native_commit_messages(table, messages):
 
     def convert(message):
         if isinstance(message, _PreparedMessage) and message._native is not None:
-            # Java v14 does not carry the source table of a worker message.
-            if message._table is None:
-                target = canonical_data_file_path(table, message.partition, message.bucket, "")
-                if target.rstrip("/") != message._bucket_path:
-                    raise ValueError("Commit message belongs to a different table")
             return message._native
         validate_file_store_messages(table, [message])
         payload = serialize_commit_message(message, table.partition_keys_fields)
@@ -83,42 +79,34 @@ class _PreparedMessage(CommitMessage):
     _native = None
 
     @classmethod
-    def from_native(cls, table, message):
+    def from_native(cls, message):
         prepared = cls.__new__(cls)
-        prepared._partition_fields = table.partition_keys_fields
-        prepared._key_fields = table.trimmed_primary_keys_fields
-        prepared._table = table
         prepared._native = message
         return prepared
 
     def _materialize(self):
         if self._native is None:
             return
-        from pypaimon.execution.native.file_metadata import data_file, index_file
         from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
         from pypaimon.table.row.generic_row import GenericRow
 
         message = self._native
-        partition, bucket = self.partition, message.bucket()
+        partition = partition_row(message.partition(), message.partition_fields())
+        bucket, path = message.bucket(), message.bucket_path()
         data = message.new_files_increment()
         compact = message.compact_increment()
 
-        def files(values):
-            return [data_file(file, self._key_fields) for file in values]
+        def files(values, bucket_path=None):
+            return [data_file(file, bucket_path=bucket_path) for file in values]
 
         def indexes(kind, values):
-            return [IndexManifestEntry(kind, GenericRow(list(partition), self._partition_fields),
+            return [IndexManifestEntry(kind, GenericRow(list(partition.values), partition.fields),
                                        bucket, index_file(file)) for file in values]
 
-        new_files = files(data.new_files())
-        changelog_files = files(data.changelog_files())
-        for file in new_files + changelog_files:
-            if not file.external_path:
-                file.file_path = self._path(file.file_name)
         converted = CommitMessage(
-            partition=partition, bucket=bucket, total_buckets=message.total_buckets(),
-            check_from_snapshot=message.check_from_snapshot(), new_files=new_files,
-            deleted_files=files(data.deleted_files()), changelog_files=changelog_files,
+            partition=tuple(partition.values), bucket=bucket, total_buckets=message.total_buckets(),
+            check_from_snapshot=message.check_from_snapshot(), new_files=files(data.new_files(), path),
+            deleted_files=files(data.deleted_files()), changelog_files=files(data.changelog_files(), path),
             index_adds=indexes(0, data.new_index_files()), index_deletes=indexes(1, data.deleted_index_files()),
             compact_before=files(compact.compact_before()), compact_after=files(compact.compact_after()),
             compact_changelog_files=files(compact.changelog_files()),
@@ -129,19 +117,12 @@ class _PreparedMessage(CommitMessage):
         vars(self).update(vars(converted))
         self._native = None
 
-    def _path(self, name):
-        if self._table is None:
-            return self._bucket_path + "/" + name
-        return canonical_data_file_path(self._table, self.partition, self.bucket, name)
-
     def __getattribute__(self, name):
         if name in CommitMessage.__dataclass_fields__ and self._native is not None:
             if name in ('bucket', 'total_buckets', 'check_from_snapshot'):
                 return getattr(self._native, name)()
             if name == 'partition':
-                from pypaimon.table.row.generic_row import GenericRowDeserializer
-                row = GenericRowDeserializer.from_bytes(self._native.partition(), self._partition_fields)
-                return tuple(row.values)
+                return tuple(partition_row(self._native.partition(), self._native.partition_fields()).values)
             self._materialize()
         return super().__getattribute__(name)
 
@@ -149,21 +130,6 @@ class _PreparedMessage(CommitMessage):
         if name in CommitMessage.__dataclass_fields__:
             self._materialize()
         super().__setattr__(name, value)
-
-    def __getstate__(self):
-        if self._native is None:
-            return {name: getattr(self, name) for name in CommitMessage.__dataclass_fields__}
-        # Transport only the Java v14 body and the layout needed for field access.
-        # Neither the catalog nor its credentials belong in a commit message.
-        return dict(_native=self._native.serialize(), _table=None,
-                    _partition_fields=self._partition_fields, _key_fields=self._key_fields,
-                    _bucket_path=self._path("").rstrip("/"))
-
-    def __setstate__(self, state):
-        if "_native" in state:
-            from pypaimon_rust import CommitMessage as NativeCommitMessage
-            state["_native"] = NativeCommitMessage.deserialize(state["_native"])
-        vars(self).update(state)
 
     def is_empty(self):
         if self._native is None:
@@ -193,7 +159,7 @@ def from_native_commit_messages(table, messages):
     if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import format_messages
         return format_messages(messages)
-    return [_PreparedMessage.from_native(table, message) for message in messages]
+    return [_PreparedMessage.from_native(message) for message in messages]
 
 
 def native_commit_error(error):

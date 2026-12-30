@@ -67,6 +67,8 @@ def _write(table, rows, plan=None, overwrite=False):
     try:
         writer.write_arrow_batch(_batch(rows))
         messages = writer.prepare_commit()
+        if overwrite:
+            messages = pickle.loads(pickle.dumps(messages))
         commit.commit(messages)
         return messages
     finally:

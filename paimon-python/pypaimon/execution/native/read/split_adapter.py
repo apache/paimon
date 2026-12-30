@@ -20,10 +20,9 @@
 from functools import cached_property
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.execution.native.file_metadata import data_file
+from pypaimon.execution.native.file_metadata import data_file, partition_row
 from pypaimon.read import split_serializer
 from pypaimon.read.split import DataSplit
-from pypaimon.table.row.generic_row import GenericRowDeserializer
 from pypaimon.utils.path import to_file_io_path
 
 
@@ -62,9 +61,7 @@ class _DataSplit(DataSplit):
 
     @cached_property
     def _partition(self):
-        from pypaimon.schema.data_types import DataField
-        fields = [DataField.from_dict(field) for field in self._source.partition_fields()]
-        return GenericRowDeserializer.from_bytes(self._source.partition_bytes(), fields)
+        return partition_row(self._source.partition_bytes(), self._source.partition_fields())
 
     @cached_property
     def data_deletion_files(self):
