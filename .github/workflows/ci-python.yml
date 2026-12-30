@@ -57,8 +57,8 @@ jobs:
             e1cfc3d6950184c216776c9b59e06fd86a8c34d9  # paimon-rust #2055
             7f7784bcc1cb8f040bbaabf51f2d9d7a24999dca  # paimon-rust #2055
           )
-          git fetch --no-tags --depth=2 origin "${commits[@]}"
-          git cherry-pick --no-commit "${commits[@]}"
+          git -c safe.directory="$PWD" fetch --no-tags --depth=2 origin "${commits[@]}"
+          git -c safe.directory="$PWD" cherry-pick --no-commit "${commits[@]}"
           apt-get update
           apt-get install -y --no-install-recommends python3-venv python3-dev cmake clang pkg-config libssl-dev libclang-dev
           python3 -m venv /tmp/packaging
