@@ -416,6 +416,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
         scanner = FileScanner.__new__(FileScanner)
         scanner.file_creation_time_millis = None
         scanner.is_streaming = False
+        scanner.deletion_vectors_enabled = False
         scanner.predicate = predicate
         scanner.partition_key_predicate = None
         scanner.table = _Table()
@@ -501,6 +502,7 @@ class GlobalIndexScalarFallbackTest(unittest.TestCase):
         scanner = FileScanner.__new__(FileScanner)
         scanner.file_creation_time_millis = None
         scanner.is_streaming = False
+        scanner.deletion_vectors_enabled = False
         scanner.predicate = Predicate(
             method="equal", index=0, field="id", literals=[1])
         scanner.partition_key_predicate = None

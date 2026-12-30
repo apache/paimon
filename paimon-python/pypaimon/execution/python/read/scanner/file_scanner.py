@@ -34,6 +34,7 @@ from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
+from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.manifest.schema.manifest_file_meta import ManifestFileMeta
 from pypaimon.execution.python.manifest.simple_stats_evolutions import SimpleStatsEvolutions
@@ -77,6 +78,7 @@ def new_scan_stats() -> ScanStats:
 class _GlobalIndexPlanningResult(NamedTuple):
     indexed_result: GlobalIndexResult
     unindexed_ranges: List[Range]
+    index_entries: Optional[List[IndexManifestEntry]] = None
 
 
 def _row_ranges_from_predicate(predicate: Optional[Predicate]) -> Optional[List]:
@@ -318,15 +320,18 @@ class FileScanner:
             return self.table.table_schema
         return self.table.schema_manager.get_schema(schema_id)
 
-    def _deletion_files_map(self, entries: List[ManifestEntry]) -> Dict[tuple, Dict[str, DeletionFile]]:
+    def _deletion_files_map(
+            self, entries: List[ManifestEntry], index_entries=None) -> Dict[tuple, Dict[str, DeletionFile]]:
         if self.is_streaming or not self.deletion_vectors_enabled:
             return {}
         # Extract unique partition-bucket pairs from file entries
         bucket_files = set()
         for e in entries:
             bucket_files.add((tuple(e.partition.values), e.bucket))
-        snapshot = self._scanned_snapshot if self._scanned_snapshot else self.snapshot_manager.get_latest_snapshot()
-        return self._scan_dv_index(snapshot, bucket_files)
+        if index_entries is None:
+            snapshot = self._scanned_snapshot or self.snapshot_manager.get_latest_snapshot()
+            index_entries = self.table.index_manifest_file_reader().read_snapshot(snapshot)
+        return self._scan_dv_index(index_entries, bucket_files)
 
     def scan(self) -> Plan:
         start_ms = time.time() * 1000
@@ -520,12 +525,15 @@ class FileScanner:
         self._scanned_snapshot = snapshot
         self._scanned_snapshot_id = snapshot.id if snapshot else None
 
+        index_entries = None
         if row_ranges is None and not self.table.options.query_auth_enabled:
             global_index_plan = self._global_index_result \
                 if self._global_index_result is not None \
                 else self._eval_global_index(snapshot)
             if global_index_plan is not None:
                 if isinstance(global_index_plan, _GlobalIndexPlanningResult):
+                    if self._global_index_result is None:
+                        index_entries = global_index_plan.index_entries
                     global_index_result = global_index_plan.indexed_result
                     row_ranges = Range.sort_and_merge_overlap(
                         global_index_result.results().to_range_list()
@@ -586,7 +594,7 @@ class FileScanner:
                 self._schema,
             )
 
-        deletion_files = self._deletion_files_map(entries)
+        deletion_files = self._deletion_files_map(entries, index_entries)
         if defer_creation:
             entries, row_ranges = self._filter_data_evolution_window(entries, deletion_files, row_ranges)
             deletion_files = {key: files for key, files in deletion_files.items() if files}
@@ -624,8 +632,14 @@ class FileScanner:
             DataEvolutionGlobalIndexScanner)
 
         try:
+            # Global indexes and deletion vectors share the same manifest.
+            # Keep the unfiltered entries only for this plan.
+            index_entries = None
+            if snapshot is not None and self.deletion_vectors_enabled:
+                index_entries = self.table.index_manifest_file_reader().read_snapshot(snapshot)
             scanner = DataEvolutionGlobalIndexScanner.create(
                 self.table,
+                index_entries=index_entries,
                 partition_filter=self.partition_key_predicate,
                 predicate=predicate,
                 snapshot=snapshot,
@@ -650,6 +664,7 @@ class FileScanner:
                             evaluation.contributing_field_ids),
                         **coverage_args,
                     ),
+                    index_entries,
                 )
         except Exception as error:
             from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
@@ -993,21 +1008,14 @@ class FileScanner:
                 stats.entries_after_stats += 1
             return kept
 
-    def _scan_dv_index(self, snapshot, buckets: Set[tuple]) -> Dict[tuple, Dict[str, DeletionFile]]:
+    def _scan_dv_index(self, index_entries, buckets: Set[tuple]) -> Dict[tuple, Dict[str, DeletionFile]]:
         """
         Scan deletion vector index from snapshot.
         Returns a map of (partition, bucket) -> {filename -> DeletionFile}
 
         Reference: SnapshotReaderImpl.scanDvIndex() in Java
         """
-        if not snapshot or not snapshot.index_manifest:
-            return {}
-
         result = {}
-
-        # Read index manifest file
-        index_manifest_file = IndexManifestFile(self.table)
-        index_entries = index_manifest_file.read(snapshot.index_manifest)
 
         # Filter by DELETION_VECTORS_INDEX type and requested buckets
         for entry in index_entries:
