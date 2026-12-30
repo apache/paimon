@@ -39,6 +39,14 @@ _UNSAFE_ARROW_FILTER_METHODS = frozenset([
 _MAX_ARROW_FILTER_LEAVES = 256
 
 
+def trim_predicate_by_fields(predicate: Optional[Predicate], fields: List[str]) -> Optional[Predicate]:
+    """Keep file and merge filters in their original layout, without rebinding."""
+    if predicate is None or fields is None:
+        return None
+    return PredicateBuilder.and_predicates([
+        part for part in _split_and(predicate) if predicate_field_names(part).issubset(fields)])
+
+
 def extract_partition_spec_from_predicate(
     predicate: Predicate, partition_keys: List[str]
 ) -> Optional[Dict[str, Union[str, datetime]]]:

@@ -83,10 +83,9 @@ class PythonReadBuilder(ReadBuilder):
         return EpisodeReader
 
     @staticmethod
-    def reader_type(read):
-        from pypaimon.execution.python.read.table_read import PythonTableRead
-        PythonTableRead.configure(read)
-        return PythonTableRead
+    def prepare_read(read):
+        from pypaimon.execution.python.read.table_read import PythonReadState
+        return PythonReadState(read)
 
     @staticmethod
     def _partition_selector(table, selector):
@@ -96,16 +95,15 @@ class PythonReadBuilder(ReadBuilder):
         return ReadBuilder._partition_selector(table, selector)
 
     @staticmethod
-    def configure_scan(scan):
+    def create_scan(scan):
+        from pypaimon.execution.python.read.auth_support import table_query_auth
         from pypaimon.execution.python.read.scan_config import validate_scan_options
         from pypaimon.execution.python.read.table_scan import PythonTableScan
-        from pypaimon.execution.python.read.auth_support import table_query_auth
         validate_scan_options(scan.table)
-        scan._query_auth_fn = table_query_auth(scan.table)
         # A shared ReadBuilder or a direct TableScan can supply a raw spec.
         if isinstance(scan.partition_predicate, dict):
             scan.partition_predicate = PythonReadBuilder._partition_selector(scan.table, scan.partition_predicate)
-        return PythonTableScan
+        return PythonTableScan(scan, table_query_auth(scan.table))
 
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):

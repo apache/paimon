@@ -53,7 +53,7 @@ class _FrameLocator:
             from pypaimon.execution.python.read.reader.format_pyarrow_reader import _DecodedRowGroupCache
             if self._cache is None:
                 self._cache = _DecodedRowGroupCache(64 * 1024 * 1024)
-            read._parquet_row_group_cache = self._cache
+            read._execution._parquet_row_group_cache = self._cache
         return read.to_arrow(splits)
 
     def locate_predicate(self, predicate):

@@ -29,8 +29,7 @@ from pypaimon import Schema
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
-from pypaimon.execution.python.read.push_down import remove_row_id_filter
-from pypaimon.read.push_down_utils import trim_predicate_by_fields
+from pypaimon.execution.python.read.push_down import remove_row_id_filter, trim_predicate_by_fields
 from pypaimon.read.split import Split
 from pypaimon.schema.data_types import AtomicType, DataField
 

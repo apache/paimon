@@ -665,7 +665,7 @@ def test_data_evolution_widened_split_read_aligns_outer_flat_read_type(tmp_path)
     assert len(splits[0].files) == 2
     table_read = read_builder.new_read()
     secret_field = next(field for field in table.fields if field.name == 'secret')
-    widened_read_type = list(table_read._adapter_read_type) + [secret_field]
+    widened_read_type = list(table_read._execution._adapter_read_type) + [secret_field]
 
     split_read = PythonTableRead(table_read)._create_split_read(splits[0], read_type=widened_read_type)
     reader = split_read.create_reader()

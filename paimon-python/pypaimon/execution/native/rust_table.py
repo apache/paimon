@@ -88,18 +88,14 @@ class NativeReadBuilder(ReadBuilder):
         return EpisodeReader
 
     @staticmethod
-    def reader_type(read):
-        from pypaimon_rust import TableType
-        from pypaimon.execution.native.read.table_read import NativeTableRead
-        if read.table.table_type is TableType.OBJECT_TABLE:
-            from pypaimon.schema.data_types import PyarrowFieldParser
-            read._schema_for_read = PyarrowFieldParser.from_paimon_schema
-        return NativeTableRead
+    def prepare_read(read):
+        from pypaimon.execution.native.read.table_read import NativeReadState
+        return NativeReadState(read)
 
     @staticmethod
-    def configure_scan(scan):
+    def create_scan(scan):
         from pypaimon.execution.native.read.plan import NativeTableScan
-        return NativeTableScan
+        return NativeTableScan(scan)
 
     @staticmethod
     def stream_scan(scan, poll_interval_ms, prefetch_enabled, diff_threshold):
