@@ -67,7 +67,7 @@ from pypaimon.catalog.catalog_exception import (BranchAlreadyExistException,
                                                 DefinitionNotExistException,
                                                 TagNotExistException,
                                                 TagAlreadyExistException)
-from pypaimon.schema import data_type_casts as casts
+from pypaimon.execution.python.schema import data_type_casts as casts
 from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.rest.typedef import RESTAuthParameter
@@ -2396,10 +2396,10 @@ class RESTCatalogServer:
         (without catalog loader so rollback goes through local file cleanup),
         and returns a FileStoreTable.
         """
-        from pypaimon.catalog.catalog_environment import CatalogEnvironment
+        from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
         from pypaimon.common.file_io import FileIO
         from pypaimon.common.options.options import Options
-        from pypaimon.table.file_store_table import FileStoreTable
+        from pypaimon.execution.python.file_store_table import FileStoreTable
 
         table_metadata = self._branch_table_metadata(identifier, branch)
         table_schema = table_metadata.schema

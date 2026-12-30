@@ -34,8 +34,8 @@ from pypaimon.read.push_down_utils import (
 )
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.format.format_data_split import FormatDataSplit
-from pypaimon.table.format.format_read_builder import format_arrow_field
-from pypaimon.table.format.format_table import FormatTable, Format
+from pypaimon.execution.python.table.format.format_read_builder import format_arrow_field
+from pypaimon.execution.python.table.format.format_table import FormatTable, Format
 from pypaimon.utils.arrow_utils import cast_arrow
 
 

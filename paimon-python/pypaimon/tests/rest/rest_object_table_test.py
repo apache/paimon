@@ -18,7 +18,7 @@
 import pyarrow as pa
 
 from pypaimon import PaimonVirtualFileSystem, Schema
-from pypaimon.table.object import ObjectTable
+from pypaimon.execution.python.table.object.object_table import ObjectTable
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 
 

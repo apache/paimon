@@ -24,7 +24,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.execution.native.write.native_write import NativeTableWrite
 

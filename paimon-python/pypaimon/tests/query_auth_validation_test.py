@@ -30,7 +30,7 @@ from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.common.options import CoreOptions, Options
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult

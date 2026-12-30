@@ -15,16 +15,6 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.table.object.object_table import ObjectTable
 from pypaimon.table.object.object_split import ObjectSplit
-from pypaimon.table.object.object_read_builder import ObjectReadBuilder
-from pypaimon.table.object.object_table_scan import ObjectTableScan
-from pypaimon.table.object.object_table_read import ObjectTableRead
 
-__all__ = [
-    "ObjectTable",
-    "ObjectSplit",
-    "ObjectReadBuilder",
-    "ObjectTableScan",
-    "ObjectTableRead",
-]
+__all__ = ["ObjectSplit"]

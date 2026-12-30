@@ -23,12 +23,12 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.execution.native.write.commit import NativeTableCommit
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.options.options import Options
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.native.write.native_commit import (
@@ -377,7 +377,7 @@ def test_empty_overwrite_records_java_snapshot(tmp_path, rest_client, case):
 @requires_native
 @pytest.mark.parametrize('mode', ['batch', 'stream'])
 @pytest.mark.parametrize('ignore', [True, False])
-def test_empty_commit_preserves_python_option(
+def test_only_batch_commits_honor_ignore_empty(
         tmp_path, rest_client, mode, ignore):
     table = _table(tmp_path, catalog=rest_client).copy({
         'snapshot.ignore-empty-commit': str(ignore).lower()})
@@ -389,7 +389,7 @@ def test_empty_commit_preserves_python_option(
             else:
                 commit.commit([], 7)
         snapshot = table.snapshot_manager().get_latest_snapshot()
-        if ignore:
+        if mode == 'batch' and ignore:
             assert snapshot is None
         else:
             assert snapshot.commit_identifier == (BATCH_COMMIT_IDENTIFIER if mode == 'batch' else 7)

@@ -38,7 +38,7 @@ from pypaimon.execution.python.rest.rest_exception import (
     ServiceUnavailableException
 )
 from pypaimon.execution.python.rest.typedef import RESTAuthParameter
-from pypaimon.common import user_agent
+from pypaimon.execution.python.common import user_agent
 from pypaimon.common.json_util import JSON
 
 T = TypeVar('T', bound='RESTResponse')

@@ -28,7 +28,7 @@ from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException
 
 from pypaimon.execution.python.rest.client import ExponentialRetry
-from pypaimon.common import user_agent
+from pypaimon.execution.python.common import user_agent
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import CatalogOptions
 from pypaimon.common.json_util import JSON, json_field, json_ignore_field

@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.table.data_evolution_merge_into import WhenMatched, WhenNotMatched, source_col, lit
 
 pytestmark = pytest.mark.execution_defaults

@@ -24,7 +24,7 @@ from typing import Optional, TYPE_CHECKING
 from pypaimon.table.table import Table
 
 if TYPE_CHECKING:
-    from pypaimon.catalog.catalog_environment import CatalogEnvironment
+    from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
     from pypaimon.common.file_io import FileIO
     from pypaimon.common.identifier import Identifier
     from pypaimon.schema.table_schema import TableSchema

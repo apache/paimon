@@ -29,10 +29,10 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.catalog.rust_catalog import RustCatalog, RustCatalogLoader
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog, RustCatalogLoader
 from pypaimon.execution.native.table import _native_table
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.read.plan_resolved_schema_test import _write
 from pypaimon.tests.rest.rest_branch_transport_test import transport_catalog, transport_server  # noqa: F401
 

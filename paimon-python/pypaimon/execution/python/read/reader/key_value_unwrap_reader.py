@@ -17,10 +17,10 @@
 
 from typing import Any, Optional
 
-from pypaimon.read.reader.iface.record_iterator import RecordIterator
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.row.offset_row import OffsetRow
 
 

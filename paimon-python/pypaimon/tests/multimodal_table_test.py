@@ -1910,7 +1910,7 @@ class MultimodalTableTest(unittest.TestCase):
             self.assertEqual(["images/a"], [obj.key for obj in listed])
             self.assertEqual({"owner": "alice"}, listed[0].columns)
             self.assertEqual(4, listed[0].size)
-            self.assertEqual([2, 2], batches)
+            self.assertEqual([1], batches)
             self.assertEqual([True], closed)
 
             batches.clear()
@@ -1931,6 +1931,18 @@ class MultimodalTableTest(unittest.TestCase):
                     self.fail("Expected invalid descriptor")
             self.assertEqual([], store.list_objects(prefix="absent/"))
             self.assertEqual(4, len(closed))
+
+    @pytest.mark.execution_defaults
+    def test_blob_store_string_prefix_with_nulls_and_limit(self):
+        table = self.conn.create_table(
+            "string_keys", schema=_schema({"key": pa.string(), "image": pa.large_binary()}),
+            options=_PARQUET_OPTIONS)
+        table.add([{"key": key, "image": b"body"} for key in ("other", None, "Note", "图/1", "图/2")])
+        store = table.blobs(column="image")
+        self.assertCountEqual([None, "Note"], [obj.key for obj in store.list_objects(prefix="No")])
+        self.assertEqual(["图/1"], [obj.key for obj in store.list_objects(prefix="图/", limit=1)])
+        self.assertEqual(5, len(store.list_objects(prefix="")))
+        self.assertEqual([], store.list_objects(prefix="None/"))
 
     def test_blob_store_list_preserves_non_string_prefix_semantics(self):
         table = self.conn.create_table(
@@ -3864,6 +3876,8 @@ class MultimodalTableTest(unittest.TestCase):
             if started_ray:
                 ray.shutdown()
 
+    @pytest.mark.execution_defaults
+    @unittest.skipIf(ray is None, "requires Ray")
     def test_scan_to_ray_nested_projection_output_names(self):
         obs = self.conn.create_table(
             "ray_nested_obs",
@@ -3876,14 +3890,17 @@ class MultimodalTableTest(unittest.TestCase):
             options=_PARQUET_OPTIONS,
         )
 
-        _, _, visible_columns = (
-            obs.scan()
-            .where("tag = 'keep'")
-            .select(["id", "payload.a"])
-            ._blob_descriptor_query_read_builder()
-        )
+        from types import SimpleNamespace
+        obs.add([{"id": i, "tag": tag, "payload": {"a": i * 3, "b": "b"}, "image": b"x"}
+                 for i, tag in enumerate(("drop", "keep"))])
 
-        self.assertEqual(["id", "payload_a"], visible_columns)
+        def run_tasks(source, **kwargs):
+            rows = [row for task in source.get_read_tasks(1) for block in task() for row in block.to_pylist()]
+            return SimpleNamespace(rows=rows)
+
+        with patch("ray.data.read_datasource", run_tasks):
+            result = obs.scan().where("tag = 'keep'").select(["id", "payload.a"]).to_ray()
+        self.assertEqual([{"id": 1, "payload_a": 3}], result.rows)
 
     def test_fetch_bodies_decodes_descriptor_inline_and_null(self):
         # Cells may be descriptor bytes (incl. -1 read-to-EOF), inline bytes, or null.

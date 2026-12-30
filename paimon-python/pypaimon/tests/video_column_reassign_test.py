@@ -27,7 +27,7 @@ from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFil
 from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
 from pypaimon.schema.data_types import AtomicType
 from pypaimon.schema.schema_change import SchemaChange
-from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
 
 def _publish_reassigned_partition(table, partition_value):

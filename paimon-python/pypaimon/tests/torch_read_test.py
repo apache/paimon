@@ -47,7 +47,7 @@ from pypaimon.read.datasource.torch_dataset import (
     _resolve_distributed_context,
 )
 from pypaimon.read.table_read import TableRead
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 from pypaimon.utils.range import Range
 
 
@@ -724,7 +724,7 @@ class TorchReadTest(unittest.TestCase):
         print(f"✓ Test passed: Successfully read {len(all_user_ids)} rows with correct data")
 
     @parameterized.expand([(True,), (False,)])
-    @patch('pypaimon.common.range_read_session._idle_limit', lambda capacity: 64)
+    @patch('pypaimon.execution.python.common.range_read_session._idle_limit', lambda capacity: 64)
     def test_concurrent_first_range_reads(self, shared):
         from concurrent.futures import ThreadPoolExecutor
         from io import BytesIO

@@ -52,7 +52,7 @@ from pypaimon.data.variant_shredding import (
     is_shredded_variant,
 )
 from pypaimon.execution.python.read.variant_shredding import assemble_shredded_column
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.schema.arrow_schema import parquet_storage_schema
 from pypaimon.schema.data_types import (
     ArrayType,

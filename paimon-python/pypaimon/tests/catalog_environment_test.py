@@ -23,8 +23,8 @@ from pypaimon.execution.python.read.blob_view_lookup import dependency_read_cont
 from pypaimon.execution.python.rest.rest_util import RESTUtil
 from pypaimon.catalog.catalog_context import CatalogContext
 from pypaimon.catalog.catalog_factory import CatalogFactory
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
-from pypaimon.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.python.catalog.filesystem_catalog_loader import FileSystemCatalogLoader
 from pypaimon.execution.python.rest.rest_catalog_loader import RESTCatalogLoader
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
@@ -104,6 +104,26 @@ class CatalogEnvironmentTest(unittest.TestCase):
 
         self.assertEqual(environment.copy(main).snapshot_commit(None).uuid, "loaded-uuid")
         self.assertIsNone(environment.copy(dev).snapshot_commit(None).uuid)
+
+    def test_cache_shared_before_first_read(self):
+        options = {"cache.blob-index.max-size": "2 mb"}
+        context = CatalogContext.create_from_options(options)
+        copy = context.with_options(options)
+        smaller = context.with_options({"cache.blob-index.max-size": "1 mb"})
+        self.assertIs(copy.blob_index_cache, context.blob_index_cache)
+        self.assertIsNot(smaller.blob_index_cache, context.blob_index_cache)
+        self.assertEqual(smaller.blob_index_cache.max_size_bytes, 1024 * 1024)
+
+    def test_catalog_context_restores_legacy_cache(self):
+        import pickle
+        context = CatalogContext.create_from_options({"cache.blob-index.max-size": "2 mb"})
+        cache = context.blob_index_cache
+        legacy = {key: val for key, val in vars(context).items() if not key.startswith('_')}
+        legacy['blob_index_cache'] = cache
+        context.__dict__ = legacy
+        restored = pickle.loads(pickle.dumps(context))
+        self.assertEqual(restored.blob_index_cache.max_size_bytes, 2 * 1024 * 1024)
+        self.assertIs(restored.blob_index_cache, restored.with_options(restored.options).blob_index_cache)
 
     def test_dependency_read_context_for_rest_catalog(self):
         root = Identifier.create("db", "root", branch="dev")
@@ -205,7 +225,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         )
 
     def test_rest_catalog_preserves_context_cache(self):
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 
         context = CatalogContext.create_from_options(Options({
             CatalogOptions.WAREHOUSE.key(): "/tmp/warehouse",
@@ -352,7 +372,7 @@ class CatalogEnvironmentTest(unittest.TestCase):
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (
             BlobInlineConvertReader)
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
 
         class ExternalEnvironment:
             catalog_loader = None
@@ -430,9 +450,9 @@ for module in ('execution.python.rest.api_response', 'catalog.rest.rest_catalog'
 """], cwd=str(Path(__file__).resolve().parents[2]), check=True)
 
     def test_catalog_registry_exposes_classes_and_respects_overrides(self):
-        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
-        from pypaimon.catalog.jdbc_catalog import JdbcCatalog
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.execution.python.catalog.jdbc_catalog import JdbcCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 
         registry = CatalogFactory.CATALOG_REGISTRY
         self.assertIs(registry["filesystem"], FileSystemCatalog)
@@ -463,7 +483,7 @@ for module in ('execution.python.rest.api_response', 'catalog.rest.rest_catalog'
         from pypaimon.catalog.metadata import GetTagResponse, PagedList, Partition
         from pypaimon.catalog.catalog import Catalog
         from pypaimon.catalog.catalog_utils import list_partitions_from_file_system
-        from pypaimon.catalog.filesystem_catalog import FileSystemCatalog
+        from pypaimon.execution.python.catalog.filesystem_catalog import FileSystemCatalog
 
         for cls in (Catalog, FileSystemCatalog):
             self.assertIs(get_type_hints(cls.get_tag)["return"], GetTagResponse)

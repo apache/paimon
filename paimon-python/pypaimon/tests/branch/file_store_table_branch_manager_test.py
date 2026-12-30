@@ -20,11 +20,11 @@ from unittest.mock import MagicMock
 
 from pypaimon.branch.catalog_branch_manager import CatalogBranchManager
 from pypaimon.branch.filesystem_branch_manager import FileSystemBranchManager
-from pypaimon.catalog.catalog_environment import CatalogEnvironment
+from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.catalog.catalog_loader import CatalogLoader
 from pypaimon.common.identifier import Identifier
 from pypaimon.schema.table_schema import TableSchema
-from pypaimon.table.file_store_table import FileStoreTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
 
 
 class MockCatalogLoader(CatalogLoader):

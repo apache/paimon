@@ -172,7 +172,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
         """Commit the metadata-only OVERWRITE produced by row-id reassignment."""
         from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager
         from pypaimon.execution.python.manifest.manifest_list_manager import ManifestListManager
-        from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+        from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         latest = table.snapshot_manager().get_latest_snapshot()
         manifest_file = ManifestFileManager(table)
@@ -2459,7 +2459,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
     def test_self_merge_rejects_concurrent_row_id_reassignment(self):
         self._use_python_commit_hooks()
-        from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+        from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         schema = pa.schema([
             ('id', pa.int32()),
@@ -4437,7 +4437,7 @@ class RayDataEvolutionMergeIntoTest(unittest.TestCase):
 
 @contextmanager
 def _denied_merge(catalog, table, policy):
-    from pypaimon.catalog.rust_catalog import RustCatalog
+    from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 
     if isinstance(catalog, RustCatalog):
         expected = ValueError if policy == 'denied' else NotImplementedError

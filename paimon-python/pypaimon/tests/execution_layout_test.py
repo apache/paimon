@@ -56,7 +56,7 @@ modules = [
     'pypaimon.table.system.system_table_read', 'pypaimon.table.system.system_table_scan',
     'pypaimon.manifest.reader', 'pypaimon.manifest.schema.manifest_entry',
     'pypaimon.catalog.catalog_utils', 'pypaimon.catalog.catalog_factory',
-    'pypaimon.catalog.filesystem_catalog_loader', 'pypaimon.catalog.metadata',
+    'pypaimon.catalog.catalog_context', 'pypaimon.catalog.metadata',
     'pypaimon.multimodal.query', 'pypaimon.multimodal.temporal',
     'pypaimon.table.source.deletion_file', 'pypaimon.index.deletion_vector_meta',
     'pypaimon.index.index_file_meta',
@@ -65,13 +65,13 @@ modules = [
     'pypaimon.tag.tag_manager', 'pypaimon.consumer.consumer_manager',
     'pypaimon.changelog.changelog_manager', 'pypaimon.branch.filesystem_branch_manager',
     'pypaimon.snapshot.time_travel_util',
-    'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_type_casts',
+    'pypaimon.schema.arrow_schema', 'pypaimon.schema.data_types',
     'pypaimon.schema.schema_manager', 'pypaimon.utils.file_store_path_factory',
     'pypaimon.common.predicate_json_parser',
-    'pypaimon.common.transform_schema', 'pypaimon.common.arrow_predicate',
+    'pypaimon.common.predicate',
     'pypaimon.common.external_path_provider',
-    'pypaimon.common.uri_reader', 'pypaimon.common.blob_index_cache',
-    'pypaimon.common.delta_varint_compressor', 'pypaimon.common.file_io',
+    'pypaimon.common.uri_reader', 'pypaimon.table.format',
+    'pypaimon.table.object', 'pypaimon.common.file_io',
 ]
 from pypaimon.table.system.system_table_loader import SYSTEM_TABLES
 modules.extend('pypaimon.table.system.' + name + '_table' for name in SYSTEM_TABLES)
@@ -93,3 +93,35 @@ assert not any(name == 'pypaimon.execution' or name.startswith('pypaimon.executi
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_snapshot_loader_annotation_resolves():
+    from typing import Optional, get_type_hints
+
+    from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
+    from pypaimon.execution.python.snapshot_manager import SnapshotManager
+
+    assert get_type_hints(SnapshotManager.__init__)['snapshot_loader'] == Optional[SnapshotLoader]
+
+
+@pytest.mark.execution_defaults
+def test_restored_stream_commit_publishes_empty_checkpoints(tmp_path):
+    import pickle
+    import pyarrow as pa
+    from pypaimon import CatalogFactory, Schema
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': False})
+    catalog.create_database('db', True)
+    catalog.create_table('db.t', Schema.from_pyarrow_schema(pa.schema([('id', pa.int32())])), False)
+    table = catalog.get_table('db.t')
+    commit = table.new_stream_write_builder().new_commit()
+    try:
+        commit.commit([], 1)
+        restored = pickle.loads(pickle.dumps(commit))
+    finally:
+        commit.close()
+    try:
+        restored.commit([], 2)
+        assert table.snapshot_manager().get_latest_snapshot().commit_identifier == 2
+    finally:
+        restored.close()

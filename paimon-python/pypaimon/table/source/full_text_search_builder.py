@@ -96,24 +96,11 @@ class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
         return self
 
     def new_full_text_scan(self) -> FullTextScan:
-        search = self._table._search
-        self._primary_key_full_text_definition()
-        return search.new_full_text_scan(self)
+        return self._table._search.new_full_text_scan(self)
 
     def new_full_text_read(self) -> FullTextRead:
         search = self._table._search
         self._validate_limit()
-        if self._filter is not None and not self._table.options.data_evolution_enabled():
-            raise NotImplementedError("Full-text row filters require a data-evolution table.")
-        definition = self._primary_key_full_text_definition()
-        if definition is not None:
-            from pypaimon.common.options.core_options import GlobalIndexSearchMode
-            mode = self._table.options.full_text_index_search_mode()
-            if mode != GlobalIndexSearchMode.FAST:
-                raise NotImplementedError(
-                    "Primary-key full-text search only supports the FAST "
-                    "full-text index search mode; FULL and DETAIL require "
-                    "merge-aware logical-row fallback.")
         return search.new_full_text_read(self)
 
     def _text_columns(self):
@@ -137,5 +124,10 @@ class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
         for definition in PrimaryKeyIndexDefinitions.from_fields(self._table.fields, core).definitions:
             if (definition.family == PrimaryKeyIndexFamily.FULL_TEXT
                     and definition.field_id == text_column.id):
+                # Check the original fields before folding NULL comparisons
+                # can turn a mixed predicate into a partition-only predicate.
+                if self._filter is not None:
+                    raise NotImplementedError(
+                        "Primary-key full-text search does not support non-partition filters yet.")
                 return definition
         return None

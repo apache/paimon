@@ -31,7 +31,7 @@ from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
     remove_dropped_directive_options)
-from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
+from pypaimon.execution.python.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
                                         VectorType, contains_decimal256,
@@ -39,7 +39,7 @@ from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, Da
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
-from pypaimon.schema.default_value import validate_default_value
+from pypaimon.execution.python.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            RenameColumn, SchemaChange,
                                            SetOption, UpdateColumnComment,

@@ -18,11 +18,14 @@
 """Python range scheduling and file format conversions."""
 
 import logging
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import List, Optional
 
 import pyarrow
 
-from pypaimon.common.file_io import FileIO, _coalesce_ranges, pread, supports_pread
+from pypaimon.common.file_io import FileIO, _coalesce_ranges, create_temp_path, pread, supports_pread
+from pypaimon.common.options import Options
 
 _LOG = logging.getLogger(__name__)
 _RANGE_REQUEST_WEIGHT = 1 << 20
@@ -352,3 +355,70 @@ def _cast_time_columns_for_orc(data):
         for f in data.schema
     ])
     return pyarrow.table(columns, schema=orc_schema)
+
+
+def normalize_naive_datetimes(value):
+    """Recursively attach UTC to naive datetimes, including ones nested inside
+    ROW (dict) and ARRAY/MAP (list/tuple) values.
+
+    fastavro converts a naive datetime using the host timezone, which corrupts
+    the stored instant on a non-UTC host; Paimon timestamps are UTC-based. The
+    Avro ``write_avro`` paths must normalize nested timestamps, not just
+    top-level column values, so a naive datetime inside a struct or list is not
+    written shifted by the host offset.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+    if isinstance(value, dict):
+        return {key: normalize_naive_datetimes(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(normalize_naive_datetimes(val) for val in value)
+    return value
+
+
+def try_to_write_atomic(self, path: str, content: str) -> bool:
+    if self.exists(path):
+        if self.is_dir(path):
+            return False
+
+    temp_path = create_temp_path(path)
+    success = False
+    try:
+        self.write_file(temp_path, content, False)
+        success = self.rename(temp_path, path)
+    finally:
+        if not success:
+            self.delete_quietly(temp_path)
+    return success
+
+
+def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
+    if not overwrite and self.exists(target_path):
+        raise FileExistsError(f"Target file {target_path} already exists and overwrite=False")
+
+    target_str = self.to_filesystem_path(target_path)
+    target_parent = Path(target_str).parent
+
+    if str(target_parent) and not self.exists(str(target_parent)):
+        self.mkdirs(str(target_parent))
+
+    with self.new_input_stream(source_path) as input_stream:
+        with self.new_output_stream(target_path) as output_stream:
+            output_stream.write(input_stream.read())
+
+
+def _resolve_coalesce_limits(self):
+    from pypaimon.common.options.config import FileIOOptions
+    properties = getattr(self, "properties", None)
+    if not isinstance(properties, Options):
+        properties = Options({})
+    lane_limit = properties.get(FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH)
+    if lane_limit < 1:
+        raise ValueError("file-io.read-coalesce.max-lanes-per-path must be positive")
+    return (
+        properties.get(FileIOOptions.READ_COALESCE_MAX_GAP).get_bytes(),
+        properties.get(FileIOOptions.READ_COALESCE_MAX_BLOCK).get_bytes(),
+        lane_limit,
+    )

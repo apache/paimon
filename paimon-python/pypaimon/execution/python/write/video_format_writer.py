@@ -17,9 +17,9 @@
 
 import struct
 
-from pypaimon.common.mp4_moov import MoovLocator
+from pypaimon.execution.python.common.mp4_moov import MoovLocator
 
-from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.schema.data_types import is_blob_type
 from pypaimon.table.row.blob import (
     Blob,

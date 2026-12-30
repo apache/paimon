@@ -169,7 +169,7 @@ class HdfsNativeFileIOInitTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def _make(self, path, props=None):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         return HdfsNativeFileIO(path, Options(props or {}))
 
     def test_constructs_client_with_url(self):
@@ -340,7 +340,7 @@ class HdfsNativeFileIOOpsTest(unittest.TestCase):
         self._fake, self._client_cls, self._wo_cls = _install_fake_hdfs_native()
         self._mock_client = MagicMock(name="ClientInstance")
         self._client_cls.return_value = self._mock_client
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         self.fio = HdfsNativeFileIO("hdfs://ns/", Options({}))
 
     def tearDown(self):
@@ -431,7 +431,7 @@ class HdfsNativeAdaptersTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def test_writer_adapter_tracks_position_and_closes_once(self):
-        from pypaimon.filesystem.hdfs_native_file_io import _HdfsWriterAdapter
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsWriterAdapter
         fw = MagicMock()
         fw.write.side_effect = lambda buf: len(buf)
         adapter = _HdfsWriterAdapter(fw)
@@ -443,7 +443,7 @@ class HdfsNativeAdaptersTest(unittest.TestCase):
         fw.close.assert_called_once()
 
     def test_reader_adapter_seek_and_read(self):
-        from pypaimon.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
         fr = MagicMock()
         fr.tell.side_effect = [20, 30]
         fr.read.return_value = b"x" * 10
@@ -456,7 +456,7 @@ class HdfsNativeAdaptersTest(unittest.TestCase):
         self.assertEqual(adapter.tell(), 30)
 
     def test_reader_adapter_read_negative_reads_all(self):
-        from pypaimon.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
         fr = MagicMock()
         fr.read.return_value = b"all-content"
         adapter = _HdfsReaderAdapter(fr)
@@ -464,7 +464,7 @@ class HdfsNativeAdaptersTest(unittest.TestCase):
         fr.read.assert_called_once_with(-1)
 
     def test_reader_adapter_close_releases_underlying(self):
-        from pypaimon.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
         fr = MagicMock()
         adapter = _HdfsReaderAdapter(fr)
         adapter.close()
@@ -490,7 +490,7 @@ class ViewFsFallbackTest(unittest.TestCase):
 
     def setUp(self):
         _install_fake_hdfs_native()
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         self.Fio = HdfsNativeFileIO
 
     def tearDown(self):
@@ -624,7 +624,7 @@ class ToFilesystemPathTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def _make(self, root):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         return HdfsNativeFileIO(root, Options({}))
 
     def test_viewfs_uri_same_cluster_returns_path(self):
@@ -673,7 +673,7 @@ class ToFilesystemPathTest(unittest.TestCase):
         )
 
     def test_exists_passes_path_only_to_client(self):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         fio = HdfsNativeFileIO("viewfs://cluster1/", Options({}))
         client = sys.modules["hdfs_native"].Client.return_value
         client.get_file_info.return_value = MagicMock(
@@ -698,7 +698,7 @@ class FilesystemPropertyTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def _make(self, root, props=None, xml_entries=None):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         if xml_entries:
             d = tempfile.mkdtemp()
             self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
@@ -786,11 +786,11 @@ class PickleTest(unittest.TestCase):
         _uninstall_fake_hdfs_native()
 
     def _make(self, path, props=None):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         return HdfsNativeFileIO(path, Options(props or {}))
 
     def test_reduce_returns_class_and_args(self):
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         fio = self._make("viewfs://cluster1/some/sub/path",
                          {"dfs.nameservices": "ns1"})
         cls, args = fio.__reduce__()
@@ -834,7 +834,7 @@ class PickleTest(unittest.TestCase):
         # Roundtrip via the highest pickle protocol.
         blob = pickle.dumps(fio, protocol=pickle.HIGHEST_PROTOCOL)
         restored = pickle.loads(blob)
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         self.assertIsInstance(restored, HdfsNativeFileIO)
         self.assertEqual(restored.properties.to_map(),
                          {"dfs.foo": "bar", "fs.viewfs.x": "y"})
@@ -866,7 +866,7 @@ class HdfsNativeWriteFormatTest(unittest.TestCase):
     def setUp(self):
         self._fake, self._client_cls, _ = _install_fake_hdfs_native()
         self._client_cls.return_value = MagicMock(name="ClientInstance")
-        from pypaimon.filesystem.hdfs_native_file_io import HdfsNativeFileIO
+        from pypaimon.execution.python.filesystem.hdfs_native_file_io import HdfsNativeFileIO
         self.fio = HdfsNativeFileIO("hdfs://ns/", Options({}))
 
     def tearDown(self):

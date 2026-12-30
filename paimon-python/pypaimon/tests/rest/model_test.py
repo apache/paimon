@@ -42,7 +42,7 @@ from pypaimon.catalog.model import (
     ModelField,
     ProviderModelDefinition,
 )
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 

@@ -64,11 +64,16 @@ pypaimon/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
     python/
-      catalog/                  Filesystem and REST catalog implementations
+      catalog/                  Filesystem, JDBC and REST catalogs and loaders
+      common/                   Range reads, blob index cache and transform schema
+      schema/                   Type casts and field defaults
+      snapshot/                 Snapshot loaders, time travel and publication
+      table/                    Format, Object and Iceberg tables and rollback
+      partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
-      read/                     File scanners/readers and merge execution
+      read/                     File scanners, readers, predicate evaluation and merge execution
         search/                 Vector/text/hybrid search, hit selection and batch lookup
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
@@ -92,6 +97,10 @@ pypaimon/
 
 ## Public APIs and dependencies
 
+Use `CatalogFactory` and table builders to select a backend. Tests of concrete
+implementations import them from `pypaimon.execution.python` or
+`pypaimon.execution.native`. Shared models can be used without loading either backend.
+
 Corresponding Paimon APIs keep configuration, validation and explicit delegation;
 they do not inherit either backend. Documented public method signatures, defaults, class
 paths and supported subclass/instance hooks remain stable. Shared input/result
@@ -101,8 +110,7 @@ The factory selects the built-in filesystem or REST catalog before importing
 its concrete implementation. Both backends share filesystem paths, system
 table routing, REST response conversion and error mapping. Each backend owns
 its table construction, partition operations and external schema resolution.
-Explicit imports of the existing catalog classes remain available. JDBC and
-custom catalog registrations keep their own constructors.
+JDBC and custom catalog registrations keep their own constructors.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK

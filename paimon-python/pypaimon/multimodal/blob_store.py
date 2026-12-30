@@ -22,10 +22,12 @@ from datetime import timedelta
 from typing import BinaryIO, Dict, Iterable, List, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
+import pyarrow as pa
+
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.common.uri_utils import table_relative_path
-from pypaimon.schema.data_types import is_blob_type
+from pypaimon.schema.data_types import PyarrowFieldParser, is_blob_type
 from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
@@ -241,9 +243,18 @@ class BlobStore:
         read_table = self._raw_table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
         read_builder = read_table.new_read_builder().with_projection(
             self._projection(True, columns))
-        # A prefix filters the exposed key's string representation, including
-        # non-string keys. Only push the limit when every row is a match.
-        if limit is not None and prefix is None:
+        if prefix:
+            key_type = PyarrowFieldParser.from_paimon_type(read_table.field_dict[self.key_column].type)
+            if pa.types.is_string(key_type) or pa.types.is_large_string(key_type):
+                builder = PredicateBuilder(read_table.fields)
+                predicate = builder.startswith(self.key_column, prefix)
+                # Object keys expose str(None) for null values.
+                if "None".startswith(prefix):
+                    predicate = builder.or_predicates([predicate, builder.is_null(self.key_column)])
+                read_builder = read_builder.with_filter(predicate)
+                prefix = None
+        # Non-string keys still need Python's string conversion before limiting.
+        if limit is not None and not prefix:
             read_builder = read_builder.with_limit(limit)
         reader = read_builder.new_read()._to_managed_arrow_batch_reader(
             read_builder.new_scan().plan())
@@ -254,7 +265,7 @@ class BlobStore:
                 for values in zip(*data.values()):
                     row = dict(zip(data, values))
                     key = row[self.key_column]
-                    if prefix is not None and not str(key).startswith(prefix):
+                    if prefix and not str(key).startswith(prefix):
                         continue
                     objects.append(self._row_to_info(row))
                     if limit is not None and len(objects) >= limit:

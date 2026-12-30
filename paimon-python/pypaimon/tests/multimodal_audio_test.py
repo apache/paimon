@@ -317,7 +317,7 @@ def test_audio_storage_identity(tmp_path, cache_size):
 
 
 def test_audio_hdfs():
-    from pypaimon.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
+    from pypaimon.execution.python.filesystem.hdfs_native_file_io import _HdfsReaderAdapter
 
     wav = _wav(np.arange(4))
 

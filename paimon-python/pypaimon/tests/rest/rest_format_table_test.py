@@ -23,7 +23,7 @@ from parameterized import parameterized
 
 from pypaimon import Schema
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.table.format import FormatTable
+from pypaimon.execution.python.table.format.format_table import FormatTable
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.rest.rest_base_test import RESTBaseTest
 

@@ -23,7 +23,7 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.options import Options
 from pypaimon.common.options.config import OssOptions
-from pypaimon.filesystem.oss_file_io import OssFileIO
+from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 
 
 class OSSFileIOTest(unittest.TestCase):

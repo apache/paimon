@@ -34,7 +34,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
     from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
         is_supported_scalar_index,
     )
-    from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+    from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
     from pypaimon.index.index_file_handler import IndexFileHandler
     from pypaimon.read.push_down_utils import trim_and_transform_predicate
 

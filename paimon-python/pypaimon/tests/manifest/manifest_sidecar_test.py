@@ -32,7 +32,7 @@ from unittest.mock import Mock, call, patch
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
-from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.execution.python.manifest import manifest_file_manager, manifest_sidecar
 from pypaimon.execution.python.manifest.manifest_sidecar import (

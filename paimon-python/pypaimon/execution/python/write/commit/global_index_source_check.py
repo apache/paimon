@@ -18,7 +18,7 @@
 
 from collections import defaultdict
 
-from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
 from pypaimon.utils.range import Range
 
 

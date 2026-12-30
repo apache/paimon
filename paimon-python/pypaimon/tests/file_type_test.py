@@ -20,7 +20,7 @@
 
 import unittest
 
-from pypaimon.utils.file_type import FileType
+from pypaimon.execution.python.utils.file_type import FileType
 
 
 class FileTypeClassifyTest(unittest.TestCase):
@@ -199,7 +199,7 @@ class FileTypeParseWhitelistTest(unittest.TestCase):
         self.assertEqual(set(), FileType.parse_whitelist(""))
 
     def test_unknown_value_warns(self):
-        with self.assertLogs("pypaimon.utils.file_type", level="WARNING") as logs:
+        with self.assertLogs("pypaimon.execution.python.utils.file_type", level="WARNING") as logs:
             self.assertEqual({FileType.META}, FileType.parse_whitelist("meta,bogus"))
         self.assertEqual(1, len(logs.output))
         self.assertIn("'bogus'", logs.output[0])

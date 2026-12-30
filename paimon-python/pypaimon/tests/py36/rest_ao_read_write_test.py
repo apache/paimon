@@ -32,7 +32,7 @@ from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options import Options
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.manifest.manifest_file_manager import ManifestFileManager

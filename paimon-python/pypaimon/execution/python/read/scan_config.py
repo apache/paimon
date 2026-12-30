@@ -142,7 +142,7 @@ def _parse_incremental_timestamp_window(value):
 
 def validate_scan_options(table):
     """Validate public scan inputs without opening snapshot metadata."""
-    from pypaimon.snapshot.time_travel_util import SCAN_KEYS, resolve_time_travel_options
+    from pypaimon.execution.python.snapshot.time_travel_util import SCAN_KEYS, resolve_time_travel_options
 
     _validate_scan_mode(table)
     options = table.options.options

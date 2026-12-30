@@ -19,8 +19,6 @@ import logging
 import os
 import uuid
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import pyarrow.fs as pafs
@@ -44,24 +42,8 @@ def _is_local_path(path):
 
 
 def normalize_naive_datetimes(value):
-    """Recursively attach UTC to naive datetimes, including ones nested inside
-    ROW (dict) and ARRAY/MAP (list/tuple) values.
-
-    fastavro converts a naive datetime using the host timezone, which corrupts
-    the stored instant on a non-UTC host; Paimon timestamps are UTC-based. The
-    Avro ``write_avro`` paths must normalize nested timestamps, not just
-    top-level column values, so a naive datetime inside a struct or list is not
-    written shifted by the host offset.
-    """
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
-    if isinstance(value, dict):
-        return {key: normalize_naive_datetimes(val) for key, val in value.items()}
-    if isinstance(value, (list, tuple)):
-        return type(value)(normalize_naive_datetimes(val) for val in value)
-    return value
+    from pypaimon.execution.python.file_io import normalize_naive_datetimes as normalize
+    return normalize(value)
 
 
 def supports_pread(stream) -> bool:
@@ -264,18 +246,8 @@ class FileIO(ABC):
             return_views=True)
 
     def _resolve_coalesce_limits(self):
-        from pypaimon.common.options.config import FileIOOptions
-        properties = getattr(self, "properties", None)
-        if not isinstance(properties, Options):
-            properties = Options({})
-        lane_limit = properties.get(FileIOOptions.READ_COALESCE_MAX_LANES_PER_PATH)
-        if lane_limit < 1:
-            raise ValueError("file-io.read-coalesce.max-lanes-per-path must be positive")
-        return (
-            properties.get(FileIOOptions.READ_COALESCE_MAX_GAP).get_bytes(),
-            properties.get(FileIOOptions.READ_COALESCE_MAX_BLOCK).get_bytes(),
-            lane_limit,
-        )
+        from pypaimon.execution.python.file_io import _resolve_coalesce_limits
+        return _resolve_coalesce_limits(self)
 
     def _open_blob(self, descriptor, table_root=None):
         from pypaimon.multimodal.blob_store import _resolve_blob_ref
@@ -303,19 +275,8 @@ class FileIO(ABC):
             return input_stream.read().decode('utf-8')
 
     def try_to_write_atomic(self, path: str, content: str) -> bool:
-        if self.exists(path):
-            if self.is_dir(path):
-                return False
-
-        temp_path = create_temp_path(path)
-        success = False
-        try:
-            self.write_file(temp_path, content, False)
-            success = self.rename(temp_path, path)
-        finally:
-            if not success:
-                self.delete_quietly(temp_path)
-        return success
+        from pypaimon.execution.python.file_io import try_to_write_atomic
+        return try_to_write_atomic(self, path, content)
 
     def write_file(self, path: str, content: str, overwrite: bool = False):
         if not overwrite and self.exists(path):
@@ -329,18 +290,8 @@ class FileIO(ABC):
             output_stream.write(content.encode('utf-8'))
 
     def copy_file(self, source_path: str, target_path: str, overwrite: bool = False):
-        if not overwrite and self.exists(target_path):
-            raise FileExistsError(f"Target file {target_path} already exists and overwrite=False")
-
-        target_str = self.to_filesystem_path(target_path)
-        target_parent = Path(target_str).parent
-
-        if str(target_parent) and not self.exists(str(target_parent)):
-            self.mkdirs(str(target_parent))
-
-        with self.new_input_stream(source_path) as input_stream:
-            with self.new_output_stream(target_path) as output_stream:
-                output_stream.write(input_stream.read())
+        from pypaimon.execution.python.file_io import copy_file
+        return copy_file(self, source_path, target_path, overwrite)
 
     def copy_files(self, source_directory: str, target_directory: str, overwrite: bool = False):
         file_infos = self.list_status(source_directory)

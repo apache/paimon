@@ -31,19 +31,20 @@ import pyarrow.dataset as ds
 from dateutil.tz import gettz
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.predicate import AlwaysFalse, AlwaysTrue, Predicate
+from pypaimon.common.predicate import Predicate
+from pypaimon.execution.python.read.predicate import TESTERS, AlwaysFalse, AlwaysTrue
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.row.binary_row import BinaryRow
 from pypaimon.table.row.generic_row import GenericRow, GenericRowDeserializer, GenericRowSerializer
 from pypaimon.table.row.offset_row import OffsetRow
-from pypaimon.table.row.projected_row import ProjectedRow
+from pypaimon.execution.python.table.row.projected_row import ProjectedRow
 
 
 def _filter_array(predicate, column):
     from pypaimon.execution.python.read.reader.filter_record_batch_reader import FilterRecordBatchReader
-    from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+    from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
 
     batch = pa.RecordBatch.from_arrays([pa.array(range(len(column))), column], names=['id', predicate.field])
     reader = FilterRecordBatchReader(EmptyRecordBatchReader(), predicate)
@@ -144,7 +145,7 @@ def test_constant_predicate(value):
     from pypaimon.read.push_down_utils import predicate_field_names
 
     pred = PredicateBuilder.always_true() if value else PredicateBuilder.always_false()
-    assert isinstance(Predicate.testers[pred.method], AlwaysTrue if value else AlwaysFalse)
+    assert isinstance(TESTERS[pred.method], AlwaysTrue if value else AlwaysFalse)
     assert predicate_field_names(pred) == set()
     assert pred.test(GenericRow([], [])) is value
     assert pred.test_by_simple_stats(SimpleStats.empty_stats(), 3) is value

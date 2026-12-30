@@ -28,7 +28,7 @@ import pytest
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.filesystem.caching_file_io import CachingFileIO
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.read.reader.format_avro_reader import FormatAvroReader
 from pypaimon.execution.python.read.reader.format_mosaic_reader import FormatMosaicReader

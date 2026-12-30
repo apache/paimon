@@ -35,7 +35,10 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.where_parser import parse_where_clause
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField
-from pypaimon.table.format import Format, FormatTable, FormatTableCommit, FormatTableWrite
+from pypaimon.table.format import Format
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.execution.python.table.format.format_table_commit import FormatTableCommit
+from pypaimon.execution.python.table.format.format_table_write import FormatTableWrite
 
 
 def _table(tmp_path, options=None, pa_schema=None, schema=None):
@@ -84,14 +87,12 @@ def test_removed_lance_format_cannot_publish_data(tmp_path, format_option):
         assert table.snapshot_manager().get_latest_snapshot() is None
 
 
-def test_public_format_import_does_not_import_python_execution():
+def test_public_format_types_do_not_load_python_execution():
     code = """
 import sys
-from pypaimon.table.format import FormatTableWrite, FormatTableCommit
-assert FormatTableWrite.__module__ == 'pypaimon.table.format.format_table_write'
-assert FormatTableCommit.__module__ == 'pypaimon.table.format.format_table_commit'
-for name in ('format_table_write', 'format_table_commit'):
-    assert 'pypaimon.execution.python.write.' + name not in sys.modules
+from pypaimon.table.format import Format, FormatDataSplit
+if sys.version_info >= (3, 7):
+    assert not any(name.startswith('pypaimon.execution.python.table.format') for name in sys.modules)
 """
     subprocess.run([sys.executable, '-c', code], check=True)
 

@@ -98,6 +98,12 @@ class _NativeSplits:
     def captured_plan(self, snapshot_id):
         return self.native if self.native.snapshot_id() == snapshot_id else None
 
+    def explain_splits(self):
+        # All native splits have file metadata, including format and object
+        # splits whose public reader types expose only a path or location.
+        from pypaimon.execution.native.read.split_adapter import from_native_split
+        return (from_native_split(self.table, split) for split in self.native.splits())
+
     def __call__(self):
         from pypaimon_rust import TableType
         from pypaimon.execution.native.read.split_adapter import from_native_split

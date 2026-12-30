@@ -17,7 +17,7 @@
 
 """Distributed native planning must preserve assignment before reader limits."""
 
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import tempfile
