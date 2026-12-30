@@ -40,10 +40,7 @@ from pypaimon.schema.data_types import DataField
 from pypaimon.read.plan import Plan
 from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields, remove_row_id_filter
 from pypaimon.read.push_down_utils import (
-    predicate_field_names,
-    predicate_for_physical_fields,
-    predicate_matches_physical_names,
-    trim_and_transform_predicate)
+    bind_key_predicate, predicate_field_names, predicate_for_physical_fields, predicate_matches_physical_names)
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.scan_request import (
     normalize_row_ranges, validate_chunk_shuffle,
@@ -68,6 +65,12 @@ from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
+
+
+def new_scan_stats() -> ScanStats:
+    """Only Python tracks partition and bucket identities during manifest filtering."""
+    return ScanStats(partition_keys_before=set(), partition_keys_after=set(),
+                     buckets_seen=set(), buckets_after_pruning=set())
 
 
 class _GlobalIndexPlanningResult(NamedTuple):
@@ -294,9 +297,9 @@ class FileScanner:
             remove_row_id_filter(physical) if row_ranges is not None else physical)
         self.predicate_for_stats = exclude_predicate_with_fields(
             self.predicate_for_stats, SpecialFields.SYSTEM_FIELD_NAMES | set(self.table.partition_keys))
-        self.primary_key_predicate = trim_and_transform_predicate(
+        self.primary_key_predicate = bind_key_predicate(
             physical, self.table.trimmed_primary_keys)
-        self.partition_key_predicate = trim_and_transform_predicate(
+        self.partition_key_predicate = bind_key_predicate(
             self._partition_predicate if self._explicit_partition_filter else physical, self.table.partition_keys)
         self._bucket_selector = self._init_bucket_selector()
 
@@ -759,7 +762,7 @@ class FileScanner:
         manifest reads. Restore ordinary planning even when a hook fails.
         """
         previous = self.scan_stats
-        self.scan_stats = stats = ScanStats()
+        self.scan_stats = stats = new_scan_stats()
         try:
             plan = self.scan()
             plan._scan_stats = stats

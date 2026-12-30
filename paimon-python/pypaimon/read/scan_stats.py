@@ -15,20 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass, field
+from copy import copy
+from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Set, Tuple
 
 
 @dataclass
 class ScanStats:
-    """Counters accumulated by :class:`FileScanner` when it is asked to
-    track stats for ``ReadBuilder.explain()``.
-
-    The scanner mutates these counters in place; consumers should treat
-    instances as immutable once the scan returns. Default factory values
-    keep the dataclass usable both as a blank "no tracking" sentinel and
-    as a live accumulator.
-    """
+    """Statistics from a single planning pass. Unavailable measurements are None."""
 
     manifest_files_total: int = 0
     manifest_files_after_partition: int = 0
@@ -46,12 +40,19 @@ class ScanStats:
 
     # Identity sets are Python-scanner bookkeeping. Native returns counters
     # without transporting partition values back across the language boundary.
-    partition_keys_before: Optional[Set[Tuple]] = field(default_factory=set)
-    partition_keys_after: Optional[Set[Tuple]] = field(default_factory=set)
+    partition_keys_before: Optional[Set[Tuple]] = None
+    partition_keys_after: Optional[Set[Tuple]] = None
 
-    buckets_seen: Optional[Set[Tuple[Tuple, int]]] = field(default_factory=set)
-    buckets_after_pruning: Optional[Set[Tuple[Tuple, int]]] = field(default_factory=set)
+    buckets_seen: Optional[Set[Tuple[Tuple, int]]] = None
+    buckets_after_pruning: Optional[Set[Tuple[Tuple, int]]] = None
     native_planned: bool = False
     # Native counters describe actual planning work; skipped metadata is not decoded
     # to reconstruct the Python scanner's before/after funnel.
     planning_counters: Optional[Dict[str, Any]] = None
+
+    def _snapshot(self):
+        return replace(self, planning_counters=copy(self.planning_counters))
+
+    def _for_splits(self, plan):
+        """The Python scanner reports the work performed by the original scan."""
+        return self

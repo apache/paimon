@@ -149,8 +149,8 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan.stats().planning_counters['planned_data_file_bytes'], 100)
 
     def test_selected_plan_preserves_work_and_saturates_unknown_sizes(self):
-        from pypaimon.read.scan_stats import ScanStats
-        counters = ScanStats(native_planned=True, planning_counters={'limit': 1})
+        from pypaimon.execution.native.read.plan import NativeScanStats
+        counters = NativeScanStats(native_planned=True, planning_counters={'limit': 1})
         counters.planning_counters.update(
             manifest_entries_read=10, split_candidates_built=5, splits_before_limit=5)
         maximum = 2 ** 63 - 1
@@ -164,6 +164,7 @@ class PlanTest(unittest.TestCase):
         self.assertIs(plan.stats(), stats)
         convert.assert_called_once()
         actual = stats.planning_counters
+        self.assertNotIn('final_files', counters.planning_counters)
         self.assertEqual(actual['manifest_entries_read'], 10)
         self.assertEqual(actual['split_candidates_built'], 5)
         self.assertEqual(actual['splits_before_limit'], 5)
@@ -172,7 +173,7 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(actual['final_files'], 4)
         self.assertEqual(actual['planned_data_file_bytes'], 2 ** 64 - 1)
         self.assertEqual(actual['limit'], 1)
-        empty = ScanStats(native_planned=True, planning_counters={'limit': 0})
+        empty = NativeScanStats(native_planned=True, planning_counters={'limit': 0})
         zero = Plan([], 7, _scan_stats=lambda: empty)
         self.assertEqual(zero.stats().planning_counters['limit'], 0)
 

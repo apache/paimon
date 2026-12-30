@@ -121,12 +121,9 @@ class _FakeTable:
 def _make_scan(auth_result, read_type, table):
     scan = TableScan.__new__(TableScan)
     scan._execution = PythonTableScan(scan, lambda select: auth_result)
-    scan.predicate = None
-    scan.partition_predicate = None
     table.identifier = "db.t"
     scan._read_type = read_type
     scan.table = table
-    scan.limit = None
     scan._file_scanner = None
     scan._scan_configuration = ScanRequest()
     return scan
@@ -135,7 +132,6 @@ def _make_scan(auth_result, read_type, table):
 def _make_read(table, read_type, nested_name_paths=None):
     from pypaimon.execution.python.read.table_read import PythonTableRead
     read = TableRead.__new__(TableRead)
-    read._reader_type = PythonTableRead
     read.table = table
     read.read_type = read_type
     read.predicate = None
@@ -148,7 +144,9 @@ def _make_read(table, read_type, nested_name_paths=None):
     if nested_name_paths:
         from pypaimon.read.read_type import OutputProjection
         read.output_projection = OutputProjection([(f.name, path) for f, path in zip(read_type, nested_name_paths)])
+    from pypaimon.schema.arrow_schema import read_arrow_schema
     read._execution = SimpleNamespace(
+        reader_type=PythonTableRead, schema_for_read=read_arrow_schema,
         table=table, read_type=read.read_type, predicate=None, output_projection=read.output_projection,
         _adapter_read_type=adapter, _adapter_paths=paths)
     return read

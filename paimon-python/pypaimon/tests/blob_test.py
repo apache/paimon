@@ -2056,7 +2056,7 @@ class BlobTest(unittest.TestCase):
     def test_descriptor_field_indices_for_table_includes_blob_view_fields(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.reader.field_indices import descriptor_field_indices_for_table
+        from pypaimon.read.read_type import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
 
         class _Table:
@@ -2076,7 +2076,7 @@ class BlobTest(unittest.TestCase):
     def test_descriptor_field_indices_include_descriptor_fields_without_blob_as_descriptor(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.reader.field_indices import descriptor_field_indices_for_table
+        from pypaimon.read.read_type import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
 
         class _Table:
@@ -2095,7 +2095,7 @@ class BlobTest(unittest.TestCase):
     def test_offset_row_get_blob_v1_descriptor_without_blob_as_descriptor(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.reader.field_indices import descriptor_field_indices_for_table
+        from pypaimon.read.read_type import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
 
@@ -2622,7 +2622,7 @@ class BlobTest(unittest.TestCase):
             schema = PyarrowFieldParser.from_paimon_schema(fields)
             batch_reader = RecordReaderToBatchAdapter(limited, schema)
             if getattr(batch_reader, 'blob_field_indices', None) is None:
-                from pypaimon.read.reader.field_indices import (
+                from pypaimon.read.read_type import (
                     blob_field_indices, descriptor_field_indices_for_table,
                     vector_field_indices)
                 batch_reader.file_io = file_io
@@ -3057,7 +3057,7 @@ class BlobTest(unittest.TestCase):
     def test_offset_row_get_blob_v1_resolved_blob_view_field(self):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.reader.field_indices import descriptor_field_indices_for_table
+        from pypaimon.read.read_type import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
 
@@ -3115,7 +3115,7 @@ class BlobTest(unittest.TestCase):
 
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
-        from pypaimon.read.reader.field_indices import descriptor_field_indices_for_table
+        from pypaimon.read.read_type import descriptor_field_indices_for_table
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.common.uri_reader import FileUriReader
         from pypaimon.table.row.blob import BlobRef, BlobViewStruct

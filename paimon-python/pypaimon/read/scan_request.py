@@ -28,6 +28,17 @@ from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_array
 
 
+def scan_option(name):
+    """Expose one field of the immutable request on either public scan view."""
+    def get(view):
+        return getattr(view._scan_configuration, name)
+
+    def set_value(view, value):
+        view._scan_configuration = replace(view._scan_configuration, **{name: value})
+
+    return property(get, set_value)
+
+
 def capture_row_ranges(ranges):
     if ranges is None or isinstance(ranges, pa.Array):
         return ranges

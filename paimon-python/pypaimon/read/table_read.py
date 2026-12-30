@@ -21,7 +21,6 @@ import pandas
 import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.read.plan import Plan, resolve_read_input
@@ -41,7 +40,6 @@ if TYPE_CHECKING:
 class TableRead(source.TableRead):
     """Public read facade selecting the configured execution backend."""
 
-    _schema_for_read = staticmethod(read_arrow_schema)
     _row_kind_column = ROW_KIND_COLUMN
 
     def __init__(
@@ -60,7 +58,11 @@ class TableRead(source.TableRead):
         self.include_row_kind = include_row_kind
         self.limit = limit
         self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
-        self._reader_type, self._execution = table._read_builder_type.prepare_read(self)
+        self._execution = table._read_builder_type.prepare_read(self)
+
+    @property
+    def _reader_type(self):
+        return self._execution.reader_type
 
     def to_iterator(self, splits: Union[Plan, List[Split]]) -> Iterator:
         """Lazily read InternalRows from a scan Plan or its list of splits.
@@ -148,7 +150,7 @@ class TableRead(source.TableRead):
 
     def _output_arrow_schema(self):
         """Describe the logical projection without opening a reader."""
-        return output_schema(self._schema_for_read(self.read_type), self.output_projection)
+        return output_schema(self._execution.schema_for_read(self.read_type), self.output_projection)
 
     _resolve_parallelism = read_support._resolve_parallelism
 

@@ -157,7 +157,7 @@ def test_statistics_follow_distributed_limit(rest_catalog, selection, limit):
         scan.with_slice(0 if selection == 'whole_slice' else 1, 3)
     with patch('pypaimon.execution.python.read.scanner.file_scanner.apply_push_down_limit',
                side_effect=AssertionError('Python reapplied the distributed LIMIT')), \
-            patch('pypaimon.execution.native.read.plan.ScanStats',
+            patch('pypaimon.execution.native.read.plan.NativeScanStats',
                   side_effect=AssertionError('planning eagerly converted Native statistics')):
         plan = scan.plan()
     stats = plan.stats()
@@ -287,7 +287,7 @@ def test_stats_are_readonly_and_normal_planning_stays_lightweight(rest_catalog):
     assert plan.snapshot_id() == 1
     with pytest.raises(AttributeError):
         stats.manifest_entries_read = 100
-    with patch('pypaimon.execution.native.read.plan.ScanStats',
+    with patch('pypaimon.execution.native.read.plan.NativeScanStats',
                side_effect=AssertionError('ordinary plan requested statistics')):
         ordinary = table.new_read_builder().new_scan().plan()
         assert ordinary.snapshot_id == 1

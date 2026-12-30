@@ -84,8 +84,8 @@ class PythonReadBuilder(ReadBuilder):
 
     @staticmethod
     def prepare_read(read):
-        from pypaimon.execution.python.read.table_read import PythonReadState, PythonTableRead
-        return PythonTableRead, PythonReadState(read)
+        from pypaimon.execution.python.read.table_read import PythonReadState
+        return PythonReadState(read)
 
     @staticmethod
     def _partition_selector(table, selector):

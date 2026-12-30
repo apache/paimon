@@ -129,49 +129,6 @@ def _shuffle_batches(batches, seed):
         yield _drain_buffer(buffer, rng)
 
 
-class PythonReadState:
-    """Prepared file layout and caches owned by the Python backend."""
-
-    def __init__(self, request):
-        from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
-
-        self.table = request.table
-        self.read_type = request.read_type
-        self.output_projection = request.output_projection
-        self.predicate = request.predicate
-        file_projection.configure(self)
-        check_supported(self.table)
-        self._parquet_row_group_cache = None
-        self._validate_blob_descriptors = None
-        # Output positions in ``read_type``, not ``_scan_read_type``. Predicate
-        # extras are appended for the inner scan and projected away before
-        # ``_serialize_blob_view_row_tuple``; prepending them would make these
-        # indices rewrite the wrong columns.
-        blob_view_fields = self.table.options.blob_view_fields()
-        self._blob_view_output_indices = tuple(
-            i for i, field in enumerate(self._adapter_read_type)
-            if field.name in blob_view_fields
-        )
-        self._blob_as_descriptor = bool(self.table.options.blob_as_descriptor())
-        self._deferred_blob_fields = (
-            deferred_blob_field_names(
-                self.table,
-                self._scan_read_type,
-                self.predicate,
-                request.limit,
-            )
-            if self.table.options.data_evolution_enabled() else set()
-        )
-
-    @property
-    def limit(self):
-        return self.request.limit
-
-    @property
-    def include_row_kind(self):
-        return self.request.include_row_kind
-
-
 class PythonTableRead:
     """Execute a read against its prepared Python layout."""
 
@@ -966,7 +923,7 @@ class PythonTableRead:
             schema = read_arrow_schema(effective_read_type)
             reader = RecordReaderToBatchAdapter(reader, schema, include_row_kind=read.include_row_kind)
             if getattr(reader, 'blob_field_indices', None) is None:
-                from pypaimon.read.reader.field_indices import (
+                from pypaimon.read.read_type import (
                     blob_field_indices, descriptor_field_indices_for_table,
                     vector_field_indices)
                 reader.file_io = read.table.file_io
@@ -1053,6 +1010,60 @@ class PythonTableRead:
         if managed or (workers >= 2 and len(splits) >= 2) or _deferred_blob_limit_may_prune(read, splits):
             return _ClosableArrowBatchReader.from_batches(schema, batches)
         return pyarrow.RecordBatchReader.from_batches(schema, batches)
+
+
+class PythonReadState:
+    """Prepared file layout and caches owned by the Python backend."""
+
+    reader_type = PythonTableRead
+    schema_for_read = staticmethod(read_arrow_schema)
+
+    def __init__(self, request):
+        from pypaimon.execution.python.read.blob_read_support import deferred_blob_field_names
+
+        self.table = request.table
+        self.read_type = request.read_type
+        self.output_projection = request.output_projection
+        self.predicate = request.predicate
+        file_projection.configure(self)
+        check_supported(self.table)
+        self._parquet_row_group_cache = None
+        self._validate_blob_descriptors = None
+        # Output positions in ``read_type``, not ``_scan_read_type``. Predicate
+        # extras are appended for the inner scan and projected away before
+        # ``_serialize_blob_view_row_tuple``; prepending them would make these
+        # indices rewrite the wrong columns.
+        blob_view_fields = self.table.options.blob_view_fields()
+        self._blob_view_output_indices = tuple(
+            i for i, field in enumerate(self._adapter_read_type)
+            if field.name in blob_view_fields
+        )
+        self._blob_as_descriptor = bool(self.table.options.blob_as_descriptor())
+        self._deferred_blob_fields = (
+            deferred_blob_field_names(
+                self.table,
+                self._scan_read_type,
+                self.predicate,
+                request.limit,
+            )
+            if self.table.options.data_evolution_enabled() else set()
+        )
+
+    def configure_lance_export(self, columns, validate):
+        # Check legacy video descriptors before resolving ordinary BLOB columns.
+        def validate_descriptors(name, values):
+            if name in columns:
+                validate(name, values)
+
+        self._validate_blob_descriptors = validate_descriptors
+
+    @property
+    def limit(self):
+        return self.request.limit
+
+    @property
+    def include_row_kind(self):
+        return self.request.include_row_kind
 
 
 def _limit_parallelism(read, effective: int) -> int:

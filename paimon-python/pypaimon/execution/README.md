@@ -53,6 +53,8 @@ pypaimon/
     uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
     projection_parser.py        Column paths, aliases and projection expressions
+    read_type.py                Reader layout, result projection and typed field indices
+    scan_request.py             Scan options shared by TableScan and FileScanner
     query_auth_split.py         Split and captured authorization result
     split_serializer.py         Cross-language SplitSerializer frames
     read_support.py             Shared output, schema and reader ownership
@@ -183,14 +185,17 @@ direct construction.
 LeRobot uses the same scan interface for indexed reads. A standalone Vindex
 reader uses native.enabled and requires the selected engine to be available.
 
-`TableRead` keeps the requested projection. Python prepares the file schema,
-projection adapters and caches once. Each read binds its own live options
-and authorization schema to that layout. The native adapter converts Rust
-planning counters when a caller requests statistics or serializes the plan.
+`TableRead` keeps the requested projection. Each backend prepares its reader
+and Arrow schema mapping once. Python also prepares the file layout and caches,
+then binds live options and authorization for each read. Only Python collects
+partition and bucket identities. The native adapter converts Rust counters
+when a caller requests statistics or serializes the plan. A split selection
+preserves the original planning work and updates the output counts on demand.
 
-Each scan retains its executor across configuration changes. A shallow copy
-binds a new executor to the copied scan. The Python executor compares
-captured requests before reusing its private file scanner,
+`TableScan` and its file scanner share one request. A scan that borrows another
+scanner keeps its own projection. Each scan retains its executor across changes.
+A shallow copy binds a new executor and copies its own mutable ranges.
+The Python executor compares captured requests before reusing its private file scanner,
 so in-place changes to range containers refresh planning. Instance and subclass
 hooks require a Python table. The executor binds them after authorization and
 restores the scanner's methods when the operation finishes. Statistics are

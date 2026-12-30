@@ -26,7 +26,8 @@ from pypaimon.read.read_support import _resolve_blob_parallelism, close_read_sou
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
-from pypaimon.schema.data_types import AtomicType
+from pypaimon.schema.arrow_schema import read_arrow_schema
+from pypaimon.schema.data_types import AtomicType, PyarrowFieldParser
 
 
 def _table_reader(read, blob_parallelism=None):
@@ -202,3 +203,18 @@ class NativeTableRead:
                 close_read_source(batches, failure)
 
         return rows()
+
+
+class NativeReadState:
+    """Output layout for Core reads, independent of the current limit and row kind."""
+
+    reader_type = NativeTableRead
+
+    def __init__(self, read):
+        from pypaimon_rust import TableType
+        self.schema_for_read = (PyarrowFieldParser.from_paimon_schema
+                                if read.table.table_type is TableType.OBJECT_TABLE else read_arrow_schema)
+
+    def configure_lance_export(self, columns, validate):
+        # Core never expands legacy video descriptors in ordinary BLOB columns.
+        pass

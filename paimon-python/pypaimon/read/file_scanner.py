@@ -16,58 +16,45 @@
 
 """File-level configuration for the public table scanner."""
 
-from dataclasses import replace
-
-from pypaimon.read.push_down_utils import predicate_for_physical_fields, trim_and_transform_predicate
+from pypaimon.read.push_down_utils import bind_key_predicate, predicate_for_physical_fields
+from pypaimon.read.scan_request import scan_option
 from pypaimon.utils.range import Range
-
-
-def _option(name):
-    """Expose a scanner option without copying the scan configuration."""
-    def get(scanner):
-        return getattr(scanner._scan._scan_configuration, name)
-
-    def set_value(scanner, value):
-        scanner._update(**{name: value})
-
-    return property(get, set_value)
-
-
-def _scan_option(name):
-    return property(lambda scanner: getattr(scanner._scan, name),
-                    lambda scanner, value: setattr(scanner._scan, name, value))
 
 
 class FileScanner:
     """A file-level view of the TableScan request."""
 
     _EXECUTION_HOOKS = frozenset(('scan', 'scan_with_stats', 'plan_files'))
-    predicate = _scan_option('predicate')
-    limit = _scan_option('limit')
-    _partition_predicate = _scan_option('partition_predicate')
-    skip_level0 = _option('skip_level0')
-    only_read_real_buckets = _option('only_read_real_buckets')
-    data_evolution = _option('data_evolution')
-    idx_of_this_subtask = _option('idx_of_this_subtask')
-    number_of_para_subtasks = _option('number_of_para_subtasks')
-    start_pos_of_this_subtask = _option('start_pos_of_this_subtask')
-    end_pos_of_this_subtask = _option('end_pos_of_this_subtask')
-    chunk_shuffle = _option('chunk_shuffle')
-    _global_index_result = _option('global_index_result')
+    predicate = scan_option('read_predicate')
+    limit = scan_option('read_limit')
+    _partition_predicate = scan_option('partition_filter')
+    skip_level0 = scan_option('skip_level0')
+    only_read_real_buckets = scan_option('only_read_real_buckets')
+    data_evolution = scan_option('data_evolution')
+    idx_of_this_subtask = scan_option('idx_of_this_subtask')
+    number_of_para_subtasks = scan_option('number_of_para_subtasks')
+    start_pos_of_this_subtask = scan_option('start_pos_of_this_subtask')
+    end_pos_of_this_subtask = scan_option('end_pos_of_this_subtask')
+    chunk_shuffle = scan_option('chunk_shuffle')
+    _global_index_result = scan_option('global_index_result')
+
+    scan_stats = None
+    _scanned_snapshot = None
+    _scanned_snapshot_id = None
 
     def __init__(self, scan):
         self._scan = scan
-        self._set_row_ranges(scan._scan_configuration.row_ranges)
         self.table = scan.table
         self.deletion_vectors_enabled = self.table.options.deletion_vectors_enabled()
-        self.auth_partition_predicate = None
-        self.auth_has_non_partition_filter = False
-        self.scan_stats = None
-        self._scanned_snapshot = None
-        self._scanned_snapshot_id = None
+        self._set_row_ranges(scan._scan_configuration.row_ranges)
 
-    def _update(self, **changes):
-        self._scan._configure(replace(self._scan._scan_configuration, **changes))
+    @property
+    def _scan_configuration(self):
+        return self._scan._scan_configuration
+
+    @_scan_configuration.setter
+    def _scan_configuration(self, request):
+        self._scan._configure(request)
 
     @property
     def _explicit_partition_filter(self):
@@ -81,7 +68,7 @@ class FileScanner:
             return selector
         if selector is None:
             selector = predicate_for_physical_fields(self.predicate, self.table.fields)
-        return trim_and_transform_predicate(selector, self.table.partition_keys)
+        return bind_key_predicate(selector, self.table.partition_keys)
 
     @partition_key_predicate.setter
     def partition_key_predicate(self, value):

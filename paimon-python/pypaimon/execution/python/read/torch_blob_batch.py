@@ -188,7 +188,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
             or options.blob_view_fields() or options.video_frame_fields()
             or len({f.name for f in fields}) != len(fields)):
         return None
-    from pypaimon.read.reader.field_indices import blob_field_indices
+    from pypaimon.read.read_type import blob_field_indices
     blobs = blob_field_indices(fields)
     if len(blobs) != 1 or len(fields) < 2:
         return None
@@ -228,7 +228,7 @@ def try_read_blob_batch(dataset, splits, row_ids):
 def preload_torch_descriptors(dataset, max_bytes):
     """Store one path per managed file and one compact location per Dataset position."""
     import pyarrow as pa
-    from pypaimon.read.reader.field_indices import blob_field_indices
+    from pypaimon.read.read_type import blob_field_indices
     from pypaimon.table.row.blob import BlobDescriptor, BlobDescriptorSerde
 
     read = dataset.table_read
