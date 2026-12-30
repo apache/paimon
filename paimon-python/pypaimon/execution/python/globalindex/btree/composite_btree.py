@@ -28,6 +28,7 @@ from pypaimon.execution.python.globalindex.btree.btree_posting_list import add_r
 from pypaimon.execution.python.globalindex.btree.composite_key import (
     CompositeKeySerializer, compare_nullable,
 )
+from pypaimon.execution.python.globalindex.key_serializer import INTEGER_KEY_BITS, integer_literal_supported
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.utils.roaring_bitmap import RoaringBitmap64
 
@@ -131,8 +132,8 @@ def _matches(value, predicate, comparator):
 def _literal_supported(type_name, literal):
     if type_name == 'BOOLEAN':
         return isinstance(literal, bool)
-    if type_name in ('TINYINT', 'SMALLINT', 'INT', 'INTEGER', 'BIGINT'):
-        return isinstance(literal, numbers.Integral) and not isinstance(literal, bool)
+    if type_name in INTEGER_KEY_BITS:
+        return integer_literal_supported(type_name, literal)
     if type_name.startswith(('CHAR', 'VARCHAR', 'STRING')):
         return isinstance(literal, str)
     if type_name in ('FLOAT', 'DOUBLE'):

@@ -919,10 +919,10 @@ def _contains_blob_type(data_type: DataType) -> bool:
 
 
 def _handle_rename_column(change: RenameColumn, new_fields: List[DataField]):
-    from pypaimon.utils.file_store_path_factory import _is_null_or_whitespace_only
+    from pypaimon.execution.python.utils.string_utils import is_null_or_whitespace_only
 
     new_name = change.new_name
-    if _is_null_or_whitespace_only(new_name):
+    if is_null_or_whitespace_only(new_name):
         raise ValueError("Field names must contain at least one non-whitespace character.")
 
     def update_last(depth, fields, field_name):

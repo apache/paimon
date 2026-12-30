@@ -16,6 +16,7 @@
 # under the License.
 
 import calendar
+import time
 from datetime import datetime, timedelta
 from typing import List
 
@@ -154,3 +155,41 @@ def local_datetime_to_system_zone_millis(dt: datetime) -> int:
     # sub-second part to millis to match Instant.toEpochMilli().
     epoch_seconds = int(dt.replace(microsecond=0).timestamp())
     return epoch_seconds * 1000 + dt.microsecond // 1000
+
+
+_GREGORIAN_CYCLE_SECONDS = 146097 * 86400
+# Match the finite zone lookup window used by the Native temporal helpers.
+_MIN_ZONE_SECONDS = -377705023201
+_MAX_ZONE_SECONDS = 253402207200
+
+
+def local_offset(seconds):
+    # libc can lose DST in very large years. Java's final transition rules
+    # repeat every Gregorian 400-year cycle, including month/day/weekday/time.
+    # Query an equivalent date in 2370..2770, after recorded transitions.
+    if seconds > _MAX_ZONE_SECONDS:
+        seconds = seconds % _GREGORIAN_CYCLE_SECONDS + _GREGORIAN_CYCLE_SECONDS
+    elif seconds < _MIN_ZONE_SECONDS:
+        # Before recorded history Java uses its first wall offset.
+        seconds = _MIN_ZONE_SECONDS
+    local = time.localtime(seconds)
+    offset = getattr(local, 'tm_gmtoff', None)
+    if offset is not None:
+        return offset
+    return -(time.altzone if local.tm_isdst > 0 else time.timezone)
+
+
+def local_to_utc_seconds(seconds):
+    # Inspect both sides of a possible transition. In an overlap both offsets
+    # are valid: Java chooses the earlier instant. In a gap neither is valid:
+    # applying the earlier offset shifts the wall clock forward through the gap.
+    offsets = {local_offset(seconds + delta) for delta in (-172800, 0, 172800)}
+    candidates = [seconds - offset for offset in offsets]
+    valid = [utc for utc in candidates if utc + local_offset(utc) == seconds]
+    return min(valid) if valid else max(candidates)
+
+
+def local_to_epoch_millis(millis: int) -> int:
+    """Resolve local TIMESTAMP fields in the process time zone, preserving pre-epoch fractions."""
+    seconds, fraction = divmod(millis, 1000)
+    return local_to_utc_seconds(seconds) * 1000 + fraction

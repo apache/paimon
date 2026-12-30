@@ -157,7 +157,7 @@ class DataEvolutionGlobalIndexScanner:
             return DataEvolutionGlobalIndexScanner(
                 fields=table.fields,
                 file_io=table.file_io,
-                index_path=table.path_factory().global_index_path_factory().index_path(),
+                index_path=table.path_factory().index_path(),
                 index_files=scalar_files,
                 composite_files=composite_files,
                 thread_num=core_options.get(py_options.GLOBAL_INDEX_THREAD_NUM),
@@ -198,7 +198,7 @@ class DataEvolutionGlobalIndexScanner:
         return DataEvolutionGlobalIndexScanner(
             fields=table.fields,
             file_io=table.file_io,
-            index_path=table.path_factory().global_index_path_factory().index_path(),
+            index_path=table.path_factory().index_path(),
             index_files=scanned_index_files,
             composite_files=[file for file in scanned_index_files
                              if allow_composite and _is_composite_btree(file)],
@@ -562,7 +562,7 @@ def _core_options(table):
 
 
 def _create_readers(
-        file_io, index_path, index_type_metas, field, executor=None,
+        file_io, index_path, index_type_metas, field, executor,
         options=None):
     """Create readers for a specific field, dispatched by index_type.
 
@@ -597,7 +597,7 @@ def _create_readers(
 
 
 def _create_inner_readers(
-        index_type, file_io, index_path, field, io_metas, executor=None, options=None,
+        index_type, file_io, index_path, field, io_metas, executor, options=None,
         total_row_count=None):
     """Build per-file (or per-shard) readers for a single indexType/range."""
     core_options = options or CoreOptions.from_none()

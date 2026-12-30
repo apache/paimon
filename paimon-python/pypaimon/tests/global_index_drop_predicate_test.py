@@ -100,8 +100,8 @@ def test_drop_rebinds_partition_selection_without_mutating_the_users_predicate(
     assert {entry.index_file.file_name for entry in IndexFileHandler(table).scan(None)} == {
         entry.index_file.file_name for entry in entries} - expected
     # Snapshots may still refer to these files; dropping only changes metadata.
-    paths = table.path_factory().global_index_path_factory()
-    assert all(table.file_io.exists(paths.to_path(entry.index_file.file_name)) for entry in entries)
+    paths = table.path_factory()
+    assert all(table.file_io.exists(paths.index_file_path(entry.index_file)) for entry in entries)
 
 
 @pytest.mark.parametrize('invalid', ['non-partition', 'mixed', 'unknown', 'nested-alias', 'missing-children'])

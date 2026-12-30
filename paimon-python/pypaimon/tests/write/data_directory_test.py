@@ -67,7 +67,7 @@ def _write(table, data, streaming=False, identifier=1):
         messages = writer.prepare_commit(identifier) if streaming else writer.prepare_commit()
         factory = table.path_factory()
         for message in python_messages(messages):
-            expected = factory.bucket_path(tuple(message.partition), message.bucket, canonical_partition=True)
+            expected = factory.bucket_path(tuple(message.partition), message.bucket)
             for file in message.new_files + message.changelog_files:
                 assert file.file_path.startswith(expected + '/')
                 assert table.file_io.exists(file.file_path)

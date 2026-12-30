@@ -60,13 +60,8 @@ class _RoaringBitmap:
         """Iterate over all values in the bitmap in sorted order."""
         return iter(self._data)
 
-    def __len__(self) -> int:
-        """Return the number of elements in the bitmap."""
-        return len(self._data)
-
-    def __contains__(self, value: int) -> bool:
-        """Check if the bitmap contains the given value."""
-        return self.contains(value)
+    __len__ = cardinality
+    __contains__ = contains
 
     def clear(self) -> None:
         """Clear all values from the bitmap."""

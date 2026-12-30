@@ -112,7 +112,7 @@ def _message_files(messages):
 
 
 def _path(table, file):
-    return file.external_path or table.path_factory().global_index_path_factory().to_path(file.file_name)
+    return table.path_factory().index_file_path(file)
 
 
 def _ids(table, predicate=None):

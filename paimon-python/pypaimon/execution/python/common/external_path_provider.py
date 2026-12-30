@@ -70,7 +70,7 @@ class ExternalPathProvider(ABC):
         paths = external_data_paths(options)
         if not paths:
             return None
-        relative = table.path_factory().relative_bucket_path(partition, bucket, canonical_partition=True)
+        relative = table.path_factory().relative_bucket_path(partition, bucket)
         return ExternalPathProvider.create(
             options.get(py_options.DATA_FILE_EXTERNAL_PATHS_STRATEGY), paths, relative,
             py_options.data_file_external_paths_weights(options))
@@ -184,7 +184,7 @@ class IndexPathProvider:
         external = ExternalPathProvider.for_bucket(self._table, partition, bucket)
         if external is not None:
             return external.get_next_external_data_path(file_name), True
-        directory = self._paths.bucket_path(partition, bucket, canonical_partition=True)
+        directory = self._paths.bucket_index_directory(partition, bucket)
         return to_file_io_path(f"{directory}/{file_name}"), False
 
 

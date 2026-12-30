@@ -138,7 +138,7 @@ class CompositeBTreeFallbackTest(
                     else:
                         scanner = DataEvolutionGlobalIndexScanner(
                             table.fields, table.file_io,
-                            table.path_factory().global_index_path_factory().index_path(),
+                            table.path_factory().index_path(),
                             ordered, options=table.options, table=table, snapshot=snapshot)
                     with scanner:
                         evaluation = scanner.scan_with_coverage(predicate)
@@ -509,7 +509,7 @@ class CompositeBTreeFallbackTest(
         self._write_arrow(table, pa.table({
             'a': [1], 't': [time(0, 0, 0, 123000)],
         }, schema=schema))
-        index_path = table.path_factory().global_index_path_factory().index_path()
+        index_path = table.path_factory().index_path()
         writer = BTreeIndexWriter(
             table.file_io, index_path, CompositeKeySerializer(table.fields))
         writer.write((1, 123), 0)

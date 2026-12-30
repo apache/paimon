@@ -167,7 +167,8 @@ class Table(ABC):
         raise self._unsupported("schema refresh")
 
     def path_factory(self):
-        return self.metadata_reader().path_factory()
+        """Resolve existing files with the partition layout of this table."""
+        raise self._unsupported("table paths")
 
     def _require_file_store(self, operation):
         raise self._unsupported(operation)

@@ -339,7 +339,7 @@ class AbstractVectorSearchReadImpl:
         reader = _create_vector_reader(
             vector_index_files[0].index_type,
             self._table.file_io,
-            self._table.path_factory().global_index_path_factory().index_path(),
+            self._table.path_factory().index_path(),
             index_io_meta_list,
             self._resolved_index_options(vector_index_files[0].index_type),
             metric_only=metric_only,
@@ -853,10 +853,9 @@ class BatchVectorSearchReadImpl(AbstractVectorSearchReadImpl,
         return [_scored_result(heap) for heap in heaps]
 
 
-def _raw_read_workers(table_read, split_count):
-    # Python coordinates these streams even when their individual readers are native.
-    option = table_read.table.options.get(py_options.READ_PARALLELISM)
-    return min(split_count, py_options.read_parallelism(option, None, split_count))
+def _raw_read_workers(table_read: "TableRead", num_splits: int) -> int:
+    parallelism = table_read.table.options.get(py_options.READ_PARALLELISM)
+    return min(num_splits, py_options.read_parallelism(parallelism, None, num_splits))
 
 
 def _parallel_raw_batches(

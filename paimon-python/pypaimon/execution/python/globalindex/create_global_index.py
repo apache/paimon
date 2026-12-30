@@ -467,16 +467,10 @@ class PythonGlobalIndexBuilder:
                 "%s/%s" % (index_path.rstrip("/"), file_name))
 
     def _delete_uncommitted_indexes(self, messages) -> None:
-        path_factory = self._table.path_factory().global_index_path_factory()
+        paths = self._table.path_factory()
         for message in messages:
             for index_add in message.index_adds:
-                index_file = index_add.index_file
-                file_path = (
-                    index_file.external_path
-                    if index_file.external_path is not None
-                    else path_factory.to_path(index_file.file_name)
-                )
-                self._table.file_io.delete_quietly(file_path)
+                self._table.file_io.delete_quietly(paths.index_file_path(index_add.index_file))
 
     def _create_generic_index_writer(self, index_path: str, index_field):
         if self._index_type in VINDEX_IDENTIFIERS:
