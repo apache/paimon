@@ -33,6 +33,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     build_not_matched_insert_ds,
     build_self_merge_delete_ds,
     _SelfMergeUpdatePlan,
+    _MatchedJoin,
     build_self_merge_update_plan,
     distributed_delete_apply,
     distributed_self_merge_update_apply,
@@ -273,7 +274,7 @@ def _build_datasets(
                 snapshot_id=base_snapshot_id, scan_predicate=ctx.self_merge_scan_predicate,
                 read_columns=ctx.read_columns,
             )
-        if deletes is not None:
+        elif deletes is not None:
             delete_ds = build_self_merge_delete_ds(
                 target_identifier=target, clauses=matched_specs, projection=deletes,
                 catalog_options=ctx.catalog_options, snapshot_id=base_snapshot_id,
@@ -282,8 +283,8 @@ def _build_datasets(
             )
         return update_ds, delete_ds, insert_ds
 
-    # Each action can read a different projection. Keep the ordered WHEN
-    # clauses on both matched paths so the first match consumes the row.
+    # The update projection already includes every WHEN condition. Route
+    # the joined rows once so a worker sees all actions for any target row.
     def matched_ds(projection, transform):
         return build_matched_ds(
             target_identifier=target, source_ds=source_ds,
@@ -294,9 +295,12 @@ def _build_datasets(
         )
 
     on_pairs = list(zip(ctx.source_on_cols, ctx.target_on_cols))
-    if updates is not None:
+    if updates is not None and deletes is not None:
+        update_ds = _MatchedJoin(matched_ds(updates, None),
+                                 transforms.for_matched(matched_specs, on_pairs, updates.output_schema))
+    elif updates is not None:
         update_ds = matched_ds(updates, transforms.for_updates(matched_specs, on_pairs, updates.output_schema))
-    if deletes is not None:
+    elif deletes is not None:
         delete_ds = matched_ds(deletes, transforms.for_deletes(matched_specs, on_pairs, deletes.output_schema))
     if plan.inserts is not None:
         insert_ds = build_not_matched_insert_ds(
@@ -316,15 +320,12 @@ def _execute_and_commit(
     delete_num_partitions=None,
     materialize_matched_before_routing=False,
 ):
-    collect_action_row_ids = update_ds is not None and delete_ds is not None
     commit_messages: list = []
 
     update_msgs: list = []
     num_updated = 0
-    update_row_ids = []
     delete_msgs: list = []
     num_deleted = 0
-    delete_row_ids = []
     num_inserted = 0
     insert_msgs: list = []
     self_merge_update = isinstance(update_ds, _SelfMergeUpdatePlan)
@@ -342,16 +343,15 @@ def _execute_and_commit(
     try:
         if update_ds is not None:
             if isinstance(update_ds, _SelfMergeUpdatePlan):
-                update_msgs, num_updated, update_row_ids = (
+                update_msgs, num_updated, matched_deletes = (
                     distributed_self_merge_update_apply(
                         update_ds,
                         num_partitions=update_num_partitions,
                         ray_remote_args=ray_remote_args,
-                        collect_row_ids=collect_action_row_ids,
                     )
                 )
             else:
-                update_msgs, num_updated, update_row_ids = (
+                update_msgs, num_updated, matched_deletes = (
                     distributed_update_apply(
                         update_ds, table, updates.output_schema,
                         num_partitions=update_num_partitions,
@@ -360,16 +360,18 @@ def _execute_and_commit(
                             base_snapshot.id
                             if base_snapshot is not None else None
                         ),
-                        collect_row_ids=collect_action_row_ids,
                         materialize_before_routing=(
                             materialize_matched_before_routing
                         ),
                     )
                 )
+            if matched_deletes is not None:
+                delete_ds = matched_deletes
+                delete_num_partitions = update_num_partitions
             commit_messages.extend(update_msgs)
 
         if delete_ds is not None:
-            delete_msgs, num_deleted, delete_row_ids = distributed_delete_apply(
+            delete_msgs, num_deleted = distributed_delete_apply(
                 delete_ds, table,
                 num_partitions=delete_num_partitions,
                 ray_remote_args=ray_remote_args,
@@ -377,15 +379,11 @@ def _execute_and_commit(
                     base_snapshot.id
                     if base_snapshot is not None else None
                 ),
-                collect_row_ids=collect_action_row_ids,
                 materialize_before_routing=(
                     materialize_matched_before_routing
                 ),
             )
             commit_messages.extend(delete_msgs)
-
-        if collect_action_row_ids:
-            _validate_disjoint_action_row_ids(update_row_ids, delete_row_ids)
 
         if insert_ds is not None:
             insert_msgs = distributed_write_collect_msgs(
@@ -467,14 +465,16 @@ def _require_ray_join() -> None:
 def _reraise_inner(err: BaseException) -> None:
     """Unwrap only RayTaskError layers and preserve ordinary exception chains."""
     try:
-        from ray.exceptions import RayTaskError
+        from ray.exceptions import RayTaskError, UserCodeException
     except ImportError:
         raise err
 
     inner = err
     while isinstance(inner, RayTaskError):
         cause = getattr(inner, "cause", None)
-        if cause is None or cause is inner:
+        # Ray Data sometimes ships only a generic UDF error as the cause.
+        # The outer task error still carries the actual worker traceback.
+        if cause is None or cause is inner or isinstance(cause, UserCodeException):
             break
         inner = cause
     if inner is err:
@@ -482,20 +482,6 @@ def _reraise_inner(err: BaseException) -> None:
     if getattr(inner, "__cause__", None) is not None:
         raise inner
     raise inner from err
-
-
-def _validate_disjoint_action_row_ids(update_row_ids, delete_row_ids) -> None:
-    import pyarrow.compute as pc
-
-    chunks = []
-    for ids in (update_row_ids, delete_row_ids):
-        chunks.extend(ids.chunks if isinstance(ids, pa.ChunkedArray) else [pa.array(ids, type=pa.int64())])
-    actions = pa.chunked_array(chunks, type=pa.int64())
-    if pc.count_distinct(actions).as_py() != len(actions):
-        raise ValueError(
-            "MERGE matched multiple source rows to the same target "
-            "_ROW_ID. Deduplicate the source before merging."
-        )
 
 
 def _normalize_source(

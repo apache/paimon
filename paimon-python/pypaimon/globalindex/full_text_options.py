@@ -15,9 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared full-text index identifier and option values."""
+"""Logical full-text index options shared by both backends."""
 
 FULL_TEXT_IDENTIFIER = "full-text"
+
+
+_FULL_TEXT_OPTION_PREFIX = "full-text."
 
 
 def _option_value(value) -> str:

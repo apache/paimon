@@ -242,7 +242,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/globalindex/block_compression.py",
             "pypaimon/execution/python/globalindex/full_text_options.py",
             "pypaimon/execution/python/globalindex/futures.py",
-            "pypaimon/execution/python/globalindex/vindex/options.py",
+            "pypaimon/execution/python/globalindex/vindex_options.py",
             "pypaimon/execution/python/globalindex/key_serializer.py",
             "pypaimon/execution/python/common/index_options.py",
             "pypaimon/execution/python/globalindex/vector_index_options.py",

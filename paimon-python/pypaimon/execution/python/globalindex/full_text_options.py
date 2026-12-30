@@ -15,14 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Python full-text index metadata codec."""
+"""Encode full-text index metadata for the Python reader and writer."""
 
 import json
 from typing import Mapping
 
-from pypaimon.globalindex.full_text_options import FULL_TEXT_IDENTIFIER, _option_value
-
-_FULL_TEXT_OPTION_PREFIX = FULL_TEXT_IDENTIFIER + "."
+from pypaimon.globalindex.full_text_options import _FULL_TEXT_OPTION_PREFIX, _option_value
 
 
 class NativeFullTextIndexOptions:
@@ -45,7 +43,12 @@ class NativeFullTextIndexOptions:
             if key.startswith(_FULL_TEXT_OPTION_PREFIX):
                 key = key[len(_FULL_TEXT_OPTION_PREFIX):]
                 config[key] = _option_value(value)
-        return NativeFullTextIndexOptions(config)
+        return NativeFullTextIndexOptions._from_config(config)
+
+    @staticmethod
+    def _from_config(config):
+        return NativeFullTextIndexOptions(
+            {str(key): _option_value(value) for key, value in config.items()})
 
     def serialize(self) -> bytes:
         return json.dumps(self._options, separators=(",", ":")).encode("utf-8")

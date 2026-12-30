@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Options for the Python paimon-vindex writer."""
+"""Translate Paimon options for the Python vector index reader and writer."""
 
 import math
 from typing import Dict, Mapping, Optional
@@ -103,16 +103,37 @@ def validate_vector_type(data_type: DataType) -> None:
 def _collect_native_options(
     result, options, index_type, field_name, validate
 ):
-    # Apply index defaults before column overrides regardless of insertion order.
+    option_prefix = "%s." % index_type
+    field_prefix = "fields.%s." % field_name
+
     for key, value in options.items():
         key = str(key)
-        if _is_050_build_option(key):
-            _put_native_option(result, key, key, value, index_type, validate)
-    for prefix in ("%s." % index_type, "fields.%s." % field_name):
-        for key, value in options.items():
-            key = str(key)
-            if key.startswith(prefix):
-                _put_native_option(result, key, key[len(prefix):], value, index_type, validate)
+        native_key = _native_option_key(key)
+        if key == native_key and _is_050_build_option(native_key):
+            _put_native_option(
+                result, key, key, value, index_type, validate)
+    for key, value in options.items():
+        key = str(key)
+        if key.startswith(option_prefix):
+            _put_native_option(
+                result,
+                key,
+                key[len(option_prefix):],
+                value,
+                index_type,
+                validate,
+            )
+    for key, value in options.items():
+        key = str(key)
+        if key.startswith(field_prefix):
+            _put_native_option(
+                result,
+                key,
+                key[len(field_prefix):],
+                value,
+                index_type,
+                validate,
+            )
 
 
 def _native_option_key(option_key: str) -> Optional[str]:
@@ -138,12 +159,28 @@ def _native_option_key(option_key: str) -> Optional[str]:
         return option_key
     if option_key in ("pq.use-opq", "use-opq"):
         return "use-opq"
-    suffix = option_key[8:] if option_key.startswith("diskann.") else option_key
-    if suffix in (
-        "build-preset", "max-degree", "build-search-list-size", "alpha", "seed",
-        "memory-budget-bytes", "storage-layout", "raw-vector-encoding", "build-distance",
-    ):
-        return "diskann." + suffix
+    diskann_options = {
+        "build-preset": "diskann.build-preset",
+        "diskann.build-preset": "diskann.build-preset",
+        "max-degree": "diskann.max-degree",
+        "diskann.max-degree": "diskann.max-degree",
+        "build-search-list-size": "diskann.build-search-list-size",
+        "diskann.build-search-list-size": "diskann.build-search-list-size",
+        "alpha": "diskann.alpha",
+        "diskann.alpha": "diskann.alpha",
+        "seed": "diskann.seed",
+        "diskann.seed": "diskann.seed",
+        "memory-budget-bytes": "diskann.memory-budget-bytes",
+        "diskann.memory-budget-bytes": "diskann.memory-budget-bytes",
+        "storage-layout": "diskann.storage-layout",
+        "diskann.storage-layout": "diskann.storage-layout",
+        "raw-vector-encoding": "diskann.raw-vector-encoding",
+        "diskann.raw-vector-encoding": "diskann.raw-vector-encoding",
+        "build-distance": "diskann.build-distance",
+        "diskann.build-distance": "diskann.build-distance",
+    }
+    if option_key in diskann_options:
+        return diskann_options[option_key]
     return None
 
 

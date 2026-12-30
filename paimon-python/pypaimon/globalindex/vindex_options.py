@@ -15,11 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Shared Vindex identifiers and column types."""
+"""Vector index names and logical column types."""
 
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataType, VectorType
 
 VINDEX_IDENTIFIERS = ("ivf-flat", "ivf-pq", "ivf-sq", "ivf-rq", "diskann")
+NPROBE_PARAMETER = "ivf.nprobe"
+L_SEARCH_PARAMETER = "diskann.l_search"
 READ_PARALLELISM_PARAMETER = "vindex.read.parallelism"
 
 

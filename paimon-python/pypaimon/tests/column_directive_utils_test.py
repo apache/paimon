@@ -18,7 +18,7 @@
 import unittest
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.schema.column_directive_utils import (
+from pypaimon.execution.python.schema.column_directive_utils import (
     apply_add_column_directive,
     apply_directives,
     parse_add_column_comment,
