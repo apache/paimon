@@ -28,9 +28,8 @@ from pypaimon.write.table_write import StreamTableWrite, TableWrite
 
 class WriteBuilder(ABC):
     def __init__(self, table: Table):
-        from pypaimon.execution.common.commit import new_commit_user
         self.table = table
-        self.commit_user = new_commit_user(table)
+        self.commit_user = table._write.new_commit_user(table)
         self.restore_snapshot_id = None
 
     def new_write(self) -> TableWrite:
@@ -46,7 +45,7 @@ class WriteBuilder(ABC):
         """Restore dynamic-bucket data and HASH state from a snapshot; 0 is empty."""
         if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, int) or snapshot_id < 0:
             raise ValueError('Restore snapshot id must be a nonnegative integer')
-        self.table._write.validate_restore_snapshot(self.table, snapshot_id)
+        self.table._write.validate_restore_snapshot(self, snapshot_id)
         self.restore_snapshot_id = snapshot_id
         return self
 

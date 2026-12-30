@@ -54,15 +54,6 @@ class RowIdExistenceConflict(RuntimeError):
                           current_first_row_id, current_row_count)
         return error
 
-    @classmethod
-    def _from_delete(cls, deleted, current):
-        error = cls._from_fields(
-            deleted.file.file_name, deleted.file.first_row_id,
-            deleted.file.row_count, deleted.bucket,
-            current.file.first_row_id, current.file.row_count)
-        error.entry = deleted
-        return error
-
     def _initialize(self, file_name, first_row_id, row_count, bucket,
                     current_first_row_id=None, current_row_count=None):
         self.file_name = file_name

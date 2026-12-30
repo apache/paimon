@@ -143,7 +143,7 @@ def test_empty_delete_keeps_native_execution_selected(table, row_ids):
 @pytest.mark.execution_defaults
 @pytest.mark.parametrize('dtype', [pa.int16(), pa.uint32(), pa.int64()])
 def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table, dtype):
-    from pypaimon.execution.native.write.native_update import NativeBatchTableUpdate
+    from pypaimon.execution.native.write.native_update import NativeTableUpdate
     original = pa.chunked_array([pa.array([99, 1, 3], type=dtype).slice(1),
                                  pa.array([0], type=dtype)])
     visited = []
@@ -158,7 +158,7 @@ def test_adapter_preserves_arrow_chunks_and_buffer_ownership(table, dtype):
             return []
 
     with patch('pypaimon.execution.native.write.native_update.create_native_delete',
-               return_value=NativeBatchTableUpdate(table, ArrowOnlyDelete())):
+               return_value=NativeTableUpdate(table, ArrowOnlyDelete())):
         assert table.new_batch_write_builder().new_update().delete_by_row_id(original) == []
         assert TableDeleteByRowId(table).delete(original) == []
     assert len(visited) == 2

@@ -20,6 +20,7 @@ from typing import Any, Iterable, List, Mapping, Optional, Sequence
 import pyarrow
 import pyarrow as pa
 
+from pypaimon.execution.common.row_id import create_shard_update_execution
 from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.common.predicate import Predicate
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -31,7 +32,6 @@ from pypaimon.table.table import Table
 from pypaimon.write.row_input import RowIdInput
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId, create_row_id_update_execution
-from pypaimon.write.table_upsert_by_key import TableUpsertByKey
 
 __all__ = ["TableUpdate", "BatchTableUpdate", "StreamTableUpdate", "ShardTableUpdator"]
 
@@ -66,15 +66,15 @@ class TableUpdate:
         return self.table._write.row_update(self, commit_identifier).update_by_arrow_with_row_id(table)
 
     def _upsert_by_key(self, data, upsert_keys: List[str], commit_identifier: int) -> List[BatchCommitMessage]:
-        request = TableUpsertByKey(self.table, self.commit_user, commit_identifier)
-        operation = self.table._write.upsert(request, data, upsert_keys, self.update_cols, configured=self._configured)
-        return operation.upsert()
+        return self.table._write.upsert(
+            self, data, upsert_keys, self.update_cols, configured=self._configured,
+            commit_identifier=commit_identifier).upsert()
 
     def _merge_into(self, source: Any, on, when_matched: Sequence, when_not_matched: Sequence,
                     commit_identifier: int) -> List[BatchCommitMessage]:
-        from pypaimon.table.data_evolution_merge_into import merge_into
-        return merge_into(self.table, source, on=on, when_matched=when_matched, when_not_matched=when_not_matched,
-                          commit_user=self.commit_user, commit_identifier=commit_identifier)
+        from pypaimon.execution.common.merge_inputs import prepare_merge
+        return prepare_merge(self.table, source, on, when_matched, when_not_matched, self.commit_user,
+                             commit_identifier, stream=isinstance(self, StreamTableUpdate))
 
     def _update_by_predicate(
             self, predicate: Optional[Predicate], assignments: Mapping[str, Any],
@@ -183,7 +183,7 @@ class StreamTableUpdate(TableUpdate):
         """Create a row-id updater for a stream commit identifier."""
         commit_identifier = validate_commit_identifier(commit_identifier)
         return create_row_id_update_execution(
-            self.table, self.commit_user, commit_identifier, _precomputed_files_info)
+            self.table, self.commit_user, commit_identifier, _precomputed_files_info, stream=True)
 
     def update_by_arrow_with_row_id(
             self, table: pa.Table, commit_identifier: int
@@ -270,7 +270,8 @@ class ShardTableUpdator:
 
     @staticmethod
     def compute_from_files(files: List[DataFileMeta]) -> List[Range]:
-        return Range.sort_and_merge_overlap([file.row_id_range() for file in files], True, False)
+        from pypaimon.execution.python.write.table_update import compute_from_files
+        return compute_from_files(files)
 
     def arrow_reader(self) -> pyarrow.ipc.RecordBatchReader:
         return self._execution.arrow_reader()
@@ -283,10 +284,3 @@ class ShardTableUpdator:
 
     def update_by_arrow_batch(self, data: pa.RecordBatch):
         return self._execution.update_by_arrow_batch(data)
-
-
-def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
-                                  stream=False, plan=None, configured=None):
-    from pypaimon.execution.common.row_id import create_shard_update_execution as create
-    return create(table, projection, columns, commit_user, shard, shard_count,
-                  stream=stream, plan=plan, configured=configured)

@@ -27,7 +27,6 @@ import pyarrow as pa
 from pypaimon.common.options.config_option import ConfigOption
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
-from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.ray.data_evolution_merge_join import (
     _resolve_matched_num_partitions,
     build_matched_ds,
@@ -397,13 +396,7 @@ def _execute_and_commit(
                 ray_remote_args=ray_remote_args, concurrency=concurrency,
             )
             commit_messages.extend(insert_msgs)
-            num_inserted = sum(
-                f.row_count
-                for m in insert_msgs
-                for f in m.written_files()
-                if not DataFileMeta.is_blob_file(f.file_name)
-                and not DataFileMeta.is_vector_file(f.file_name)
-            )
+            num_inserted = sum(message.new_files_row_count() for message in insert_msgs)
 
         all_msgs: list = list(commit_messages)
         if all_msgs:

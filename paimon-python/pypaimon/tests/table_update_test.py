@@ -77,7 +77,7 @@ def test_write_builder_creates_row_id_updater_with_commit_identity(
     assert updater.table is table
     assert updater.commit_user == update.commit_user == builder.commit_user
     assert updater.commit_identifier == commit_identifier
-    assert updater._execution.snapshot_id == 42
+    assert updater.snapshot_id == 42
     table.new_read_builder.assert_not_called()
 
 
@@ -112,7 +112,8 @@ def test_python_row_id_delete_keeps_invalid_input_as_value_error():
 def test_batch_row_id_update_batches_reuse_file_index():
     table = mock.MagicMock()
     table._write = python_write
-    table.field_names = ["value"]
+    table.field_names = ["id", "value"]
+    table.field_dict = dict.fromkeys(table.field_names)
     batches = [
         pa.table({"_ROW_ID": [0], "value": [10]}),
         pa.table({"_ROW_ID": [1], "value": [20]}),
@@ -145,7 +146,7 @@ def test_batch_row_id_update_batches_reuse_file_index():
 def test_batch_row_id_update_detects_overlap_before_write():
     updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
     updater.table = mock.Mock(field_names=['age'])
-    updater.commit_messages = []
+    updater._messages = []
     updater._updated_first_row_ids_by_column = {}
 
     def route(data):
@@ -1877,7 +1878,7 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
 
         updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
         updater.table = mock.Mock(field_names=['payload'])
-        updater.commit_messages = []
+        updater._messages = []
         updater._updated_first_row_ids_by_column = {}
         updates = pa.Table.from_arrays(
             [pa.array([1, 0], type=pa.int64()), result],

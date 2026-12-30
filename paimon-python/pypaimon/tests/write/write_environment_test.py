@@ -109,7 +109,7 @@ def test_abort_then_truncate_partitions_then_commit_keeps_batch_lifecycle(tmp_pa
         batch.close.assert_not_called()
         batch.truncate_partitions.assert_called_once_with([{'pt': 'a'}])
         batch.commit.assert_called_once_with([])
-        create.assert_called_once_with(table, commit.commit_user, None, batch=True)
+        create.assert_called_once_with(table, commit.commit_user, None, batch=True, context=commit._write_context)
         fallback.assert_not_called()
         with pytest.raises(RuntimeError, match='one-time'):
             commit.commit([])

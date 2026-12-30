@@ -19,6 +19,7 @@ from typing import List
 
 import pyarrow as pa
 
+from pypaimon.execution.common.row_id import create_row_id_update_execution
 from pypaimon.table.sink import BatchCommitMessage
 from pypaimon.write.commit_identifier import validate_commit_identifier
 
@@ -53,10 +54,3 @@ class TableUpdateByRowId:
                             column_names: List[str]) -> List[BatchCommitMessage]:
         """Stage one set of column values per group of target row IDs."""
         return self._execution.update_rows_columns(rows, row_ids_by_row, column_names)
-
-
-def create_row_id_update_execution(table, commit_user, commit_identifier, precomputed=None):
-    """Select one incremental updater before capturing target files."""
-    from pypaimon.execution.common.row_id import validate_captured_row_id_plan
-    validate_captured_row_id_plan(table, precomputed)
-    return table._write.create_row_id_update(table, commit_user, commit_identifier, precomputed)

@@ -22,30 +22,8 @@ from functools import cached_property
 import pyarrow as pa
 
 from pypaimon.execution.native.table import _native_table
-from pypaimon.schema.data_types import PyarrowFieldParser
+from pypaimon.execution.common.bucket_plan import _partition_schema, _partition_columns
 from pypaimon.write.bucket_plan import PostponeBucketPlan
-
-
-def _partition_schema(table):
-    return PyarrowFieldParser.from_paimon_schema([table.field_dict[name] for name in table.partition_keys])
-
-
-def _partition_columns(values, schema, label):
-    if any(len(partition) != len(schema) for partition in values):
-        raise ValueError(f'{label} partition arity does not match the table schema')
-    return [pa.array([partition[i] for partition in values], type=field.type)
-            for i, field in enumerate(schema)]
-
-
-def bucket_plan_batch(table, plan):
-    schema = _partition_schema(table)
-    columns = _partition_columns(plan, schema, 'Bucket plan')
-    if any(isinstance(count, bool) or not isinstance(count, int)
-           or not 0 < count <= 2147483647 for count in plan.values()):
-        raise ValueError('Bucket plan total_buckets must be a positive 32-bit integer')
-    schema = schema.append(pa.field('total_buckets', pa.int32(), nullable=False))
-    columns.append(pa.array(list(plan.values()), type=pa.int32()))
-    return pa.RecordBatch.from_arrays(columns, schema=schema)
 
 
 def _plan_dict(plan):

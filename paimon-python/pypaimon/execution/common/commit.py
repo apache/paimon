@@ -18,7 +18,6 @@
 """Commit identity, coordinator notifications and shared message contracts."""
 
 from itertools import compress
-import uuid
 
 from pypaimon.write import commit_options
 from pypaimon.write.commit_callback import CommitCallback
@@ -34,6 +33,12 @@ class _SnapshotIdRecorder(CommitCallback):
         self.snapshot_id = getattr(context, 'snapshot_id', None)
         if self.snapshot_id is None:
             self.snapshot_id = context.snapshot.id
+
+
+def new_files_row_count(message):
+    from pypaimon.manifest.schema.data_file_meta import DataFileMeta
+    return sum(file.row_count for file in message.written_files()
+               if not DataFileMeta.is_blob_file(file.file_name) and not DataFileMeta.is_vector_file(file.file_name))
 
 
 def conflict_baseline(message):
@@ -63,13 +68,6 @@ def messages_for_commit(table, messages):
         if bulk is not None and all(type(m) is type(messages[0]) for m in messages):
             return _NonEmptyIncrements(compress(messages, bulk(messages)))
     return _NonEmptyIncrements(message for message in messages if not message.is_empty())
-
-
-def new_commit_user(table):
-    """Create one identity for the whole builder, including distributed workers."""
-    prefix = table.options.get(commit_options.COMMIT_USER_PREFIX)
-    user = str(uuid.uuid4())
-    return user if prefix is None else f"{prefix}_{user}"
 
 
 def prepare_publication(owner, messages):

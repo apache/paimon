@@ -53,15 +53,13 @@ def validate_file_store_messages(table, messages):
             message.partition, message.bucket, canonical_partition=True))
 
 
-def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False):
+def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=False, context=None):
     """Use the same table and snapshot publisher as the native writer."""
-    native_table = _native_table(table)
-    if batch or overwrite_partition is not None:
-        builder = native_table.new_batch_write_builder().with_commit_user(commit_user)
-        if overwrite_partition is not None:
-            builder = builder.with_overwrite(overwrite_partition)
-        return builder.new_commit()
-    return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
+    if context is None:
+        from pypaimon.execution.native.write.builder import _WriteContext
+        context = _WriteContext(_native_table(table), not batch and overwrite_partition is None,
+                                commit_user, overwrite_partition)
+    return context.builder.new_commit()
 
 
 def to_native_commit_messages(table, messages, *, conflict_check=False):

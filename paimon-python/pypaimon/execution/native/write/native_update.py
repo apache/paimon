@@ -56,7 +56,7 @@ def _new_update(table, commit_user, columns=None, *, stream=False, plan=None, co
     """Bind one Rust updater to the selected snapshot or captured file groups."""
     native = _native_table(table)
     if (configured is not None and native is configured.native and commit_user == configured.commit_user
-            and columns == configured.columns):
+            and columns == configured.columns and stream == configured.stream):
         update = copy(configured.writer)
     else:
         update = _new_writer(native, commit_user, stream)
@@ -69,16 +69,17 @@ def _new_update(table, commit_user, columns=None, *, stream=False, plan=None, co
     return update
 
 
-def create_native_update(table, commit_user, columns, *, configured=None, commit_identifier=BATCH_COMMIT_IDENTIFIER):
+def create_native_update(table, commit_user, columns, *, configured=None, commit_identifier=None):
     """Use the public core updater for direct and grouped row-ID updates."""
-    stream = configured is not None and configured.stream
+    stream = commit_identifier is not None
     writer = _new_update(table, commit_user, columns, stream=stream, configured=configured)
-    return NativeBatchTableUpdate(table, writer, commit_identifier if stream else None)
+    return NativeTableUpdate(table, writer, commit_identifier)
 
 
-def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None):
+def create_native_update_by_row_id(table, commit_user, commit_identifier, plan=None, *, stream=None):
     """Create a core updater sharing one snapshot across incremental calls."""
-    stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
+    if stream is None:
+        stream = commit_identifier != BATCH_COMMIT_IDENTIFIER
     update = _new_update(table, commit_user, stream=stream, plan=plan)
     writer = update.new_update_by_row_id(commit_identifier) if stream else update.new_update_by_row_id()
     return NativeTableUpdateByRowId(table, commit_user, commit_identifier, writer)
@@ -137,21 +138,25 @@ class NativeShardTableUpdator:
         self._writer.close()
 
 
-def create_native_upsert(table, commit_user, data, keys, columns, *, configured=None):
-    first, data = upsert_input(data, columns)
-    writer = _new_update(table, commit_user, columns, configured=configured)
+def create_native_upsert(table, commit_user, data, keys, columns, *, configured=None, stream=False):
+    if isinstance(data, (pa.Table, pa.RecordBatch, dict)) and columns != []:
+        first = data
+    else:
+        first, data = upsert_input(data, columns)
+    writer = _new_update(table, commit_user, columns, configured=configured, stream=stream)
     return NativeTableUpsert(table, writer, keys, data, first)
 
 
-def create_native_predicate_update(table, commit_user, predicate):
+def create_native_predicate_update(table, commit_user, predicate, *, commit_identifier=None):
     from pypaimon.execution.native.read.builder import _predicate_to_native
     native_predicate = None if predicate is None else _predicate_to_native(predicate)
-    return NativePredicateTableUpdate(_new_update(table, commit_user), native_predicate)
+    writer = _new_update(table, commit_user, stream=commit_identifier is not None)
+    return NativePredicateTableUpdate(writer, native_predicate, commit_identifier)
 
 
-def create_native_delete(table, commit_user, plan=None):
-    """Select Rust's deletion-vector writer for supported batch deletes."""
-    return NativeBatchTableUpdate(table, _new_update(table, commit_user, plan=plan))
+def create_native_delete(table, commit_user, plan=None, *, commit_identifier=None):
+    writer = _new_update(table, commit_user, plan=plan, stream=commit_identifier is not None)
+    return NativeTableUpdate(table, writer, commit_identifier)
 
 
 def create_native_row_id_delete(table, plan=None):
@@ -159,7 +164,7 @@ def create_native_row_id_delete(table, plan=None):
     return create_native_delete(table, table.new_batch_write_builder().commit_user, plan)
 
 
-class NativeBatchTableUpdate:
+class NativeTableUpdate:
     """Forward row-ID operations to the Rust writer."""
 
     def __init__(self, table, writer, commit_identifier=None):
@@ -169,14 +174,11 @@ class NativeBatchTableUpdate:
 
     def update_by_arrow_with_row_id(self, data: pa.Table):
         if self.commit_identifier is None:
-            messages = self.writer.update_by_arrow_with_row_id(data)
-        else:
-            messages = self.writer.update_by_arrow_with_row_id(data, self.commit_identifier)
-        return messages
+            return self.writer.update_by_arrow_with_row_id(data)
+        return self.writer.update_by_arrow_with_row_id(data, self.commit_identifier)
 
     def update_by_arrow_batches_with_row_id(self, tables):
-        messages = self.writer.update_by_arrow_batches_with_row_id(tables)
-        return messages
+        return self.writer.update_by_arrow_batches_with_row_id(tables)
 
     def delete(self, row_ids):
         return self.delete_by_row_id(row_ids)
@@ -185,8 +187,9 @@ class NativeBatchTableUpdate:
         # Keep Python sequence coercion. Rust validates and casts Arrow chunks.
         if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
             row_ids = normalize_row_ids(row_ids)
-        messages = self.writer.delete_by_row_id(row_ids)
-        return messages
+        if self.commit_identifier is None:
+            return self.writer.delete_by_row_id(row_ids)
+        return self.writer.delete_by_row_id(row_ids, self.commit_identifier)
 
 
 class NativeTableUpdateByRowId(TableUpdateByRowId):
@@ -238,7 +241,6 @@ class NativeTableUpsert:
 
     def upsert(self):
         from pypaimon.execution.native.write.builder import prepare_native
-        from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
         data = self.data
         blobs = None
         if not isinstance(self.first, (pa.Table, pa.RecordBatch)):
@@ -246,8 +248,11 @@ class NativeTableUpsert:
             if not isinstance(self.first, dict):
                 data = (row_to_named_values(row, self.table.fields) for row in data)
             elif fields:
+                if isinstance(data, dict):
+                    data = (data,)
                 data = (row.copy() for row in data)
             if fields:
+                from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
                 blobs = NativeBlobRows()
                 data = map(blobs.row_encoder(self.table, fields), data)
                 self.writer.with_blob_uri_reader_factory(blobs)
@@ -261,13 +266,14 @@ class NativeTableUpsert:
 class NativePredicateTableUpdate:
     """Convert predicate update inputs for the core updater."""
 
-    def __init__(self, writer, predicate):
+    def __init__(self, writer, predicate, commit_identifier=None):
         self.writer = writer
         self.predicate = predicate
+        self.identifiers = () if commit_identifier is None else (commit_identifier,)
 
     def update(self, assignments, read_columns):
         return self.writer.update_by_predicate(
-            self.predicate, dict(assignments), list(read_columns or ()))
+            self.predicate, dict(assignments), *self.identifiers, read_columns=list(read_columns or ()))
 
     def delete(self):
-        return self.writer.delete_by_predicate(self.predicate)
+        return self.writer.delete_by_predicate(self.predicate, *self.identifiers)

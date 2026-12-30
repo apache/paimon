@@ -132,12 +132,7 @@ class TableWrite:
 
 
 class BatchTableWrite(TableWrite, sink.BatchTableWrite):
-    _batch_committed = False
-
     def prepare_commit(self) -> List[sink.BatchCommitMessage]:
-        if self._batch_committed:
-            raise RuntimeError('BatchTableWrite only supports one-time committing.')
-        self._batch_committed = True
         return self._prepare_commit(BATCH_COMMIT_IDENTIFIER)
 
 

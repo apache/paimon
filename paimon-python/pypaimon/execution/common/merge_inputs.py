@@ -18,19 +18,29 @@
 
 """Shared MERGE input validation and normalization without table execution."""
 
-from typing import Mapping
+from dataclasses import dataclass
+from typing import Any, Dict, Mapping, Optional
 
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.table.table import Table
-from pypaimon.write.merge_types import (
-    LiteralValue,
-    SourceColumnRef,
-    TargetColumnRef,
-    _NormalizedClause,
-)
 
 
-def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge):
+@dataclass
+class _NormalizedClause:
+    spec: Dict[str, Any]
+    condition: Optional[str] = None
+    delete: bool = False
+
+
+def prepare_merge(table, source, on, matched, inserts, user, identifier, *, stream):
+    from pypaimon.table.table_factory import is_rust_table
+    if _is_table_like(source) and is_rust_table(table) != is_rust_table(source):
+        raise ValueError('MERGE source and target tables must use the same execution backend')
+    return table._write.merge_into(
+        table, source, on, matched, inserts, user, identifier, stream=stream).prepare_commit()
+
+
+def _validate_clauses(when_matched, when_not_matched, is_self_merge):
     if not when_matched and not when_not_matched:
         raise ValueError("At least one of when_matched or when_not_matched must be non-empty.")
     for label, clauses in (("when_matched", when_matched), ("when_not_matched", when_not_matched)):
@@ -39,6 +49,14 @@ def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_col
                 raise ValueError(f"Only the last {label} clause may omit its condition. "
                                  f"Clause at index {index} has no condition, making subsequent clauses unreachable.")
 
+    if is_self_merge and when_not_matched:
+        raise ValueError("Self-merge (source == target with ON _ROW_ID) does not support WHEN NOT MATCHED clauses.")
+
+
+def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_cols, source_on_cols, is_self_merge):
+    from pypaimon.write.merge_types import SourceColumnRef
+
+    _validate_clauses(when_matched, when_not_matched, is_self_merge)
     names = target_table.field_names
     on = dict(zip(target_on_cols, source_on_cols))
     partitions = set(target_table.partition_keys or ())
@@ -58,12 +76,12 @@ def _prepare_clauses(target_table, when_matched, when_not_matched, target_on_col
             if target in names and target not in spec:
                 spec[target] = SourceColumnRef(source)
         inserts.append(_NormalizedClause(spec, clause.condition))
-    if is_self_merge and inserts:
-        raise ValueError("Self-merge (source == target with ON _ROW_ID) does not support WHEN NOT MATCHED clauses.")
     return matched, inserts
 
 
 def _validate_source_columns(source_table, source_names, source_on_cols, matched_specs, not_matched_specs):
+    from pypaimon.write.merge_types import SourceColumnRef
+
     if source_names is None:
         # The table reader resolves ON keys. Only these keys may expose metadata to SET.
         names = set(source_table.field_names).union(source_on_cols)
@@ -85,20 +103,30 @@ def _normalize_on(on):
     return targets, list(on.values()) if isinstance(on, Mapping) else targets.copy()
 
 
-def _normalize_set_spec(spec, target_field_names, on_map=None, allow_target_refs=True):
+def _set_items(spec, target_field_names, on_map):
     if spec == "*":
         on = on_map or {}
-        return {name: SourceColumnRef(on.get(name, name)) for name in target_field_names}
+        for name in target_field_names:
+            yield name, 's.' + on.get(name, name)
+        return
     if not isinstance(spec, Mapping):
         raise TypeError(f"SET spec must be '*' or a mapping, got {type(spec).__name__}")
     if not spec:
         raise ValueError("SET spec must not be empty")
 
     target_names = set(target_field_names)
-    result = {}
     for key, value in spec.items():
         if key not in target_names:
             raise ValueError(f"SET spec references unknown target column '{key}'")
+        yield key, value
+
+
+def _normalize_set_spec(spec, target_field_names, on_map=None, allow_target_refs=True):
+    from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef
+
+    target_names = set(target_field_names)
+    result = {}
+    for key, value in _set_items(spec, target_field_names, on_map):
         if isinstance(value, str) and value.startswith(("s.", "t.")):
             value = SourceColumnRef(value[2:]) if value.startswith("s.") else TargetColumnRef(value[2:])
         if isinstance(value, TargetColumnRef):

@@ -262,6 +262,10 @@ class RustTable(Table):
             self._require_file_store("batch write")
         return self._write.NativeBatchWriteBuilder(self)
 
+    def new_stream_write_builder(self):
+        self._require_file_store("stream write")
+        return self._write.NativeStreamWriteBuilder(self)
+
     @classmethod
     def from_path(cls, table_path, file_io_options=None):
         from pypaimon_rust.datafusion import Table

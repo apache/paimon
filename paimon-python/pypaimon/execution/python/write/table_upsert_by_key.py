@@ -73,8 +73,9 @@ def _key_predicate(builder, field, values):
 class PythonTableUpsert:
     """Python partition matching, deduplication and file rewriting."""
 
-    def __init__(self, context, data=None, upsert_keys=None, update_cols=None, *, rows=False):
+    def __init__(self, context, data=None, upsert_keys=None, update_cols=None, *, rows=False, commit_identifier=None):
         self._context = context
+        self._identifier = context.commit_identifier if commit_identifier is None else commit_identifier
         self._data = data
         self._upsert_keys = upsert_keys
         self._update_cols = update_cols
@@ -87,7 +88,7 @@ class PythonTableUpsert:
 
     def _new_row_id_updater(self):
         context = self._context
-        return create_row_id_update(context.table, context.commit_user, context.commit_identifier, None)
+        return create_row_id_update(context.table, context.commit_user, self._identifier, None)
 
     def _group_rows_by_partition(
             self,
@@ -451,7 +452,7 @@ class PythonTableUpsert:
         try:
             table_write.with_write_type(all_ordered_cols)
             table_write.write_arrow(new_data)
-            return table_write.prepare_commit(context.commit_identifier)
+            return table_write.prepare_commit(self._identifier)
         finally:
             table_write.close()
 
@@ -467,7 +468,7 @@ class PythonTableUpsert:
             table_write.with_write_type(all_ordered_cols)
             for row, values in row_items:
                 table_write.write_named_row(row, values)
-            return table_write.prepare_commit(context.commit_identifier)
+            return table_write.prepare_commit(self._identifier)
         finally:
             table_write.close()
 

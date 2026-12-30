@@ -207,6 +207,7 @@ class PackagingTest(unittest.TestCase):
             "pypaimon/execution/python/read/temporal.py",
             "pypaimon/execution/native/read/temporal.py",
             "pypaimon/branch/branch_manager.py",
+            "pypaimon/execution/common/bucket_plan.py",
             "pypaimon/execution/common/catalog.py",
             "pypaimon/execution/common/commit_rows.py",
             "pypaimon/execution/common/merge_arrow.py",

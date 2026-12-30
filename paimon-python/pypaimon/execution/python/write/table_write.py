@@ -284,7 +284,13 @@ class PythonTableWrite:
             if abort is not None:
                 abort()
 
+    _batch_committed = False
+
     def _prepare_commit(self, commit_identifier):
+        if not self.stream:
+            if self._batch_committed:
+                raise RuntimeError('BatchTableWrite only supports one-time committing.')
+            self._batch_committed = True
         return self.prepare_commit(commit_identifier)
 
     def prepare_commit(self, commit_identifier) -> List[CommitMessage]:
