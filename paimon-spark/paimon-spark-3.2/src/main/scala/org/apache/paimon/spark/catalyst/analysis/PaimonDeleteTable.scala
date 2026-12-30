@@ -38,7 +38,11 @@ object PaimonDeleteTable extends Rule[LogicalPlan] with RowLevelHelper {
 
         table.getTable match {
           case paimonTable: FileStoreTable =>
-            val relation = PaimonRelation.getPaimonRelation(d.table)
+            // Plan the row-level write on the branch the writer commits to, so a missing
+            // partition is not widened to an older one by the chain-table fallback scan.
+            val writeTable = rowLevelWriteTable(paimonTable)
+            val relation =
+              rowLevelWriteRelation(PaimonRelation.getPaimonRelation(d.table), writeTable)
             if (
               paimonTable.coreOptions().dataEvolutionEnabled()
               && !paimonTable.coreOptions().deletionVectorsEnabled()
@@ -46,7 +50,7 @@ object PaimonDeleteTable extends Rule[LogicalPlan] with RowLevelHelper {
               throw new RuntimeException(
                 "Can only perform deletion operation on data evolution tables with DeletionVector enabled.")
             }
-            DeleteFromPaimonTableCommand(relation, paimonTable, condition.getOrElse(TrueLiteral))
+            DeleteFromPaimonTableCommand(relation, writeTable, condition.getOrElse(TrueLiteral))
 
           case _ =>
             throw new RuntimeException("Delete Operation is only supported for FileStoreTable.")

@@ -22,13 +22,14 @@ import org.apache.paimon.spark.SparkTable
 import org.apache.paimon.spark.catalyst.Compatibility
 import org.apache.paimon.spark.catalyst.analysis.expressions.ExpressionHelper
 import org.apache.paimon.spark.commands.{MergeIntoPaimonDataEvolutionTable, MergeIntoPaimonTable}
+import org.apache.paimon.table.{FileStoreTable, Table}
 import org.apache.paimon.table.PrimaryKeyTableUtils.validatePKUpsertDeletable
-import org.apache.paimon.table.Table
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{AssertTrue, Attribute, AttributeSet, EqualNullSafe, Expression, If, Literal, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 
 import scala.collection.JavaConverters._
@@ -95,11 +96,19 @@ case class PaimonMergeInto(spark: SparkSession)
       resolvedMerge: MergeIntoTable,
       aligned: MergeIntoTable): LogicalPlan = {
     val notMatchedBySource = resolveNotMatchedBySourceActions(aligned)
-    if (v2Table.coreOptions.dataEvolutionEnabled()) {
-      val partitionKeys = v2Table.getTable.partitionKeys().asScala.toSeq
+    // Plan the row-level write on the branch the writer commits to, so a missing partition is
+    // not widened to an older one by the chain-table fallback scan.
+    val writeTable = rowLevelWriteTable(v2Table.getTable.asInstanceOf[FileStoreTable])
+    val writeV2Table =
+      if (writeTable eq v2Table.getTable) v2Table else SparkTable.of(writeTable)
+    val writeTargetTable = resolvedMerge.targetTable.transform {
+      case relation: DataSourceV2Relation => rowLevelWriteRelation(relation, writeTable)
+    }
+    if (writeTable.coreOptions().dataEvolutionEnabled()) {
+      val partitionKeys = writeV2Table.getTable.partitionKeys().asScala.toSeq
       MergeIntoPaimonDataEvolutionTable(
-        v2Table,
-        resolvedMerge.targetTable,
+        writeV2Table,
+        writeTargetTable,
         resolvedMerge.sourceTable,
         resolvedMerge.mergeCondition,
         validatePartitionAssignments(aligned.matchedActions, partitionKeys),
@@ -108,8 +117,8 @@ case class PaimonMergeInto(spark: SparkSession)
       )
     } else {
       MergeIntoPaimonTable(
-        v2Table,
-        resolvedMerge.targetTable,
+        writeV2Table,
+        writeTargetTable,
         resolvedMerge.sourceTable,
         resolvedMerge.mergeCondition,
         aligned.matchedActions,
