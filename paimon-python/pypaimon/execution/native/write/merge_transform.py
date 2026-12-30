@@ -37,12 +37,16 @@ def _callable_assignment(function, on_pairs, callable_input_columns=None, hidden
     return evaluate
 
 
-def encode_merge_clause(clause, on_pairs=(), on_map=None, input_schema=None,
+def bind_condition(sql, source_keys=None):
+    from pypaimon_rust import MergeBatchExecution
+    return MergeBatchExecution._bind_condition(sql, source_keys)
+
+
+def encode_merge_clause(clause, on_pairs=(), input_schema=None,
                         callable_input_columns=None, hidden_columns=(), not_matched=False):
     """Adapt a normalized PyPaimon clause to the typed SDK without running callbacks."""
     from pypaimon_rust.datafusion import MergeAssignment, WhenMatched, WhenNotMatched
     from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, LiteralValue
-    from pypaimon.write.merge_condition import remap_source_on_keys, rewrite_condition
 
     available = None if input_schema is None else set(input_schema.names)
     values = {}
@@ -70,12 +74,7 @@ def encode_merge_clause(clause, on_pairs=(), on_map=None, input_schema=None,
                 value, on_pairs, callable_input_columns, hidden_columns))
         else:
             return None
-    condition = None
-    if clause.condition is not None:
-        rewritten = rewrite_condition(clause.condition)
-        if on_map:
-            rewritten = remap_source_on_keys(rewritten, on_map)
-        condition = rewritten
+    condition = clause.condition
     if not_matched:
         return WhenNotMatched(values, condition)
     if clause.delete:
@@ -84,7 +83,7 @@ def encode_merge_clause(clause, on_pairs=(), on_map=None, input_schema=None,
 
 
 class _NativeMergeTransform:
-    def __init__(self, clauses, output_schema, mode, on_pairs=(), on_map=None,
+    def __init__(self, clauses, output_schema, mode, on_pairs=(),
                  callable_input_columns=None, row_id_name='_ROW_ID'):
         # Require this release's protocol before consuming input. An installed
         # incompatible SDK must not silently select another executor.
@@ -96,7 +95,6 @@ class _NativeMergeTransform:
         self.output_schema = output_schema
         self.mode = mode
         self.on_pairs = on_pairs
-        self.on_map = on_map
         self.callable_input_columns = callable_input_columns
         self.row_id_name = row_id_name
         self._execution = None
@@ -121,7 +119,7 @@ class _NativeMergeTransform:
             from pypaimon_rust.datafusion import MergeBatchExecution
 
             clauses = [encode_merge_clause(
-                clause, self.on_pairs, self.on_map, batch.schema,
+                clause, self.on_pairs, batch.schema,
                 self.callable_input_columns, hidden_columns, not_matched=self.mode == 'insert',
             ) for clause in self.clauses]
             if any(clause is None for clause in clauses):
@@ -145,14 +143,14 @@ def _build_matched_transform(
     update_schema, callable_input_columns=None,
 ):
     return _NativeMergeTransform(
-        clauses, update_schema, 'update', on_pairs, on_map,
+        clauses, update_schema, 'update', on_pairs,
         callable_input_columns, row_id_name,
     )
 
 
 def _build_matched_delete_transform(clauses, on_map, row_id_name, delete_schema):
     return _NativeMergeTransform(
-        clauses, delete_schema, 'delete', on_map=on_map, row_id_name=row_id_name,
+        clauses, delete_schema, 'delete', row_id_name=row_id_name,
     )
 
 

@@ -161,6 +161,9 @@ def test_commit_increment_metadata_matches_v14(tmp_path):
     native = Mock(wraps=NativeMessage.deserialize(body))
     native.serialize.side_effect = AssertionError('reading metadata should not serialize the message')
     converted, = from_native_commit_messages(table, [native])
+    from pypaimon.execution.native.write.native_commit import to_native_commit_messages
+    assert converted._added_index_count() == converted._deleted_index_count() == 1
+    assert to_native_commit_messages(table, [converted])[0] is native
     assert converted.index_adds == message.index_adds
     assert converted.compact_index_deletes == message.compact_index_deletes
     assert serialize_commit_message(converted, []) == body

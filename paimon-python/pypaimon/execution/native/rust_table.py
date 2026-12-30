@@ -22,7 +22,6 @@ from copy import copy
 
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.common.json_util import JSON
-from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.native.metadata import RustTableMetadata, _snapshot
 from pypaimon.schema.table_schema import TableSchema
 from pypaimon.read.read_builder import ReadBuilder
@@ -32,6 +31,9 @@ from pypaimon.tag.tag import Tag
 
 
 class NativeReadBuilder(ReadBuilder):
+    def _take_row_ids(self, plan, requested):
+        return self.row_id_index(plan).read(self.new_read(), requested)
+
     @staticmethod
     def row_id_index(splits):
         from pypaimon.execution.native.read.split_adapter import NativeRowIdReadIndex
@@ -196,7 +198,8 @@ class RustTable(Table):
             schema_only = 'branch' not in options and selectors.isdisjoint(SCAN_KEYS)
 
         native = None
-        if not options or self.table_type is TableType.ICEBERG_TABLE:
+        if self.table_type is TableType.ICEBERG_TABLE or (
+                not options and (not resolve or self.table_schema.options.keys().isdisjoint(SCAN_KEYS))):
             schema = self.table_schema.copy(new_options=self.options.with_overrides(options))
         elif schema_only:
             from pypaimon_rust import TableSchema as NativeSchema
@@ -208,6 +211,8 @@ class RustTable(Table):
             base = self._native_table()
             native = base.copy(changes) if resolve else base.copy_without_time_travel(changes)
             schema = TableSchema.from_json(native.schema_json())
+            if not options and schema == self.table_schema:
+                native = base
         identifier = self.identifier
         if 'branch' in options:
             identifier = Identifier.create(identifier.get_database_name(), identifier.get_table_name(),
@@ -393,11 +398,7 @@ class RustTable(Table):
 
     def branch_manager(self):
         self._require_file_store("branches")
-        loader = self.catalog_loader
-        if (loader is not None and loader.native_catalog().supports_version_management()
-                and not self._native_table().is_external()):
-            return CatalogBranchManager(loader, self.identifier)
-        return _RustFileSystemBranchManager(self)
+        return _RustBranchManager(self._native_table())
 
     def rollback_to(self, target):
         self._require_file_store("rollback")
@@ -412,27 +413,24 @@ class RustTable(Table):
         return self._native_table().rollback_to_timestamp(timestamp_millis)
 
 
-class _RustFileSystemBranchManager(BranchManager):
+class _RustBranchManager(BranchManager):
     def __init__(self, table):
         self._table = table
 
     def create_branch(self, branch_name, tag_name=None, ignore_if_exists=False):
-        table = self._table._native_table()
-        if ignore_if_exists and table.branch_exists(branch_name):
-            return
-        return table.create_branch(branch_name, tag_name)
+        return self._table.create_branch(branch_name, tag_name, ignore_if_exists=ignore_if_exists)
 
     def drop_branch(self, branch_name):
-        return self._table._native_table().drop_branch(branch_name)
+        return self._table.drop_branch(branch_name)
 
     def rename_branch(self, from_branch, to_branch):
-        return self._table._native_table().rename_branch(from_branch, to_branch)
+        return self._table.rename_branch(from_branch, to_branch)
 
     def branches(self):
-        return self._table._native_table().list_branches()
+        return self._table.list_branches()
 
     def branch_exists(self, branch_name):
-        return self._table._native_table().branch_exists(branch_name)
+        return self._table.branch_exists(branch_name)
 
     def fast_forward(self, branch_name):
-        return self._table._native_table().fast_forward(branch_name)
+        return self._table.fast_forward(branch_name)

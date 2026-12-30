@@ -52,6 +52,28 @@ def table(tmp_path):
     return _write_table(tmp_path, pa.table({"id": [1]}))
 
 
+def test_manifest_paths_preserve_logical_uri_without_rebuilding_bucket_paths(tmp_path):
+    table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}), partition_keys=["pt"])
+    entry, = table.manifest_file_reader().read_snapshot(table.latest_snapshot())
+    metadata = table.metadata_reader()
+    with patch.object(metadata, "path_factory", side_effect=AssertionError("Path already resolved")):
+        logical = metadata.data_file_path(entry)
+    assert logical.startswith("file:")
+    assert "/pt=a%2Fb/bucket-0/" in logical
+    assert entry.file.physical_path().startswith(str(tmp_path))
+
+
+def test_default_reader_does_not_serialize_a_full_projection(table):
+    from pypaimon.execution.native.read import builder
+    with patch.object(builder, "runtime_read_type", wraps=builder.runtime_read_type) as convert:
+        read = table.new_read_builder()
+        assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+        convert.assert_not_called()
+        read.with_read_type(list(table.fields))
+        assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+        convert.assert_called_once()
+
+
 def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
     data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
@@ -317,3 +339,40 @@ def test_loader_keeps_the_original_catalog_when_options_change(tmp_path):
     loaded.create_database("db", False)
     assert "db" in catalog.list_databases()
     assert not other.exists()
+
+
+def test_empty_copy_resolves_inherited_snapshot_schema(tmp_path):
+    from pypaimon.schema.data_types import AtomicType
+    from pypaimon.schema.schema_change import SchemaChange
+
+    _write_table(tmp_path, pa.table({"id": [1, 2]}))
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    catalog.alter_table("db.t", [SchemaChange.add_column("v", AtomicType("INT"))], False)
+    latest = catalog.get_table("db.t")
+    deferred = latest.copy_without_time_travel({"scan.snapshot-id": "1"})
+    assert deferred.field_names == ["id", "v"]
+    historical = deferred.copy({})
+    assert historical.schema().id == 0
+    builder = historical.new_read_builder()
+    assert builder.new_read().to_arrow(builder.new_scan().plan()).to_pydict() == {"id": [1, 2]}
+    assert latest.copy({}).field_names == ["id", "v"]
+
+
+def test_tag_reflects_nested_refresh_state_changes(table):
+    from dataclasses import replace
+    from uuid import uuid4
+
+    previous = table.latest_snapshot()
+    snapshot = replace(previous, id=2, commit_identifier=2, uuid=str(uuid4()),
+                       refresh_state={"sourceSnapshots": {"db.source": 42}})
+    commit = table.new_snapshot_commit()
+    try:
+        assert commit.commit(previous.uuid, snapshot, [])
+    finally:
+        commit.close()
+
+    current = table.latest_snapshot()
+    current.refresh_state["sourceSnapshots"]["db.source"] = 43
+    table.tag_manager().create_tag(current, "updated")
+    assert table.get_tag("updated").refresh_state == {"sourceSnapshots": {"db.source": 43}}
+    assert table.latest_snapshot().refresh_state == {"sourceSnapshots": {"db.source": 42}}

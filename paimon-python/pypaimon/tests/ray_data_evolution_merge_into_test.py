@@ -4548,7 +4548,9 @@ class TargetProjectionTest(unittest.TestCase):
 
     def _clause(self, spec, condition=None):
         from pypaimon.ray import data_evolution_merge_into as m
-        return m._NormalizedClause(spec=spec, condition=condition)
+        from pypaimon.execution.python.write.merge_condition import extract_columns
+        refs = tuple(extract_columns(condition)) if condition else ()
+        return m._NormalizedClause(spec=spec, condition=condition, references=refs)
 
     def test_unconditional_set_excludes_target_update_col(self):
         from pypaimon.ray import data_evolution_merge_into as m
@@ -4781,6 +4783,12 @@ class TargetProjectionTest(unittest.TestCase):
         source_renamed.repartition.assert_called_once_with(1)
 
 
+def try_parse_self_merge_predicate(condition, fields):
+    from pypaimon.execution.python.write.merge_transform import bind_condition
+    from pypaimon.ray.self_merge_predicate import try_parse_self_merge_predicate as parse
+    return parse(bind_condition(condition)[0], fields)
+
+
 class MergeConditionUnitTest(unittest.TestCase):
 
     @staticmethod
@@ -4798,21 +4806,21 @@ class MergeConditionUnitTest(unittest.TestCase):
         ])).fields
 
     def test_rewrite_condition(self):
-        from pypaimon.ray.merge_condition import rewrite_condition
+        from pypaimon.execution.python.write.merge_condition import rewrite_condition
         self.assertEqual(
             rewrite_condition('s.age > t.age + 10'),
             '"s.age" > "t.age" + 10',
         )
 
     def test_rewrite_condition_preserves_string_literals(self):
-        from pypaimon.ray.merge_condition import rewrite_condition
+        from pypaimon.execution.python.write.merge_condition import rewrite_condition
         self.assertEqual(
             rewrite_condition("s.status = 't.active' AND s.age > t.age"),
             '"s.status" = \'t.active\' AND "s.age" > "t.age"',
         )
 
     def test_remap_source_on_keys(self):
-        from pypaimon.ray.merge_condition import (
+        from pypaimon.execution.python.write.merge_condition import (
             remap_source_on_keys, rewrite_condition,
         )
         rewritten = rewrite_condition('s.id > 1 AND s.age > t.age')
@@ -4820,7 +4828,7 @@ class MergeConditionUnitTest(unittest.TestCase):
         self.assertEqual(remapped, '"t.id" > 1 AND "s.age" > "t.age"')
 
     def test_remap_source_on_keys_renamed(self):
-        from pypaimon.ray.merge_condition import (
+        from pypaimon.execution.python.write.merge_condition import (
             remap_source_on_keys, rewrite_condition,
         )
         rewritten = rewrite_condition('s.uid > 1')
@@ -4828,7 +4836,7 @@ class MergeConditionUnitTest(unittest.TestCase):
         self.assertEqual(remapped, '"t.id" > 1')
 
     def test_remap_preserves_string_literals(self):
-        from pypaimon.ray.merge_condition import (
+        from pypaimon.execution.python.write.merge_condition import (
             remap_source_on_keys, rewrite_condition,
         )
         rewritten = rewrite_condition("s.note = '\"s.id\"' AND s.id = 1")
@@ -4838,22 +4846,15 @@ class MergeConditionUnitTest(unittest.TestCase):
             '"s.note" = \'\"s.id\"\' AND "t.id" = 1',
         )
 
-    def test_extract_target_columns(self):
-        from pypaimon.ray.merge_condition import extract_target_columns
+    def test_extract_columns_ignores_literals_and_comments(self):
+        from pypaimon.execution.python.write.merge_condition import extract_columns
         self.assertEqual(
-            extract_target_columns('s.name = t.name AND s.age > t.age'),
-            {'name', 'age'},
-        )
-
-    def test_extract_target_columns_ignores_string_literals(self):
-        from pypaimon.ray.merge_condition import extract_target_columns
-        self.assertEqual(
-            extract_target_columns("s.name = 't.fake' AND s.age > t.age"),
-            {'age'},
+            extract_columns("s.name = 't.fake' AND s.age > t.age /* t.fake */"),
+            {'s.name', 's.age', 't.age'},
         )
 
     def test_extract_columns(self):
-        from pypaimon.ray.merge_condition import extract_columns
+        from pypaimon.execution.python.write.merge_condition import extract_columns
         self.assertEqual(
             extract_columns('s.id = t.id AND s.age > t.age'),
             {'s.id', 't.id', 's.age', 't.age'},
@@ -4861,9 +4862,6 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_parse_simple_self_merge_predicate(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         predicate = try_parse_self_merge_predicate(
             't.id IN (1, 3) AND s.name = \'s.literal\'',
             self._predicate_fields(),
@@ -4876,9 +4874,6 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_parse_self_merge_predicate_ast_subset(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         cases = [
             ('t.id != 1', 'notEqual', 'id', [1]),
             ('t.id NOT IN (1, 2)', 'notIn', 'id', [1, 2]),
@@ -4899,9 +4894,6 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_predicate_preserves_field_case(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         predicate = try_parse_self_merge_predicate(
             't.MixedCase = 1', self._predicate_fields(),
         )
@@ -4909,29 +4901,20 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_column_comparison_is_not_pushed_down(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         self.assertIsNone(try_parse_self_merge_predicate(
             't.id = s.id', self._predicate_fields(),
         ))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_function_is_not_pushed_down(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         self.assertIsNone(try_parse_self_merge_predicate(
             'abs(t.id) > 1', self._predicate_fields(),
         ))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_predicate_parse_failure_is_logged(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         with self.assertLogs(
-                'pypaimon.write.merge_condition', level='DEBUG') as logs:
+                'pypaimon.ray.self_merge_predicate', level='DEBUG') as logs:
             self.assertIsNone(try_parse_self_merge_predicate(
                 't.id =', self._predicate_fields(),
             ))
@@ -4939,9 +4922,6 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_unsafe_literal_types_fail_open(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         conditions = [
             "t.event_date = '2026-01-01'",
             "t.event_time = '2026-01-01 01:02:03'",
@@ -4957,9 +4937,6 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_invalid_literals_fail_open(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         conditions = [
             "t.flag = 'true'",
             't.name = bare_value',
@@ -4973,9 +4950,6 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_boolean_literal_is_pushed_down(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         predicate = try_parse_self_merge_predicate(
             't.flag = TRUE', self._predicate_fields(),
         )
@@ -4984,18 +4958,12 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_like_condition_is_not_pushed_down(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         self.assertIsNone(try_parse_self_merge_predicate(
             r"t.name LIKE '%\n%'", self._predicate_fields(),
         ))
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_self_merge_out_of_range_integers_fail_open(self):
-        from pypaimon.ray.merge_condition import (
-            try_parse_self_merge_predicate,
-        )
         conditions = [
             't.id < 9223372036854775808',
             't.id > -9223372036854775809',
@@ -5010,7 +4978,7 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_filter_batch(self):
-        from pypaimon.ray.merge_condition import filter_batch
+        from pypaimon.execution.python.write.merge_condition import filter_batch
         batch = pa.table({
             's.id': pa.array([1, 2, 3], type=pa.int32()),
             's.age': pa.array([10, 25, 30], type=pa.int32()),
@@ -5021,7 +4989,7 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_filter_batch_preserves_partition_order(self):
-        from pypaimon.ray.merge_condition import filter_batch
+        from pypaimon.execution.python.write.merge_condition import filter_batch
 
         batch_size = 20_000
         expected = list(range(4 * batch_size))
@@ -5043,7 +5011,7 @@ class MergeConditionUnitTest(unittest.TestCase):
 
     @unittest.skipIf(_SKIP_CONDITION, _SKIP_REASON)
     def test_filter_batch_preserves_large_offset_chunks(self):
-        from pypaimon.ray.merge_condition import filter_batch
+        from pypaimon.execution.python.write.merge_condition import filter_batch
 
         child_count = 1_100_000_000
 

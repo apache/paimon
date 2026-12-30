@@ -111,7 +111,7 @@ def test_update_restores_callable_aliases_and_preserves_result_chunks(native_pro
         return chunks
 
     transform = _native_update([_NormalizedClause(
-        {'value': values}, 's.source_id > 0',
+        {'value': values}, '"t.id" > 0',
     )])
     batch = _joined_batch()
     result = pa.Table.from_arrays([
@@ -173,12 +173,12 @@ def test_custom_row_id_preserves_aliases_and_output_schema(native_protocol, oper
     if operation == 'update':
         schema = schema.append(pa.field('value', pa.int32()))
         transform = transforms._build_matched_transform(
-            [_NormalizedClause({'value': values}, 't.custom_id > 0')], {}, [],
+            [_NormalizedClause({'value': values}, '"t.custom_id" > 0')], {}, [],
             ['value'], 'custom_id', schema,
         )
     else:
         transform = transforms._build_matched_delete_transform(
-            [_NormalizedClause({}, 't.custom_id > 0', delete=True)], {},
+            [_NormalizedClause({}, '"t.custom_id" > 0', delete=True)], {},
             'custom_id', schema,
         )
     batch = pa.table({'t.custom_id': pa.array([7, 8], pa.int64()), 't.value': pa.array([10, 20], pa.int32())})
@@ -268,13 +268,13 @@ def test_full_merge_uses_typed_branches_without_evaluating_callbacks(tmp_path, n
     matched = kwargs['when_matched']
     assert all(isinstance(clause, WhenMatched) for clause in matched)
     assert [clause.action for clause in matched] == ['delete', 'update', 'update']
-    assert [clause.condition for clause in matched] == ['"s.value" < 0', '"s.source_id" > 0', None]
+    assert [clause.condition for clause in matched] == ['s.value < 0', 's.source_id > 0', None]
     assert matched[2].assignments == {
         'value': MergeAssignment.source_column('value'), 'other': MergeAssignment.target_column('value'),
     }
     inserted = kwargs['when_not_matched']
     assert all(isinstance(clause, WhenNotMatched) for clause in inserted)
-    assert inserted[0].condition == '"s.value" > 0'
+    assert inserted[0].condition == 's.value > 0'
     assert inserted[0].assignments == {
         'id': MergeAssignment.source_column('source_id'), 'value': MergeAssignment.literal(5),
     }
@@ -544,3 +544,27 @@ assert result.num_rows == (0 if native else 1)
     result = subprocess.run([sys.executable, '-c', source], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             universal_newlines=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_ray_merge_binds_condition_before_source_projection(tmp_path):
+    from pypaimon import CatalogFactory, Schema
+    from pypaimon.ray import data_evolution_merge_into as merge
+    from pypaimon.write.merge_types import WhenMatched
+
+    options = {'warehouse': str(tmp_path)}
+    catalog = CatalogFactory.create(options)
+    catalog.create_database('default', True)
+    for name, fields in [('t', ['id', 'value']), ('src', ['key', 'flag', 'unused'])]:
+        schema = pa.schema([(field, pa.int32()) for field in fields])
+        catalog.create_table('default.' + name, Schema.from_pyarrow_schema(schema, options={
+            'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true',
+        }), False)
+    source = Mock()
+    source.schema.return_value = pa.schema([('key', pa.int32()), ('flag', pa.int32())])
+    with patch.object(merge, '_normalize_source', return_value=source) as load:
+        _, _, matched, _, _ = merge._prepare(
+            'default.t', 'default.src', options,
+            [WhenMatched.update({'value': 5}, 's.key > 0 AND s.flag = 1 /* s.unused */')],
+            [], {'id': 'key'})
+    assert set(load.call_args.kwargs['projection']) == {'key', 'flag'}
+    assert set(matched[0].references) == {'s.key', 's.flag'}

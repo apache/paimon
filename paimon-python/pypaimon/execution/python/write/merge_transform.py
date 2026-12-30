@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import pyarrow as pa
 
-from pypaimon.write.merge_condition import _load_datafusion
+from pypaimon.execution.python.write.merge_condition import _load_datafusion
 from pypaimon.write.merge_types import _NormalizedClause
 from pypaimon.write.merge_transform import (
     cast_to_schema,
@@ -30,6 +30,11 @@ from pypaimon.write.merge_transform import (
     vectorized_insert_transform,
     vectorized_matched_transform,
 )
+
+
+def bind_condition(sql, source_keys=None):
+    from pypaimon.execution.python.write.merge_condition import extract_columns, rewrite_condition
+    return rewrite_condition(sql), extract_columns(sql)
 
 
 def _build_matched_transform(
@@ -45,7 +50,7 @@ def _build_matched_transform(
     for clause in clauses:
         rewritten = None
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import (
+            from pypaimon.execution.python.write.merge_condition import (
                 remap_source_on_keys, rewrite_condition,
             )
             rewritten = remap_source_on_keys(
@@ -56,7 +61,7 @@ def _build_matched_transform(
     _filter_batch = None
     if any(r is not None for _, r, _ in prepared_clauses):
         _load_datafusion()
-        from pypaimon.write.merge_condition import filter_batch as _filter_batch
+        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
         remaining = batch
@@ -112,7 +117,7 @@ def _build_matched_delete_transform(
     for clause in clauses:
         rewritten = None
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import (
+            from pypaimon.execution.python.write.merge_condition import (
                 remap_source_on_keys, rewrite_condition,
             )
             rewritten = remap_source_on_keys(
@@ -123,7 +128,7 @@ def _build_matched_delete_transform(
     _filter_batch = None
     if any(r is not None for r, _ in prepared_clauses):
         _load_datafusion()
-        from pypaimon.write.merge_condition import filter_batch as _filter_batch
+        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
         remaining = batch
@@ -166,7 +171,7 @@ def _build_insert_transform(
     for clause in clauses:
         rewritten = None
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import rewrite_condition
+            from pypaimon.execution.python.write.merge_condition import rewrite_condition
 
             rewritten = rewrite_condition(clause.condition)
         prepared_clauses.append((clause.spec, rewritten))
@@ -174,7 +179,7 @@ def _build_insert_transform(
     _filter_batch = None
     if any(r is not None for _, r in prepared_clauses):
         _load_datafusion()
-        from pypaimon.write.merge_condition import filter_batch as _filter_batch
+        from pypaimon.execution.python.write.merge_condition import filter_batch as _filter_batch
 
     def _transform(batch: pa.Table) -> pa.Table:
         remaining = batch

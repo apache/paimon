@@ -17,7 +17,7 @@
 
 from typing import List, Optional, Set
 
-from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
+from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
 from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.identifier import Identifier
@@ -33,6 +33,16 @@ from pypaimon.write.write_builder import BatchWriteBuilder
 
 
 class PythonReadBuilder(ReadBuilder):
+    def _take_row_ids(self, plan, requested):
+        import pyarrow.compute as pc
+
+        batch = self.new_read().to_arrow(plan)
+        positions = pc.index_in(requested, value_set=batch.column(0))
+        if positions.null_count:
+            missing = requested.filter(pc.is_null(positions)).to_pylist()
+            raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
+        return batch.take(positions)
+
     @staticmethod
     def row_id_index(splits):
         from pypaimon.execution.python.read.row_id_index import PythonRowIdReadIndex

@@ -67,8 +67,8 @@ pypaimon/
   execution/
     common/
       catalog.py                Load data and system tables on the selected branch
-      catalog_branch_manager.py Catalog-managed branches for Python and Native tables
     python/
+      catalog_branch_manager.py Catalog-managed branches for Python tables
       filesystem_branch_manager.py Filesystem branches for Python tables
       catalog/                  Filesystem, JDBC and REST catalogs and loaders
       common/                   Range reads, blob index cache and transform schema
@@ -124,9 +124,9 @@ for JDBC. Python execution handles Python and custom catalog constructors.
 Only its REST client needs `config_required` to reuse resolved options for
 BLOB dependency reads.
 
-Both backends share system table routing and catalog-managed branch operations.
-Each backend owns schema validation, table construction, partition operations
-and conversion between catalog models and its transport types.
+Both backends share system table routing. Each backend owns branch operations,
+schema validation, table construction, partition operations and conversion
+between catalog models and its transport types.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK

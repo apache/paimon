@@ -92,23 +92,6 @@ def _prepare(
                     .format(sorted(modified_partition_cols))
                 )
 
-    has_condition = any(
-        c.condition is not None
-        for c in list(when_matched) + list(when_not_matched)
-    )
-    if has_condition:
-        from pypaimon.write.merge_condition import extract_target_columns
-        for c in when_not_matched:
-            if c.condition is not None:
-                t_refs = extract_target_columns(c.condition)
-                if t_refs:
-                    raise ValueError(
-                        "WhenNotMatched condition must not reference "
-                        "target columns (t.*), but found: {}".format(
-                            sorted(t_refs)
-                        )
-                    )
-
     not_matched_specs = []
     for c in when_not_matched:
         spec = _normalize_set_spec(
@@ -146,27 +129,30 @@ def _prepare(
         source_col_names, matched_specs + not_matched_specs
     )
 
-    if has_condition:
-        from pypaimon.write.merge_condition import extract_columns
-
-        target_names = set(full_target_field_names)
-        if is_self_merge:
-            target_names |= set(target_on_cols)
-        for c in list(when_matched) + list(when_not_matched):
-            if c.condition is not None:
-                for ref in extract_columns(c.condition):
-                    prefix, col = ref.split(".", 1)
-                    if prefix == "s" and col not in source_col_names:
-                        raise ValueError(
-                            "condition references unknown source column '{}'"
-                            .format(col)
-                        )
-                    if prefix == "t" and col not in target_names:
-                        raise ValueError(
-                            "condition references unknown target column '{}'"
-                            .format(col)
-                        )
     return source_table, matched_specs, not_matched_specs
+
+
+def _bind_conditions(table, matched, inserts, source_keys=None):
+    for clauses, matched_action in ((matched, True), (inserts, False)):
+        for clause in clauses:
+            if clause.condition is None:
+                continue
+            clause.condition, references = table._write.merge_transforms().bind_condition(
+                clause.condition, source_keys if matched_action else None)
+            clause.references = tuple(references)
+
+
+def _validate_conditions(matched, inserts, source_names, target_names):
+    for clauses, matched_action in ((matched, True), (inserts, False)):
+        for clause in clauses:
+            for ref in clause.references:
+                alias, name = ref.split(".", 1)
+                if alias == "t" and not matched_action:
+                    raise ValueError(f"WhenNotMatched condition must not reference target columns (t.*): {name}")
+                if alias == "t" and name not in target_names:
+                    raise ValueError(f"condition references unknown target column '{name}'")
+                if alias == "s" and name not in source_names:
+                    raise ValueError(f"condition references unknown source column '{name}'")
 
 
 def _normalize_on(on: OnSpec) -> Tuple[List[str], List[str]]:

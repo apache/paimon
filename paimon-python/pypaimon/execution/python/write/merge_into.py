@@ -102,11 +102,10 @@ def _resolve_target_projection(
            for clause in clauses for value in clause.spec.values()):
         needed.update(target_field_names if callable_columns is None else callable_columns)
     if any(c.condition is not None for c in clauses):
-        from pypaimon.write.merge_condition import extract_target_columns
         target_set = set(target_field_names)
         for clause in clauses:
             if clause.condition is not None:
-                needed |= extract_target_columns(clause.condition) & target_set
+                needed |= {ref[2:] for ref in clause.references if ref.startswith("t.")} & target_set
     return [c for c in target_field_names if c in needed]
 
 
@@ -151,7 +150,7 @@ class PythonTableMergeInto:
         _authorize_update(target_table)
         if any(clause.condition is not None
                for clauses in (when_matched, when_not_matched) for clause in clauses):
-            from pypaimon.write.merge_condition import _load_datafusion
+            from pypaimon.execution.python.write.merge_condition import _load_datafusion
             _load_datafusion()
         if not target_table.options.data_evolution_enabled():
             raise ValueError(
@@ -187,6 +186,11 @@ class PythonTableMergeInto:
         from pypaimon.schema.data_types import PyarrowFieldParser
         schema = PyarrowFieldParser.from_paimon_schema(target_table.fields)
         names = list(target_table.field_names)
+        from pypaimon.write.merge_inputs import _bind_conditions, _validate_conditions
+        _bind_conditions(target_table, matched_specs, not_matched_specs)
+        _validate_conditions(matched_specs, not_matched_specs,
+                             set(names) | set(source_on) if self_merge else set(source_table.schema.names),
+                             set(names) | set(target_on) if self_merge else set(names))
         ctx = _PrepareCtx(target_on, source_on, names, schema, self_merge)
 
         update_table, delete_table, insert_table, update_cols_union = _build_tables(
@@ -308,9 +312,8 @@ def _build_self_merge_update_table(
     target_set = set(ctx.full_target_field_names)
     for clause in clauses:
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import extract_columns
 
-            for ref in extract_columns(clause.condition):
+            for ref in clause.references:
                 prefix, col = ref.split(".", 1)
                 if prefix == "s" and col in target_set:
                     needed_cols.add(col)
@@ -359,9 +362,8 @@ def _build_self_merge_delete_table(
     target_set = set(ctx.full_target_field_names)
     for clause in clauses:
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import extract_columns
 
-            for ref in extract_columns(clause.condition):
+            for ref in clause.references:
                 prefix, col = ref.split(".", 1)
                 if prefix == "s" and col in target_set:
                     needed_cols.add(col)

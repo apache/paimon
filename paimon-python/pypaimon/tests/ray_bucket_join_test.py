@@ -308,17 +308,12 @@ class RayBucketJoinTest(unittest.TestCase):
     def test_rejects_rescaled_mixed_buckets(self):
         # Files left under an old bucket count (rescale not yet rewritten) would carry a
         # different total_buckets; the same bucket id must not be treated as co-located.
-        import types
-        from pypaimon.read.file_scanner import FileScanner
+        from pypaimon.ray.bucket_join import _plan_splits_by_bucket
         sch = pa.schema([("url", pa.string())])
         self._bucketed_table("default.rs_a", sch, "url",
                              pa.Table.from_pydict({"url": ["u0", "u1"]}, schema=sch))
-        self._bucketed_table("default.rs_b", sch, "url",
-                             pa.Table.from_pydict({"url": ["u0"]}, schema=sch))
-        stale = [types.SimpleNamespace(total_buckets=4)]  # a file from a 4-bucket era
-        with mock.patch.object(FileScanner, "plan_files", return_value=stale):
-            with self.assertRaises(ValueError):
-                bucket_join("default.rs_a", "default.rs_b", self.catalog_options, on="url")
+        with self.assertRaisesRegex(ValueError, "rescale in progress"):
+            _plan_splits_by_bucket("default.rs_a", self.catalog_options, None, 99)
 
     def test_rejects_partitioned_table(self):
         # Bucket ids are per-partition, so bucket-only grouping would join across

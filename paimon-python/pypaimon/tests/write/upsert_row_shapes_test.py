@@ -171,3 +171,20 @@ def test_upsert_rejects_missing_winner_columns_and_inconsistent_appends(
         _upsert(table, stream, input_rows)
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert _rows(table) == original
+
+
+@pytest.mark.parametrize('representation', ['dict', 'batch', 'batches'])
+def test_upsert_accepts_named_rows_and_arrow_batches(table_factory, representation):
+    table, schema = table_factory()
+    _seed(table, schema, [{'id': 1, 'value': 10, 'score': 100}])
+    rows = [{'id': 1, 'value': 11, 'score': None}, {'id': 2, 'value': 22, 'score': 222}]
+    batch = pa.Table.from_pylist(rows, schema=schema).to_batches()[0]
+    data = {'dict': rows, 'batch': batch, 'batches': [batch.slice(0, 1), batch.slice(1)]}[representation]
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().upsert_by_key(data, ['id'])
+    commit = builder.new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    assert _rows(table) == rows

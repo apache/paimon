@@ -339,7 +339,7 @@ def _patch_snapshot(testcase, entries, snapshot=None):
         autospec=True, side_effect=lambda self_, s, f=None: _scan(s, f))
     testcase._scan_patch.start()
     testcase._travel_patch = mock.patch(
-        "pypaimon.snapshot.time_travel_util.TimeTravelUtil.try_travel_to_snapshot",
+        "pypaimon.execution.python.snapshot.time_travel_util.TimeTravelUtil.try_travel_to_snapshot",
         return_value=snapshot)
     testcase._travel_patch.start()
 

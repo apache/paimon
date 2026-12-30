@@ -115,8 +115,7 @@ def _resolve_source_projection(
             if isinstance(value, SourceColumnRef):
                 needed.add(value.column)
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import extract_columns
-            for ref in extract_columns(clause.condition):
+            for ref in clause.references:
                 prefix, col = ref.split(".", 1)
                 if prefix == "s" and col in source_set:
                     needed.add(col)
@@ -155,8 +154,7 @@ def build_self_merge_update_plan(
     target_set = set(target_field_names)
     for clause in clauses:
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import extract_columns
-            for ref in extract_columns(clause.condition):
+            for ref in clause.references:
                 prefix, col = ref.split(".", 1)
                 if prefix == "s" and col in target_set:
                     needed_cols.add(col)
@@ -372,8 +370,7 @@ def build_self_merge_delete_ds(
     target_set = set(target_field_names)
     for clause in clauses:
         if clause.condition is not None:
-            from pypaimon.write.merge_condition import extract_columns
-            for ref in extract_columns(clause.condition):
+            for ref in clause.references:
                 prefix, col = ref.split(".", 1)
                 if prefix == "s" and col in target_set:
                     needed_cols.add(col)

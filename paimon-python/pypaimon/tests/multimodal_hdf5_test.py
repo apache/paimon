@@ -55,6 +55,24 @@ _OPTIONS = {
 }
 
 
+def test_source_file_io_resolves_escaped_uri_and_random_access(tmp_path):
+    from pypaimon import CatalogFactory
+
+    catalog = CatalogFactory.create({'warehouse': str(tmp_path / 'target')})
+    path = tmp_path / '轨迹 #1%20.h5'
+    path.write_bytes(b'0123456789')
+    source = catalog._source_file_io({})
+    try:
+        assert source.get_file_status(path.as_uri()).size == 10
+        with source.new_input_stream(path.as_uri()) as stream:
+            stream.seek(6)
+            assert stream.read(2) == b'67'
+            stream.seek(1)
+            assert stream.read(3) == b'123'
+    finally:
+        source.close()
+
+
 class Hdf5RuntimeContractTest(unittest.TestCase):
 
     def test_hdf5_load_requires_python_38_or_newer(self):
@@ -208,21 +226,21 @@ class _RemoteSourceFileIO:
             raise FileNotFoundError(path)
         return pafs.FileInfo(path, file_type)
 
-    def _get_fileio(self, path):
-        return self
-
     def to_filesystem_path(self, path):
         return self._filesystem_path(path)
 
     def get_file_status(self, path):
+        path = self._filesystem_path(path)
         return self._status(path)
 
     def list_status(self, path):
+        path = self._filesystem_path(path)
         if self.list_error is not None:
             raise self.list_error
         return [self._status(child) for child in self.directories[path]]
 
     def new_input_stream(self, path):
+        path = self._filesystem_path(path)
         self.opened_paths.append(path)
         if self.native_stream:
             stream = pa.BufferReader(self.objects[path])
@@ -505,9 +523,7 @@ class MultimodalHdf5Test(unittest.TestCase):
             seen.append((source.path, source.name, source.stem))
             yield from self._transform(h5, source)
 
-        with patch(
-                "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
-                return_value=source_file_io) as resolving_file_io:
+        with patch.object(self.conn.catalog, "_source_file_io", return_value=source_file_io) as resolving_file_io:
             result = self._load(
                 table,
                 [root, first],
@@ -527,7 +543,7 @@ class MultimodalHdf5Test(unittest.TestCase):
         ], seen)
         self.assertTrue(all(stream.closed for stream in source_file_io.streams))
         self.assertEqual(1, source_file_io.close_count)
-        actual_options = resolving_file_io.call_args.args[0].to_map()
+        actual_options = resolving_file_io.call_args.args[0]
         self.assertEqual(source_options, actual_options)
         self.assertEqual(
             result.snapshot_id,
@@ -556,13 +572,12 @@ class MultimodalHdf5Test(unittest.TestCase):
             return pa.table({"id": [int(h5["values"][0, 0])],
                              "asset": [reference], "inline": [b"inline bytes"]}, schema=schema)
 
-        with patch("pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
-                   return_value=source_io) as resolver, \
+        with patch.object(self.conn.catalog, "_source_file_io", return_value=source_io) as resolver, \
                 patch.object(table.raw_table.file_io.uri_reader_factory, "create",
                              side_effect=PermissionError("target credentials cannot read source")) as target_reads:
             result = self._load(table, source_uri, transform=transform, source_options=source_options)
             target_reads.assert_not_called()
-        self.assertEqual(source_options, resolver.call_args.args[0].to_map())
+        self.assertEqual(source_options, resolver.call_args.args[0])
         self.assertEqual(1, source_io.close_count)
         self.assertIn("source-bucket/video.mp4", source_io.opened_paths)
         self.assertTrue(all(stream.closed for stream in source_io.streams))
@@ -633,12 +648,10 @@ class MultimodalHdf5Test(unittest.TestCase):
         table = self._create_table("non_seekable")
         proxy, writer, committer = self._instrument_write(table)
 
-        with patch(
-                "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
-                return_value=source_file_io), patch.object(
-                    table.raw_table,
-                    "new_batch_write_builder",
-                    return_value=proxy):
+        with patch.object(self.conn.catalog, "_source_file_io", return_value=source_file_io), patch.object(
+                table.raw_table,
+                "new_batch_write_builder",
+                return_value=proxy):
             with self.assertRaisesRegex(ValueError, "seekable"):
                 self._load(table, source, transform=self._transform)
 
@@ -658,12 +671,10 @@ class MultimodalHdf5Test(unittest.TestCase):
         table = self._create_table("legacy_oss")
         new_builder = Mock()
 
-        with patch(
-                "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
-                return_value=source_file_io), patch.object(
-                    table.raw_table,
-                    "new_batch_write_builder",
-                    new_builder):
+        with patch.object(self.conn.catalog, "_source_file_io", return_value=source_file_io), patch.object(
+                table.raw_table,
+                "new_batch_write_builder",
+                new_builder):
             with self.assertRaisesRegex(
                     ValueError, "pass explicit HDF5 file paths"):
                 self._load(table, source, transform=self._transform)

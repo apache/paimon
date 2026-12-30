@@ -27,7 +27,6 @@ from urllib.parse import unquote, urlparse
 import pyarrow as pa
 import pyarrow.fs as pafs
 
-from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import UriReaderFactory
 from pypaimon.common.uri_utils import _file_uri_path
 from pypaimon.common.file_io import LegacyOssDirectoryListingError
@@ -129,8 +128,7 @@ def load_from_hdf5(
     validated_options = _validated_source_options(source_options)
     path_values = _path_values(paths)
     _validate_source_kerberos(path_values, validated_options)
-    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
-    source_file_io = SourceFileIO(Options(validated_options))
+    source_file_io = table.catalog._source_file_io(validated_options)
     try:
         files = _discover_hdf5_files(path_values, source_file_io)
         if not files:

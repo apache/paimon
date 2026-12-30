@@ -21,7 +21,6 @@ from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
@@ -738,7 +737,9 @@ class MultimodalTable:
             # A row-tracked append table supports _ROW_ID predicates but not range scans.
             predicate = builder.new_predicate_builder().is_in(row_id_name, requested.to_pylist())
             plan = builder.with_filter(predicate).new_scan().plan()
-        batch = builder.new_read().to_arrow(plan)
+        if isinstance(requested, pa.ChunkedArray):
+            requested = requested.combine_chunks()
+        batch = builder._take_row_ids(plan, requested)
 
         # Scans flatten nested paths and may omit unknown selectors. Restore
         # names by position before looking up _ROW_ID or repeating columns.
@@ -747,11 +748,7 @@ class MultimodalTable:
         if batch.column_names != read_columns:
             batch = batch.rename_columns(read_columns)
 
-        positions = pc.index_in(requested, value_set=batch.column(row_id_name))
-        if positions.null_count:
-            missing = requested.filter(pc.is_null(positions)).to_pylist()
-            raise KeyError("Row IDs not found: %s" % list(dict.fromkeys(missing)))
-        return batch.take(positions).select(columns)
+        return batch.select(columns)
 
     def video_clip(self, frames):
         """Bind ordered video-frame descriptors to this table for clip URLs."""

@@ -207,9 +207,6 @@ def test_table_and_loader_reuse_catalog_without_pinning_latest(catalog):
     assert isinstance(catalog, RustCatalog)
     assert isinstance(table, RustTable)
     assert isinstance(loader, RustCatalogLoader)
-    if catalog.supports_version_management():
-        from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
-        assert isinstance(table.branch_manager(), CatalogBranchManager)
     assert loader.load()._native is catalog._native
     assert loader.load().catalog_loader() is loader
     with ThreadPoolExecutor(max_workers=4) as pool:

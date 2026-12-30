@@ -48,7 +48,7 @@ _SKIP_REASON = "pypaimon[datafusion] is required for condition expressions"
 class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCase):
 
     def test_missing_datafusion_error_suggests_datafusion_extra(self):
-        from pypaimon.ray.merge_condition import _load_datafusion
+        from pypaimon.execution.python.write.merge_condition import _load_datafusion
 
         with patch.dict("sys.modules", {"datafusion": None}):
             with self.assertRaisesRegex(
@@ -56,7 +56,7 @@ class TableMergeIntoTest(BatchModeMixin, DataEvolutionTestBase, unittest.TestCas
                 _load_datafusion()
 
     def test_datafusion_conditions_require_python_310(self):
-        from pypaimon.ray.merge_condition import _load_datafusion
+        from pypaimon.execution.python.write.merge_condition import _load_datafusion
 
         with patch("sys.version_info", (3, 9)):
             with self.assertRaisesRegex(ImportError, "Python 3.10 or newer"):

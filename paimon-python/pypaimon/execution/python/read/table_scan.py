@@ -359,6 +359,14 @@ class PythonTableScan:
     def plan(self):
         return self._run_file_scan('scan', self._authorize())
 
+    def plan_for_bucket_join(self, bucket_count):
+        entries = self._scan.file_scanner.plan_files()
+        stale = {entry.total_buckets for entry in entries if entry.total_buckets != bucket_count}
+        if stale:
+            raise ValueError(f"Bucket join requires bucket count {bucket_count}, but found "
+                             f"{sorted(stale)} (rescale in progress)")
+        return self.plan()
+
     def file_group_ranges(self):
         from pypaimon.execution.python.utils.range_helper import RangeHelper
         files = [entry.file for entry in self.scan_files(self._scan.file_scanner)]

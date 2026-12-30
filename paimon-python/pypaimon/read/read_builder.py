@@ -246,7 +246,7 @@ class ReadBuilder(source.ReadBuilder):
             limit=self._limit,
             partition_predicate=self._partition_filter,
         )
-        scan._read_type = self.read_type()
+        scan._read_type = self._read_type
         return scan
 
     def new_read(self) -> TableRead:

@@ -257,7 +257,7 @@ class FileStoreTableTest(unittest.TestCase):
         self.assertIn("pure numeric", str(context.exception))
 
     def test_branch_manager_with_catalog_loader(self):
-        from pypaimon.execution.common.catalog_branch_manager import CatalogBranchManager
+        from pypaimon.execution.python.catalog_branch_manager import CatalogBranchManager
         from pypaimon.execution.python.catalog.catalog_environment import CatalogEnvironment
         from pypaimon.execution.python.file_store_table import FileStoreTable
 

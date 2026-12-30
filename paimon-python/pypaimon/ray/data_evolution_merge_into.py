@@ -234,20 +234,6 @@ def _prepare(
                     f"{sorted(modified_partition_cols)}; cross-partition row "
                     f"movement is not implemented."
                 )
-    has_condition = any(
-        c.condition is not None
-        for c in list(when_matched) + list(when_not_matched)
-    )
-    if has_condition:
-        from pypaimon.write.merge_condition import extract_target_columns
-        for c in when_not_matched:
-            if c.condition is not None:
-                t_refs = extract_target_columns(c.condition)
-                if t_refs:
-                    raise ValueError(
-                        f"WhenNotMatched condition must not reference "
-                        f"target columns (t.*), but found: {sorted(t_refs)}"
-                    )
     not_matched_specs = []
     for c in when_not_matched:
         spec = _normalize_set_spec(
@@ -283,6 +269,8 @@ def _prepare(
                     f"Read column {col!r} is not in target '{target}'."
                 )
 
+    from pypaimon.write.merge_inputs import _bind_conditions, _validate_conditions
+    _bind_conditions(table, matched_specs, not_matched_specs, dict(zip(source_on_cols, target_on_cols)))
     if is_self_merge:
         source_ds = None
         source_col_names = set(full_target_field_names) | set(source_on_cols)
@@ -310,26 +298,8 @@ def _prepare(
         source_col_names, matched_specs + not_matched_specs,
     )
 
-    if has_condition:
-        from pypaimon.write.merge_condition import extract_columns
-        target_names = set(full_target_field_names)
-        if is_self_merge:
-            target_names |= set(target_on_cols)
-        for c in list(when_matched) + list(when_not_matched):
-            if c.condition is not None:
-                for ref in extract_columns(c.condition):
-                    prefix, col = ref.split(".", 1)
-                    if prefix == "s" and col not in source_col_names:
-                        raise ValueError(
-                            f"condition references unknown source "
-                            f"column '{col}'"
-                        )
-                    if prefix == "t" and col not in target_names:
-                        raise ValueError(
-                            f"condition references unknown target "
-                            f"column '{col}'"
-                        )
-
+    _validate_conditions(matched_specs, not_matched_specs, source_col_names,
+                         set(full_target_field_names) | (set(target_on_cols) if is_self_merge else set()))
     from pypaimon.schema.data_types import PyarrowFieldParser
     full_pa_schema = PyarrowFieldParser.from_paimon_schema(
         table.fields
@@ -341,7 +311,7 @@ def _prepare(
     if (is_self_merge and matched_specs
             and all(c.condition is not None for c in matched_specs)):
         from pypaimon.common.predicate_builder import PredicateBuilder
-        from pypaimon.write.merge_condition import (
+        from pypaimon.ray.self_merge_predicate import (
             try_parse_self_merge_predicate,
         )
         predicates = [
@@ -731,11 +701,10 @@ def _resolve_target_projection(
            for clause in clauses for value in clause.spec.values()):
         needed.update(target_field_names if callable_columns is None else callable_columns)
     if any(c.condition is not None for c in clauses):
-        from pypaimon.write.merge_condition import extract_target_columns
         target_set = set(target_field_names)
         for clause in clauses:
             if clause.condition is not None:
-                needed |= extract_target_columns(clause.condition) & target_set
+                needed |= {ref[2:] for ref in clause.references if ref.startswith("t.")} & target_set
     return [c for c in target_field_names if c in needed]
 
 

@@ -79,6 +79,11 @@ class RustCatalogLoader(CatalogLoader):
 class RustCatalog(Catalog, PermissionManagement, PolicyManagement):
     """Shared Python facade for PaimonCatalog."""
 
+    @staticmethod
+    def _source_file_io(options):
+        from pypaimon.execution.native.file_io import RustSourceFileIO
+        return RustSourceFileIO(_options_to_native(options))
+
     def __init__(self, loader):
         self._loader = loader
         self._native = loader.native_catalog()

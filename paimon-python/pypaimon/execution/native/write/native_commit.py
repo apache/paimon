@@ -170,6 +170,16 @@ class _PreparedMessage(CommitMessage):
             return super().is_empty()
         return self._native.is_empty()
 
+    def _added_index_count(self):
+        if self._native is None:
+            return super()._added_index_count()
+        return len(self._native.new_files_increment().new_index_files())
+
+    def _deleted_index_count(self):
+        if self._native is None:
+            return super()._deleted_index_count()
+        return len(self._native.new_files_increment().deleted_index_files())
+
     def written_files(self):
         if self._native is None:
             return super().written_files()
@@ -227,6 +237,9 @@ def native_commit_callback(table, callbacks):
 
     def notify(native_context):
         entries = manifest_entries(table, native_context.commit_entries)
+        # Commit callbacks consume filesystem paths, including on file: warehouses.
+        for entry in entries:
+            entry.file.file_path = entry.file.physical_path()
         context = CommitCallbackContext(
             JSON.from_json(native_context._snapshot_json(), Snapshot), entries, native_context.identifier)
         for callback in callbacks:
