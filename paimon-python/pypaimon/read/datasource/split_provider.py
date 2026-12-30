@@ -327,7 +327,7 @@ class PreResolvedSplitProvider(SplitProvider):
     skipped.
     """
 
-    def __init__(self, table, splits: List[Split], read_type, predicate=None,
+    def __init__(self, table, splits: Union[Plan, List[Split]], read_type, predicate=None,
                  limit: Optional[int] = None, output_projection=None,
                  include_row_kind: bool = False):
         self._table = table

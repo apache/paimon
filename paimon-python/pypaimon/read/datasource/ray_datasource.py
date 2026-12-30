@@ -44,6 +44,43 @@ RAY_VERSION_SCHEMA_IN_READ_TASK = "2.48.0"  # Schema moved from BlockMetadata to
 RAY_VERSION_PER_TASK_ROW_LIMIT = "2.52.0"  # per_task_row_limit parameter introduced
 
 
+def create_ray_dataset(read, splits, *, ray_remote_args, concurrency, override_num_blocks, read_args):
+    """Build a Ray dataset from an already planned table read."""
+    if not read._read_input(splits):
+        schema = read._output_arrow_schema()
+        if read.include_row_kind:
+            schema = read._add_row_kind_to_schema(schema)
+        return ray.data.from_arrow(pyarrow.Table.from_batches([], schema=schema))
+
+    if override_num_blocks is not None and override_num_blocks < 1:
+        raise ValueError(f"override_num_blocks must be at least 1, got {override_num_blocks}")
+
+    datasource = RayDatasource(
+        PreResolvedSplitProvider(
+            table=read.table,
+            splits=splits,
+            read_type=read.read_type,
+            predicate=read.predicate,
+            limit=read.limit,
+            output_projection=read.output_projection,
+            include_row_kind=read.include_row_kind,
+        )
+    )
+    ds = ray.data.read_datasource(
+        datasource,
+        ray_remote_args=ray_remote_args,
+        concurrency=concurrency,
+        override_num_blocks=override_num_blocks,
+        **read_args
+    )
+    # Each Ray worker applies the per-task limit independently, so N
+    # workers can collectively yield up to N * limit rows. Cap the
+    # final dataset to the user-visible limit on top.
+    if read.limit is not None:
+        ds = ds.limit(read.limit)
+    return ds
+
+
 class RayDatasource(Datasource):
     """Ray Data ``Datasource`` implementation for reading Paimon tables.
 

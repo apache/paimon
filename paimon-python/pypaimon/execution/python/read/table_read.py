@@ -25,6 +25,7 @@ from typing import Dict, Iterator, List, Optional
 import pyarrow
 
 from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism
 from pypaimon.execution.python.read import projection as file_projection
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
@@ -400,7 +401,7 @@ class PythonTableRead:
         remaining_state = _RemainingRows(read.limit)
         results: List[Optional[List[pyarrow.RecordBatch]]] = [None] * len(splits)
         workers = min(effective, len(splits))
-        blob_parallelism = read._cap_blob_parallelism(workers, blob_parallelism)
+        blob_parallelism = cap_blob_parallelism(workers, blob_parallelism)
         with ThreadPoolExecutor(
             max_workers=workers,
             thread_name_prefix="pypaimon-read",
@@ -1029,7 +1030,7 @@ class PythonTableRead:
         workers = read._resolve_parallelism(parallelism, len(splits))
         effective = _limit_parallelism(read, workers)
         if _should_run_parallel(read, splits, effective):
-            blob_parallelism = read._cap_blob_parallelism(
+            blob_parallelism = cap_blob_parallelism(
                 min(effective, len(splits)), blob_parallelism)
         schema = self._arrow_schema()
         batches = self._arrow_batch_generator(splits, schema, blob_parallelism)

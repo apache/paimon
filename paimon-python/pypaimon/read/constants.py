@@ -17,5 +17,7 @@
 
 """Shared read adapter constants."""
 
+# Upper bound on concurrent BLOB range reads across split workers.
+MAX_TOTAL_BLOB_WORKERS = 64
 ROW_KIND_COLUMN = "_row_kind"
 _DEFAULT_PREDICATE = object()
