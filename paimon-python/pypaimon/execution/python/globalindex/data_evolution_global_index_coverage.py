@@ -23,7 +23,7 @@ from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.read.predicate import evaluate
-from pypaimon.read.push_down_utils import _get_all_fields
+from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.range import Range
 
@@ -64,7 +64,7 @@ class DataEvolutionGlobalIndexCoverage:
         else:
             field_by_name = {f.name: f for f in fields_or_field_id}
             field_ids = set()
-            for name in _get_all_fields(predicate):
+            for name in predicate_field_names(predicate):
                 field = field_by_name.get(name)
                 if field is not None:
                     field_ids.add(field.id)

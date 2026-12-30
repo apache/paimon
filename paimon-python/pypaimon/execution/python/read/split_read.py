@@ -48,14 +48,13 @@ from pypaimon.execution.python.read.blob_read_support import deferred_blob_field
 from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
 from pypaimon.execution.python.read.partition_info import PartitionInfo
+from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
 from pypaimon.read.push_down_utils import (
     predicate_field_names,
     predicate_for_physical_fields,
     predicate_matches_physical_names,
-    predicate_supports_arrow_filter,
     rewrite_predicate_indices,
-    trim_predicate_by_fields,
-)
+    trim_predicate_by_fields)
 from pypaimon.execution.python.read.reader.concat_batch_reader import (
     BlobFallbackBatchReader, ConcatBatchReader,
     MergeAllBatchReader, DataEvolutionMergeReader, DataEvolutionRangeMergeReader)
@@ -102,7 +101,7 @@ from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.globalindex.indexed_split import IndexedSplit
+from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
 from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file, row_id_groups
 
 KEY_PREFIX = "_KEY_"
@@ -985,6 +984,8 @@ class RawFileSplitRead(SplitRead):
             limit: Optional[int] = None,
             _blob_view_prescan: bool = False):
         self._physical_row_ranges = {}
+        if has_indexed_slice(split):
+            split = normalize_file_slices(split, row_tracking_enabled)
         actual_split = split
         if isinstance(split, IndexedSplit):
             self._physical_row_ranges = _row_ranges_by_file(

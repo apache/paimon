@@ -27,8 +27,8 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
-from pypaimon.read.read_type import (
-    OutputProjection, extract_array, project_read_type, reader_adapter)
+from pypaimon.execution.python.read.projection import extract_array, reader_adapter
+from pypaimon.read.read_type import OutputProjection, project_read_type
 from pypaimon.read.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 
@@ -92,7 +92,7 @@ def test_extract_array_skips_mask_for_valid_parent():
     ], type=pa.struct([('value', pa.int32())]))
     batch = pa.record_batch([parent.slice(1)], names=['payload'])
 
-    with patch('pypaimon.read.read_type.pc.is_null',
+    with patch('pypaimon.execution.python.read.projection.pc.is_null',
                side_effect=AssertionError('unneeded parent null mask')):
         assert extract_array(batch, ['payload', 'value']).to_pylist() == [None, 3]
 

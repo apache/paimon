@@ -21,9 +21,17 @@ from typing import List, Optional
 
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
+from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
 from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.read.reader.field_indices import blob_field_indices
 from pypaimon.schema.data_types import DataField
+
+
+def cap_blob_parallelism(workers: int, blob_parallelism: int) -> int:
+    """Reduce per-split concurrency toward the budget, keeping at least one."""
+    if blob_parallelism <= 1 or workers * blob_parallelism <= MAX_TOTAL_BLOB_WORKERS:
+        return blob_parallelism
+    return max(1, MAX_TOTAL_BLOB_WORKERS // workers)
 
 
 def deferred_blob_field_names(table, read_fields: List[DataField],

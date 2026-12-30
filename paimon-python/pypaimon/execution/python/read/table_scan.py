@@ -24,6 +24,7 @@ from pypaimon.common.options.core_options import StartupMode
 from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.execution.python.common.table_options import IncrementalBetweenScanMode
 from contextlib import contextmanager
+from functools import partial
 from threading import local
 
 from pypaimon.catalog.catalog_exception import TableNoPermissionException
@@ -59,11 +60,13 @@ class PythonTableScan:
 
     def _authorize(self, all_columns=False):
         scan = self._scan
+        if scan._query_auth_fn is None:
+            return None
         request = scan._scan_request()
         return authorize(scan.table, scan._query_auth_fn, None if all_columns else scan._read_type,
                          request.read_predicate, request.partition_filter)
 
-    def _create_file_scanner(self) -> FileScanner:
+    def _create_file_scanner(self, request) -> FileScanner:
         scan = self._scan
         options = scan.table.options
         snapshot_manager = scan.table.snapshot_manager()
@@ -72,7 +75,8 @@ class PythonTableScan:
         from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil, SCAN_KEYS
         startup_mode = py_options.startup_mode(scan.table.options)
         has_time_travel = any(options.contains_key(key) for key in SCAN_KEYS)
-        has_incremental = startup_mode == StartupMode.INCREMENTAL
+        scanner = partial(FileScanner, scan.table, predicate=request.read_predicate,
+                          limit=request.read_limit, partition_predicate=request.partition_filter)
 
         if startup_mode == StartupMode.LATEST_DELTA:
             # Java's IncrementalDeltaStartingScanner does not search backwards
@@ -80,33 +84,17 @@ class PythonTableScan:
             # an empty delta.
             latest_snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
             if latest_snapshot is None or latest_snapshot.commit_kind != "APPEND":
-                return FileScanner(
-                    scan.table,
-                    lambda: ([], latest_snapshot),
-                    partition_predicate=scan.partition_predicate,
-                )
+                return scanner(lambda: ([], latest_snapshot))
 
             def latest_delta_manifests():
                 return manifest_list_manager.read_delta(latest_snapshot), latest_snapshot
 
-            return FileScanner(
-                scan.table,
-                latest_delta_manifests,
-                scan.predicate,
-                scan.limit,
-                partition_predicate=scan.partition_predicate,
-                skip_level0=False,
-                is_streaming=True,
-            )
+            return scanner(latest_delta_manifests, is_streaming=True)
 
-        if has_incremental:
+        if startup_mode == StartupMode.INCREMENTAL:
             snapshot_range = resolve_incremental_snapshot_range(scan.table)
             if snapshot_range is None:
-                return FileScanner(
-                    scan.table,
-                    lambda: ([], None),
-                    partition_predicate=scan.partition_predicate,
-                )
+                return scanner(lambda: ([], None))
             start_id, end_id = snapshot_range
             mode = scan.table.options.get(py_options.INCREMENTAL_BETWEEN_SCAN_MODE)
             if mode == IncrementalBetweenScanMode.DIFF:
@@ -133,16 +121,9 @@ class PythonTableScan:
                     manifests.extend(manifest_files)
                 return manifests, end_snapshot
 
-            return FileScanner(
-                scan.table,
-                incremental_manifest,
-                scan.predicate,
-                scan.limit,
-                partition_predicate=scan.partition_predicate,
-                skip_level0=False,
-                is_streaming=True,
-            )
+            return scanner(incremental_manifest, is_streaming=True)
 
+        skip_level0 = py_options.batch_scan_skip_level0(scan.table.options)
         if startup_mode in (StartupMode.FROM_FILE_CREATION_TIME,
                             StartupMode.FROM_CREATION_TIMESTAMP):
             starting_snapshot = None
@@ -157,28 +138,14 @@ class PythonTableScan:
                 def starting_snapshot_manifests():
                     return manifest_list_manager.read_all(starting_snapshot), starting_snapshot
 
-                return FileScanner(
-                    scan.table,
-                    starting_snapshot_manifests,
-                    scan.predicate,
-                    scan.limit,
-                    partition_predicate=scan.partition_predicate,
-                    skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
-                )
+                return scanner(starting_snapshot_manifests, skip_level0=skip_level0)
 
             def latest_manifests_with_creation_filter():
                 snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
                 return manifest_list_manager.read_all(snapshot), snapshot
 
-            return FileScanner(
-                scan.table,
-                latest_manifests_with_creation_filter,
-                scan.predicate,
-                scan.limit,
-                partition_predicate=scan.partition_predicate,
-                skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
-                file_creation_time_millis=creation_time_millis,
-            )
+            return scanner(latest_manifests_with_creation_filter,
+                           skip_level0=skip_level0, file_creation_time_millis=creation_time_millis)
 
         if has_time_travel:
             def time_travel_manifest_scanner():
@@ -189,27 +156,13 @@ class PythonTableScan:
                     )
                 return manifest_list_manager.read_all(snapshot), snapshot
 
-            return FileScanner(
-                scan.table,
-                time_travel_manifest_scanner,
-                scan.predicate,
-                scan.limit,
-                partition_predicate=scan.partition_predicate,
-                skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
-            )
+            return scanner(time_travel_manifest_scanner, skip_level0=skip_level0)
 
         def all_manifests():
             snapshot = TimeTravelUtil.resolve_snapshot(scan.table)
             return manifest_list_manager.read_all(snapshot), snapshot
 
-        return FileScanner(
-            scan.table,
-            all_manifests,
-            scan.predicate,
-            scan.limit,
-            partition_predicate=scan.partition_predicate,
-            skip_level0=py_options.batch_scan_skip_level0(scan.table.options),
-        )
+        return scanner(all_manifests, skip_level0=skip_level0)
 
     def file_scanner_call(self, scanner, method):
         """Delegate an explicit public base method without invoking its hook again."""
@@ -238,14 +191,14 @@ class PythonTableScan:
         # facade setter. Refresh this backend's scanner from the captured values
         # while retaining Python selection and applying authorization afterward.
         if scanner is None or self._configuration != request:
-            scanner = self._create_file_scanner()
-            self._apply_file_scanner_request(scanner, request, public_scanner)
+            scanner = self._create_file_scanner(request)
+            self._apply_file_scanner_request(scanner, request)
             self._file_scanner_cache = scanner
             self._configuration = request
         return scanner
 
     @staticmethod
-    def _apply_file_scanner_request(scanner, request, configuration):
+    def _apply_file_scanner_request(scanner, request):
         scanner.idx_of_this_subtask = scanner.number_of_para_subtasks = None
         scanner.start_pos_of_this_subtask = scanner.end_pos_of_this_subtask = None
         scanner._global_index_result = scanner._row_ranges = scanner.chunk_shuffle = None
@@ -261,21 +214,10 @@ class PythonTableScan:
             scanner.with_row_ranges([Range(start, end) for start, end in request.row_ranges])
         if request.chunk_shuffle is not None:
             scanner.with_chunk_shuffle(*request.chunk_shuffle)
-        if configuration is not None:
-            PythonTableScan._configure_file_scanner(scanner, configuration)
-
-    @staticmethod
-    def _configure_file_scanner(scanner, configuration):
-        scanner._user_predicate = configuration._user_predicate
-        scanner._partition_predicate = configuration._partition_predicate
-        scanner._explicit_partition_filter = configuration._explicit_partition_filter
-        scanner._set_predicate(configuration.predicate)
-        scanner.partition_key_predicate = configuration.partition_key_predicate
-        scanner.limit = configuration.limit
-        if configuration.skip_level0 is not None:
-            scanner.skip_level0 = configuration.skip_level0
-        if configuration.only_read_real_buckets is not None:
-            scanner.only_read_real_buckets = configuration.only_read_real_buckets
+        if request.skip_level0 is not None:
+            scanner.skip_level0 = request.skip_level0
+        if request.only_read_real_buckets is not None:
+            scanner.only_read_real_buckets = request.only_read_real_buckets
 
     @staticmethod
     def _configure_hooks(scanner, configuration):
@@ -296,25 +238,18 @@ class PythonTableScan:
                 return hook()
         return call
 
-    def _scanner(self, auth_result):
-        scan = self._scan
-        scanner = self._file_scanner()
-        if scan._query_auth_fn is not None:
-            prune_scanner_by_auth(scan.table, scanner, auth_result)
-        return scanner
-
     def _run_file_scan(self, method, auth_result, *, base=False, all_files=False):
         scan = self._scan
-        scanner = self._scanner(auth_result)
+        scanner = self._file_scanner()
         configuration = scan._file_scanner
         from pypaimon.read.file_scanner import FileScanner as PublicFileScanner
-        captured_configuration = configuration is None or isinstance(configuration, PublicFileScanner)
-        if isinstance(configuration, PublicFileScanner):
+        public = isinstance(configuration, PublicFileScanner)
+        if public:
             self._configure_hooks(scanner, configuration)
         unrestricted = all_files or method == 'plan_files'
 
         def auth_scope(request):
-            if scan._query_auth_fn is None or unrestricted or not captured_configuration:
+            if scan._query_auth_fn is None or unrestricted:
                 return None
             columns = authorization_columns(scan.table, request.read_type,
                                             request.read_predicate, request.partition_filter)
@@ -322,29 +257,37 @@ class PythonTableScan:
                     frozenset(predicate_field_names(request.partition_filter))
                     if request.partition_filter is not None else None)
 
-        authorized_scope = auth_scope(scan._scan_request() if captured_configuration else None)
+        authorized_scope = auth_scope(self._configuration) if public else None
 
-        def run(method, base=False):
+        def delegate(method):
+            # Only a public hook calling its base method can have changed the
+            # active request. Ordinary scans use the configuration captured above.
             nonlocal auth_result, authorized_scope
-            request = scan._scan_request() if captured_configuration else None
+            request = scan._scan_request()
             scope = auth_scope(request)
             if scope != authorized_scope:
-                auth_result = self._authorize(all_columns=unrestricted)
+                auth_result = self._authorize()
                 authorized_scope = scope
-                if unrestricted and auth_result is not None:
-                    raise TableNoPermissionException(scan.table.identifier)
-            if captured_configuration and configuration is not None and self._configuration != request:
+            if self._configuration != request:
                 # Nested hooks share the scanner already executing scan()/stats;
                 # replacing it would lose its snapshot and active counters.
-                self._apply_file_scanner_request(scanner, request, configuration)
+                scanner._user_predicate = request.read_predicate
+                scanner._partition_predicate = request.partition_filter
+                scanner._explicit_partition_filter = request.partition_filter is not None
+                scanner._set_predicate(request.read_predicate)
+                scanner.limit = request.read_limit
+                self._apply_file_scanner_request(scanner, request)
                 self._configuration = request
+            return run(method, base=True)
+
+        def run(method, base):
             if scan._query_auth_fn is not None:
                 prune_scanner_by_auth(scan.table, scanner, auth_result)
             skip_level0 = scanner.skip_level0 if all_files else None
             try:
                 if all_files:
                     scanner.skip_level0 = False
-                with file_scanner_execution(configuration, lambda method: run(method, base=True)):
+                with file_scanner_execution(configuration, delegate):
                     result = (getattr(FileScanner, method)(scanner) if base else getattr(scanner, method)())
                 if configuration is not None and method == 'plan_files':
                     configuration._scanned_snapshot = scanner._scanned_snapshot
@@ -388,6 +331,10 @@ class PythonTableScan:
 
     def scan_with_stats(self):
         return self._run_file_scan('scan_with_stats', self._authorize())
+
+    def explain(self):
+        from pypaimon.execution.python.read.explain import explain
+        return explain(self)
 
     def list_partition_entries(self):
         from pypaimon.execution.python.manifest.partition_listing import partition_entries

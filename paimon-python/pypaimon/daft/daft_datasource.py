@@ -1156,9 +1156,9 @@ class PaimonDataSource(DataSource):
 
         read_columns = list(task_columns)
         if paimon_predicate is not None:
-            from pypaimon.read.push_down_utils import _get_all_fields
+            from pypaimon.read.push_down_utils import predicate_field_names
 
-            return self._append_existing_columns(table, read_columns, _get_all_fields(paimon_predicate))
+            return self._append_existing_columns(table, read_columns, predicate_field_names(paimon_predicate))
 
         return read_columns
 

@@ -23,7 +23,12 @@ from pypaimon.read.plan import Plan
 from pypaimon.read.scan_request import ScanRequest
 
 
-def _with_partition_filter(builder, selection):
+def _scan_builder(table, request, *, limit=None, projection=None):
+    builder = native_builder._configure_native_read_builder(
+        native_builder._native_read_builder(table), request.read_predicate, limit, projection)
+    selection = request.partition_filter
+    if selection is None:
+        return builder
     if isinstance(selection, dict):
         return builder.with_partition_spec(selection)
     return builder.with_partition_filter(native_builder._predicate_to_native(selection))
@@ -43,10 +48,7 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False,
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
         projection = [field.name for field in request.read_type]
-    builder = native_builder._configure_native_read_builder(
-        native_builder._native_read_builder(table), request.read_predicate, request.read_limit, projection)
-    if request.partition_filter is not None:
-        builder = _with_partition_filter(builder, request.partition_key_predicate)
+    builder = _scan_builder(table, request, limit=request.read_limit, projection=projection)
     if request.row_ranges is not None:
         builder = builder.with_row_ranges(request.row_ranges)
     scan = _new_scan(builder, request)
@@ -167,12 +169,7 @@ class NativeTableScan:
     def _file_scan(self, *, batch_files=False):
         # File and partition metadata share the same selectors, before projection and LIMIT.
         request = self._scan_request()
-        builder = native_builder._configure_native_read_builder(
-            native_builder._native_read_builder(self._scan.table),
-            request.predicate, None, None)
-        if request.partition_filter is not None:
-            builder = _with_partition_filter(builder, request.partition_key_predicate)
-        return _new_scan(builder, request, batch_files=batch_files)
+        return _new_scan(_scan_builder(self._scan.table, request), request, batch_files=batch_files)
 
     def list_partition_entries(self):
         return self._file_scan().list_partition_entries()
@@ -202,6 +199,12 @@ class NativeTableScan:
         # Core records counters in the same planning pass.
         plan = self.plan()
         return plan, plan.stats()
+
+    def explain(self):
+        plan, stats = self.scan_with_stats()
+        summary = plan._captured_plan().summary().to_dict()
+        summary.update(native_planned=True, planning_counters=stats.planning_counters)
+        return plan, summary
 
     def _plan(self, all_files=False) -> Plan:
         try:

@@ -18,15 +18,11 @@
 """Captured scan configuration and metadata-only rules shared by backends."""
 
 from dataclasses import dataclass, replace
-from typing import Any, Optional, Sequence, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 import pyarrow as pa
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.push_down_utils import (
-    _get_all_fields,
-    predicate_for_physical_fields, predicate_matches_physical_names,
-    rewrite_predicate_indices, trim_and_transform_predicate, trim_predicate_by_fields)
 from pypaimon.read.scan_distribution import validate_shard, validate_slice
 from pypaimon.schema.data_types import DataField
 from pypaimon.utils.arrow_utils import as_array
@@ -42,20 +38,12 @@ def capture_row_ranges(ranges):
 class ScanRequest:
     """One scan preparation's configuration, without an execution backend.
 
-    Scanner filters may have been changed by authorization or callers using
-    the public ``file_scanner``. Keep the reader's original predicate and LIMIT
-    separate from those effective scanner settings. Row ranges and projection
-    lists are copied into tuples; shared predicate and index-result values
-    retain their public identities.
+    The reader owns the projection. Any filters adjusted by authorization
+    stay on the executing scanner. Mutable ranges and fields are captured
+    as tuples for this planning call.
     """
 
     is_primary_key_table: bool = False
-    predicate: Optional[Predicate] = None
-    user_predicate: Optional[Predicate] = None
-    partition_key_predicate: Optional[Union[Predicate, dict]] = None
-    explicit_partition_filter: bool = False
-    auth_has_non_partition_filter: bool = False
-    limit: Optional[int] = None
     idx_of_this_subtask: Optional[int] = None
     number_of_para_subtasks: Optional[int] = None
     start_pos_of_this_subtask: Optional[int] = None
@@ -65,23 +53,13 @@ class ScanRequest:
     row_ranges: Optional[Union[Tuple[Tuple[int, int], ...], pa.Int64Array]] = None
     read_predicate: Optional[Predicate] = None
     read_limit: Optional[int] = None
+    # Keep explicit selectors in the caller's layout. Each planner derives
+    # partition pruning from the row predicate when this is absent.
     partition_filter: Optional[Union[Predicate, dict]] = None
     read_type: Optional[Tuple[DataField, ...]] = None
     # None lets the planner choose each filter independently.
     skip_level0: Optional[bool] = None
     only_read_real_buckets: Optional[bool] = None
-
-    @classmethod
-    def for_table(cls, table, predicate=None, limit=None, partition_predicate=None):
-        return cls(
-            is_primary_key_table=table.is_primary_key_table,
-            predicate=predicate,
-            user_predicate=predicate,
-            partition_key_predicate=(scan_partition_predicate(table, predicate, partition_predicate)
-                                     if partition_predicate is not None else None),
-            explicit_partition_filter=partition_predicate is not None,
-            limit=limit,
-        )
 
     @staticmethod
     def from_custom_scanner(scan, scanner):
@@ -90,12 +68,6 @@ class ScanRequest:
         chunk_shuffle = getattr(scanner, 'chunk_shuffle', None)
         return ScanRequest(
             is_primary_key_table=scan.table.is_primary_key_table,
-            predicate=scanner.predicate,
-            user_predicate=scanner._user_predicate,
-            partition_key_predicate=scanner.partition_key_predicate,
-            explicit_partition_filter=scanner._explicit_partition_filter,
-            auth_has_non_partition_filter=scanner.auth_has_non_partition_filter,
-            limit=scanner.limit,
             idx_of_this_subtask=scanner.idx_of_this_subtask,
             number_of_para_subtasks=scanner.number_of_para_subtasks,
             start_pos_of_this_subtask=scanner.start_pos_of_this_subtask,
@@ -103,10 +75,6 @@ class ScanRequest:
             chunk_shuffle=tuple(chunk_shuffle) if chunk_shuffle is not None else None,
             global_index_result=scanner._global_index_result,
             row_ranges=capture_row_ranges(row_ranges),
-            read_predicate=scan.predicate,
-            read_limit=scan.limit,
-            partition_filter=scan.partition_predicate,
-            read_type=tuple(scan._read_type) if scan._read_type is not None else None,
         )
 
     def with_shard(self, index, count):
@@ -128,28 +96,6 @@ class ScanRequest:
     def with_chunk_shuffle(self, seed, chunk_size):
         validate_chunk_shuffle(seed, chunk_size)
         return replace(self, chunk_shuffle=(seed, chunk_size))
-
-
-def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Sequence[str]) -> bool:
-    """Mirror Java ``SnapshotReaderImpl.hasNonPartitionFilter``."""
-    if predicate is None:
-        return False
-    if not predicate_matches_physical_names(predicate):
-        return True
-    partition_keys = set(partition_keys or [])
-    return not _get_all_fields(predicate).issubset(partition_keys)
-
-
-def scan_partition_predicate(table, predicate, partition_predicate):
-    """Bind the public partition selection without constructing a scanner."""
-    if isinstance(partition_predicate, dict):
-        return partition_predicate
-    if partition_predicate is None:
-        physical = predicate_for_physical_fields(predicate, table.fields)
-        return trim_and_transform_predicate(physical, table.field_names, table.partition_keys)
-    return rewrite_predicate_indices(
-        trim_predicate_by_fields(partition_predicate, table.partition_keys),
-        table.partition_keys_fields)
 
 
 def validate_shard_selection(index, count, slice_start):

@@ -118,7 +118,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
 
         with patch('pypaimon.read.read_builder.TableRead') as batch_read:
             batch.new_read()
-        with patch('pypaimon.read.stream_read_builder.TableRead') as stream_read:
+        with patch('pypaimon.read.read_builder.TableRead') as stream_read:
             stream.new_read()
         self.assertEqual(expected, batch_read.call_args.kwargs['read_type'])
         self.assertEqual(expected, stream_read.call_args.kwargs['read_type'])
@@ -239,7 +239,7 @@ class ReadBuilderProjectionStateTest(_ReadBuilderTestBase):
                     self.assertNotIn('nested_name_paths', read.call_args.kwargs)
                     fields = read.call_args.kwargs['read_type']
                     self.assertIn(column, [field.name for field in fields])
-                with patch('pypaimon.read.stream_read_builder.TableRead') as read:
+                with patch('pypaimon.read.read_builder.TableRead') as read:
                     stream.new_read()
                     self.assertNotIn('nested_name_paths', read.call_args.kwargs)
                     fields = read.call_args.kwargs['read_type']

@@ -32,7 +32,7 @@ from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
 from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.scan_stats import ScanStats, _NATIVE_COUNTER_FIELDS
+from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.split import DataSplit
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
@@ -223,10 +223,10 @@ def test_overlapping_normal_anchors_with_different_ranges_are_rejected():
 @pytest.mark.parametrize('state', ['lazy', 'materialized', 'pickled'])
 @pytest.mark.parametrize('selected_ids', [[], [10, 21]])
 def test_selected_plan_stats_keep_work_and_update_output_without_mutating_original(captured, state, selected_ids):
-    counters = {field: 0 for field in _NATIVE_COUNTER_FIELDS}
-    counters.update(manifest_entries_read=99, manifest_entries_after_merge=27, limit=3)
+    counters = dict(manifest_files_before_partition_pruning=2, manifest_files_after_partition_pruning=1,
+                    manifest_entries_read=99, manifest_entries_after_merge=27, limit=3)
     captured.plan._scan_stats = None
-    captured.plan._native_stats = SimpleNamespace(**counters)
+    captured.plan._native_stats = SimpleNamespace(to_dict=counters.copy)
     if state == 'materialized':
         captured.plan.stats()
     elif state == 'pickled':

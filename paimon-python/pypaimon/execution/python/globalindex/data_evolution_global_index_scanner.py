@@ -34,7 +34,7 @@ from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
-from pypaimon.read.push_down_utils import _get_all_fields
+from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.utils.range import Range
 
@@ -168,7 +168,7 @@ class DataEvolutionGlobalIndexScanner:
             )
 
         # Scan index files from snapshot using partition_filter and predicate
-        filter_field_names = _get_all_fields(predicate)
+        filter_field_names = predicate_field_names(predicate)
         filter_field_ids = set()
         if predicate is not None:
             for field_item in table.fields:
@@ -291,7 +291,7 @@ class DataEvolutionGlobalIndexScanner:
                 for child in _conjuncts(predicate):
                     if any(child is used for used in plan.covered_predicates):
                         continue
-                    referenced_fields = _get_all_fields(child)
+                    referenced_fields = predicate_field_names(child)
                     # Key residuals stay in the final row filter.
                     if referenced_fields and referenced_fields <= key_fields:
                         continue
@@ -343,7 +343,7 @@ class DataEvolutionGlobalIndexScanner:
         from pypaimon.execution.python.globalindex.btree.composite_btree import plan_composite
 
         fields_by_id = {field.id: field for field in self._fields}
-        predicate_fields = _get_all_fields(predicate)
+        predicate_fields = predicate_field_names(predicate)
         for field_ids in self._composite_groups:
             if (all(field_id in fields_by_id for field_id in field_ids)
                     and fields_by_id[field_ids[0]].name in predicate_fields):

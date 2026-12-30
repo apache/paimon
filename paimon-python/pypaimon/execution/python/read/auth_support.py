@@ -24,7 +24,8 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
-from pypaimon.read.push_down_utils import exclude_predicate_with_fields, predicate_field_names
+from pypaimon.execution.python.read.push_down import exclude_predicate_with_fields
+from pypaimon.read.push_down_utils import predicate_field_names
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.table.special_fields import SpecialFields
 

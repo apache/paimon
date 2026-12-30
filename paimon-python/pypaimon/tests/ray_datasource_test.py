@@ -54,6 +54,23 @@ def catalog_options(tmp_path):
     return options
 
 
+def test_empty_plan_preserves_ray_projection_schema(tmp_path):
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path)})
+    catalog.create_database("default", True)
+    schema = pa.schema([pa.field("id", pa.int64(), nullable=False)])
+    catalog.create_table("default.data", Schema.from_pyarrow_schema(schema), False)
+    builder = catalog.get_table("default.data").new_read_builder().with_projection({"key": "id"})
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    with patch("ray.data.from_arrow", side_effect=lambda table: table):
+        empty = read.to_ray(plan)
+        with pytest.raises(ValueError, match="override_num_blocks"):
+            read.to_ray(plan, override_num_blocks=0)
+
+    assert empty.num_rows == 0
+    assert empty.schema == pa.schema([schema.field("id").with_name("key")])
+
+
 @pytest.mark.parametrize("limit,task_limit,expected", [
     (None, None, 5), (2, None, 2), (None, 2, 2),
     (4, 2, 2), (2, 4, 2), (0, None, 0), (None, 0, 0),
@@ -73,6 +90,24 @@ def test_task_metadata_matches_limited_rows(catalog_options, limit, task_limit, 
         rows += task_rows
 
     assert rows == expected
+
+
+@pytest.mark.parametrize("index_end,expected", [(0, []), (2, [1, 2])])
+def test_task_counts_only_indexed_rows_inside_file_slice(catalog_options, index_end, expected):
+    from pypaimon.globalindex.indexed_split import IndexedSplit
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
+    from pypaimon.read.sliced_split import SlicedSplit
+    from pypaimon.utils.range import Range
+
+    table = CatalogFactory.create(catalog_options).get_table("default.data")
+    builder = table.new_read_builder()
+    split, = builder.new_scan().plan().splits()
+    sliced = SlicedSplit(split, {split.files[0].file_name: (1, 4)})
+    selected = IndexedSplit(sliced, [Range(0, index_end)])
+    provider = PreResolvedSplitProvider(table, [selected], builder.read_type())
+    task, = RayDatasource(provider).get_read_tasks(1)
+    assert task.metadata.num_rows == len(expected)
+    assert [value for block in task() for value in block.column("id").to_pylist()] == expected
 
 
 @pytest.mark.execution_defaults
