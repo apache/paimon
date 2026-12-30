@@ -32,6 +32,7 @@ from unittest import mock
 
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexSearchMode
 from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
@@ -339,7 +340,7 @@ def _patch_snapshot(testcase, entries, snapshot=None):
         autospec=True, side_effect=lambda self_, s, f=None: _scan(s, f))
     testcase._scan_patch.start()
     testcase._travel_patch = mock.patch(
-        "pypaimon.snapshot.time_travel_util.TimeTravelUtil.try_travel_to_snapshot",
+        "pypaimon.execution.python.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot",
         return_value=snapshot)
     testcase._travel_patch.start()
 
@@ -1785,7 +1786,7 @@ class VectorSearchFilterTest(unittest.TestCase):
                 self.assertEqual([Range(5, 9)], ranges)
                 scanner.unindexed_ranges.assert_called_once_with(
                     predicate, search_mode=GlobalIndexSearchMode(mode), contributing_field_ids=frozenset([0]))
-                self.assertEqual(GlobalIndexSearchMode.FAST, table.options.scalar_index_search_mode())
+                self.assertEqual(GlobalIndexSearchMode.FAST, py_options.scalar_index_search_mode(table.options))
 
     def test_raw_vector_pre_filter_keeps_full_fallback_as_ranges(self):
         from pypaimon.execution.python.read.search.vector_search_read import DataEvolutionVectorRead

@@ -45,8 +45,9 @@ def test_native_vector_search_uses_the_bound_table(batch, declaration):
     builder = SimpleNamespace(
         _table=table, _vector_column=SimpleNamespace(name='embedding'), _limit=2,
         _options={'ivf-flat.metric': 'l2'}, _filter=Predicate('equal', 0, 'id', [7]),
-        _partition_filter=Predicate('equal', 1, 'pt', [1]), _is_primary_key_vector_search=lambda: False)
+        _partition_filter=Predicate('equal', 1, 'pt', [1]))
     core = Mock()
+    core.is_primary_key_search.return_value = False
     core.with_limit.return_value = core
     core.with_options.return_value = core
     native_table = Mock()

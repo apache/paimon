@@ -21,6 +21,7 @@ import pyarrow as pa
 import pytest
 
 import pypaimon.multimodal as pmm
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.write.table_commit import BatchTableCommit
 
@@ -1019,7 +1020,7 @@ def test_update_columns_by_row_id_checks_current_branch_schema_and_keeps_dynamic
     assert result.updated_rows == 1
     assert result.schema_id == raw.table_schema.id
     assert table.raw_table is raw
-    assert raw.options.read_batch_size() == 12
+    assert raw.options.get(py_options.READ_BATCH_SIZE) == 12
     assert _rows(connection.get_table(table.identifier), ["id", "label"]) == [
         {"id": i, "label": "branch" if i == 0 else "old"} for i in range(5)]
     assert connection.get_table(frames.identifier).scan().select(["label"]).to_list() == [{"label": "old"}] * 5

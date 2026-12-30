@@ -32,7 +32,6 @@ from unittest.mock import patch
 import pyarrow as pa
 
 from pypaimon.common.identifier import Identifier
-from pypaimon.common.predicate import Predicate
 from pypaimon.schema.data_types import AtomicType, DataField, RowType
 from pypaimon.table.system.system_table import SystemReadBuilder, SystemTable
 from pypaimon.table.system.system_table_scan import SystemSplit, SystemTableScan
@@ -149,8 +148,8 @@ class SystemReadPipelineTest(unittest.TestCase):
                         guard = patch('pypaimon.execution.python.read.system.reader._filter_rows',
                                       side_effect=AssertionError('Safe filter left Arrow'))
                     else:
-                        guard = patch.object(Predicate, 'to_arrow',
-                                             side_effect=AssertionError('Unsafe Arrow conversion'))
+                        guard = patch('pypaimon.execution.python.read.system.reader.predicate_to_arrow',
+                                      side_effect=AssertionError('Unsafe Arrow conversion'))
                     with guard:
                         self.assertEqual({'c1': ['b']}, read.to_arrow(splits).to_pydict())
 

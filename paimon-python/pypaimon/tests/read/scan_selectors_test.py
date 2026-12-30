@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon import CatalogFactory, Schema
@@ -144,7 +145,8 @@ def test_postpone_reads_only_real_buckets(catalog):
                 plan, actual = read(table, predicate, shard, limit)
                 expected = [row for row, bucket in zip(rows, (0, -1, 1, -1))
                             if bucket >= 0 and (shard is None or bucket % shard[1] == shard[0])
-                            and (predicate is None or predicate.test(GenericRow(list(row.values()), table.fields)))]
+                            and (predicate is None or evaluate(
+                                predicate, GenericRow(list(row.values()), table.fields)))]
                 assert all(split.bucket >= 0 for split in plan.splits())
                 assert plan.snapshot_id == 1
                 expected_count = min(len(expected), limit) if limit is not None else len(expected)

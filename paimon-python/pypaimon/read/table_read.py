@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING,
 import pandas
 import pyarrow
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
@@ -56,9 +57,6 @@ class TableRead(source.TableRead):
         output_projection=None,
         limit: Optional[int] = None,
     ):
-        from pypaimon.read.merge_engine_support import check_sequence_field_valid
-        if table.is_primary_key_table:
-            check_sequence_field_valid(table)
         self.table: "Table" = table
         self.predicate = predicate
         self.read_type = read_type
@@ -66,7 +64,7 @@ class TableRead(source.TableRead):
         self.include_row_kind = include_row_kind
         self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
-        self._read_parallelism = self.table.options.read_parallelism()
+        self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
         self._reader_type = table._read_builder_type.reader_type(self)
 
     def to_iterator(self, splits: List[Split]) -> Iterator:

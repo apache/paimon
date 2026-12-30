@@ -70,7 +70,9 @@ class ScanRequest:
     read_limit: Optional[int] = None
     partition_filter: Optional[Union[Predicate, dict]] = None
     read_type: Optional[Tuple[DataField, ...]] = None
-    file_filters: Optional[Tuple[bool, bool]] = None
+    # None lets the planner choose each filter independently.
+    skip_level0: Optional[bool] = None
+    only_read_real_buckets: Optional[bool] = None
 
     @classmethod
     def for_table(cls, table, predicate=None, limit=None, partition_predicate=None):
@@ -135,24 +137,6 @@ class ScanRequest:
     def with_chunk_shuffle(self, seed, chunk_size):
         validate_chunk_shuffle(seed, chunk_size)
         return replace(self, chunk_shuffle=(seed, chunk_size))
-
-    def validate_chunk_shuffle_compat(self) -> None:
-        validate_chunk_shuffle_compat(
-            is_primary_key_table=self.is_primary_key_table,
-            start_pos_of_this_subtask=self.start_pos_of_this_subtask,
-            limit=self.limit,
-            global_index_result=self.global_index_result,
-            row_ranges=self.row_ranges,
-            auth_has_non_partition_filter=self.auth_has_non_partition_filter,
-            user_predicate=self.user_predicate,
-            partition_keys=self.partition_keys,
-        )
-
-
-def validate_chunk_shuffle_compat(**options):
-    """Compatibility entry point for callers validating a Python scan."""
-    from pypaimon.execution.python.read.scanner.file_scanner import validate_chunk_shuffle_compat as validate
-    validate(**options)
 
 
 def has_non_partition_filter(predicate: Optional[Predicate], partition_keys: Sequence[str]) -> bool:

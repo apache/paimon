@@ -78,6 +78,8 @@ _DATE_EXTRACT = {
 
 
 def compile_row_filter(rules):
+    if not rules:
+        return None
     if len(rules) == 1:
         return parse_predicate_to_batch_filter(rules[0])
     # Java PredicateBuilder.and evaluates entries in their original order.

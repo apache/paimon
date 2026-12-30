@@ -775,8 +775,9 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         ) as recover:
             _commit_update_messages(table, messages, num_partitions=1)
 
-        staged, _, columns = recover.call_args[0]
-        self.assertEqual(staged.schema().names, ['_ROW_ID'] + columns)
+        staged, _, update_schema = recover.call_args[0]
+        self.assertEqual(update_schema.names[0], '_ROW_ID')
+        self.assertEqual(staged.schema().names, update_schema.names)
         rows = self._read_sorted(target)
         self.assertEqual(rows['age'], [99, 10, 10, 10])
         self.assertEqual(rows['name'], ['new', 'x', 'x', 'x'])

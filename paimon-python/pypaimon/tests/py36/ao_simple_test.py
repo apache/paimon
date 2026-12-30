@@ -25,7 +25,7 @@ from pypaimon.catalog.catalog_exception import (DatabaseAlreadyExistException,
                                                 TableAlreadyExistException,
                                                 TableNotExistException)
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import OssOptions
+from pypaimon.execution.python.common.options import OssOptions
 from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon.tests.py36.pyarrow_compat import table_sort_by

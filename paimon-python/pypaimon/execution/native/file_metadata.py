@@ -44,6 +44,7 @@ def data_file(value, key_fields, bucket_path=None, *, file_path=None, drop_stats
         external_path=value.external_path, first_row_id=value.first_row_id,
         write_cols=value.write_cols, write_cols_sequences=value.column_max_sequence_numbers)
     if file_path is not None:
+        file.logical_path = file_path
         file.file_path = to_file_io_path(file_path)
     elif file.external_path:
         file.file_path = file.physical_path()

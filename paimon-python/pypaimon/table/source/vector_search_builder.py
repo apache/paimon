@@ -21,7 +21,6 @@ from abc import ABC, abstractmethod
 from math import isfinite
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.options.vector_index_options import VectorIndexOptions
 from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.vindex_options import is_multi_vector_type
 
@@ -143,11 +142,6 @@ class AbstractVectorSearchBuilderImpl(SearchFilters):
             raise ValueError("Vector column must be set via with_vector_column()")
         self._validate_query_matrix_column()
         return search.new_vector_scan(self)
-
-    def _is_primary_key_vector_search(self):
-        if self._vector_column is None or not self._table.primary_keys:
-            return False
-        return self._vector_column.name in VectorIndexOptions.columns(self._table.options.options)
 
     def _validate_query_matrix_column(self):
         if getattr(self, '_multi_vector', None) is not None and (

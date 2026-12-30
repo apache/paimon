@@ -28,6 +28,7 @@ from unittest.mock import DEFAULT, patch
 import pyarrow as pa
 import pytest
 import pypaimon.multimodal as pmm
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.catalog.catalog_utils import get_table_if_exists
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.multimodal import source_col
@@ -1727,6 +1728,49 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual("ROW<rank: INT>", types_by_name["meta"])
         self.assertEqual("VECTOR<FLOAT, 3>", types_by_name["embedding"])
 
+    def test_blob_store_column_updates_use_the_target_snapshot(self):
+        from unittest.mock import patch
+
+        table = self.conn.create_table(
+            "objects", schema=_schema({"key": pa.string(), "image": pa.large_binary(),
+                                       "note": pa.string(), "owner": pa.string()}),
+            options=_PARQUET_OPTIONS)
+        store = table.blobs(column="image")
+        store.put_objects([{"key": key, "body": key.encode(), "columns": {"note": "old", "owner": "old"}}
+                           for key in ("a", "b")])
+        updates = [{"key": "b", "columns": {"note": "new"}},
+                   {"key": "a", "columns": {"owner": "new"}}]
+        read_targets = store._read_update_targets
+
+        def concurrent_update(*args):
+            targets = read_targets(*args)
+            table.blobs(column="image").update_object_columns("a", {"note": "concurrent"})
+            return targets
+
+        with patch.object(store, "_read_update_targets", side_effect=concurrent_update):
+            with self.assertRaisesRegex(ValueError, "captured snapshot"):
+                store.update_objects_columns(updates)
+        self.assertEqual({"note": "concurrent", "owner": "old"}, store.head_object("a").columns)
+        self.assertEqual("old", store.head_object("b").columns["note"])
+        with patch.object(store, "_read_rows", wraps=store._read_rows) as read_back:
+            results = store.update_objects_columns(updates)
+        read_back.assert_called_once()
+        self.assertEqual(["b", "a"], [obj.key for obj in results])
+        self.assertEqual({"note": "new", "owner": "old"}, results[0].columns)
+        self.assertEqual({"note": "concurrent", "owner": "new"}, results[1].columns)
+        self.assertEqual(results[1].columns, store.head_object(pa.scalar("a")).columns)
+
+        def concurrent_delete(*args):
+            targets = read_targets(*args)
+            table.blobs(column="image").delete_object("a")
+            return targets
+
+        with patch.object(store, "_read_update_targets", side_effect=concurrent_delete):
+            with self.assertRaisesRegex(ValueError, "captured snapshot"):
+                store.update_objects_columns([{"key": "b", "columns": {"note": "lost"}},
+                                              {"key": "a", "columns": {"owner": "lost"}}])
+        self.assertEqual("new", store.head_object("b").columns["note"])
+
     def test_blob_store_put_objects_get_list_and_delete(self):
         table = self.conn.create_table(
             "objects",
@@ -2751,6 +2795,9 @@ class MultimodalTableTest(unittest.TestCase):
         self.assertEqual(3, docs.take_batch([2, 0, 2], columns=[]).num_rows)
 
         docs.delete(where="id = 1")
+        with self.assertRaises(KeyError) as error:
+            docs.take_batch([99, 1, 2, 99, 77, 1], columns="id")
+        self.assertEqual("Row IDs not found: [99, 1, 77]", error.exception.args[0])
         for row_ids in ([2, 1, 2], [99], [99, 1, 99]):
             with self.subTest(row_ids=row_ids):
                 with self.assertRaisesRegex(KeyError, "Row IDs not found"):
@@ -2827,14 +2874,8 @@ class MultimodalTableTest(unittest.TestCase):
             .select(["id"])
             .to_list(),
         )
-        self.assertEqual(
-            snapshot_id,
-            docs.search(
-                [1.0, 0.0, 0.0],
-                column="embedding",
-                snapshot_id=snapshot_id,
-            )._table.options.scan_snapshot_id(),
-        )
+        search = docs.search([1.0, 0.0, 0.0], column='embedding', snapshot_id=snapshot_id)
+        self.assertEqual(snapshot_id, search._table.options.get(CoreOptions.SCAN_SNAPSHOT_ID))
 
     def test_time_travel_rejects_snapshot_id_and_tag_name_together(self):
         docs = self.conn.create_table(

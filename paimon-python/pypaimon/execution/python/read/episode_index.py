@@ -20,6 +20,7 @@
 from bisect import bisect_right
 from contextlib import closing
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.execution.python.globalindex.btree.btree_index_reader import BTreeIndexReader
 from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import DataEvolutionGlobalIndexScanner
@@ -65,9 +66,9 @@ class EpisodeVideoIndex:
     @classmethod
     def create(cls, table, dataset_id, names):
         options = table.options
-        if (options.query_auth_enabled or not options.global_index_enabled()
+        if (options.query_auth_enabled or not options.get(py_options.GLOBAL_INDEX_ENABLED)
                 or not options.data_evolution_enabled() or not options.row_tracking_enabled()
-                or options.deletion_vectors_enabled() or options.global_index_filter_refine_from_data()
+                or options.deletion_vectors_enabled() or options.get(py_options.GLOBAL_INDEX_FILTER_REFINE_FROM_DATA)
                 or not set(names).issubset(options.video_frame_fields())):
             return None
         fields = {f.name: f for f in table.fields}

@@ -160,7 +160,7 @@ class TimeTravelUtil:
         core_options = CoreOptions(options)
 
         if key == CoreOptions.SCAN_TAG_NAME.key():
-            tag_name = core_options.scan_tag_name()
+            tag_name = core_options.get(CoreOptions.SCAN_TAG_NAME)
             tag = tag_manager.get(tag_name)
             if tag is None:
                 raise ValueError(f"Tag '{tag_name}' doesn't exist.")
@@ -170,7 +170,7 @@ class TimeTravelUtil:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.snapshot-id"
                 )
-            snapshot_id = int(core_options.scan_snapshot_id())
+            snapshot_id = int(core_options.get(CoreOptions.SCAN_SNAPSHOT_ID))
             snapshot = snapshot_manager.get_snapshot_by_id(snapshot_id)
             if snapshot is None:
                 raise ValueError(f"Snapshot id '{snapshot_id}' doesn't exist.")
@@ -180,7 +180,7 @@ class TimeTravelUtil:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.timestamp-millis"
                 )
-            timestamp_millis = int(core_options.scan_timestamp_millis())
+            timestamp_millis = int(core_options.get(CoreOptions.SCAN_TIMESTAMP_MILLIS))
             snapshot = snapshot_manager.earlier_or_equal_time_mills(timestamp_millis)
             if snapshot is None:
                 raise ValueError(
@@ -192,7 +192,7 @@ class TimeTravelUtil:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.timestamp"
                 )
-            timestamp_str = core_options.scan_timestamp()
+            timestamp_str = core_options.get(CoreOptions.SCAN_TIMESTAMP)
             timestamp_millis = _parse_timestamp_to_millis(timestamp_str)
             snapshot = snapshot_manager.earlier_or_equal_time_mills(timestamp_millis)
             if snapshot is None:
@@ -205,7 +205,7 @@ class TimeTravelUtil:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.watermark"
                 )
-            watermark = int(core_options.scan_watermark())
+            watermark = int(core_options.get(CoreOptions.SCAN_WATERMARK))
             snapshot = snapshot_manager.later_or_equal_watermark(watermark)
             if snapshot is None:
                 raise ValueError(
@@ -224,7 +224,7 @@ class TimeTravelUtil:
                 raise ValueError(
                     "snapshot_manager is required to resolve scan.creation-time-millis"
                 )
-            creation_time_millis = int(core_options.scan_creation_time_millis())
+            creation_time_millis = int(core_options.get(CoreOptions.SCAN_CREATION_TIME_MILLIS))
             snapshot = resolve_creation_timestamp_snapshot(
                 snapshot_manager, creation_time_millis)
             return snapshot if snapshot is not None \

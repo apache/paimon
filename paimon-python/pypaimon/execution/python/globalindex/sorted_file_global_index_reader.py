@@ -21,7 +21,7 @@ import threading
 from concurrent.futures import Executor, Future
 from typing import Callable, Dict, List, Optional
 
-from pypaimon.common.like_optimization import try_optimize_like
+from pypaimon.common.predicate_builder import try_optimize_like
 from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import FieldRef, GlobalIndexReader, _completed_future
 from pypaimon.globalindex.global_index_result import GlobalIndexResult

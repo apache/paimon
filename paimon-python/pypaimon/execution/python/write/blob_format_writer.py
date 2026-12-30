@@ -24,7 +24,7 @@ try:
 except ImportError:
     import zlib as crc_backend
 
-from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.map_blob_key_serializer import create_map_blob_key_serializer
 from pypaimon.schema.data_types import (
     MapType,
@@ -55,7 +55,7 @@ class BlobFormatWriter:
     ARRAY_NULL_ELEMENT_LENGTH = -1
     MAP_NULL_KEY_LENGTH = -1
     MAP_NULL_VALUE_LENGTH = -1
-    BUFFER_SIZE = CoreOptions.BLOB_COPY_BUFFER_SIZE.default_value().get_bytes()
+    BUFFER_SIZE = py_options.BLOB_COPY_BUFFER_SIZE.default_value().get_bytes()
     METADATA_SIZE = 12  # 8-byte length + 4-byte CRC
 
     def __init__(self, output_stream: BinaryIO,

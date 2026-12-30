@@ -18,6 +18,7 @@
 
 from copy import copy
 
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.source.search_types import (PrimaryKeyFullTextSearchSplit, PrimaryKeyFullTextScanPlan)
 
 from pypaimon.globalindex.indexed_split import IndexedSplit
@@ -72,7 +73,7 @@ def _matches(entry, field_id, index_type, partition_filter):
             and meta is not None and meta.source_meta is not None
             and meta.index_field_id == field_id
             and (partition_filter is None
-                 or partition_filter.test(entry.partition)))
+                 or evaluate(partition_filter, entry.partition)))
 
 
 def _partition_key(partition):

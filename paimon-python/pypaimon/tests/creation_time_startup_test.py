@@ -98,8 +98,7 @@ def _read(catalog, options):
     if is_rust_table(table):
         from pypaimon.execution.native.read.plan import NativeTableScan
         assert isinstance(scan._execution, NativeTableScan)
-        files = scan._execution.plan_files(False, False)
-        assert files is not None
+        assert scan.file_scanner.plan_files() is not None
     rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     return plan, sorted(rows, key=lambda row: row['id'])
 

@@ -17,6 +17,7 @@
 
 """Distributed native planning must preserve assignment before reader limits."""
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
@@ -115,7 +116,7 @@ class _DistributionFixture:
                     'pypaimon.execution.python.read.scanner.file_scanner.FileScanner.scan',
                     side_effect=AssertionError(
                         'distributed native plan fell back to Python')))
-                if table.is_primary_key_table and not table.options.global_index_enabled():
+                if table.is_primary_key_table and not table.options.get(py_options.GLOBAL_INDEX_ENABLED):
                     stack.enter_context(patch(
                         'pypaimon.execution.python.read.scanner.file_scanner.FileScanner._apply_push_down_limit',
                         side_effect=AssertionError(

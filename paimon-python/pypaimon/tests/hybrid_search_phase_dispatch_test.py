@@ -104,7 +104,7 @@ def test_routes_keep_public_builders_and_captured_metadata(search_table, capture
     native.route_builders.return_value = [SimpleNamespace(snapshot=lambda: native_snapshot) for _ in range(2)]
     with patch('pypaimon.execution.native.read.native_hybrid_search._native_builder',
                return_value=(search_table, native)), \
-            patch('pypaimon.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
+            patch('pypaimon.execution.python.snapshot.time_travel_util.TimeTravelUtil.resolve_snapshot',
                   side_effect=AssertionError('Resolved a captured snapshot again')):
         routes = native_hybrid_routes(builder)
     assert [route.route for route in routes] == builder._routes

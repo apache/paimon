@@ -73,8 +73,8 @@ from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.rest.typedef import RESTAuthParameter
 from pypaimon.common.json_util import JSON
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.time_utils import (duration_to_iso8601,
-                                        local_datetime_to_system_zone_millis)
+from pypaimon.common.time_utils import local_datetime_to_system_zone_millis
+from pypaimon.execution.python.tag_manager import duration_to_iso8601
 from pypaimon.management.column_mask import ColumnMask
 from pypaimon.management.data_policy import DataPolicy
 from pypaimon.management.list_permissions_request import ListPermissionsRequest

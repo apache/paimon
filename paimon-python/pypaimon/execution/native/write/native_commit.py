@@ -19,7 +19,7 @@
 
 
 from pypaimon.common.json_util import JSON
-from pypaimon.common.native_support import unsupported_native
+from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.write.commit_message import CommitMessage
@@ -169,6 +169,16 @@ class _PreparedMessage(CommitMessage):
         if self._native is None:
             return super().is_empty()
         return self._native.is_empty()
+
+    def _added_index_count(self):
+        if self._native is None:
+            return super()._added_index_count()
+        return len(self._native.new_files_increment().new_index_files())
+
+    def _deleted_index_count(self):
+        if self._native is None:
+            return super()._deleted_index_count()
+        return len(self._native.new_files_increment().deleted_index_files())
 
     def written_files(self):
         if self._native is None:

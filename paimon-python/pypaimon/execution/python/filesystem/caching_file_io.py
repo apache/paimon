@@ -36,7 +36,9 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from typing import Optional
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.file_io import FileIO, supports_pread, pread
+from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.utils.file_type import FileType
 
 
@@ -459,7 +461,7 @@ class CachingInputStream(io.RawIOBase):
         return False
 
 
-class CachingFileIO(FileIO):
+class CachingFileIO(PythonFileIO):
     """FileIO wrapper that caches reads at block granularity.
 
     Only file types in the whitelist are cached. Others are read directly
@@ -494,11 +496,11 @@ class CachingFileIO(FileIO):
         """Creates a cache manager from options, or returns None if caching is not enabled."""
         from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions(options)
-        if not opts.local_cache_enabled():
+        if not opts.get(py_options.LOCAL_CACHE_ENABLED):
             return None
-        cache_dir = opts.local_cache_dir()
-        max_size_opt = opts.local_cache_max_size()
-        block_size = opts.local_cache_block_size().get_bytes()
+        cache_dir = opts.get(py_options.LOCAL_CACHE_DIR)
+        max_size_opt = opts.get(py_options.LOCAL_CACHE_MAX_SIZE)
+        block_size = opts.get(py_options.LOCAL_CACHE_BLOCK_SIZE).get_bytes()
         if cache_dir is not None:
             max_size = (max_size_opt.get_bytes() if max_size_opt is not None
                         else CachingFileIO._DEFAULT_DISK_CACHE_MAX_SIZE)
@@ -526,7 +528,7 @@ class CachingFileIO(FileIO):
             return file_io
         from pypaimon.common.options.core_options import CoreOptions
         opts = CoreOptions(options)
-        whitelist = FileType.parse_whitelist(opts.local_cache_whitelist())
+        whitelist = FileType.parse_whitelist(opts.get(py_options.LOCAL_CACHE_WHITELIST))
         if not whitelist:
             return file_io
         return CachingFileIO(file_io, cache, whitelist)

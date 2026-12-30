@@ -17,7 +17,6 @@
 
 """Native batch and streaming planning behind the public scan facade."""
 
-from pypaimon.common.native_support import unsupported_native
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.plan import Plan
@@ -30,7 +29,16 @@ def _with_partition_filter(builder, selection):
     return builder.with_partition_filter(native_builder._predicate_to_native(selection))
 
 
-def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False) -> Plan:
+def _new_scan(builder, request, *, batch_files=False):
+    scan = builder.new_scan()
+    # Raw SDK file enumeration includes all levels and buckets unless we
+    # request batch visibility. Query planning already uses batch defaults.
+    if batch_files or request.skip_level0 is not None or request.only_read_real_buckets is not None:
+        return scan.with_file_filters(request.skip_level0, request.only_read_real_buckets)
+    return scan
+
+
+def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False, bucket_count=None) -> Plan:
     """Apply the captured request directly to the Rust builder and scan."""
     projection = None
     if request.read_type is not None and request.chunk_shuffle is None:
@@ -41,9 +49,7 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
         builder = _with_partition_filter(builder, request.partition_key_predicate)
     if request.row_ranges is not None:
         builder = builder.with_row_ranges(request.row_ranges)
-    scan = builder.new_scan()
-    if request.file_filters is not None:
-        scan = scan.with_file_filters(*request.file_filters)
+    scan = _new_scan(builder, request)
     global_index_result = request.global_index_result
     if global_index_result is not None:
         from pypaimon.execution.native.read.native_search_plan import to_native_index_result
@@ -63,6 +69,8 @@ def native_plan(table, request: ScanRequest = ScanRequest(), *, all_files=False)
             scan = scan.with_row_position_shard(*shard)
     elif request.start_pos_of_this_subtask is not None:
         scan = scan.with_row_position_slice(request.start_pos_of_this_subtask, request.end_pos_of_this_subtask)
+    if bucket_count is not None:
+        return _from_native_plan(table, scan._plan_for_bucket_join(bucket_count))
     rust_plan = scan.plan_all() if all_files else scan.plan()
     return _from_native_plan(table, rust_plan)
 
@@ -137,7 +145,7 @@ class NativeTableScan:
 
     def _scan_request(self):
         if self._has_scanner_hooks():
-            unsupported_native('custom Python scanner hooks')
+            runtime.unsupported_native('custom Python scanner hooks')
         return self._scan._scan_request()
 
     def plan(self):
@@ -147,11 +155,14 @@ class NativeTableScan:
     def plan_all(self):
         return self._plan(all_files=True)
 
+    def plan_for_bucket_join(self, bucket_count):
+        return native_plan(self._scan.table, self._scan_request(), bucket_count=bucket_count)
+
     def file_group_ranges(self):
         from pypaimon.utils.range import Range
         return [Range(start, end) for start, end in self._file_scan().file_group_ranges()]
 
-    def _file_scan(self, filters=None):
+    def _file_scan(self, *, batch_files=False):
         # File and partition metadata share the same selectors, before projection and LIMIT.
         request = self._scan_request()
         builder = native_builder._configure_native_read_builder(
@@ -159,21 +170,19 @@ class NativeTableScan:
             request.predicate, None, None)
         if request.partition_filter is not None:
             builder = _with_partition_filter(builder, request.partition_key_predicate)
-        scan = builder.new_scan()
-        filters = filters or request.file_filters
-        return scan.with_file_filters(*filters) if filters is not None else scan
+        return _new_scan(builder, request, batch_files=batch_files)
 
     def list_partition_entries(self):
         return self._file_scan().list_partition_entries()
 
-    def plan_files(self, skip_level0, only_read_real_buckets):
+    def plan_files(self):
         """Plan complete file metadata before query result transformations."""
         try:
-            plan = self._file_scan((skip_level0, only_read_real_buckets)).plan_files()
+            plan = self._file_scan(batch_files=True).plan_files()
             from pypaimon.execution.native.read.file_scan import from_native_file_plan
             return from_native_file_plan(self._scan.table, plan)
         except Exception as error:
-            runtime._raise_if_native_fork_safety_error(error)
+            runtime.propagate_fork_safety_error(error)
             raise
 
     def file_scanner_call(self, scanner, method):
@@ -182,7 +191,7 @@ class NativeTableScan:
         return self.plan() if method == 'scan' else self.scan_with_stats()
 
     def scan_files(self, scanner):
-        entries, snapshot_id = self.plan_files(scanner.skip_level0, scanner.only_read_real_buckets)
+        entries, snapshot_id = self.plan_files()
         scanner._scanned_snapshot = None
         scanner._scanned_snapshot_id = snapshot_id
         return entries
@@ -196,5 +205,5 @@ class NativeTableScan:
         try:
             return native_plan(self._scan.table, self._scan_request(), all_files=all_files)
         except Exception as e:
-            runtime._raise_if_native_fork_safety_error(e)
+            runtime.propagate_fork_safety_error(e)
             raise

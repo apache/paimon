@@ -27,10 +27,11 @@ import pyarrow.fs as pafs
 
 from pypaimon.common.file_io import FileIO, create_temp_path
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions, OssOptions
+from pypaimon.execution.python.common.options import CatalogOptions, OssOptions
+from pypaimon.execution.python.file_io import _pyarrow_lt_7
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, _file_uri_path
 from pypaimon.execution.python.filesystem.oss_file_io import OssFileIO
-from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO, _pyarrow_lt_7
+from pypaimon.execution.python.filesystem.pyarrow_file_io import PyArrowFileIO
 
 
 class FileIOFactoryTest(unittest.TestCase):
@@ -108,6 +109,15 @@ class FileIOTest(unittest.TestCase):
         self.assertEqual(
             create_temp_path(r"C:\table\snapshot\snapshot-1"),
             r"C:\table\snapshot\.snapshot-1.test-uuid.tmp")
+
+    def test_parse_location_for_arrow_backed_filesystems(self):
+        for path, expected in (
+                ("data.orc", ("file", "", os.path.abspath("data.orc"))),
+                ("s3://bucket/path", ("s3", "bucket", "bucket/path")),
+                ("hdfs://host:9000/path", ("hdfs", "host:9000", "/path")),
+                ("viewfs://cluster/path", ("viewfs", "cluster", "/path"))):
+            with self.subTest(path=path):
+                self.assertEqual(PyArrowFileIO.parse_location(path), expected)
 
     def test_filesystem_path_conversion(self):
         """Test S3FileSystem path conversion with various formats."""
@@ -417,11 +427,9 @@ class FileIOTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     file_io.copy_file("file:///src", "file:///dst", overwrite=False)
 
-            with patch.object(file_io, 'exists', return_value=True):
-                with patch.object(file_io, 'read_file_utf8', side_effect=OSError("Read error")):
-                    with self.assertRaises(OSError) as context:
-                        file_io.read_overwritten_file_utf8("file:///some/path")
-                    self.assertIn("Read error", str(context.exception))
+            with patch.object(file_io, 'new_input_stream', side_effect=OSError("Read error")):
+                with self.assertRaisesRegex(OSError, "Read error"):
+                    file_io.read_file_utf8("file:///some/path")
 
             # rename() catches OSError and returns False (consistent with Java implementation)
             mock_src_path = MagicMock(spec=Path)
@@ -861,7 +869,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_small_batch_spans(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.execution.python.common.options import FileIOOptions
         from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         mib = 1 << 20
@@ -923,7 +931,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_gap_uses_positive_payload_lengths(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.execution.python.common.options import FileIOOptions
         from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({}))
@@ -1004,7 +1012,7 @@ class RangeReadSessionTest(unittest.TestCase):
 
     def test_auto_oss_hot_file_shares_batch_lanes(self):
         from io import BytesIO
-        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.execution.python.common.options import FileIOOptions
         from pypaimon.execution.python.common.range_read_session import RangeReadSession
 
         io = LocalFileIO('file:///tmp', Options({FileIOOptions.READ_COALESCE_MAX_GAP.key(): '0 b'}))

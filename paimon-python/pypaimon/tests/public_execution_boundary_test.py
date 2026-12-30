@@ -41,18 +41,20 @@ for name in (
     'pypaimon.multimodal', 'pypaimon.catalog.metadata', 'pypaimon.table.table',
     'pypaimon.table.table_factory', 'pypaimon.table.metadata_reader',
     'pypaimon.catalog.table_query_auth', 'pypaimon.filesystem.local_file_io',
-    'pypaimon.common.file_io', 'pypaimon.common.uri_utils', 'pypaimon.ray.merge_condition',
+    'pypaimon.common.file_io', 'pypaimon.common.uri_utils',
     'pypaimon.ray.global_index_build', 'pypaimon.execution.common.catalog',
-    'pypaimon.execution.common.catalog_branch_manager',
 ):
     importlib.import_module(name)
 import pypaimon.globalindex as indexes
 for name in indexes.__all__:
     getattr(indexes, name)
+from pypaimon.common.file_io import FileIO
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import AtomicType, DataField
+assert not {'write_avro', 'write_orc', 'write_parquet', '_resolve_coalesce_limits'}.intersection(vars(FileIO))
 predicate = PredicateBuilder([DataField(0, 'id', AtomicType('INT'))]).equal('id', 1)
 assert predicate.field == 'id'
+assert not {'test', 'test_by_simple_stats', 'to_arrow'}.intersection(vars(type(predicate)))
 assert not any(name.startswith(('pypaimon.execution.python.', 'pypaimon.execution.native.'))
                for name in sys.modules)
 '''

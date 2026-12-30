@@ -39,7 +39,7 @@ from pypaimon.execution.python.rest.rest_token import RESTToken
 from pypaimon.execution.python.rest.rest_token_file_io import RESTTokenFileIO
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import OssOptions
+from pypaimon.execution.python.common.options import OssOptions
 from pypaimon.execution.python.filesystem import jindo_file_system_handler as jindo_module
 from pypaimon.execution.python.filesystem import oss_user_agent
 from pypaimon.execution.python.filesystem import pyarrow_file_io as pyarrow_file_io_module

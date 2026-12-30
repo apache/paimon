@@ -78,7 +78,6 @@ def _scan(planner, file_scanner):
     scan.table.options.options.contains.return_value = False       # no incremental
     scan.table.options.merge_engine.return_value = None            # not first-row
     scan.table.options.query_auth_enabled = False
-    scan.table.options.data_file_path_directory.return_value = None  # no relocated dir
     scan.table.current_branch.return_value = 'main'
     scan.table.is_primary_key_table = False        # not a pk table
     scan.table.trimmed_primary_keys = ['k']        # non-empty trimmed pk
@@ -341,7 +340,7 @@ class PlanTest(unittest.TestCase):
 
     def test_plan_forwards_partition_filter_without_rechecking_splits(self):
         keep = Mock(partition=Mock(values=[2026, 7]))
-        pred = Mock()
+        pred = Predicate('alwaysFalse', None, None)
         fs = Mock(partition_key_predicate=pred)
         scan = _scan(NativeTableScan, file_scanner=fs)
         scan.partition_predicate = pred
@@ -350,7 +349,6 @@ class PlanTest(unittest.TestCase):
             plan = scan.plan()
 
         np.assert_called_once_with(scan.table, scan._scan_request(), all_files=False)
-        pred.test.assert_not_called()
         fs.scan.assert_not_called()
         self.assertEqual(plan.splits(), [keep])
 
@@ -560,7 +558,7 @@ class PlanTest(unittest.TestCase):
                 scan.plan()
         fs.scan.assert_not_called()
 
-    def test_jdbc_catalog_does_not_use_native_planning(self):
+    def test_python_jdbc_catalog_keeps_python_planning(self):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(PythonTableScan, file_scanner=fs)
         scan.table.catalog_loader = JdbcCatalogLoader(
@@ -932,7 +930,7 @@ class PlanTest(unittest.TestCase):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
         scan.table.is_primary_key_table = True
-        scan.table.options.global_index_enabled.return_value = False
+        scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'false'})
         scan.limit = 1
         fs.idx_of_this_subtask, fs.number_of_para_subtasks = 1, 2
         # A file-name shard may own files from any bucket; never filter the
@@ -950,7 +948,7 @@ class PlanTest(unittest.TestCase):
         fs = Mock(partition_key_predicate=None)
         scan = _scan(NativeTableScan, fs)
         scan.table.is_primary_key_table = True
-        scan.table.options.global_index_enabled.return_value = True
+        scan.table.options = CoreOptions.from_dict({'global-index.enabled': 'true'})
         scan.limit = 1
         fs.idx_of_this_subtask, fs.number_of_para_subtasks = 1, 2
         scan.predicate = Mock()

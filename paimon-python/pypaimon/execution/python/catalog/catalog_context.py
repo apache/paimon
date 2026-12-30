@@ -16,7 +16,7 @@
 # under the License.
 
 from pypaimon.catalog.catalog_context import CatalogContext
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.execution.python.common.blob_index_cache import BlobIndexCache
 
 

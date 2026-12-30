@@ -24,8 +24,6 @@ from pypaimon.table.source.search_filters import SearchFilters
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.table.source.search_types import FullTextRead, FullTextScan
 from pypaimon.table.table import Table
-from pypaimon.index.pk.primary_key_index_definition import PrimaryKeyIndexFamily
-from pypaimon.index.pk.primary_key_index_definitions import PrimaryKeyIndexDefinitions
 
 
 class FullTextSearchBuilder(ABC):
@@ -113,21 +111,3 @@ class FullTextSearchBuilderImpl(SearchFilters, FullTextSearchBuilder):
             raise ValueError(
                 f"Text column '{self._field_name}' not found in table schema")
         return [field_dict[self._field_name]]
-
-    def _primary_key_full_text_definition(self):
-        text_column = self._text_columns()[0]
-        core = self._table.options
-        if (not self._table.primary_keys
-                or core.data_evolution_enabled()
-                or not core.full_text_index_columns()):
-            return None
-        for definition in PrimaryKeyIndexDefinitions.from_fields(self._table.fields, core).definitions:
-            if (definition.family == PrimaryKeyIndexFamily.FULL_TEXT
-                    and definition.field_id == text_column.id):
-                # Check the original fields before folding NULL comparisons
-                # can turn a mixed predicate into a partition-only predicate.
-                if self._filter is not None:
-                    raise NotImplementedError(
-                        "Primary-key full-text search does not support non-partition filters yet.")
-                return definition
-        return None

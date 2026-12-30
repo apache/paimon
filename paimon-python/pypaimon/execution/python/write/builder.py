@@ -140,8 +140,18 @@ def upsert(request, data, upsert_keys, update_cols):
     from pypaimon.execution.python.write.table_upsert_by_key import PythonTableUpsert
     from pypaimon.execution.python.write.update_validation import _validate_inputs, _validate_row_inputs
     import pyarrow as pa
+    if not isinstance(data, pa.Table) and isinstance(data[0], pa.RecordBatch):
+        data = pa.Table.from_batches(data)
     rows = not isinstance(data, pa.Table)
     if rows:
+        if isinstance(data[0], dict):
+            from pypaimon.table.row.generic_row import GenericRow
+            for row in data:
+                unknown = row.keys() - request.table.field_dict.keys()
+                if unknown:
+                    raise ValueError(f"Unknown upsert columns: {sorted(unknown)}")
+            data = [GenericRow(list(row.values()), [request.table.field_dict[name] for name in row])
+                    for row in data]
         from pypaimon.write.row_utils import row_to_named_values
         data = [(row, row_to_named_values(row, request.table.fields)) for row in data]
         for _, values in data:

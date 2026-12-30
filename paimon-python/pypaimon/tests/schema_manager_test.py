@@ -22,6 +22,7 @@ from copy import deepcopy
 from datetime import date
 from unittest.mock import patch
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory
 from pypaimon.catalog.catalog_exception import ColumnNotExistException
 from pypaimon.branch.branch_manager import BranchManager
@@ -568,8 +569,8 @@ class TestOptionValidation(unittest.TestCase):
                 self.assertNotIn(key, manager.latest().options)
 
     def test_create_rejects_invalid_target_file_row_num(self):
-        key = CoreOptions.TARGET_FILE_ROW_NUM.key()
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        key = py_options.TARGET_FILE_ROW_NUM.key()
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         manager = SchemaManager(self.file_io, self.table_path)
 
         invalid_values = [
@@ -582,8 +583,8 @@ class TestOptionValidation(unittest.TestCase):
                     manager.create_table(self._schema({key: value}))
 
     def test_alter_rejects_invalid_target_file_row_num(self):
-        key = CoreOptions.TARGET_FILE_ROW_NUM.key()
-        max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+        key = py_options.TARGET_FILE_ROW_NUM.key()
+        max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
         manager = SchemaManager(self.file_io, self.table_path)
         manager.create_table(self._schema())
 
@@ -752,7 +753,7 @@ class TestAlterTableOptions(unittest.TestCase):
         self.assertEqual(str(ctx.exception), message)
 
     def test_immutable_options(self):
-        for key in CoreOptions.IMMUTABLE_OPTIONS | {"bucket-function.provider"}:
+        for key in py_options.IMMUTABLE_OPTIONS | {"bucket-function.provider"}:
             with self.subTest(key=key):
                 old_value = "false" if key == "primary-key.nullable" else "old"
                 for options, change in [

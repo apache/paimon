@@ -17,7 +17,7 @@
 
 from typing import Sequence, Set, Tuple
 
-from pypaimon.common.options.core_options import GlobalIndexColumnUpdateAction
+from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
 
 
 def scan_global_index_entries(table, snapshot):
@@ -60,7 +60,7 @@ def indexed_field_names(global_index_meta, field_by_id) -> set:
 
 def _updated_columns_for_commit(table, messages):
     """Resolve physical update columns by field identity across schema changes."""
-    if table.options.global_index_column_update_action() == GlobalIndexColumnUpdateAction.IGNORE:
+    if table.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION) == GlobalIndexColumnUpdateAction.IGNORE:
         return set(), set()
     current = table.table_schema
     schemas = {current.id: current}
@@ -97,7 +97,7 @@ def apply_global_index_update_action(
 ) -> list:
     if snapshot is None or not updated_cols or not written_partitions:
         return []
-    action = table.options.global_index_column_update_action()
+    action = table.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION)
     if action == GlobalIndexColumnUpdateAction.IGNORE:
         return []
     entries = scan_global_index_entries(table, snapshot)

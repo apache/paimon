@@ -19,16 +19,17 @@
 
 
 def build_vector_index(builder, splits, unindexed_ranges, index_field, table_read,
-                       index_path_factory, concurrency, remote_args):
+                       index_paths, concurrency, remote_args):
     import ray
+    from pypaimon.execution.python.common import table_options as py_options
     from pypaimon.execution.python.globalindex.build_plan import split_by_global_index_shard
     from pypaimon.execution.python.globalindex.index_file_utils import new_global_index_file_name
 
     shards = split_by_global_index_shard(
-        splits, builder._core_options.global_index_row_count_per_shard(), unindexed_ranges)
+        splits, builder._core_options.get(py_options.GLOBAL_INDEX_ROW_COUNT_PER_SHARD), unindexed_ranges)
     # Allocate paths before dispatch, so failed/lost result delivery cannot hide
     # files from cleanup. Workers never publish index manifests or snapshots.
-    outputs = [(index_path_factory.new_root_path(), new_global_index_file_name("vindex-" + builder._index_type))
+    outputs = [(index_paths.new_root_path(), new_global_index_file_name("vindex-" + builder._index_type))
                for _ in shards]
     context = ray.put((builder, index_field, table_read))
     remote = ray.remote(_build_shard).options(**remote_args)

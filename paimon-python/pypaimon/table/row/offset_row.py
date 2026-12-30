@@ -33,6 +33,7 @@ class OffsetRow(InternalRow):
         self.arity = arity
         self.row_kind_byte: int = RowKind.INSERT.value
         self._file_io = file_io
+        self._reader_factory = None
         self._blob_field_indices: FrozenSet[int] = (
             frozenset(blob_field_indices) if blob_field_indices is not None else frozenset()
         )
@@ -93,9 +94,10 @@ class OffsetRow(InternalRow):
     def _uri_reader_factory(self):
         if self._file_io is None:
             return None
-        from pypaimon.common.uri_reader import UriReaderFactory
-
-        return UriReaderFactory.from_file_io(self._file_io)
+        if self._reader_factory is None:
+            from pypaimon.common.uri_reader import UriReaderFactory
+            self._reader_factory = UriReaderFactory.from_file_io(self._file_io)
+        return self._reader_factory
 
     def get_blob(self, pos: int):
         from pypaimon.table.row.blob import Blob, BlobViewStruct

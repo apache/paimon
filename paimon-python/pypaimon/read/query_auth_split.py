@@ -16,8 +16,6 @@
 # limitations under the License.
 ################################################################################
 
-from dataclasses import replace
-
 from pypaimon.read.split import Split
 
 
@@ -75,35 +73,3 @@ class QueryAuthSplit(Split):
         if name.startswith('_'):
             raise AttributeError(name)
         return getattr(self._split, name)
-
-
-def query_auth_columns(read_type, predicate=None, partition_predicate=None, columns=None):
-    select = [f.name for f in read_type] if read_type else None
-    if select is not None:
-        from pypaimon.read.push_down_utils import predicate_field_names
-        for query_filter in (predicate, partition_predicate):
-            if query_filter is not None:
-                names = predicate_field_names(query_filter) - set(select)
-                if columns is not None:
-                    # other names are leaf aliases of projected columns, which are already selected
-                    names &= columns
-                select.extend(sorted(names))
-    return select
-
-
-def resolve_auth_result(query_auth_fn, read_type, predicate=None, partition_predicate=None,
-                        columns=None):
-    if query_auth_fn is None:
-        return None
-    select = query_auth_columns(read_type, predicate, partition_predicate, columns)
-    result = query_auth_fn(select)
-    if result is None or not result.has_restrictions:
-        return None
-    return result
-
-
-def wrap_plan_with_auth(auth_result, plan):
-    if auth_result is None or not auth_result.has_restrictions:
-        return plan
-    splits = [QueryAuthSplit(split, auth_result) for split in plan.splits()]
-    return replace(plan, _splits=splits)

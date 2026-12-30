@@ -384,7 +384,8 @@ def test_system_read_filters_before_projection_without_python_arrow_filter(sourc
     predicate = PredicateBuilder(system.row_type().fields).greater_than('snapshot_id', 1)
     read = _native_table(table).new_system_read('snapshots').with_projection(['commit_user'])
     read.with_filter(_predicate_to_native(predicate)).with_limit(1)
-    with patch.object(type(predicate), 'to_arrow', side_effect=AssertionError('Python Arrow filter ran')):
+    with patch('pypaimon.execution.python.read.system.reader.predicate_to_arrow',
+               side_effect=AssertionError('Python Arrow filter ran')):
         result = read.read()
     assert result.num_rows == 1
     assert result.schema.names == ['commit_user']

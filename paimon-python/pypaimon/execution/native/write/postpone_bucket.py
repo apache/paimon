@@ -61,25 +61,6 @@ class NativePostponeBucketPlanner:
                       else PostponeBucketPlan(known_num_buckets))
         self._prepare(native_table)
 
-    # Legacy attributes are introspection only. Rust configures the planner.
-    @cached_property
-    def default_bucket_num(self):
-        return self.table.options.postpone_default_bucket_num()
-
-    @cached_property
-    def max_num_buckets(self):
-        return self.table.options.postpone_batch_write_fixed_bucket_max_parallelism()
-
-    @cached_property
-    def target_row_num_per_bucket(self):
-        if self.default_bucket_num is None:
-            return self.table.options.postpone_target_row_num_per_bucket()
-
-    @cached_property
-    def target_size_per_bucket(self):
-        if self.default_bucket_num is None and self.target_row_num_per_bucket is None:
-            return self.table.options.postpone_target_size_per_bucket()
-
     def _prepare(self, native_table=None):
         from pypaimon_rust.datafusion import PostponeBucketPlanner
         if native_table is None:

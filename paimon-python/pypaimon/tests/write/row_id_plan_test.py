@@ -123,6 +123,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
 def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     from pypaimon.ray.data_evolution_merge_join import (
         build_self_merge_update_plan, distributed_self_merge_update_apply)
+    from pypaimon.write.merge_types import TargetColumnRef, _NormalizedClause
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
@@ -131,10 +132,12 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     messages = TableUpdateByRowId(table, 'partial', 1).update_columns(
         pa.table({'_ROW_ID': [0], 'v': [9]}), ['v'])
     table.new_batch_write_builder().new_commit().commit(messages)
-    plan = build_self_merge_update_plan(
-        table=table, clauses=[], target_field_names=table.field_names,
-        target_pa_schema=pa.schema([('id', pa.int32()), ('v', pa.int32())]),
-        update_cols=['v'], resolve_target_projection=lambda *args, **kwargs: ['v'])
+
+    clauses = [_NormalizedClause({'v': TargetColumnRef('v')})]
+    schema = pa.schema([('id', pa.int32()), ('v', pa.int32())])
+    projection = table._write.merge_transforms().plan_merge(
+        schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, []).updates
+    plan = build_self_merge_update_plan(table=table, clauses=clauses, projection=projection)
     assert len(plan.row_id_plan) == 2
     expected = {start: {file.file_name for file in split.files}
                 for start, _, split in plan.row_id_plan.groups}
@@ -147,7 +150,7 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
         assert isinstance(captured, CapturedRowIdPlan)
         captured = pickle.loads(pickle.dumps(captured))
         assert len(captured.groups) == len(captured.plan.splits()) == 1
-        assert captured.table._read_snapshot.id == captured.snapshot_id == plan.snapshot_id
+        assert captured.table._read_snapshot.id == captured.snapshot_id == plan.row_id_plan.snapshot_id
         start, _, split = captured.groups[0]
         assert {file.file_name for file in split.files} == expected[start]
         assert captured.plan.splits() == [split]
