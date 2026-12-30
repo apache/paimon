@@ -45,12 +45,15 @@ pypaimon/
   branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
+    binary_io.py                Java data streams and Paimon BinaryArray encodings
+    data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
     file_io.py                  Storage contract and filesystem factory entry point
     options/                    Shared option definitions and typed conversion
     predicate.py                Predicate tree and literal validation
     uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
     query_auth_split.py         Split and captured authorization result
+    split_serializer.py         Cross-language SplitSerializer frames
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
