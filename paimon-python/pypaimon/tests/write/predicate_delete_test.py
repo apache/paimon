@@ -22,6 +22,8 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import Schema
+from pypaimon.tests.commit_utils import python_messages
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.execution.python.manifest.index_manifest_file import IndexManifestFile
@@ -84,7 +86,7 @@ def _delete(table, predicate, stream=False, identifier=7):
     with _core_only():
         messages = (update.delete_by_predicate(predicate, identifier) if stream
                     else update.delete_by_predicate(predicate))
-    assert all(message.check_from_snapshot == baseline for message in messages)
+    assert all(message_snapshot(message) == baseline for message in messages)
     commit = builder.new_commit()
     try:
         commit.commit(messages, identifier) if stream else commit.commit(messages)
@@ -113,11 +115,11 @@ def test_rest_predicate_delete_matches_python_without_python_planning(rest_clien
     if selection == 'missing':
         assert messages == []
     elif partition_only:
-        assert sum(len(message.deleted_files) for message in messages) > 0
-        assert sum(len(message.index_adds) for message in messages) == 0
+        assert sum(len(message.deleted_files) for message in python_messages(messages)) > 0
+        assert sum(message.added_index_count() for message in messages) == 0
     else:
-        assert sum(len(message.deleted_files) for message in messages) == 0
-        assert sum(len(message.index_adds) for message in messages) > 0
+        assert sum(len(message.deleted_files) for message in python_messages(messages)) == 0
+        assert sum(message.added_index_count() for message in messages) > 0
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -134,7 +136,7 @@ def test_predicate_delete_matches_latest_column_versions_and_existing_dvs(rest_c
     pb = table.new_read_builder().new_predicate_builder()
     _delete(table, pb.equal('id', 1), stream, 1)
     messages = _delete(table, pb.greater_than('v', 50), stream, 2)
-    assert sum(len(message.index_deletes) for message in messages) == 1
+    assert sum(message.deleted_index_count() for message in messages) == 1
     assert _ids(table) == [2, 3]
     assert _delete(table, pb.greater_than('v', 50), stream, 3) == []
 
@@ -158,7 +160,7 @@ def test_partition_delete_removes_selected_dv_and_scalar_indexes(rest_client):
     before = table.snapshot_manager().get_latest_snapshot()
     before_indexes = {entry.index_file.file_name for entry in IndexManifestFile(table).read(before.index_manifest)}
     messages = _delete(table, pb.equal('p', 'a'))
-    deleted = {entry.index_file.file_name for message in messages for entry in message.index_deletes}
+    deleted = {entry.index_file.file_name for message in python_messages(messages) for entry in message.index_deletes}
     assert len(deleted) == 2
     after = table.snapshot_manager().get_latest_snapshot()
     remaining = {entry.index_file.file_name for entry in IndexManifestFile(table).read(after.index_manifest)}
@@ -233,8 +235,8 @@ def test_partition_delete_includes_pending_pk_files(rest_client):
     table = _table(rest_client, {'bucket': '-2'}, mode='pk')
     predicate = table.new_read_builder().new_predicate_builder().equal('p', 'a')
     messages = _delete(table, predicate)
-    assert all(message.bucket == -2 for message in messages)
-    assert sum(len(message.deleted_files) for message in messages) == 1
+    assert all(message.bucket == -2 for message in python_messages(messages))
+    assert sum(len(message.deleted_files) for message in python_messages(messages)) == 1
     snapshot = table.snapshot_manager().get_latest_snapshot()
     entries = FileScanner(table, lambda: ([], None)).with_all_buckets().read_manifest_entries(
         ManifestListManager(table).read_all(snapshot))
@@ -284,7 +286,7 @@ def test_match_reader_and_dv_writer_share_one_catalog_snapshot(rest_catalog):
     with patch.object(server, '_table_snapshot_handle', side_effect=snapshot_response), _core_only():
         messages = builder.new_update().delete_by_predicate(predicate)
     assert len(calls) == 1
-    assert all(message.check_from_snapshot == captured.id for message in messages)
+    assert all(message_snapshot(message) == captured.id for message in messages)
     commit = builder.new_commit()
     try:
         commit.commit(messages)

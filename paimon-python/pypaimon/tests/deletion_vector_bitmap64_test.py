@@ -88,6 +88,18 @@ def test_read_java_32_bit_deletion_vector(tmp_path):
     assert list(dv.bit_map()) == [1, 4]
 
 
+def test_merge_preserves_inclusive_32_bit_positions(tmp_path):
+    dv = _read_java(tmp_path, 'f32')
+    other = BitmapDeletionVector()
+    other.delete(4)
+    other.delete(5)
+    dv.merge(other)
+    assert dv.bit_map().range_cardinality(1, 5) == 3
+    assert list(other.bit_map()) == [4, 5]
+    restored = BitmapDeletionVector.deserialize_from_bytes(dv.serialize()[8:-4])
+    assert list(restored.bit_map()) == [1, 4, 5]
+
+
 @requires_bitmap64
 @pytest.mark.parametrize('name, positions', [
     ('f64', [1, 4]),

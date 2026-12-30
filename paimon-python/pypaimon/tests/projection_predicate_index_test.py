@@ -38,6 +38,7 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.read.split import split_files
 from pypaimon import CatalogFactory, Schema
 
 
@@ -249,7 +250,7 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
                 writer.close()
 
             all_splits = table.new_read_builder().new_scan().plan().splits()
-            self.assertEqual(sum(len(split.files) for split in all_splits), 2)
+            self.assertEqual(sum(len(split_files(split)) for split in all_splits), 2)
             for projection, output in (({'name': 'name'}, 'name'), ({'chosen': 'name'}, 'chosen'), (None, 'name')):
                 builder = table.new_read_builder()
                 if projection is None:
@@ -262,7 +263,7 @@ class ProjectionPredicateIndexTest(unittest.TestCase):
                     with self.subTest(tag=tag, projection=projection, method=method.__name__, literal=literal):
                         builder.with_filter(method('name', literal))
                         splits = builder.new_scan().plan().splits()
-                        self.assertEqual(sum(len(split.files) for split in splits), 1)
+                        self.assertEqual(sum(len(split_files(split)) for split in splits), 1)
                         self.assertEqual(builder.new_read().to_arrow(splits).to_pydict(), {output: ['pro-1']})
 
     def test_append_only_filter_column_outside_projection_still_filters(self):

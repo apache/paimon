@@ -32,6 +32,7 @@ import pyarrow.dataset as ds
 from dateutil.tz import gettz
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import split_files
 from pypaimon.execution.python.read.predicate import (
     AlwaysFalse, AlwaysTrue, TESTERS, evaluate, matches_stats, predicate_to_arrow)
 from pypaimon.common.predicate import Predicate
@@ -229,7 +230,7 @@ def test_append_read_with_nan_stats(tmp_path, upper_bound):
 
     read.with_filter(read.new_predicate_builder().is_nan('d'))
     splits = read.new_scan().plan().splits()
-    assert sum(len(split.files) for split in splits) == 1
+    assert sum(len(split_files(split)) for split in splits) == 1
     values = read.new_read().to_arrow(splits).column('d').to_pylist()
     assert len(values) == 1 and math.isnan(values[0])
 
@@ -288,7 +289,7 @@ def test_not_like_and_is_nan_read(tmp_path, mode, score_type):
         builder = table.new_read_builder().with_filter(predicate).with_projection(['id'])
         splits = builder.new_scan().plan().splits()
         if mode == 'append' and ids:
-            assert sum(len(split.files) for split in splits) == 1
+            assert sum(len(split_files(split)) for split in splits) == 1
         assert sorted(builder.new_read().to_arrow(splits).column('id').to_pylist()) == ids
         assert sorted(row.get_field(0) for row in builder.new_read().to_iterator(all_splits)) == ids
 

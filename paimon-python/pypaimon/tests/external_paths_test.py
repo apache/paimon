@@ -22,6 +22,7 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.catalog.catalog import Identifier
@@ -576,8 +577,8 @@ class ExternalPathsIntegrationTest(unittest.TestCase):
         # Verify external_path is set in file metadata
         self.assertGreater(len(commit_messages), 0)
         for commit_msg in commit_messages:
-            self.assertGreater(len(commit_msg.new_files), 0)
-            for file_meta in commit_msg.new_files:
+            self.assertGreater(len(commit_msg.written_files()), 0)
+            for file_meta in message_files(commit_msg):
                 # External path should be set
                 self.assertIsNotNone(file_meta.external_path)
                 self.assertTrue(file_meta.external_path.startswith("file:"))
@@ -656,7 +657,7 @@ class ExternalPathsIntegrationTest(unittest.TestCase):
 
         # Verify external_path is None (not configured)
         for commit_msg in commit_messages:
-            for file_meta in commit_msg.new_files:
+            for file_meta in message_files(commit_msg):
                 self.assertIsNone(file_meta.external_path)
 
         table_commit.commit(commit_messages)
@@ -696,7 +697,7 @@ class ExternalPathsIntegrationTest(unittest.TestCase):
 
         # Verify external paths include partition info
         for commit_msg in commit_messages:
-            for file_meta in commit_msg.new_files:
+            for file_meta in message_files(commit_msg):
                 self.assertIsNotNone(file_meta.external_path)
                 # Should contain partition path
                 self.assertIn("dt=", file_meta.external_path)

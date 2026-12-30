@@ -19,18 +19,16 @@
 
 from dataclasses import replace
 import pickle
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
-from pypaimon.execution.native.write.row_id_plan import NativeRowIdPlan
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.simple_stats import SimpleStats
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.scan_stats import ScanStats
 from pypaimon.read.split import DataSplit
@@ -38,7 +36,6 @@ from pypaimon.schema.data_types import AtomicType, DataField
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
-from pypaimon.write.row_id_plan import CapturedRowIdPlan
 
 pytestmark = pytest.mark.python_only
 
@@ -70,8 +67,7 @@ def captured():
               QueryAuthSplit(_split(10, 3, 'west', dedicated=True), grant),
               _split(30, 2, 'east'), _split((1 << 63) - 1, 1, 'west')]
     plan = Plan(splits, 7, _scan_stats=ScanStats(entries_total=17))
-    execution = PythonRowIdPlan(plan)
-    return CapturedRowIdPlan(None, execution)
+    return PythonRowIdPlan(plan)
 
 
 def test_python_routing_keeps_unsorted_duplicates_and_inclusive_ends(captured):
@@ -95,12 +91,10 @@ def test_python_routing_rejects_foreign_ids_and_gaps(captured, operation, row_id
     (pa.array([10, None], type=pa.int64()), ValueError),
     (pa.array([1 << 63], type=pa.uint64()), ValueError), ([10], TypeError),
 ])
-def test_public_routing_validates_ids_before_backend_execution(captured, operation, row_ids, error):
-    execution = Mock()
-    captured = replace(captured, _execution=execution)
-    with pytest.raises(error):
-        getattr(captured, operation)(row_ids)
-    getattr(execution, operation).assert_not_called()
+def test_python_routing_validates_ids_before_index_lookup(captured, operation, row_ids, error):
+    with patch('numpy.searchsorted', side_effect=AssertionError('invalid IDs reached routing')):
+        with pytest.raises(error):
+            getattr(captured, operation)(row_ids)
 
 
 def test_chunked_integer_input_is_normalized_without_float_coercion(captured):
@@ -109,11 +103,11 @@ def test_chunked_integer_input_is_normalized_without_float_coercion(captured):
 
 
 def test_selection_deduplicates_absolute_ids_and_preserves_complete_groups(captured):
-    original_splits = captured.plan.splits()[:]
+    original_splits = captured.plan().splits()[:]
     selected = captured.select(pa.array([21, 12, 10, 11, 21, (1 << 63) - 1], type=pa.int64()))
     assert selected.snapshot_id == 7
-    assert selected._scan_stats is not captured.plan._scan_stats
-    assert selected._scan_stats == captured.plan._scan_stats
+    assert selected._scan_stats is not captured.plan()._scan_stats
+    assert selected._scan_stats == captured.plan()._scan_stats
     assert selected.stats().entries_total == 17
     assert [split.row_ranges() for split in selected.splits()] == [
         [Range(10, 12)], [Range(21, 21)], [Range((1 << 63) - 1, (1 << 63) - 1)]]
@@ -127,59 +121,27 @@ def test_selection_deduplicates_absolute_ids_and_preserves_complete_groups(captu
     assert authorized.split.data_split().bucket_path == original.bucket_path
     assert authorized.split.data_split().total_buckets == original.total_buckets
     assert authorized.snapshot_id == original.snapshot_id
-    assert captured.plan.splits() == original_splits
-    assert captured.groups[0][2].bucket_path == original.bucket_path
+    assert captured.plan().splits() == original_splits
+    assert captured.groups()[0][2].bucket_path == original.bucket_path
 
 
 def test_empty_routing_and_selection_keep_snapshot(captured):
     ids = pa.array([], type=pa.int64())
-    for view in (captured, CapturedRowIdPlan(None, PythonRowIdPlan(Plan([], None)))):
+    for view in (captured, PythonRowIdPlan(Plan([], None))):
         assert view.route(ids).to_pylist() == []
         assert view.route_by_bucket(ids).to_pylist() == []
         assert view.select(ids).splits() == []
-        assert view.select(ids).snapshot_id == view.plan.snapshot_id
+        assert view.select(ids).snapshot_id == view.plan().snapshot_id
 
 
 def test_python_captured_routing_pickle_and_complete_group_scope(captured):
     restored = pickle.loads(pickle.dumps(captured))
-    assert restored.snapshot_id == 7
+    assert restored.snapshot_id() == 7
     assert restored.route(pa.array([22, 10])).to_pylist() == [20, 10]
-    single = restored.for_split(restored.groups[1][2])
+    single = restored.for_split(restored.groups()[1][2])
     assert single.route_by_bucket(pa.array([20, 22])).to_pylist() == [20, 20]
     with pytest.raises(ValueError, match='valid range'):
         single.route(pa.array([10]))
-
-
-@pytest.mark.parametrize('operation', ['route', 'route_by_bucket', 'select'])
-def test_routing_is_arrow_transport_and_never_replays_python(captured, operation):
-    core = Mock()
-    core.snapshot_id.return_value = 7
-    expected = (Plan([], 7) if operation == 'select' else pa.array([10, 20], type=pa.int64()))
-    getattr(core, operation).return_value = expected
-    execution = NativeRowIdPlan(None, captured.plan, native=core)
-    captured = replace(captured, _execution=execution)
-    source = pa.chunked_array([pa.array([12], type=pa.int32()), pa.array([20], type=pa.int32())])
-    with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')), \
-            patch('pypaimon.execution.native.read.plan._NativeSplits.__call__', return_value=[]) as decode:
-        actual = getattr(captured, operation)(source)
-        decode.assert_not_called()
-        if operation == 'select':
-            assert actual == expected
-            assert actual._scan_stats is not captured.plan._scan_stats
-            assert actual._scan_stats == captured.plan._scan_stats
-            assert actual.stats().entries_total == 17
-        else:
-            assert actual is expected
-    transported = getattr(core, operation).call_args.args[0]
-    assert transported.type == pa.int64()
-    assert transported.to_pylist() == [12, 20]
-    assert decode.call_count == int(operation == 'select')
-    failure = PermissionError('injected Core routing error')
-    getattr(core, operation).side_effect = failure
-    with patch.object(PythonRowIdPlan, '__init__', side_effect=AssertionError('Python replay')):
-        with pytest.raises(PermissionError) as raised:
-            getattr(captured, operation)(source)
-    assert raised.value is failure
 
 
 @pytest.mark.parametrize('dedicated_name', ['payload.blob', 'embedding.vector.parquet'])
@@ -193,12 +155,11 @@ def test_dedicated_files_do_not_merge_normal_owners_or_fill_row_id_gaps(dedicate
                       snapshot_id=7, bucket_path=original.bucket_path, total_buckets=4)
     grant = TableQueryAuthResult(['value > 0'], {})
     plan = Plan([QueryAuthSplit(split, grant)], 7)
-    execution = PythonRowIdPlan(plan)
-    captured = CapturedRowIdPlan(None, execution)
-    assert [(first, last) for first, last, _ in captured.groups] == [(10, 12), (20, 22)]
+    captured = PythonRowIdPlan(plan)
+    assert [(first, last) for first, last, _ in captured.groups()] == [(10, 12), (20, 22)]
     assert captured.route(pa.array([10, 21])).to_pylist() == [10, 20]
     assert captured.route_by_bucket(pa.array([10, 21])).to_pylist() == [10, 10]
-    for first, _, group in captured.groups:
+    for first, _, group in captured.groups():
         assert isinstance(group, QueryAuthSplit)
         assert group.auth_result is grant
         assert group.bucket_path == split.bucket_path
@@ -220,32 +181,8 @@ def test_overlapping_normal_anchors_with_different_ranges_are_rejected():
         PythonRowIdPlan(Plan([split], 7))
 
 
-@pytest.mark.parametrize('state', ['lazy', 'materialized', 'pickled'])
-@pytest.mark.parametrize('selected_ids', [[], [10, 21]])
-def test_selected_plan_stats_keep_work_and_update_output_without_mutating_original(captured, state, selected_ids):
-    counters = dict(manifest_files_before_partition_pruning=2, manifest_files_after_partition_pruning=1,
-                    manifest_entries_read=99, manifest_entries_after_merge=27, limit=3)
-    captured.plan._scan_stats = None
-    captured.plan._native_stats = SimpleNamespace(to_dict=counters.copy)
-    if state == 'materialized':
-        captured.plan.stats()
-    elif state == 'pickled':
-        captured = pickle.loads(pickle.dumps(captured))
-    selected = captured.select(pa.array(selected_ids, type=pa.int64()))
-    source = dict(captured.plan.stats().planning_counters)
-    selected_stats = selected.stats().planning_counters
-    assert selected_stats['manifest_entries_read'] == 99
-    assert selected_stats['manifest_entries_after_merge'] == 27
-    assert selected_stats['limit'] == 3
-    assert selected_stats['final_splits'] == selected_stats['splits_after_limit'] == len(selected_ids)
-    assert selected_stats['final_files'] == (4 if selected_ids else 0)
-    assert selected_stats['planned_data_file_bytes'] == (400 if selected_ids else 0)
-    assert captured.plan.stats().planning_counters == source
-    assert selected.stats() is not captured.plan.stats()
-
-
 def test_selecting_python_stats_does_not_invent_native_counters(captured):
-    assert captured.plan.stats().planning_counters is None
+    assert captured.plan().stats().planning_counters is None
     selected = captured.select(pa.array([10]))
     assert selected.stats().planning_counters is None
-    assert selected.stats() is not captured.plan.stats()
+    assert selected.stats() is not captured.plan().stats()

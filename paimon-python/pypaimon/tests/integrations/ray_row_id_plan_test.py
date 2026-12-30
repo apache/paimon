@@ -27,6 +27,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.write.row_id_conflict import message_snapshot
 from pypaimon.execution.native.runtime import native_runtime_available
 from pypaimon.execution.python.write.row_id_plan import PythonRowIdPlan
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -70,8 +71,8 @@ def test_routing_key_selects_only_the_captured_file_group(tmp_path, native):
             plan.for_first_row_id(invalid)
     key = plan.route(pa.array([3], type=pa.int32()))[0].as_py()
     worker = pickle.loads(pickle.dumps(plan.for_first_row_id(key)))
-    assert worker.snapshot_id == plan.snapshot_id
-    assert worker.first_row_ids == [2]
+    assert worker.snapshot_id() == plan.snapshot_id()
+    assert worker.first_row_ids() == [2]
     assert worker.route(pa.array([2, 3])).to_pylist() == [2, 2]
 
 
@@ -87,7 +88,7 @@ def test_planned_worker_preserves_snapshot_and_cross_backend_commit(tmp_path, na
         assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
         updates = worker.update_columns(pa.table({'_ROW_ID': [1], 'value': [9]}), ['value'])
         deletes = TableDeleteByRowId(worker_table, captured).delete([0])
-    assert all(message.check_from_snapshot == captured.snapshot_id for message in updates + deletes)
+    assert all(message_snapshot(message) == captured.snapshot_id() for message in updates + deletes)
     table.new_batch_write_builder().new_commit().commit(updates + deletes)
     builder = table.new_read_builder()
     data = builder.new_read().to_arrow(builder.new_scan().plan().splits()).sort_by('id')
@@ -117,9 +118,10 @@ def test_planned_update_keeps_resolved_write_schema_with_older_files(tmp_path, n
     catalog = CatalogFactory.create({'warehouse': str(tmp_path), 'native.enabled': native})
     catalog.alter_table(table.identifier, [SchemaChange.add_column('extra', AtomicType('INT'))])
     table = catalog.get_table(table.identifier)
-    captured = capture_row_id_plan(table.copy_without_time_travel({'scan.snapshot-id': '1'}))
-    assert captured.table.table_schema.id == table.table_schema.id == 1
-    assert captured.table._read_snapshot.schema_id == 0
+    view = table.copy_without_time_travel({'scan.snapshot-id': '1'}).pin_read_view()
+    captured = capture_row_id_plan(view)
+    assert view.table_schema.id == table.table_schema.id == 1
+    assert view.resolve_snapshot().schema_id == 0
     worker = TableUpdateByRowId(table, 'new-field', BATCH_COMMIT_IDENTIFIER, captured)
     assert isinstance(worker._execution, NativeTableUpdateByRowId) == native
     messages = worker.update_columns(pa.table({'_ROW_ID': [0], 'extra': [7]}), ['extra'])
@@ -208,24 +210,27 @@ def test_ray_callbacks_route_read_update_and_delete_with_captured_core_plans(tmp
 
         update_schema = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('value', pa.int32())])
         updates = _dataset(pa.table({'_ROW_ID': [3, 0], 'value': [9, 8]}, schema=update_schema))
-        from pypaimon.write.row_id_plan import CapturedRowIdPlan
-        select_group = CapturedRowIdPlan.for_first_row_id
+        if native:
+            from pypaimon_rust import RowIdPlan
+        else:
+            RowIdPlan = PythonRowIdPlan
+        select_group = RowIdPlan.for_first_row_id
         worker_keys = []
 
         def select_worker_group(plan, key):
             selected = select_group(plan, key)
-            assert selected.snapshot_id == snapshot_id
+            assert selected.snapshot_id() == snapshot_id
             assert len(plan) == 2 and len(selected) == 1
             worker_keys.append(key)
             return selected
 
-        with patch.object(CapturedRowIdPlan, "for_first_row_id", select_worker_group):
+        with patch.object(RowIdPlan, "for_first_row_id", select_worker_group):
             messages, count, delete_ds = distributed_update_apply(
                 updates, table, update_schema, num_partitions=2, base_snapshot_id=snapshot_id)
         assert sorted(worker_keys) == [0, 2]
         assert count == 2
         assert delete_ds is None
-        assert all(message.check_from_snapshot == snapshot_id for message in messages)
+        assert all(message_snapshot(message) == snapshot_id for message in messages)
         table.new_batch_write_builder().new_commit().commit(messages)
 
         deletes = _dataset(pa.table({'_ROW_ID': pa.array([1, 2], type=pa.int64())}))
@@ -270,7 +275,7 @@ def test_ray_delete_transports_arrow_ids_to_worker(
         messages, count = distributed_delete_apply(source, table, num_partitions=2)
     assert [ids.to_pylist() for ids in received] == ([selected_ids] if selected_ids else [])
     assert count == len(selected_ids)
-    assert all(message.check_from_snapshot == snapshot_id for message in messages)
+    assert all(message_snapshot(message) == snapshot_id for message in messages)
     table.new_batch_write_builder().new_commit().commit(messages)
     read = table.new_read_builder()
     rows = read.new_read().to_arrow(read.new_scan().plan().splits()).sort_by('id')

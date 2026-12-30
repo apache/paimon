@@ -334,9 +334,9 @@ def test_ltz_partition_strings_preserve_submicrosecond_fraction(value, monkeypat
 ])
 @pytest.mark.parametrize('data_directory', [None, 'data'])
 def test_metadata_file_paths_keep_logical_scheme_and_escaped_partition(root, expected, data_directory):
-    from pypaimon.table.metadata_reader import TableMetadataReader
+    from pypaimon.execution.python.file_store_table import FileStoreTableMetadata
     options = {'data-file.path-directory': data_directory} if data_directory else {}
-    metadata = TableMetadataReader(SimpleNamespace(
+    metadata = FileStoreTableMetadata(SimpleNamespace(
         location=lambda: root, table_path=root, options=CoreOptions.from_dict(options),
         partition_keys=['pt'], partition_keys_fields=[DataField(0, 'pt', AtomicType('STRING'))]))
     entry = SimpleNamespace(file=SimpleNamespace(external_path=None, file_name='data.parquet'),

@@ -32,7 +32,7 @@ from pypaimon.execution.python.manifest.centroid_index_groups import centroid_ro
 from pypaimon.manifest.index_manifest_entry import IndexManifestEntry
 from pypaimon.table.row.generic_row import (GenericRowDeserializer,
                                             GenericRowSerializer)
-from pypaimon.utils.file_store_path_factory import FileStorePathFactory
+from pypaimon.execution.python.utils.file_store_path_factory import FileStorePathFactory
 
 if TYPE_CHECKING:
     from pypaimon.table.table import Table

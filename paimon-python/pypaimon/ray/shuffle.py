@@ -71,6 +71,16 @@ def _pick_bucket_col_name(existing_names) -> str:
     return _pick_internal_col_name(existing_names, BUCKET_KEY_COL)
 
 
+def validate_precluster_mode(hash_fixed_precluster):
+    if hash_fixed_precluster not in HASH_FIXED_PRECLUSTER_MODES:
+        raise ValueError(
+            "hash_fixed_precluster must be one of {}, got {!r}".format(
+                sorted(HASH_FIXED_PRECLUSTER_MODES),
+                hash_fixed_precluster,
+            )
+        )
+
+
 def maybe_apply_repartition(
         dataset: "ray.data.Dataset",
         table: "Table",
@@ -85,13 +95,7 @@ def maybe_apply_repartition(
     tasks create independent Paimon writers and can assign overlapping
     sequence numbers.
     """
-    if hash_fixed_precluster not in HASH_FIXED_PRECLUSTER_MODES:
-        raise ValueError(
-            "hash_fixed_precluster must be one of {}, got {!r}".format(
-                sorted(HASH_FIXED_PRECLUSTER_MODES),
-                hash_fixed_precluster,
-            )
-        )
+    validate_precluster_mode(hash_fixed_precluster)
 
     bucket_mode = BucketMode.from_table(table)
     is_primary_key_table = getattr(table, "is_primary_key_table", False)
@@ -160,7 +164,7 @@ def _make_bucket_udf(router, bucket_col, target_schema=None):
     def _udf(batch: pa.Table) -> pa.Table:
         if target_schema is not None:
             # Route and group by the values the writer will store.
-            from pypaimon.write.ray_datasink import _cast_to_table_schema
+            from pypaimon.ray.write_schema import _cast_to_table_schema
             batch = _cast_to_table_schema(batch, target_schema)
         if batch.num_rows == 0:
             return batch.append_column(

@@ -15,19 +15,26 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import List, Optional
 
-from pypaimon.common.file_io import FileIO
+from pypaimon.read.scan_stats import ScanStats
+from pypaimon.read.split import Split
 
 
-@dataclass(frozen=True)
-class ObjectSplit:
-    """A single split for ObjectTable representing the entire location directory.
+@dataclass
+class Plan:
+    """The mutable split list produced by Python scans."""
+    _splits: List[Split]
+    snapshot_id: Optional[int] = None
+    _scan_stats: Optional[ScanStats] = field(default=None, repr=False, compare=False)
 
-    ObjectTable always produces exactly one split containing the file_io
-    and location. The actual file enumeration happens during the read phase.
-    """
+    def splits(self) -> List[Split]:
+        return self._splits
 
-    file_io: FileIO
-    location: str
-    _native_split: object = field(default=None, repr=False, compare=False)
+    def stats(self) -> Optional[ScanStats]:
+        return self._scan_stats
+
+    def _with_splits(self, splits):
+        stats = replace(self._scan_stats) if self._scan_stats is not None else None
+        return Plan(list(splits), self.snapshot_id, stats)

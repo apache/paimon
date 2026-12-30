@@ -21,7 +21,6 @@
 def build_native_global_index_drop(builder, partition_filter):
     from pypaimon.execution.native.table import (_native_table)
     from pypaimon.execution.native.read.builder import (_predicate_to_native)
-    from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 
     table = builder._table
     native = _native_table(table).new_global_index_drop_builder()
@@ -30,4 +29,4 @@ def build_native_global_index_drop(builder, partition_filter):
         native.with_partition_filter(_predicate_to_native(partition_filter))
     # Preparing deletion messages is read-only. Python retains explicit
     # commit and dry-run ownership; failures must not remove index files.
-    return from_native_commit_messages(table, native.build())
+    return native.build()

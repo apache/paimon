@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import split_files
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 
 from pypaimon.schema.data_types import AtomicType
@@ -508,7 +509,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         and_predicate = predicate_builder.or_predicates([ne_predicate, lt_predicate])
         splits2 = self._scan_table(read_builder.with_filter(and_predicate))
         for split in splits2:
-            for file in split.files:
+            for file in split_files(split):
                 file.schema_id = 1
         splits.extend(splits2)
 
@@ -532,7 +533,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         and_predicate = predicate_builder.and_predicates([ne_predicate, lt_predicate])
         splits2 = self._scan_table(read_builder.with_filter(and_predicate))
         for split in splits2:
-            for file in split.files:
+            for file in split_files(split):
                 file.schema_id = 1
         splits.extend(splits2)
 
@@ -553,7 +554,7 @@ class SchemaEvolutionReadTest(unittest.TestCase):
         splits2 = self._scan_table(read_builder.with_filter(predicate))
         self.assertEqual(1, len(splits2))
         for split in splits2:
-            for file in split.files:
+            for file in split_files(split):
                 file.schema_id = 1
         splits.extend(splits2)
 

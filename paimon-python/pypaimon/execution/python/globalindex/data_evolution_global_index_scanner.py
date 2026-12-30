@@ -32,7 +32,6 @@ from pypaimon.globalindex.global_index_meta import GlobalIndexIOMeta
 from pypaimon.globalindex.global_index_reader import GlobalIndexReader
 from pypaimon.globalindex.global_index_result import GlobalIndexResult
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.common.options.options import Options
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.globalindex.data_evolution_global_index_coverage import DataEvolutionGlobalIndexCoverage
 from pypaimon.read.push_down_utils import predicate_field_names
@@ -64,7 +63,7 @@ class DataEvolutionGlobalIndexScanner:
         composite_files=None,
     ):
         index_files = _supported_scalar_index_files(index_files)
-        self._options = options or CoreOptions(Options.from_none())
+        self._options = options or CoreOptions.from_none()
         self._executor = ThreadPoolExecutor(
             max_workers=thread_num or 32
         )
@@ -558,7 +557,7 @@ def _group_composite_files(index_files):
 def _core_options(table):
     options = getattr(table, "options", None)
     if options is None:
-        return CoreOptions(Options.from_none())
+        return CoreOptions.from_none()
     return options
 
 
@@ -601,8 +600,8 @@ def _create_inner_readers(
         index_type, file_io, index_path, field, io_metas, executor=None, options=None,
         total_row_count=None):
     """Build per-file (or per-shard) readers for a single indexType/range."""
-    core_options = options or CoreOptions(Options.from_none())
-    core_options = CoreOptions(IndexOptions(core_options.options).global_index_options(index_type, field.name))
+    core_options = options or CoreOptions.from_none()
+    core_options = CoreOptions(IndexOptions(core_options).global_index_options(index_type, field.name))
     if index_type == 'btree':
         from pypaimon.execution.python.globalindex.btree.lazy_filtered_btree_reader import LazyFilteredBTreeReader
         from pypaimon.execution.python.globalindex.key_serializer import create_serializer

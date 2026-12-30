@@ -24,6 +24,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.tests.commit_utils import python_messages
 from pypaimon.execution.native.rust_table import RustTable
 
 _SCHEMA = pa.schema([('id', pa.int32()), ('v', pa.int32()), ('w', pa.int32())])
@@ -139,7 +140,7 @@ def test_physical_versions_override_manifest_only_when_not_null(tmp_path):
     try:
         data = pa.table({'id': [100, 101], 'v': [10, 20], 'w': [100, 200]}, schema=_SCHEMA)
         writer.write_arrow(data)
-        messages = writer.prepare_commit()
+        messages = python_messages(writer.prepare_commit())
         file = messages[0].new_files[0]
         data = data.append_column('_SEQUENCE_NUMBER', pa.array([7, None], pa.int64()))
         pq.write_table(data, file.file_path)

@@ -27,6 +27,10 @@ from pypaimon.utils.range import Range
 from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
+def _table_identity(table):
+    return (table.location(), table.identifier.get_branch_name_or_default(), table.schema().id, table.fields)
+
+
 def _file_groups(split):
     if isinstance(split, QueryAuthSplit):
         for group in _file_groups(split.split):
@@ -116,45 +120,76 @@ def _mutation_plan(plan):
 class PythonRowIdPlan:
     """Route captured metadata with no file access or mutation state."""
 
-    def __init__(self, plan, groups=None):
+    def __init__(self, plan, groups=None, *, source=None):
         import numpy as np
         from pypaimon.table.row.generic_row import GenericRowSerializer
 
-        self.plan = plan
-        self.groups = row_id_groups(plan) if groups is None else groups
-        self._starts = np.asarray([first for first, _, _ in self.groups], dtype=np.int64)
-        self._ends = np.asarray([last for _, last, _ in self.groups], dtype=np.int64)
-        if any(left[1] >= right[0] for left, right in zip(self.groups, self.groups[1:])):
+        self._plan = plan
+        self._source = source
+        self._groups = row_id_groups(plan) if groups is None else groups
+        self._starts = np.asarray([first for first, _, _ in self._groups], dtype=np.int64)
+        self._ends = np.asarray([last for _, last, _ in self._groups], dtype=np.int64)
+        if any(left[1] >= right[0] for left, right in zip(self._groups, self._groups[1:])):
             raise ValueError('A row-ID plan contains overlapping file groups')
         owners = {}
         bucket_owners = []
-        for first, _, split in self.groups:
+        for first, _, split in self._groups:
             identity = (GenericRowSerializer.to_bytes(split.partition), split.bucket)
             bucket_owners.append(owners.setdefault(identity, first))
         self._bucket_owners = np.asarray(bucket_owners, dtype=np.int64)
-        self.bucket_count = len(owners)
+        self._bucket_count = len(owners)
 
-    @property
+    @classmethod
+    def capture(cls, table, plan):
+        if plan is None:
+            plan = table.new_read_builder().new_scan().plan_all()
+        return cls(_mutation_plan(plan), source=_table_identity(table))
+
+    def check_table(self, table):
+        if self._source != _table_identity(table):
+            raise ValueError('Row-ID plan belongs to a different table, branch or schema')
+
+    def plan(self):
+        return self._plan
+
+    def groups(self):
+        return self._groups
+
+    def bucket_count(self):
+        return self._bucket_count
+
+    def group_plan(self, start, end):
+        if not 0 <= start <= end <= len(self):
+            raise IndexError('Row-ID group range out of bounds')
+        return self._plan._with_splits(group[2] for group in self._groups[start:end])
+
     def snapshot_id(self):
-        return self.plan.snapshot_id
+        return self._plan.snapshot_id
 
     def __len__(self):
-        return len(self.groups)
+        return len(self._groups)
 
     def _positions(self, row_ids):
         import numpy as np
 
+        from pypaimon.execution.common.row_input import normalize_row_ids
+
+        if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
+            raise TypeError('_ROW_ID input must be an integer Arrow array')
+        row_ids = normalize_row_ids(row_ids)
+        if isinstance(row_ids, pa.ChunkedArray):
+            row_ids = row_ids.combine_chunks()
         values = row_ids.to_numpy(zero_copy_only=False)
         positions = np.searchsorted(self._starts, values, side='right') - 1
         if len(values) == 0:
             return positions
-        if not self.groups:
+        if not self._groups:
             valid = np.zeros(len(values), dtype=bool)
         else:
             valid = (values >= 0) & (positions >= 0) & (values <= self._ends[np.maximum(positions, 0)])
         if not valid.all():
             bad = values[~valid][0]
-            ranges = ['[{}, {}]'.format(first, last) for first, last, _ in self.groups]
+            ranges = ['[{}, {}]'.format(first, last) for first, last, _ in self._groups]
             raise ValueError('_ROW_ID {} does not belong to any valid range {}; planner snapshot is stale '
                              'or matched rows come from a different table.'.format(bad, ranges))
         return positions
@@ -174,13 +209,19 @@ class PythonRowIdPlan:
             requested.setdefault(int(position), set()).add(row_id)
         splits = []
         for position in sorted(requested):
-            split = self.groups[position][2]
+            split = self._groups[position][2]
             ranges = Range.to_ranges(list(requested[position]))
             if isinstance(split, QueryAuthSplit):
                 splits.append(QueryAuthSplit(IndexedSplit(split.split, ranges), split.auth_result))
             else:
                 splits.append(IndexedSplit(split, ranges))
-        return self.plan._with_splits(splits)
+        return self._plan._with_splits(splits)
+
+    def first_row_ids(self):
+        return self._starts.tolist()
+
+    def for_groups(self, start, end):
+        return PythonRowIdPlan(self.group_plan(start, end), self._groups[start:end], source=self._source)
 
     def for_first_row_id(self, first_row_id):
         index = int(self._starts.searchsorted(first_row_id))
@@ -189,5 +230,14 @@ class PythonRowIdPlan:
         return self.for_group(index)
 
     def for_group(self, index):
-        group = self.groups[index]
-        return PythonRowIdPlan(self.plan._with_splits([group[2]]), [group])
+        return self.for_groups(index, index + 1)
+
+    def for_split(self, split):
+        """Keep one complete logical group and its captured snapshot metadata."""
+        names = {file.file_name for file in split.files}
+        groups = [index for index, (_, _, candidate) in enumerate(self._groups)
+                  if candidate.bucket == split.bucket and candidate.partition == split.partition
+                  and {file.file_name for file in candidate.files} == names]
+        if len(groups) != 1:
+            raise ValueError('Split is not a complete captured row-ID group')
+        return self.for_group(groups[0])

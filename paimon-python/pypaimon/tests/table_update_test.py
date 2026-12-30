@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from pypaimon.tests.commit_utils import message_files, python_messages
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.write.table_update_by_row_id import PythonTableUpdateByRowId
 import os
 import random
@@ -28,6 +30,7 @@ import pytest
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.write import builder as python_write
+from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.table_update import PythonTableUpdate
 from pypaimon.read.read_builder import ReadBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -56,12 +59,7 @@ def test_write_builder_creates_row_id_updater_with_commit_identity(
     table._write = python_write
     table.options.get.return_value = None
     table.catalog_environment.table_query_auth.return_value = None
-    files_info = mock.Mock(
-        snapshot_id=42,
-        first_row_ids=[0],
-        first_row_id_index={},
-        valid_row_id_ranges=[],
-    )
+    files_info = RowIdFileIndex(snapshot_id=42, first_row_ids=[0])
 
     builder = StreamWriteBuilder(table) if stream else BatchWriteBuilder(table)
     update = builder.new_update()
@@ -75,25 +73,20 @@ def test_write_builder_creates_row_id_updater_with_commit_identity(
     assert updater.table is table
     assert updater.commit_user == update.commit_user == builder.commit_user
     assert updater.commit_identifier == commit_identifier
-    assert updater._execution.snapshot_id == 42
+    assert updater.snapshot_id == files_info.snapshot_id
     table.new_read_builder.assert_not_called()
 
 
-@pytest.mark.parametrize('missing_method,option', [
-    ('data_evolution_enabled', 'data-evolution.enabled'),
-    ('row_tracking_enabled', 'row-tracking.enabled'),
-    ('deletion_vectors_enabled', 'deletion-vectors.enabled'),
-])
-def test_python_row_id_delete_reports_unsupported_table_capabilities(missing_method, option):
+@pytest.mark.parametrize('option', ['data-evolution.enabled', 'row-tracking.enabled', 'deletion-vectors.enabled'])
+def test_python_row_id_delete_reports_unsupported_table_capabilities(option):
     from pypaimon.write.table_delete import TableDeleteByRowId
 
     table = mock.Mock()
     table._write = python_write
     table.catalog_environment.table_query_auth.return_value = None
-    table.options.data_evolution_enabled.return_value = True
-    table.options.row_tracking_enabled.return_value = True
-    table.options.deletion_vectors_enabled.return_value = True
-    getattr(table.options, missing_method).return_value = False
+    table.options = CoreOptions.from_dict({
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true'})
+    table.options.to_map()[option] = 'false'
     with pytest.raises(NotImplementedError, match=option):
         TableDeleteByRowId(table).delete([])
     table.snapshot_manager.assert_not_called()
@@ -105,9 +98,8 @@ def test_python_row_id_delete_keeps_invalid_input_as_value_error():
     table = mock.Mock()
     table._write = python_write
     table.catalog_environment.table_query_auth.return_value = None
-    table.options.data_evolution_enabled.return_value = True
-    table.options.row_tracking_enabled.return_value = True
-    table.options.deletion_vectors_enabled.return_value = True
+    table.options = CoreOptions.from_dict({
+        'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'deletion-vectors.enabled': 'true'})
     with pytest.raises(ValueError, match='_ROW_ID value must not be null'):
         TableDeleteByRowId(table).delete([None])
     table.snapshot_manager.assert_not_called()
@@ -116,7 +108,8 @@ def test_python_row_id_delete_keeps_invalid_input_as_value_error():
 def test_batch_row_id_update_batches_reuse_file_index():
     table = mock.MagicMock()
     table._write = python_write
-    table.field_names = ["value"]
+    table.field_dict = {"value": mock.Mock()}
+    table.field_names = list(table.field_dict)
     batches = [
         pa.table({"_ROW_ID": [0], "value": [10]}),
         pa.table({"_ROW_ID": [1], "value": [20]}),
@@ -147,10 +140,9 @@ def test_batch_row_id_update_batches_reuse_file_index():
 
 
 def test_batch_row_id_update_detects_overlap_before_write():
-    updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
-    updater.table = mock.Mock(field_names=['age'])
-    updater.commit_messages = []
-    updater._updated_first_row_ids_by_column = {}
+    updater = PythonTableUpdateByRowId(
+        mock.Mock(field_names=['age']), 'writer', BATCH_COMMIT_IDENTIFIER,
+        RowIdFileIndex(snapshot_id=1, first_row_ids=[0]))
 
     def route(data):
         return data.append_column(
@@ -988,7 +980,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
             pb.greater_or_equal('age', 35),
         )
 
-        self.assertEqual(1, sum(len(m.index_adds) for m in msgs))
+        self.assertEqual(1, sum(m.added_index_count() for m in msgs))
         result = self._read_all(table).sort_by('id')
         self.assertEqual([1, 2], result['id'].to_pylist())
         self.assertEqual(['Alice', 'Bob'], result['name'].to_pylist())
@@ -1007,7 +999,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
 
         msgs = self._do_delete_by_row_id(table, [0, 2, 4])
 
-        self.assertEqual(1, sum(len(m.index_adds) for m in msgs))
+        self.assertEqual(1, sum(m.added_index_count() for m in msgs))
         result = self._read_all(table).sort_by('id')
         self.assertEqual([2, 4], result['id'].to_pylist())
         self.assertEqual(['Bob', 'David'], result['name'].to_pylist())
@@ -1094,7 +1086,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self.assertEqual([1, 3, 4, 5], self._read_all(table).sort_by('id')['id'].to_pylist())
 
         msgs = self._do_delete_by_predicate(table, pb.always_true())
-        self.assertGreater(sum(len(m.deleted_files) for m in msgs), 0)
+        self.assertGreater(sum(len(m.deleted_files) for m in python_messages(msgs)), 0)
         self.assertEqual(0, self._read_all(table).num_rows)
 
     def test_delete_by_partition_predicate_drops_partition_without_dv(self):
@@ -1103,8 +1095,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
 
         msgs = self._do_delete_by_predicate(table, pb.equal('city', 'LA'))
 
-        self.assertGreater(sum(len(m.deleted_files) for m in msgs), 0)
-        self.assertEqual(0, sum(len(m.index_adds) for m in msgs))
+        self.assertGreater(sum(len(m.deleted_files) for m in python_messages(msgs)), 0)
+        self.assertEqual(0, sum(m.added_index_count() for m in msgs))
         result = self._read_all(table).sort_by('id')
         self.assertEqual([1, 3, 4, 5], result['id'].to_pylist())
         self.assertEqual(
@@ -1119,8 +1111,8 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
         self._do_delete_by_predicate(table, pb.equal('id', 2))
         msgs = self._do_delete_by_predicate(table, pb.equal('city', 'LA'))
 
-        self.assertGreater(sum(len(m.deleted_files) for m in msgs), 0)
-        self.assertGreater(sum(len(m.index_deletes) for m in msgs), 0)
+        self.assertGreater(sum(len(m.deleted_files) for m in python_messages(msgs)), 0)
+        self.assertGreater(sum(m.deleted_index_count() for m in msgs), 0)
         result = self._read_all(table).sort_by('id')
         self.assertEqual([1, 3, 4, 5], result['id'].to_pylist())
         self.assertEqual(
@@ -1453,7 +1445,7 @@ class _TableUpdateTestBase(DataEvolutionTestBase):
                      for _ in range(N)],
         }), ['name'])
 
-        all_files = [f for m in msgs for f in m.new_files]
+        all_files = [f for m in msgs for f in message_files(m)]
         self.assertEqual(1, len(all_files),
                          "Update should produce exactly one file per group")
         self.assertEqual(0, all_files[0].first_row_id)
@@ -1879,10 +1871,9 @@ class TableUpdateBatchTest(_BatchModeMixin, _TableUpdateTestBase, unittest.TestC
             len(chunk.values) for chunk in result.chunks
         ))
 
-        updater = PythonTableUpdateByRowId.__new__(PythonTableUpdateByRowId)
-        updater.table = mock.Mock(field_names=['payload'])
-        updater.commit_messages = []
-        updater._updated_first_row_ids_by_column = {}
+        updater = PythonTableUpdateByRowId(
+            mock.Mock(field_names=['payload']), 'writer', BATCH_COMMIT_IDENTIFIER,
+            RowIdFileIndex(snapshot_id=1, first_row_ids=[0]))
         updates = pa.Table.from_arrays(
             [pa.array([1, 0], type=pa.int64()), result],
             names=['_ROW_ID', 'payload'],

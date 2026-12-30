@@ -46,7 +46,7 @@ from pypaimon.execution.python.read.reader.aggregate.field_aggregator import Fie
 from pypaimon.schema.data_types import AtomicType, DataType, ArrayType, RowType, MapType
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.internal_row import InternalRow
-from pypaimon.utils.roaring_bitmap import RoaringBitmap
+from pypaimon.execution.python.utils.roaring_bitmap import RoaringBitmap
 
 # aggregator input type hints variables
 Record = Union[InternalRow, Dict[str, Any]]
@@ -955,7 +955,7 @@ class FieldNestedUpdateAgg(FieldAggregator):
         self.nested_key = _nested_fields(options, field_name, 'nested-key')
         self.nested_sequence_field = _nested_fields(options, field_name, 'nested-sequence-field')
         if not self.nested_key:
-            if options.options.contains_key(f"fields.{field_name}.nested-key-null-strategy"):
+            if options.contains_key(f"fields.{field_name}.nested-key-null-strategy"):
                 raise ValueError(
                     "Option 'fields.<field-name>.nested-key-null-strategy' "
                     "requires 'fields.<field-name>.nested-key' to be configured.")

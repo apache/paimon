@@ -15,119 +15,36 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""
-A helper class to handle ranges.
-"""
+"""Group row ID ranges for Python planning and commit checks."""
 
 
 class RangeHelper:
-    """A helper class to handle ranges.
-
-    Provides methods to check if all ranges are the same and to merge
-    overlapping ranges into groups, preserving original order within groups.
-
-    Args:
-        range_function: A callable that extracts a Range from an element T.
-    """
-
     def __init__(self, range_function):
         self._range_function = range_function
 
     def are_all_ranges_same(self, items):
-        """Check if all items have the same range.
-
-        Args:
-            items: List of items to check.
-
-        Returns:
-            True if all items have the same range, False otherwise.
-        """
         if not items:
             return True
-
-        first = items[0]
-        first_range = self._range_function(first)
-        if first_range is None:
-            return False
-
-        for item in items[1:]:
-            if item is None:
-                return False
-            current_range = self._range_function(item)
-            if current_range is None:
-                return False
-            if current_range.from_ != first_range.from_ or current_range.to != first_range.to:
-                return False
-
-        return True
+        first = self._range_function(items[0])
+        return first is not None and all(
+            item is not None and self._range_function(item) == first for item in items[1:])
 
     def merge_overlapping_ranges(self, items):
-        """Merge items with overlapping ranges into groups.
-
-        Sorts items by range start, then merges overlapping groups.
-        Within each group, items are sorted by their original index.
-
-        Args:
-            items: List of items with non-null ranges.
-
-        Returns:
-            List of groups, where each group is a list of items
-            with overlapping ranges.
-        """
-        if not items:
-            return []
-
-        # Create indexed values to track original indices
-        indexed = []
-        for original_index, item in enumerate(items):
-            item_range = self._range_function(item)
-            if item_range is not None:
-                indexed.append(_IndexedValue(item, item_range, original_index))
-
-        if not indexed:
-            return []
-
-        # Sort by range start, then by range end
-        indexed.sort(key=lambda iv: (iv.start(), iv.end()))
+        """Order groups by row ID and preserve input order within each group."""
+        spans = []
+        for index, item in enumerate(items):
+            span = self._range_function(item)
+            if span is not None:
+                spans.append((span.from_, span.to, index, item))
 
         groups = []
-        current_group = [indexed[0]]
-        current_end = indexed[0].end()
-
-        # Iterate through sorted ranges and merge overlapping ones
-        for i in range(1, len(indexed)):
-            current = indexed[i]
-            if current.start() <= current_end:
-                current_group.append(current)
-                if current.end() > current_end:
-                    current_end = current.end()
+        last = None
+        spans.sort()
+        for start, end, index, item in spans:
+            if last is None or start > last:
+                groups.append([])
+                last = end
             else:
-                groups.append(current_group)
-                current_group = [current]
-                current_end = current.end()
-
-        # Add the last group
-        groups.append(current_group)
-
-        # Convert groups to result, sorting each group by original index
-        result = []
-        for group in groups:
-            group.sort(key=lambda iv: iv.original_index)
-            result.append([iv.value for iv in group])
-
-        return result
-
-
-class _IndexedValue:
-    """A helper class to track original indices during range merging."""
-
-    def __init__(self, value, item_range, original_index):
-        self.value = value
-        self.range = item_range
-        self.original_index = original_index
-
-    def start(self):
-        return self.range.from_
-
-    def end(self):
-        return self.range.to
+                last = max(last, end)
+            groups[-1].append((index, item))
+        return [[item for _, item in sorted(group)] for group in groups]

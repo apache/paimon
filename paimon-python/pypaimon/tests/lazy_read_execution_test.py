@@ -18,17 +18,21 @@
 """A selected Native backend never constructs Python execution resources."""
 
 from contextlib import ExitStack
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pyarrow as pa
 import pytest
 
+from pypaimon.tests.split_utils import mock_native_split
 from pypaimon.execution.native.read.plan import NativeTableScan
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.read.scanner.file_scanner import FileScanner
-from pypaimon.read.plan import Plan
 from pypaimon.utils.range import Range
+
+
+def _empty_plan():
+    from pypaimon_rust import Plan
+    return Plan(7, [])
 
 
 @pytest.fixture
@@ -52,7 +56,7 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
                 'pypaimon.execution.python.read.scanner.file_scanner.ManifestFileManager'):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
         native = stack.enter_context(patch(
-            'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
+            'pypaimon.execution.native.read.plan.native_plan', return_value=_empty_plan()))
         scan = table.new_read_builder().new_scan()
         if unrestricted_auth:
             scan._query_auth_fn = object()
@@ -60,7 +64,8 @@ def test_scan_does_not_construct_python_executors(table, method, unrestricted_au
         scan.with_shard(1, 3).with_row_ranges([Range(1, 4), Range(3, 8)])
         result = getattr(scan, method)()
     plan = result[0] if method == 'scan_with_stats' else result
-    assert plan.snapshot_id == 7
+    assert plan is native.return_value
+    assert plan.snapshot_id() == 7
     assert native.call_args[0][1].row_ranges == ((1, 4), (3, 8))
     request = native.call_args[0][1]
     assert (request.idx_of_this_subtask, request.number_of_para_subtasks) == (1, 3)
@@ -90,11 +95,12 @@ def test_timestamp_scan_delegates_snapshot_selection_and_authorization(table, me
             'pypaimon.execution.python.read.table_scan.authorize',
             side_effect=AssertionError('Python authorization ran')))
         native = stack.enter_context(patch(
-            'pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)))
+            'pypaimon.execution.native.read.plan.native_plan', return_value=_empty_plan()))
         scan = table.new_read_builder().new_scan()
         result = getattr(scan, method)()
     plan = result[0] if method == 'scan_with_stats' else result
-    assert plan.snapshot_id == 7
+    assert plan is native.return_value
+    assert plan.snapshot_id() == 7
     native.assert_called_once()
     assert 'incremental_range' not in native.call_args.kwargs
 
@@ -104,7 +110,7 @@ def test_explicit_scanner_access_and_mutation_remain_visible_to_native(table):
     scanner = scan.file_scanner
     assert scanner is scan.file_scanner
     scanner.with_slice(2, 9).with_row_ranges([Range(20, 30)])
-    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=Plan([], 7)) as native:
+    with patch('pypaimon.execution.native.read.plan.native_plan', return_value=_empty_plan()) as native:
         NativeTableScan(scan).plan()
     request = native.call_args[0][1]
     assert (request.start_pos_of_this_subtask, request.end_pos_of_this_subtask) == (2, 9)
@@ -123,7 +129,7 @@ def test_read_never_initializes_or_replays_python_read(table, end):
         finally:
             events.append('closed')
 
-    split = SimpleNamespace(files=[SimpleNamespace(file_name='data.parquet')], _native_split=object())
+    split = mock_native_split()
     with ExitStack() as stack:
         for target in (
                 'pypaimon.execution.python.read.merge_engine_support.check_supported',
@@ -156,9 +162,8 @@ def test_stream_scan_does_not_construct_python_executors(table):
             stack.enter_context(patch(target, side_effect=AssertionError(target)))
         core = stack.enter_context(patch(
             'pypaimon.execution.native.read.streaming_table_scan.native_stream_scan')).return_value
-        expected = Plan([], 7)
-        stack.enter_context(patch(
-            'pypaimon.execution.native.read.streaming_table_scan._from_native_plan', return_value=expected))
+        expected = _empty_plan()
+        core.plan.return_value = expected
         scan = table.new_stream_read_builder().new_streaming_scan()
         assert scan.plan() is expected
         core.plan.assert_called_once()
@@ -189,8 +194,6 @@ def test_setup_failure_does_not_allocate_python_resources(table):
     read_builder = table.new_read_builder()
     splits = read_builder.new_scan().plan().splits()
     assert splits
-    for split in splits:
-        split._native_split = object()
     with patch('pypaimon.execution.python.read.merge_engine_support.check_supported', wraps=check_supported) as check, \
             patch('pypaimon.execution.python.read.table_read.RawFileSplitRead', wraps=RawFileSplitRead) as create, \
             patch('pypaimon.execution.native.read.table_read.native_read', side_effect=RuntimeError('prepare')):

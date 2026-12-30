@@ -22,7 +22,7 @@ import pyarrow
 import pyarrow.fs as pafs
 
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
-from pypaimon.table.object.object_split import ObjectSplit
+from pypaimon.execution.python.table.object.object_split import ObjectSplit
 
 from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
 

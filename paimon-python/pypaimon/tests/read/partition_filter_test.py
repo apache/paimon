@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.split import is_native_split, split_partition
 from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.tests.table_utils import python_table
 from pypaimon import Schema
@@ -96,7 +97,7 @@ def _read(table, selector, predicate=None, limit=None, selector_first=False):
         plan = scan.plan()
         rows = builder.new_read().to_arrow(plan.splits()).to_pylist()
     if isinstance(table, RustTable):
-        assert all(getattr(split, '_native_split', None) is not None for split in plan.splits())
+        assert all(is_native_split(split) for split in plan.splits())
     return plan, sorted(row['id'] for row in rows)
 
 
@@ -162,7 +163,7 @@ def test_clearing_file_selector_restores_derived_pruning_in_both_backends(source
                     'pypaimon.execution.python.read.table_scan.FileScanner',
                     side_effect=AssertionError('Native planning initialized Python')))
             plan = scan.plan()
-            assert {tuple(split.partition.values) for split in plan.splits()} == {
+            assert {tuple(split_partition(split).values) for split in plan.splits()} == {
                 ('east', 'a'), ('west', 'a')}
             assert sorted(row['id'] for row in builder.new_read().to_arrow(plan.splits()).to_pylist()) == [1, 3]
             assert {tuple(entry.partition.values) for entry in scanner.plan_files()} == {

@@ -21,7 +21,7 @@ import pyarrow
 
 from pypaimon.common.predicate import Predicate
 from pypaimon.table.source import TableRead
-from pypaimon.table.object.object_split import ObjectSplit
+from pypaimon.execution.python.table.object.object_split import ObjectSplit
 
 # Shared schema remains available at the public module path.
 OBJECT_TABLE_ARROW_SCHEMA = pyarrow.schema([

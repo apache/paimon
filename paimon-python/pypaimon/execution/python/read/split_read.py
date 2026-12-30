@@ -23,11 +23,13 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tupl
 
 import pyarrow as pa
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.merge_engine_dispatch import build_merge_function
 from pypaimon.execution.python.read.predicate import predicate_to_arrow
 from pypaimon.execution.python.read.reader.sparse_update_merge_function import SparseUpdateMergeFunction
-from pypaimon.common.options.core_options import CoreOptions, MergeEngine
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import MergeEngine
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.common.predicate import Predicate
 from pypaimon.execution.python.deletionvectors import (
@@ -46,13 +48,12 @@ from pypaimon.execution.python.read.blob_read_support import deferred_blob_field
 from pypaimon.utils.path import format_identifier
 from pypaimon.execution.python.read.interval_partition import IntervalPartition, SortedRun
 from pypaimon.execution.python.read.partition_info import PartitionInfo
-from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
+from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter, trim_predicate_by_fields
 from pypaimon.read.push_down_utils import (
     predicate_field_names,
     predicate_for_physical_fields,
     predicate_matches_physical_names,
-    rewrite_predicate_indices,
-    trim_predicate_by_fields)
+    rewrite_predicate_indices)
 from pypaimon.execution.python.read.reader.concat_batch_reader import (
     BlobFallbackBatchReader, ConcatBatchReader,
     MergeAllBatchReader, DataEvolutionMergeReader, DataEvolutionRangeMergeReader)
@@ -65,7 +66,7 @@ from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import \
 from pypaimon.execution.python.read.reader.drop_delete_reader import DropDeleteRecordReader
 from pypaimon.execution.python.read.reader.empty_record_reader import EmptyFileRecordReader
 from pypaimon.execution.python.read.reader.field_bunch import BlobBunch, DataBunch, FieldBunch, VectorBunch
-from pypaimon.read.reader.field_indices import (
+from pypaimon.read.read_type import (
     blob_field_indices, descriptor_field_indices_for_table,
     descriptor_field_names_for_table, vector_field_indices)
 from pypaimon.execution.python.read.reader.filter_record_reader import FilterRecordReader
@@ -99,7 +100,7 @@ from pypaimon.read.split import DataSplit, Split
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.schema.data_types import DataField, MapType, PyarrowFieldParser
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.globalindex.indexed_split import IndexedSplit, has_indexed_slice, normalize_file_slices
+from pypaimon.globalindex.indexed_split import IndexedSplit
 from pypaimon.execution.python.utils.data_evolution_utils import is_dedicated, retrieve_anchor_file, row_id_groups
 
 KEY_PREFIX = "_KEY_"
@@ -258,7 +259,7 @@ class SplitRead(ABC):
         return any(f.name == SpecialFields.ROW_ID.name for f in self.read_fields)
 
     def _has_row_tracking_predicate(self) -> bool:
-        return (self.table.options.row_tracking_enabled()
+        return (self.table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
                 and self.predicate is not None
                 and bool(predicate_field_names(self.predicate) & {
                     SpecialFields.ROW_ID.name, SpecialFields.SEQUENCE_NUMBER.name}))
@@ -321,7 +322,7 @@ class SplitRead(ABC):
         row_sidecar_selected = False
         row_sidecar_file = self._row_sidecar_file_name(file)
         descriptor_projection = (
-            CoreOptions.blob_as_descriptor(self.table.options)
+            self.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
             and any(self.read_fields[index].name in read_fields
                     for index in blob_field_indices(self.read_fields)))
         if (physical_row_ranges is None
@@ -353,7 +354,7 @@ class SplitRead(ABC):
                     for row_range in effective_row_ranges
                     for row_id in range(row_range.from_, row_range.to + 1)
                 ]
-            elif (file_format == CoreOptions.FILE_FORMAT_PARQUET
+            elif (file_format == py_options.FILE_FORMAT_PARQUET
                   and read_arrow_predicate is None):
                 parquet_row_ranges = []
                 merged_ranges = Range.sort_and_merge_overlap(
@@ -369,7 +370,7 @@ class SplitRead(ABC):
                 if not parquet_row_ranges:
                     return EmptyRecordBatchReader()
         elif (isinstance(self._parquet_row_group_cache, _PointLookupCache)
-              and file_format == CoreOptions.FILE_FORMAT_PARQUET
+              and file_format == py_options.FILE_FORMAT_PARQUET
               and read_arrow_predicate is None and file.row_count > 0):
             # Select complete row groups without changing logical row ranges.
             # Data Evolution still merges columns and applies the predicate.
@@ -457,7 +458,7 @@ class SplitRead(ABC):
             format_reader = FormatMosaicReader(self.table.file_io, file_path, ordered_read_fields,
                                                read_arrow_predicate, batch_size=batch_size,
                                                row_group_predicate=row_group_predicate)
-        elif file_format == CoreOptions.FILE_FORMAT_PARQUET or file_format == py_options.FILE_FORMAT_ORC:
+        elif file_format == py_options.FILE_FORMAT_PARQUET or file_format == py_options.FILE_FORMAT_ORC:
             ordered_read_fields = [name_to_field[n] for n in read_file_fields if n in name_to_field]
             ordered_nested_paths = (
                 [nested_path_by_name[f.name] for f in ordered_read_fields]
@@ -488,7 +489,7 @@ class SplitRead(ABC):
                 row_full_fields = self._key_value_storage_fields(
                     file_schema.fields)
             else:
-                row_full_fields = file_schema.data_file_fields(None)
+                row_full_fields = data_file_fields(file_schema)
             format_reader = FormatRowReader(
                 self.table.file_io, file_path, read_file_fields,
                 row_full_fields,
@@ -579,7 +580,7 @@ class SplitRead(ABC):
         return reader
 
     def _read_blob_as_descriptor(self, field_names: List[str]) -> bool:
-        if CoreOptions.blob_as_descriptor(self.table.options):
+        if self.table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR):
             return True
         video_fields = CoreOptions.video_frame_fields(self.table.options)
         if video_fields.intersection(field_names):
@@ -643,7 +644,7 @@ class SplitRead(ABC):
             if self.table.is_primary_key_table:
                 schema_field_names.add('_SEQUENCE_NUMBER')
                 schema_field_names.add('_VALUE_KIND')
-                if self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE:
+                if self.table.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE:
                     schema_field_names.add(SpecialFields.SPARSE_UPDATE.name)
 
             def _is_reachable(name: str) -> bool:
@@ -759,7 +760,7 @@ class SplitRead(ABC):
 
     def _key_value_storage_fields(self, value_fields: List[DataField]):
         fields = self._create_key_value_fields(value_fields)
-        if self.table.options.merge_engine() == MergeEngine.SPARSE_UPDATE:
+        if self.table.options.get(py_options.MERGE_ENGINE) == MergeEngine.SPARSE_UPDATE:
             fields.append(SpecialFields.SPARSE_UPDATE)
         return fields
 
@@ -982,8 +983,6 @@ class RawFileSplitRead(SplitRead):
             limit: Optional[int] = None,
             _blob_view_prescan: bool = False):
         self._physical_row_ranges = {}
-        if has_indexed_slice(split):
-            split = normalize_file_slices(split, row_tracking_enabled)
         actual_split = split
         if isinstance(split, IndexedSplit):
             self._physical_row_ranges = _row_ranges_by_file(
@@ -1168,6 +1167,12 @@ class MergeFileSplitRead(SplitRead):
         if isinstance(split, IndexedSplit):
             self.row_ranges = split.row_ranges()
             split = split.data_split()
+        elif isinstance(split, SlicedSplit):
+            if split.shard_file_idx_map():
+                self.row_ranges = split.to_row_ranges(False)
+            split = split.data_split()
+        if self.row_ranges and len(split.files) > 1:
+            raise NotImplementedError("Split-wide row ranges are unsupported for a multi-file primary-key merge")
         # Merge functions need full ROW sub-structures, so nested paths
         # are not pushed down here; sub-path extraction happens above
         # the merge via OuterProjectionRecordReader.
@@ -1189,14 +1194,14 @@ class MergeFileSplitRead(SplitRead):
         # the file-level sequence number.
         self.seq_comparator = builtin_seq_comparator(
             self.value_fields,
-            self.table.options.sequence_field(),
+            py_options.sequence_field(self.table.options),
             py_options.sequence_field_sort_order_is_ascending(self.table.options),
         )
 
     def kv_reader_supplier(self, file: DataFileMeta, dv_factory: Optional[Callable] = None) -> RecordReader:
         physical_ranges = None
         if (self._rerank and self.row_ranges and dv_factory is None
-                and format_identifier(os.path.basename(file.physical_path())) == CoreOptions.FILE_FORMAT_PARQUET):
+                and format_identifier(os.path.basename(file.physical_path())) == py_options.FILE_FORMAT_PARQUET):
             physical_ranges = self.row_ranges
         file_batch_reader = self.file_reader_supplier(
             file, True, self._get_final_read_data_fields(), False, physical_row_ranges=physical_ranges)
@@ -1247,7 +1252,7 @@ class MergeFileSplitRead(SplitRead):
         the same aggregator builder for writer-side folding and validation.
         Sparse updates use stable field IDs to interpret the on-disk versions.
         """
-        engine = self.table.options.merge_engine()
+        engine = self.table.options.get(py_options.MERGE_ENGINE)
         if engine == MergeEngine.SPARSE_UPDATE:
             return SparseUpdateMergeFunction(
                 len(self.trimmed_primary_key), [f.id for f in self.value_fields],
@@ -1271,7 +1276,7 @@ class MergeFileSplitRead(SplitRead):
             ))
         return build_merge_function(
             engine=engine,
-            raw_options=self.table.options.options.to_map(),
+            raw_options=self.table.options.to_map(),
             key_arity=len(self.trimmed_primary_key),
             value_arity=self.value_arity,
             value_field_nullables=[f.type.nullable for f in self.value_fields],
@@ -1296,7 +1301,7 @@ class MergeFileSplitRead(SplitRead):
         prescan_fields = [f for f in self.value_fields if f.name in field_names]
         if not prescan_fields:
             return []
-        seq_names = self.table.options.sequence_field()
+        seq_names = py_options.sequence_field(self.table.options)
         if not seq_names:
             return prescan_fields
         present = {f.name for f in prescan_fields}
@@ -1451,7 +1456,8 @@ class DataEvolutionSplitRead(SplitRead):
         """
         from pypaimon.execution.python.read.reader.video_format_reader import VideoColumnIndex
 
-        if (not names or not table.options.data_evolution_enabled() or not table.options.row_tracking_enabled()
+        if (not names or not table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
+            or not table.options.get(CoreOptions.ROW_TRACKING_ENABLED)
                 or table.options.query_auth_enabled or not isinstance(split, (DataSplit, IndexedSplit))
                 or not set(names).issubset(table.options.video_frame_fields())):
             return None
@@ -2263,7 +2269,7 @@ class DataEvolutionSplitRead(SplitRead):
         # them there so a rename cannot hide a newer column version, or rebind a
         # dropped/re-added name to a different field ID.
         file_schema = self._resolve_schema(file.schema_id)
-        return [field.id for field in file_schema.data_file_fields(file.write_cols or None)]
+        return [field.id for field in data_file_fields(file_schema, file.write_cols or None)]
 
     def _all_data_fields_from(self, fields):
         return SpecialFields.row_type_with_row_tracking(fields)

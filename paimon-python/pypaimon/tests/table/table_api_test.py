@@ -23,6 +23,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.read.plan import plan_snapshot_id
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO
@@ -102,7 +104,7 @@ def test_table_metadata_and_copy(catalog, tmp_path, kind):
     assert copied.location() == table.location()
     assert copied.file_io is table.file_io
     assert copied.options()["read.parallelism"] == "3"
-    assert copied.options.get(CoreOptions.READ_PARALLELISM) == 3
+    assert copied.options.get(py_options.READ_PARALLELISM) == 3
     assert "read.parallelism" not in table.options()
     assert "read.parallelism" not in copied.copy({"read.parallelism": None}).options()
     if kind == "iceberg":
@@ -139,7 +141,7 @@ def test_key_metadata_and_options(catalog, primary_keys, options):
     table: Table = catalog.get_table("db.keyed")
     assert table.primary_keys == primary_keys
     assert table.is_primary_key_table == bool(primary_keys)
-    assert table.options.data_evolution_enabled() == ("data-evolution.enabled" in options)
+    assert table.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) == ("data-evolution.enabled" in options)
     table.options()["bucket"] = "5"
     assert table.options().get("bucket") != "5"
     _write(table)
@@ -213,9 +215,9 @@ def test_pin_uses_the_same_timestamp_view_as_the_scan(catalog):
     view = table.copy({"scan.timestamp-millis": str(int(time.time() * 1000) + 60000)})
     _write(table)
     assert table.resolve_snapshot().id == 2
-    selected = view.new_read_builder().new_scan().plan().snapshot_id
+    selected = plan_snapshot_id(view.new_read_builder().new_scan().plan())
     assert view.resolve_snapshot().id == selected
-    assert view.pin_read_view().new_read_builder().new_scan().plan().snapshot_id == selected
+    assert plan_snapshot_id(view.pin_read_view().new_read_builder().new_scan().plan()) == selected
     if is_rust_table(view):
         assert selected == 1
 

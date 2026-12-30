@@ -30,6 +30,7 @@ import pytest
 pypaimon = pytest.importorskip("pypaimon")
 ray = pytest.importorskip("ray")
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.ray import read_paimon, update_by_row_id
@@ -621,22 +622,6 @@ class RayUpdateByRowIdTest(unittest.TestCase):
             "close_calls": 0,
         })
 
-        class FakeOptions:
-            def data_evolution_enabled(self):
-                return True
-
-            def row_tracking_enabled(self):
-                return True
-
-            def deletion_vectors_enabled(self):
-                return False
-
-            def data_evolution_row_id_conflict_rewrite_max_size(self):
-                return 256 * 1024 * 1024
-
-            def commit_timeout(self):
-                return 60_000
-
         class FakeCommit:
             def commit(self, msgs):
                 recorder["commit_calls"] += 1
@@ -663,7 +648,8 @@ class RayUpdateByRowIdTest(unittest.TestCase):
         class FakeTable:
             field_names = ["age"]
             partition_keys = []
-            options = FakeOptions()
+            options = CoreOptions.from_dict({
+                'data-evolution.enabled': 'true', 'row-tracking.enabled': 'true', 'commit.timeout': '60 s'})
             table_schema = types.SimpleNamespace(id=0, fields=[
                 types.SimpleNamespace(
                     id=0,

@@ -195,12 +195,34 @@ class SplitSerializerTest(unittest.TestCase):
             (dv.dv_index_path, dv.offset, dv.length, dv.cardinality),
             ('dv/file-b', 2, 10, 3))
 
+    def test_filter_file_evaluates_once_and_keeps_matching_deletion_vectors(self):
+        split = deserialize_split_v1(_GOLDEN_DATA_SPLIT_V1, self._partition_fields())
+        visited = []
+
+        def keep_second(file):
+            visited.append(file.file_name)
+            return len(visited) == 2
+
+        selected = split.filter_file(keep_second)
+        self.assertEqual(visited, ['file-a', 'file-b'])
+        self.assertEqual(selected.files, [split.files[1]])
+        self.assertEqual(selected.data_deletion_files, [split.data_deletion_files[1]])
+        self.assertIsNone(split.filter_file(lambda file: False))
+
     def test_streaming_java_flag_survives_decoding_and_selection(self):
         data = bytearray(_GOLDEN_DATA_SPLIT_V1)
         data[-2] = 1
         split = deserialize_split_v1(bytes(data), self._partition_fields())
         self.assertTrue(split.is_streaming)
-        selected = split.filter_file(lambda file: file.file_name == 'file-b')
+        seen = []
+
+        def keep(file):
+            seen.append(file.file_name)
+            return file.file_name == 'file-b'
+
+        selected = split.filter_file(keep)
+        self.assertEqual(seen, ['file-a', 'file-b'])
+        self.assertEqual(selected.data_deletion_files, [split.data_deletion_files[1]])
         self.assertTrue(selected.is_streaming)
         self.assertEqual(selected.snapshot_id, split.snapshot_id)
         indexed = IndexedSplit(selected, [])

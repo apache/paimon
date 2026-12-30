@@ -19,6 +19,7 @@ from typing import Any, List, Optional
 
 import pyarrow
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.utils.path import format_identifier
 
 
@@ -32,16 +33,17 @@ def _render_value(value, data_type=None) -> str:
         return "null"
     if data_type is not None:
         from pypaimon.utils.row_to_string import cast_value_to_string
-        from pypaimon.utils.numeric_utils import java_floating_string
+        from pypaimon.execution.python.utils.numeric_utils import java_floating_string
         type_name = str(getattr(data_type, 'type', data_type)).upper()
         if type_name in ('FLOAT', 'REAL', 'DOUBLE'):
             return java_floating_string(value, type_name != 'DOUBLE')
         if type_name in ('BYTES', 'BINARY', 'VARBINARY') or type_name.startswith(('BINARY(', 'VARBINARY(')):
-            from pypaimon.utils.file_store_path_factory import _decode_java_utf8
+            from pypaimon.execution.python.utils.file_store_path_factory import _decode_java_utf8
             return _decode_java_utf8(value)
         if 'TIMESTAMP_LTZ' in type_name or 'WITH LOCAL TIME ZONE' in type_name:
             from pypaimon.utils.temporal_string import format_timestamp_parts
-            from pypaimon.utils.temporal_utils import _epoch_day_to_date, _local_offset
+            from pypaimon.utils.temporal_utils import _local_offset
+            from pypaimon.execution.python.utils.temporal_utils import _epoch_day_to_date
             from pypaimon.table.row.generic_row import (
                 _datetime_to_millis_and_nanos, _normalize_ltz, _parse_type_precision_scale)
             # BinaryRow timestamps need not fit Arrow's i64 nanosecond range.
@@ -128,7 +130,7 @@ def _render_null_counts(null_counts: Optional[List[int]], columns: List[str]) ->
 def _file_stats(table, meta, file_schema):
     from pypaimon.execution.python.casting.schema_evolution import cast_array_for_schema_evolution
     from pypaimon.schema.data_types import PyarrowFieldParser
-    physical = {field.id: field for field in file_schema.data_file_fields(meta.write_cols)}
+    physical = {field.id: field for field in data_file_fields(file_schema, meta.write_cols)}
     stats = meta.value_stats
     names = _stats_fields(stats.min_values)
     nulls, lower, upper = [], [], []

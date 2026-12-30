@@ -34,6 +34,7 @@ pypaimon = pytest.importorskip("pypaimon")
 daft = pytest.importorskip("daft")
 
 from daft.recordbatch.micropartition import MicroPartition
+from pypaimon.tests.commit_utils import message_files
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.daft import daft_datasink
 from pypaimon.daft.daft_paimon import _read_table, _write_table
@@ -130,7 +131,7 @@ def test_bare_datasink_rejects_multiple_primary_key_write_tasks(catalog):
         str(data_file.external_path or data_file.file_path)
         for result in results
         for message in result.result
-        for data_file in message.new_files
+        for data_file in message_files(message)
     ]
     assert staged_paths
 

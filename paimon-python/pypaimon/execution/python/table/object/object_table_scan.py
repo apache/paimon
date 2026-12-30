@@ -16,7 +16,7 @@
 # under the License.
 
 from pypaimon.table.source import TableScan
-from pypaimon.read.plan import Plan
+from pypaimon.execution.python.read.plan import Plan
 
 
 class ObjectTableScan(TableScan):

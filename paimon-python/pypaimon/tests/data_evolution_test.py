@@ -28,6 +28,8 @@ import pyarrow.dataset as ds
 import pytest
 
 from pypaimon import CatalogFactory, Schema
+from pypaimon.read.split import split_files
+from pypaimon.tests.commit_utils import message_files, python_messages
 from pypaimon.execution.python.read.predicate import evaluate, predicate_to_arrow
 from pypaimon.schema.arrow_schema import read_arrow_schema
 from pypaimon.common.predicate import Predicate
@@ -125,7 +127,7 @@ class DataEvolutionTest(unittest.TestCase):
             ('f0', pa.int8()),
         ]))
         table_write.write_arrow(data2)
-        cmts = table_write.prepare_commit()
+        cmts = python_messages(table_write.prepare_commit())
         cmts[0].new_files[0].first_row_id = 0
         table_commit.commit(cmts)
         table_write.close()
@@ -235,7 +237,7 @@ class DataEvolutionTest(unittest.TestCase):
         )
         w0.write_arrow(d0)
         w1.write_arrow(d1)
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for msg in cmts:
             for nf in msg.new_files:
                 nf.first_row_id = 0
@@ -453,7 +455,7 @@ class DataEvolutionTest(unittest.TestCase):
         data1 = pa.Table.from_pydict({'f2': ['y']}, schema=pa.schema([('f2', pa.string())]))
         write0.write_arrow(data0)
         write1.write_arrow(data1)
-        cmts = write0.prepare_commit() + write1.prepare_commit()
+        cmts = python_messages(write0.prepare_commit() + write1.prepare_commit())
         for c in cmts:
             for nf in c.new_files:
                 nf.first_row_id = 100
@@ -468,7 +470,7 @@ class DataEvolutionTest(unittest.TestCase):
         data0 = pa.Table.from_pydict({'f0': [3], 'f1': ['c']},
                                      schema=pa.schema([('f0', pa.int32()), ('f1', pa.string())]))
         write0.write_arrow(data0)
-        cmts0 = write0.prepare_commit()
+        cmts0 = python_messages(write0.prepare_commit())
         for c in cmts0:
             for nf in c.new_files:
                 nf.first_row_id = 101
@@ -480,7 +482,7 @@ class DataEvolutionTest(unittest.TestCase):
         commit1 = write_builder.new_commit()
         data1 = pa.Table.from_pydict({'f2': ['d']}, schema=pa.schema([('f2', pa.string())]))
         write1.write_arrow(data1)
-        cmts1 = write1.prepare_commit()
+        cmts1 = python_messages(write1.prepare_commit())
         for c in cmts1:
             for nf in c.new_files:
                 nf.first_row_id = 101
@@ -542,7 +544,7 @@ class DataEvolutionTest(unittest.TestCase):
         data1 = pa.Table.from_pydict({'f1': ['x'] * num_rows}, schema=pa.schema([('f1', pa.string())]))
         write0.write_arrow(data0)
         write1.write_arrow(data1)
-        cmts = write0.prepare_commit() + write1.prepare_commit()
+        cmts = python_messages(write0.prepare_commit() + write1.prepare_commit())
         for c in cmts:
             for nf in c.new_files:
                 nf.first_row_id = 0
@@ -601,7 +603,7 @@ class DataEvolutionTest(unittest.TestCase):
         c1 = write_builder.new_commit()
         d1 = pa.Table.from_pydict({'f1': ['a']}, schema=pa.schema([('f1', pa.string())]))
         w1.write_arrow(d1)
-        cmts1 = w1.prepare_commit()
+        cmts1 = python_messages(w1.prepare_commit())
         for c in cmts1:
             for nf in c.new_files:
                 nf.first_row_id = 0
@@ -614,7 +616,7 @@ class DataEvolutionTest(unittest.TestCase):
         c2 = write_builder.new_commit()
         d2 = pa.Table.from_pydict({'f2': ['b']}, schema=pa.schema([('f2', pa.string())]))
         w2.write_arrow(d2)
-        cmts2 = w2.prepare_commit()
+        cmts2 = python_messages(w2.prepare_commit())
         for c in cmts2:
             for nf in c.new_files:
                 nf.first_row_id = 0
@@ -659,7 +661,7 @@ class DataEvolutionTest(unittest.TestCase):
             {"c": [100, None, 200]},
             schema=pa.schema([pa.field("c", pa.int32(), nullable=True)]),
         ))
-        cmts1 = w1.prepare_commit()
+        cmts1 = python_messages(w1.prepare_commit())
         for cmt in cmts1:
             for nf in cmt.new_files:
                 nf.first_row_id = 0
@@ -945,7 +947,7 @@ class DataEvolutionTest(unittest.TestCase):
         d1 = pa.Table.from_pydict({'f2': [None]}, schema=pa.schema([('f2', pa.string())]))
         w0.write_arrow(d0)
         w1.write_arrow(d1)
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for msg in cmts:
             for nf in msg.new_files:
                 nf.first_row_id = 0
@@ -959,7 +961,7 @@ class DataEvolutionTest(unittest.TestCase):
         c1 = write_builder.new_commit()
         d1 = pa.Table.from_pydict({'f2': ['c']}, schema=pa.schema([('f2', pa.string())]))
         w1.write_arrow(d1)
-        cmts1 = w1.prepare_commit()
+        cmts1 = python_messages(w1.prepare_commit())
         for msg in cmts1:
             for nf in msg.new_files:
                 nf.first_row_id = 0
@@ -1003,7 +1005,7 @@ class DataEvolutionTest(unittest.TestCase):
         d1 = pa.Table.from_pydict({'f2': ['b']}, schema=pa.schema([('f2', pa.string())]))
         w0.write_arrow(d0)
         w1.write_arrow(d1)
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for msg in cmts:
             for nf in msg.new_files:
                 nf.first_row_id = 0
@@ -1018,7 +1020,7 @@ class DataEvolutionTest(unittest.TestCase):
         d0 = pa.Table.from_pydict({'f0': [2], 'f1': ['c']},
                                   schema=pa.schema([('f0', pa.int32()), ('f1', pa.string())]))
         w0.write_arrow(d0)
-        cmts0 = w0.prepare_commit()
+        cmts0 = python_messages(w0.prepare_commit())
         for msg in cmts0:
             for nf in msg.new_files:
                 nf.first_row_id = 1
@@ -1031,7 +1033,7 @@ class DataEvolutionTest(unittest.TestCase):
         c1 = write_builder.new_commit()
         d1 = pa.Table.from_pydict({'f2': ['d']}, schema=pa.schema([('f2', pa.string())]))
         w1.write_arrow(d1)
-        cmts1 = w1.prepare_commit()
+        cmts1 = python_messages(w1.prepare_commit())
         for msg in cmts1:
             for nf in msg.new_files:
                 nf.first_row_id = 1
@@ -1088,7 +1090,7 @@ class DataEvolutionTest(unittest.TestCase):
         c = write_builder.new_commit()
         w.write_arrow(pa.Table.from_pydict(
             {'f0': [1, 2]}, schema=pa.schema([('f0', pa.int32())])))
-        cmts = w.prepare_commit()
+        cmts = python_messages(w.prepare_commit())
         for msg in cmts:
             for nf in msg.new_files:
                 nf.first_row_id = 0
@@ -1101,7 +1103,7 @@ class DataEvolutionTest(unittest.TestCase):
         c = write_builder.new_commit()
         w.write_arrow(pa.Table.from_pydict(
             {'f0': [101, 102]}, schema=pa.schema([('f0', pa.int32())])))
-        cmts = w.prepare_commit()
+        cmts = python_messages(w.prepare_commit())
         for msg in cmts:
             for nf in msg.new_files:
                 nf.first_row_id = 2
@@ -1175,7 +1177,7 @@ class DataEvolutionTest(unittest.TestCase):
         }, schema=pa.schema([('f2', pa.string())]))
         w0.write_arrow(d0)
         w1.write_arrow(d1)
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for msg in cmts:
             for nf in msg.new_files:
                 nf.first_row_id = 0
@@ -1191,7 +1193,7 @@ class DataEvolutionTest(unittest.TestCase):
             'f2': [f'c{i}' for i in range(size)],
         }, schema=pa.schema([('f2', pa.string())]))
         w1.write_arrow(d1)
-        cmts1 = w1.prepare_commit()
+        cmts1 = python_messages(w1.prepare_commit())
         for msg in cmts1:
             for nf in msg.new_files:
                 nf.first_row_id = 0
@@ -1263,7 +1265,7 @@ class DataEvolutionTest(unittest.TestCase):
             ('f0', pa.int8()),
         ]))
         table_write.write_arrow(data2)
-        cmts = table_write.prepare_commit()
+        cmts = python_messages(table_write.prepare_commit())
         cmts[0].new_files[0].first_row_id = 0
         table_commit.commit(cmts)
         table_write.close()
@@ -1319,7 +1321,7 @@ class DataEvolutionTest(unittest.TestCase):
             {'id': [1], 'picture': [descriptor.serialize()]},
             schema=pa_schema,
         ))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         if cmts and cmts[0].new_files:
             for nf in cmts[0].new_files:
                 nf.first_row_id = 0
@@ -1333,7 +1335,7 @@ class DataEvolutionTest(unittest.TestCase):
             {'id': [2], 'picture': [descriptor.serialize()]},
             schema=pa_schema,
         ))
-        cmts = tw.prepare_commit()
+        cmts = python_messages(tw.prepare_commit())
         if cmts and cmts[0].new_files:
             for nf in cmts[0].new_files:
                 nf.first_row_id = 1
@@ -1393,7 +1395,7 @@ class DataEvolutionTest(unittest.TestCase):
         ))
         cmts = table_write.prepare_commit()
         for c in cmts:
-            for nf in c.new_files:
+            for nf in message_files(c):
                 self.assertIsNone(nf.write_cols)
         table_commit.commit(cmts)
         table_write.close()
@@ -1414,7 +1416,7 @@ class DataEvolutionTest(unittest.TestCase):
             {'f2': ['x', 'y']},
             schema=pa.schema([('f2', pa.string())]),
         ))
-        cmts_f2 = table_write.prepare_commit()
+        cmts_f2 = python_messages(table_write.prepare_commit())
         for c in cmts_f2:
             for nf in c.new_files:
                 nf.first_row_id = 0
@@ -1429,7 +1431,7 @@ class DataEvolutionTest(unittest.TestCase):
         splits = table_scan.plan().splits()
 
         for split in splits:
-            for f in split.files:
+            for f in split_files(split):
                 if f.write_cols is None:
                     f.max_sequence_number = 999999
 
@@ -1480,7 +1482,7 @@ class DataEvolutionTest(unittest.TestCase):
             schema=pa.schema([('f2', pa.string())]))
         w0.write_arrow(d0)
         w1.write_arrow(d1)
-        cmts = w0.prepare_commit() + w1.prepare_commit()
+        cmts = python_messages(w0.prepare_commit() + w1.prepare_commit())
         for msg in cmts:
             for nf in msg.new_files:
                 nf.first_row_id = 0

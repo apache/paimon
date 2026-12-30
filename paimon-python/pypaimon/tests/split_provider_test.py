@@ -20,6 +20,7 @@ import shutil
 import tempfile
 import unittest
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.read_type import OutputProjection
 
 import pyarrow as pa
@@ -259,7 +260,7 @@ class SplitProviderTest(unittest.TestCase):
             dynamic_options={'blob-as-descriptor': 'true'},
         )
         table = provider.table()
-        self.assertTrue(table.options.blob_as_descriptor())
+        self.assertTrue(table.options.get(CoreOptions.BLOB_AS_DESCRIPTOR))
 
     def test_dynamic_options_rejects_tt_conflict(self):
         args = dict(table_identifier=self.identifier,

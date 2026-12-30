@@ -21,7 +21,7 @@ import pyarrow
 
 from pypaimon.table.source import TableRead
 from pypaimon.common.predicate import Predicate
-from pypaimon.table.format.format_data_split import FormatDataSplit
+from pypaimon.execution.python.table.format.format_data_split import FormatDataSplit
 from pypaimon.execution.python.table.format.format_table import FormatTable
 
 

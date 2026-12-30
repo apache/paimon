@@ -21,11 +21,13 @@ import uuid
 from abc import ABC, abstractmethod
 from typing import Dict, List, Optional, Tuple
 
+from pypaimon.execution.python.schema.data_file import data_file_fields
 from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write.format_file_writer import (
     write_blob_file, write_row_file, write_vortex_file
 )
-from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer
+from pypaimon.common.options.core_options import CoreOptions
+from pypaimon.execution.python.common.table_options import ChangelogProducer
 from pypaimon.execution.python.common.external_path_provider import ExternalPathProvider
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
@@ -34,7 +36,7 @@ from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.row.row_kind import RowKind
 from pypaimon.table.special_fields import SpecialFields
-from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+from pypaimon.execution.python.utils.file_store_path_factory import canonical_data_file_path
 from pypaimon.execution.python.write.map_shared_shredding_writer import MapSharedShreddingWriter
 from pypaimon.execution.python.write.writer.metadata_stats import (
     ValueStatsCollector, build_stats, column_stats,
@@ -72,7 +74,7 @@ class DataWriter(ABC):
         default_format = (
             py_options.FILE_FORMAT_AVRO
             if self.bucket == BucketMode.POSTPONE_BUCKET.value
-            else CoreOptions.FILE_FORMAT_PARQUET
+            else py_options.FILE_FORMAT_PARQUET
         )
         self.file_format = self.options.file_format(default_format)
         self.compression = self.options.get(py_options.FILE_COMPRESSION)
@@ -94,13 +96,13 @@ class DataWriter(ABC):
         )
         self.parquet_writer_options = (
             create_parquet_writer_options(self.options)
-            if self.file_format == CoreOptions.FILE_FORMAT_PARQUET
+            if self.file_format == py_options.FILE_FORMAT_PARQUET
             or (changelog_producer == ChangelogProducer.INPUT
-                and self.changelog_file_format == CoreOptions.FILE_FORMAT_PARQUET)
+                and self.changelog_file_format == py_options.FILE_FORMAT_PARQUET)
             else {}
         )
         self.write_cols = write_cols
-        self.blob_as_descriptor = self.options.blob_as_descriptor()
+        self.blob_as_descriptor = self.options.get(CoreOptions.BLOB_AS_DESCRIPTOR)
         self.blob_descriptor_fields = CoreOptions.blob_descriptor_fields(self.options)
         self.blob_view_fields = CoreOptions.blob_view_fields(self.options)
         self.blob_inline_fields = self.blob_descriptor_fields.union(self.blob_view_fields)
@@ -108,7 +110,7 @@ class DataWriter(ABC):
         self.external_path_provider = ExternalPathProvider.for_bucket(self.table, self.partition, self.bucket)
         # Variant shredding (static mode) — col_name → (obj_fields, target_arrow_type)
         self._variant_shredding: Dict[str, Tuple] = {}
-        if self.file_format == CoreOptions.FILE_FORMAT_PARQUET:
+        if self.file_format == py_options.FILE_FORMAT_PARQUET:
             shredding_json = py_options.variant_shredding_schema(self.options)
             if shredding_json:
                 from pypaimon.execution.python.schema.variant_shredding import (
@@ -296,7 +298,7 @@ class DataWriter(ABC):
         if row_count <= 0:
             raise ValueError("row_count must be positive")
 
-        if self.options.data_evolution_enabled(False):
+        if self.options.get(CoreOptions.DATA_EVOLUTION_ENABLED):
             # Row-tracking commit stamps this sentinel range with the snapshot id.
             return 0, row_count - 1
 
@@ -329,7 +331,7 @@ class DataWriter(ABC):
 
     def _write_file(self, file_path: str, data: pa.Table, file_format: str, stats_collector):
         """Write the file and return its shredding statistics and optional Parquet metadata."""
-        if file_format == CoreOptions.FILE_FORMAT_PARQUET:
+        if file_format == py_options.FILE_FORMAT_PARQUET:
             return self._write_parquet_data(file_path, data, stats_collector)
         elif file_format == py_options.FILE_FORMAT_ORC:
             self.file_io.write_orc(file_path, data, compression=self.compression, zstd_level=self.zstd_level)
@@ -461,13 +463,13 @@ class DataWriter(ABC):
                     value_stats_cols=collector.columns)
 
     def _file_value_stats_collector(self, data, is_changelog=False):
-        fields = (self.table.table_schema.data_file_fields(None) if self.table.is_primary_key_table else
+        fields = (data_file_fields(self.table.table_schema) if self.table.is_primary_key_table else
                   PyarrowFieldParser.to_paimon_schema(data.schema))
         return self._value_stats_collector(fields, is_changelog)
 
     def _value_stats_collector(self, fields, is_changelog=False):
         return ValueStatsCollector(
-            self.options, fields, self.table.table_schema.data_file_fields(self.write_cols),
+            self.options, fields, data_file_fields(self.table.table_schema, self.write_cols),
             level=0 if self.table.is_primary_key_table else None, changelog=is_changelog,
             table_mode='none' if (self.bucket == BucketMode.POSTPONE_BUCKET.value
                                   and self.file_format == py_options.FILE_FORMAT_AVRO) else None,
@@ -575,7 +577,7 @@ class DataWriter(ABC):
         changelog_external_path = changelog_file_path if is_external else None
 
         try:
-            if cl_fmt not in (CoreOptions.FILE_FORMAT_PARQUET,
+            if cl_fmt not in (py_options.FILE_FORMAT_PARQUET,
                               py_options.FILE_FORMAT_ORC,
                               py_options.FILE_FORMAT_AVRO):
                 raise ValueError(f"Unsupported changelog file format: {cl_fmt}. "
@@ -621,7 +623,7 @@ class DataWriter(ABC):
 
     def _should_write_row_sidecar(self) -> bool:
         return (
-            self.options.data_evolution_enabled(False)
+            self.options.get(CoreOptions.DATA_EVOLUTION_ENABLED)
             and self.options.get(py_options.DATA_EVOLUTION_ROW_SIDECAR_ENABLED, False)
         )
 

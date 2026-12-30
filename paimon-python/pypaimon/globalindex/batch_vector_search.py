@@ -22,11 +22,12 @@ from typing import Dict, List, Optional, Union
 
 import numpy as np
 
+from pypaimon.globalindex.global_index_result import _RowIdFilter
 from pypaimon.globalindex.vector_search import VectorSearch
 
 
 @dataclass
-class BatchVectorSearch:
+class BatchVectorSearch(_RowIdFilter):
     """Batch vector search over multiple query vectors; result ``i`` maps to ``vectors[i]``."""
 
     vectors: List[Union[List[float], np.ndarray]]
@@ -62,30 +63,6 @@ class BatchVectorSearch:
             include_row_ids=self.include_row_ids,
             options=self.options,
         )
-
-    def with_include_row_ids(self, include_row_ids: 'RoaringBitmap64') -> 'BatchVectorSearch':
-        return BatchVectorSearch(
-            vectors=self.vectors,
-            limit=self.limit,
-            field_name=self.field_name,
-            include_row_ids=include_row_ids,
-            options=self.options,
-        )
-
-    def offset_range(self, from_: int, to: int) -> 'BatchVectorSearch':
-        """Offset include_row_ids into the given range; vectors are shared by all queries."""
-        if self.include_row_ids is None:
-            return self
-        from pypaimon.utils.roaring_bitmap import RoaringBitmap64
-
-        range_bitmap = RoaringBitmap64()
-        range_bitmap.add_range(from_, to)
-        and_result = RoaringBitmap64.and_(range_bitmap, self.include_row_ids)
-        offset_bitmap = RoaringBitmap64()
-        # Per-element shift (RoaringBitmap64 has no bulk translate yet).
-        for row_id in and_result:
-            offset_bitmap.add(row_id - from_)
-        return self.with_include_row_ids(offset_bitmap)
 
     def visit(self, visitor: 'GlobalIndexReader') -> 'Future[List[Optional[GlobalIndexResult]]]':
         return visitor.visit_batch_vector_search(self)

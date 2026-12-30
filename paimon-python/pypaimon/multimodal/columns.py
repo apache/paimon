@@ -22,6 +22,7 @@ from typing import Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.snapshot import time_travel_util
 from pypaimon.utils.arrow_utils import cast_arrow
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.multimodal.table import (
@@ -79,7 +80,7 @@ class ColumnUpdateError(RuntimeError):
 
 
 def _validate_update(table):
-    selectors = SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS
+    selectors = SCAN_KEYS + time_travel_util.INCREMENTAL_SCAN_KEYS
     options = table.options()
     if (table.is_snapshot_pinned()
             or any(options.get(key) is not None for key in selectors)
@@ -268,7 +269,7 @@ def update_columns_by_row_id(owner, data, *, columns):
         raise ValueError("data must be a pyarrow.Table.")
     raw = owner.raw_table
     _validate_update(raw)
-    if not raw.options.data_evolution_enabled() or not raw.options.row_tracking_enabled():
+    if not raw.options.get(CoreOptions.DATA_EVOLUTION_ENABLED) or not raw.options.get(CoreOptions.ROW_TRACKING_ENABLED):
         raise ValueError("Row ID column updates require a Data Evolution table with row tracking.")
     _validate_row_id_update_schema(owner)
     row_id = SpecialFields.ROW_ID.name

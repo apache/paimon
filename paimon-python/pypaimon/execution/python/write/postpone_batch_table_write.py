@@ -24,8 +24,8 @@ from pypaimon.execution.python.write.file_store_write import PostponeFixedBucket
 from pypaimon.execution.python.write.postpone_bucket import PythonPostponeBucketPlanner as PostponeBucketPlanner
 from pypaimon.execution.python.write.table_write import PythonTableWrite
 from pypaimon.execution.python.write.row_key_extractor import PostponeFixedBucketRowKeyExtractor
+from pypaimon.execution.common.row_input import require_columns
 from pypaimon.execution.python.write.row_utils import normalize_inline_blob_row, row_values_to_arrow_table
-from pypaimon.write.row_utils import require_columns
 
 
 class PythonPostponeFixedBucketWrite(PythonTableWrite):
@@ -124,21 +124,17 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
         partition = tuple(
             values_by_name[key] for key in self.table.partition_keys)
         if self._bucket_plan.contains(partition):
-            return super().write_row(row)
+            return super().write_named_row(row, values_by_name)
 
         row, values_by_name = normalize_inline_blob_row(
-            row,
-            values_by_name,
-            self.table.field_dict,
-            column_names,
+            self.table, row, values_by_name, column_names,
             CoreOptions.blob_descriptor_fields(self.table.options),
             CoreOptions.blob_view_fields(self.table.options),
         )
-        arrow_row = row_values_to_arrow_table(
-            values_by_name, self.table.table_schema.fields, column_names)
+        arrow_row = row_values_to_arrow_table(self.table, values_by_name, column_names)
         size = self._planner.input_partition_stats(arrow_row)[partition][1]
         self._pending_inputs.append(
-            ("row", (row, partition, size), self.file_store_write.write_cols))
+            ("row", ((row, values_by_name), partition, size), self.file_store_write.write_cols))
 
     def _flush_pending_inputs(self):
         if not self._pending_inputs:
@@ -171,7 +167,7 @@ class PythonPostponeFixedBucketWrite(PythonTableWrite):
                 if input_type == "batch":
                     super().write_arrow_batch(value)
                 else:
-                    super().write_row(value[0])
+                    super().write_named_row(*value[0])
         finally:
             self.file_store_write.write_cols = write_cols
 

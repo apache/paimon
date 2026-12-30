@@ -19,7 +19,6 @@ from typing import Optional
 
 import pyarrow as pa
 
-from pypaimon.write.table_write import initialize_write
 from pypaimon.table.bucket_mode import BucketMode
 from pypaimon.write.table_write import BatchTableWrite
 from pypaimon.write.write_builder import BatchWriteBuilder
@@ -52,8 +51,7 @@ class PostponeFixedBucketBatchTableWrite(BatchTableWrite):
     """Batch writer which plans postpone rows before routing new partitions."""
 
     def __init__(self, table, commit_user, static_partition: Optional[dict] = None, bucket_plan=None):
-        initialize_write(self, table, commit_user, static_partition,
-                         fixed_bucket=True, bucket_plan=bucket_plan)
+        self._initialize(table, commit_user, static_partition, fixed_bucket=True, bucket_plan=bucket_plan)
 
     def write_arrow(self, table: pa.Table, bucket=None):
         return super().write_arrow(table, bucket)

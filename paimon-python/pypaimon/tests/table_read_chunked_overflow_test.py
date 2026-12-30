@@ -34,7 +34,7 @@ _REAL_ARRAY = pa.array
 def _make_table_read(include_row_kind: bool) -> PythonTableRead:
     # The conversion method only depends on self.include_row_kind, so build a
     # bare instance instead of standing up a full catalog/table.
-    return PythonTableRead(SimpleNamespace(include_row_kind=include_row_kind))
+    return PythonTableRead(SimpleNamespace(_execution=SimpleNamespace(include_row_kind=include_row_kind)))
 
 
 class TableReadChunkedOverflowTest(unittest.TestCase):
