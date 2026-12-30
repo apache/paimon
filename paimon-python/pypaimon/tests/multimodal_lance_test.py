@@ -70,6 +70,21 @@ def test_export_lance_reads_payloads_once(conn, tmp_path):
     assert _rows(path) == [{"image": b"two"}, {"image": None}]
 
 
+def test_export_lance_keeps_managed_blobs_in_arrow(conn, tmp_path):
+    table = _table(conn, "managed", {"id": pa.int32(), "image": pa.large_binary()}, [
+        {"id": 1, "image": b"one"}, {"id": 2, "image": None}])
+    path = tmp_path / "managed.lance"
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("expanded a captured plan")), \
+            patch("pypaimon.multimodal.lance_export.fetch_blob_bodies",
+                  side_effect=AssertionError("round trip through Python bytes")):
+        table.scan().export_lance(str(path))
+        table.scan().select("id").export_lance(str(tmp_path / "scalar.lance"))
+    assert sorted(_rows(path), key=lambda row: row["id"]) == [
+        {"id": 1, "image": b"one"}, {"id": 2, "image": None}]
+    assert table.raw_table.options.blob_as_descriptor()
+
+
 def test_export_lance_preserves_filter_projection_limit_and_vector(conn, tmp_path):
     table = _table(conn, "vectors", {
         "id": pa.int32(), "split": pa.string(),
@@ -488,15 +503,23 @@ def test_export_lance_rejects_variant_but_allows_projection(conn, tmp_path):
     assert _rows(path) == [{"id": 1}]
 
 
+def _external_blob_table(conn, tmp_path, name):
+    from pypaimon.table.row.blob import BlobDescriptor
+
+    path = tmp_path / "external.bin"
+    path.write_bytes(b"abcde")
+    return _table(conn, name, {"id": pa.int32(), "image": pa.large_binary()}, [
+        {"id": i, "image": BlobDescriptor(str(path), i, 1).serialize()} for i in range(5)
+    ], options={"blob-descriptor-field": "image"})
+
+
 @pytest.mark.python_only
 @pytest.mark.parametrize("failure", ["read", "write", "blob"])
 def test_export_lance_closes_source_on_failure(conn, tmp_path, failure):
     from pypaimon.execution.python.read.table_read import PythonTableRead
     from pypaimon.multimodal import lance_export
 
-    table = _table(conn, "failure", {"id": pa.int32(), "image": pa.large_binary()}, [
-        {"id": i, "image": b"body"} for i in range(3)
-    ])
+    table = _external_blob_table(conn, tmp_path, "failure")
     original = PythonTableRead._arrow_batch_generator
     fetch_blob_bodies = lance_export.fetch_blob_bodies
     closed = []
@@ -541,9 +564,7 @@ def test_export_lance_closes_source_on_failure(conn, tmp_path, failure):
 def test_export_lance_failed_later_blob_batch_never_publishes_partial_dataset(conn, tmp_path, mode):
     from pypaimon.multimodal import lance_export
 
-    table = _table(conn, "partial_failure", {"id": pa.int32(), "image": pa.large_binary()}, [
-        {"id": i, "image": ("image-%s" % i).encode()} for i in range(5)
-    ])
+    table = _external_blob_table(conn, tmp_path, "partial_failure")
     path = tmp_path / "partial.lance"
     previous = pa.table({"id": [99], "image": [b"previous"]}, schema=pa.schema([
         pa.field("id", pa.int32()),

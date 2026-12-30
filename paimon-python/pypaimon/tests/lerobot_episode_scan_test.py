@@ -109,6 +109,19 @@ def group(tmp_path):
     return identifier, opts, frames, episodes, datasets, sorted(ids)[-1]
 
 
+def test_episode_and_frame_planning_keep_captured_splits(group):
+    from pypaimon.multimodal.lerobot.reader import _PaimonTableFrameReader
+
+    _, opts, frames, _, _, dataset_id = group
+    conn = connect(options=opts)
+    with patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+               side_effect=AssertionError("materialized episode splits")):
+        query = conn.scan_lerobot_episodes("robot", dataset_id=dataset_id, video_columns=["camera"])
+        assert sorted(query.select(["episode_index"]).to_arrow()["episode_index"].to_pylist()) == [0, 1]
+        reader = _PaimonTableFrameReader(frames, columns=["index"])
+        reader.close()
+
+
 def test_source_selection_and_projection(group):
     _, opts, _, _, _, dataset_id = group
     conn = connect(options=opts)
@@ -467,7 +480,7 @@ def test_index_lookup_does_not_read_frame_rows(group, monkeypatch):
     monkeypatch.setattr(EpisodeReader, "read_episode_spans", Mock(side_effect=AssertionError("frame scan")))
     assert scan.to_arrow().sort_by("episode_index").equals(expected)
     plan = scan._plan(distributed=True)
-    metadata = plan.read.to_arrow(plan.splits).sort_by("episode_index")
+    metadata = plan.read.to_arrow(plan.metadata_plan).sort_by("episode_index")
     for positions in ([1, 0], [1]):
         blocks = _resolve_block(metadata.take(positions), frames=plan.frames, dataset_id=dataset_id,
                                 names=plan.video_columns, columns=plan.columns, schema=plan.schema)

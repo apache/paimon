@@ -24,7 +24,9 @@ from uuid import uuid4
 import pyarrow as pa
 
 from pypaimon.schema.data_types import ArrayType, MapType, PyarrowFieldParser, is_blob_file_field
-from pypaimon.table.row.blob import Blob, BlobDescriptor
+from pypaimon.common.uri_reader import FileUriReader, HttpUriReader
+from pypaimon.execution.native.read.row_iterator import NativeUriReader, _NativeBlobRef
+from pypaimon.table.row.blob import Blob, BlobData, BlobDescriptor, BlobDescriptorSerde, BlobRef
 from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
 
 
@@ -58,10 +60,11 @@ class NativeBlobRows:
     the core cannot reuse an unrelated Python stream.
     """
 
-    def __init__(self, fallback=None):
+    def __init__(self, file_io):
+        self.file_io = file_io
         self.readers = {}
         self._consumed = set()
-        self.fallback = fallback
+        self.fallback = None
 
     def _supports_uri(self, uri):
         # Ordinary descriptors retain the core FileIO/HTTP path. A configured
@@ -171,6 +174,17 @@ class NativeBlobRows:
             if any(value is placeholder for placeholder in (
                     Blob.PLACE_HOLDER, Blob.ARRAY_PLACE_HOLDER, Blob.MAP_PLACE_HOLDER)):
                 raise ValueError('Blob placeholders are reserved for unchanged rows.')
+            # A literal payload with descriptor magic must stay opaque. An application
+            # reader or a different storage owner must retain its own stream as well.
+            if type(value) is BlobData and not BlobDescriptorSerde.is_descriptor(value.data):
+                return value.data
+            if type(value) in (BlobRef, _NativeBlobRef) and self.fallback is None:
+                reader = value.uri_reader
+                descriptor = value.to_descriptor()
+                if type(descriptor) is BlobDescriptor and (
+                        type(reader) is HttpUriReader or (
+                            type(reader) in (FileUriReader, NativeUriReader) and reader.file_io is self.file_io)):
+                    return descriptor.serialize()
             uri = 'pypaimon-blob-row://' + uuid4().hex
             self.readers[uri] = _BlobRowReader(value)
             return BlobDescriptor(uri, 0, -1).serialize()

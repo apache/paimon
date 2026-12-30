@@ -73,11 +73,9 @@ class RustTableMetadata(TableMetadataReader):
             raise ValueError("Cannot commit through a pinned snapshot")
         return _SnapshotCommit(self._table._native_table())
 
-    def bind_split_stats(self, splits, snapshot_id):
-        """Bind retained stats by field ID without reading another manifest."""
-        from pypaimon.execution.native.manifest import bind_file_stats
-        bind_file_stats(self._table, (file for split in splits for file in split.files))
-        return ()
+    def split_bounds(self, plan, column):
+        bounds = plan._captured_plan().split_bounds(self._table._native_table(), column)
+        return [(split, *(pair or (None, None))) for split, pair in zip(plan.splits(), bounds)]
 
     def snapshot_manager(self):
         return RustSnapshotManager(self._table)

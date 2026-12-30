@@ -114,6 +114,10 @@ class NativeRowIdPlan:
         # Workers can select groups without restoring the driver's full scan.
         return self._template._with_splits(_NativeSplits(self.table, self._native.select(row_ids)))
 
+    def shard(self, index, count):
+        from pypaimon.execution.native.read.plan import _from_native_plan
+        return _from_native_plan(self.table, self._native.shard(index, count))
+
     def for_first_row_id(self, first_row_id):
         group = self._native.for_first_row_id(first_row_id)
         return NativeRowIdPlan(self.table, self._template._with_splits([]), native=group)

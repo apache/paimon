@@ -268,7 +268,7 @@ def test_interrupt_cancels_running_and_queued_shards(frames, tmp_path, ray_clust
     def pause_before_writing(context, splits):
         from pypaimon.ray.compute_columns import _prepare_shard
 
-        (tmp_path / ("worker-%s" % splits[0].files[0].first_row_id)).touch()
+        (tmp_path / ("worker-%s" % splits.splits()[0].files[0].first_row_id)).touch()
         time.sleep(3)
         return _prepare_shard(context, splits)
 

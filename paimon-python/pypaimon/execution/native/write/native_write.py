@@ -75,7 +75,7 @@ class NativeTableWrite:
         self._blob_fields = [field.name for field in table.table_schema.fields if is_blob_file_field(field)]
         if self._blob_fields:
             from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-            self._blob_rows = NativeBlobRows()
+            self._blob_rows = NativeBlobRows(table.file_io)
             self._native_writer.with_blob_uri_reader_factory(self._blob_rows)
 
     def with_write_type(self, write_cols):

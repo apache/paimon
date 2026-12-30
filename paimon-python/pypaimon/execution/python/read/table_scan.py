@@ -314,7 +314,11 @@ class PythonTableScan:
         if stale:
             raise ValueError(f"Bucket join requires bucket count {bucket_count}, but found "
                              f"{sorted(stale)} (rescale in progress)")
-        return self.plan()
+        plan = self.plan()
+        buckets = {}
+        for split in plan.splits():
+            buckets.setdefault(split.bucket, []).append(split)
+        return {bucket: plan._with_splits(splits) for bucket, splits in buckets.items()}
 
     def file_group_ranges(self):
         from pypaimon.execution.python.utils.range_helper import RangeHelper

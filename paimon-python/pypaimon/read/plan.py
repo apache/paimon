@@ -57,6 +57,12 @@ class Plan:
             return self._splits.explain_splits()
         return self.splits()
 
+    def _policy_splits(self, table):
+        """Inspect materialized policies and keep unrestricted captured scans lazy."""
+        if self._captured_plan() is not None and not table.options.query_auth_enabled:
+            return ()
+        return self.splits()
+
     def _row_id_input(self, table):
         # A captured plan is usable until the mutable list escapes. Restricted
         # reads need the per-split grants to validate the requested index keys.

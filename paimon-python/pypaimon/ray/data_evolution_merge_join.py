@@ -584,20 +584,16 @@ def distributed_read_by_row_id(
     frid_col = "_FIRST_ROW_ID"
 
     def _assign_frid(batch: pa.Table) -> pa.Table:
-        return batch.append_column(frid_col, planner.route(batch.column(row_id_name)))
-
-    captured_table = planner.table  # read the captured view used for routing
-    captured_read_cols = read_cols
-    captured_empty = empty_out
+        info = ray.get(precomputed_info_ref)
+        return batch.append_column(frid_col, info.route(batch.column(row_id_name)))
 
     def _read_group(group: pa.Table) -> pa.Table:
         if group.num_rows == 0:
-            return captured_empty
-        info = ray.get(precomputed_info_ref)
+            return empty_out
+        first_row_id = group.column(frid_col)[0].as_py()
+        info = ray.get(precomputed_info_ref).for_first_row_id(first_row_id)
         selected = info.select(group.column(row_id_name))
-        read = captured_table.new_read_builder().with_projection(
-            captured_read_cols
-        ).new_read()
+        read = info.table.new_read_builder().with_projection(read_cols).new_read()
         return read.to_arrow(selected)
 
     map_kwargs = _map_kwargs(ray_remote_args)

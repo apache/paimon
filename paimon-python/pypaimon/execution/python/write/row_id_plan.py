@@ -182,6 +182,12 @@ class PythonRowIdPlan:
                 splits.append(IndexedSplit(split, ranges))
         return self.plan._with_splits(splits)
 
+    def shard(self, index, count):
+        from pypaimon.read.scan_distribution import shard_range, validate_shard
+        validate_shard(index, count)
+        start, end = shard_range(len(self), index, count)
+        return self.plan._with_splits(split for _, _, split in self.groups[start:end])
+
     def for_first_row_id(self, first_row_id):
         index = int(self._starts.searchsorted(first_row_id))
         if index == len(self) or self._starts[index] != first_row_id:

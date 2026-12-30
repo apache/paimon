@@ -30,11 +30,11 @@ class _PaimonTableFrameReader:
 
     def __init__(self, frames_table, *, columns, require_index=False):
         self._require_index = require_index
-        self._table, snapshot, splits = _indexed_read_table(frames_table, columns)
+        self._table, snapshot, plan = _indexed_read_table(frames_table, columns)
         self.snapshot_id = snapshot.id
         self.num_rows = snapshot.next_row_id
         self.file_io = self._table.file_io
-        self._locator = self._table._read_builder_type.frame_locator(self._table, snapshot, splits)
+        self._locator = self._table._read_builder_type.frame_locator(self._table, snapshot, plan)
 
     def read_indices(self, indices, columns):
         return self._read_predicate(
@@ -89,14 +89,13 @@ def _indexed_read_table(raw_table, projection):
     read_table = read_table.copy_with_snapshot(snapshot)
     plan = read_table.new_read_builder().with_projection(
         projection).new_scan().plan()
-    splits = plan.splits()
     if any(
             isinstance(split, QueryAuthSplit)
             and (
                 getattr(split.auth_result, "filter", None)
                 or getattr(split.auth_result, "column_masking", None)
             )
-            for split in splits):
+            for split in plan._policy_splits(read_table)):
         raise ValueError(
             "PaimonLeRobotDataset does not support query authorization "
             "filters or column masking.")
@@ -104,7 +103,7 @@ def _indexed_read_table(raw_table, projection):
         raise ValueError("Paimon LeRobot frames table has no snapshot.")
     if plan.snapshot_id != snapshot.id:
         raise ValueError("LeRobot frame snapshot changed after planning.")
-    return read_table, snapshot, splits
+    return read_table, snapshot, plan
 
 
 def _index_predicate(table, indices):

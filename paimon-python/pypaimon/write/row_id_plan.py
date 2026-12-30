@@ -68,6 +68,10 @@ class CapturedRowIdPlan:
         """Select absolute row IDs while retaining complete captured groups."""
         return self._execution.select(_row_id_array(row_ids))
 
+    def shard(self, index, count):
+        """Return a worker plan with complete file groups in row-ID order."""
+        return self._execution.shard(index, count)
+
     def iter_groups(self):
         """Yield self-contained worker plans without exposing the driver's mutable splits."""
         for index in range(len(self)):

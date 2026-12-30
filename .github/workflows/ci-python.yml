@@ -48,6 +48,17 @@ jobs:
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
+          # Drop these picks when the combined changes land on paimon-rust main.
+          commits=(
+            03511b029a0971ab37406dad9bfb054cbdc1b56a  # paimon-rust #2051
+            83ef599f54c2e74c29fe01efdf552b88186ebb72  # paimon-rust #2052
+            2d345cbc5a648d010c421e80a11f8366e75a0809  # paimon-rust #2053
+            08e42e5aa5139767da806911a699adc6c4ec2360  # paimon-rust #2054
+            e1cfc3d6950184c216776c9b59e06fd86a8c34d9  # paimon-rust #2055
+            7f7784bcc1cb8f040bbaabf51f2d9d7a24999dca  # paimon-rust #2055
+          )
+          git fetch --no-tags --depth=2 origin "${commits[@]}"
+          git cherry-pick --no-commit "${commits[@]}"
           apt-get update
           apt-get install -y --no-install-recommends python3-venv python3-dev cmake clang pkg-config libssl-dev libclang-dev
           python3 -m venv /tmp/packaging

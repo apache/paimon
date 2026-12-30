@@ -37,7 +37,9 @@ from pypaimon.ray import bucket_join
 bjmod = importlib.import_module("pypaimon.ray.bucket_join")
 
 
-def test_projected_bucket_join_requires_unrestricted_layout(rest_catalog):
+@mock.patch("pypaimon.execution.native.read.split_adapter.from_native_split",
+            side_effect=AssertionError("materialized bucket splits"))
+def test_projected_bucket_join_requires_unrestricted_layout(_convert, rest_catalog):
     from pypaimon.catalog.catalog_exception import TableNoPermissionException
     from pypaimon.tests.write import authorized_update_test as auth
 
@@ -52,8 +54,8 @@ def test_projected_bucket_join_requires_unrestricted_layout(rest_catalog):
         return builder, builder.new_scan()._planner().plan_for_bucket_join(2)
 
     for columns in (['id'], auth._SCHEMA.names):
-        builder, splits = plan(columns)
-        rows = builder.new_read().to_arrow(splits)
+        builder, buckets = plan(columns)
+        rows = pa.concat_tables([builder.new_read().to_arrow(part) for part in buckets.values()])
         assert rows.column_names == columns
         assert sorted(rows['id'].to_pylist()) == [1, 2, 3]
     for policy in ('filter', 'mask'):

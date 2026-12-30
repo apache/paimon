@@ -233,3 +233,37 @@ def test_python_scanner_uses_private_cache_and_captured_configuration(table):
     assert [(value.from_, value.to) for value in ranges] == [(7, 9)]
     assert '_python_file_scanner' not in vars(scan)
     assert execution._file_scanner_cache is scanner
+
+
+def test_row_kind_is_separate_from_projected_fields(tmp_path):
+    from pypaimon.execution.native.read.row_iterator import native_rows
+    from pypaimon.table.row.row_kind import RowKind
+
+    table = _table(tmp_path, native=True)
+    kinds = ['+I', '-U', '+U', '-D']
+    batch = pa.record_batch([pa.array(kinds), pa.array([1, 2, 3, 4])], names=['rowkind', 'id'])
+    rows = native_rows([batch], table, table.fields)
+    assert [(row.get_row_kind(), row.get_field(0), len(row)) for row in rows] == [
+        (RowKind.from_string(kind), i, 1) for i, kind in enumerate(kinds, 1)]
+    invalid = pa.record_batch([pa.array(['?']), pa.array([1])], names=['rowkind', 'id'])
+    with pytest.raises(ValueError, match='Unknown row kind'):
+        next(native_rows([invalid], table, table.fields))
+
+
+def test_conflict_rewrite_keeps_staged_plan_captured(tmp_path):
+    pytest.importorskip('ray')
+    from pypaimon.ray.row_id_conflict_rewriter import _rewrite_group
+    from pypaimon.write.row_id_conflict import RowIdRewriteGroup
+
+    table = _table(tmp_path, native=True)
+    plan = table.new_read_builder().new_scan().plan()
+    group = RowIdRewriteGroup(['id'], plan, plan)
+    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+               side_effect=AssertionError('materialized staged splits')), \
+            patch('ray.data.read_datasource') as read, \
+            patch('pypaimon.ray.data_evolution_merge_join.distributed_update_apply',
+                  return_value=([], 3, 0)) as update:
+        assert _rewrite_group(table, group, num_partitions=1) == []
+        assert read.call_args[0][0]._read_input() is plan._captured_plan()
+        assert update.call_args[1]['estimated_num_rows'] == 3
+        assert update.call_args[1]['estimated_size_bytes'] > 0

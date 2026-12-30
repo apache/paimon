@@ -51,6 +51,46 @@ def _append(table, ids):
     writer.close()
 
 
+@pytest.mark.execution_defaults
+def test_distributed_lookup_selects_only_the_routed_group(table):
+    pytest.importorskip("ray")
+    from pypaimon.ray.data_evolution_merge_join import distributed_read_by_row_id
+    from pypaimon.write.row_id_plan import CapturedRowIdPlan
+
+    _append(table, [1, 2])
+    _append(table, [3])
+    source = Mock()
+    select = CapturedRowIdPlan.select
+
+    def select_group(plan, ids):
+        assert len(plan) == 1
+        return select(plan, ids)
+
+    with patch("ray.put", side_effect=lambda x: x), patch("ray.get", side_effect=lambda x: x), \
+            patch.object(CapturedRowIdPlan, "select", select_group):
+        distributed_read_by_row_id(source, table, ["id"], num_partitions=1)
+        assign = source.map_batches.call_args[0][0]
+        read = source.map_batches.return_value.groupby.return_value.map_groups.call_args[0][0]
+        result = read(assign(pa.table({"_ROW_ID": [2]})))
+        assert result.to_pylist() == [{"id": 3, "_ROW_ID": 2}]
+
+
+@pytest.mark.execution_defaults
+def test_complete_shards_do_not_materialize_split_wrappers(table):
+    for i in range(3):
+        _append(table, [i])
+    routing = capture_row_id_plan(table)
+    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+               side_effect=AssertionError('expanded splits for a worker')):
+        first, second = (pickle.loads(pickle.dumps(routing.shard(index, 2))) for index in range(2))
+        for plan, expected in [(first, [0, 1]), (second, [2])]:
+            assert plan.snapshot_id == routing.snapshot_id
+            assert len(plan._read_input()) == len(expected)
+            values = table.new_read_builder().new_read().to_arrow(plan)
+            assert sorted(values['id'].to_pylist()) == expected
+        assert len(routing.shard(3, 4)._read_input()) == 0
+
+
 def test_single_group_uses_the_captured_index(table):
     _append(table, [1, 2])
     _append(table, [3])

@@ -303,10 +303,17 @@ def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():
     from pypaimon.schema.data_types import AtomicType
     from pypaimon.table.row.blob import Blob, BlobDescriptor
     from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-    rows = NativeBlobRows()
+    from pypaimon.table.row.blob import BlobData
+
+    class CustomBlob(BlobData):
+        pass
+
+    rows = NativeBlobRows(object())
     blob_type = AtomicType('BLOB')
-    known = BlobDescriptor.deserialize(rows.encode(Blob.from_data(b'known'), blob_type)).uri
-    unknown = BlobDescriptor.deserialize(rows.encode(Blob.from_data(b'unknown'), blob_type)).uri
+    assert rows.encode(Blob.from_data(b'inline'), blob_type) == b'inline'
+    assert not rows.readers
+    known = BlobDescriptor.deserialize(rows.encode(CustomBlob(b'known'), blob_type)).uri
+    unknown = BlobDescriptor.deserialize(rows.encode(CustomBlob(b'unknown'), blob_type)).uri
     reader = rows.create(known)
     assert rows.create(known) is reader
     rows.release_consumed()
@@ -394,16 +401,19 @@ def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
     from pypaimon.common.options.core_options import CoreOptions
     from pypaimon.common.options.options import Options
     from pypaimon.schema.data_types import AtomicType, DataField
-    from pypaimon.table.row.blob import Blob, BlobDescriptor
+    from pypaimon.table.row.blob import BlobData, BlobDescriptor
     from pypaimon.table.row.generic_row import GenericRow
     from pypaimon.execution.native.write.native_write import NativePostponeFixedBucketTableWrite
+
+    class CustomBlob(BlobData):
+        pass
 
     # Exercise the bridge's deferred input lifetime without creating a table:
     # Python catalog validation does not allow a primary-key BLOB schema.
     fields = [DataField(0, 'id', AtomicType('INT')), DataField(1, 'pt', AtomicType('STRING')),
               DataField(2, 'payload', AtomicType('BLOB'))]
     table = SimpleNamespace(
-        table_type=TableType.TABLE, table_schema=SimpleNamespace(fields=fields), fields=fields,
+        file_io=object(), table_type=TableType.TABLE, table_schema=SimpleNamespace(fields=fields), fields=fields,
         primary_keys=['id', 'pt'],
         field_dict={field.name: field for field in fields}, partition_keys=['pt'],
         is_primary_key_table=True, cross_partition_update=False,
@@ -428,7 +438,7 @@ def test_postpone_blob_row_bridge_keeps_sources_until_prepare(fail):
     try:
         for identifier in [1, 2]:
             writer.write_row(GenericRow(
-                [identifier, 'new', Blob.from_data(str(identifier).encode())], fields))
+                [identifier, 'new', CustomBlob(str(identifier).encode())], fields))
         assert len(factory.readers) == 2
         assert not payloads
         if fail:

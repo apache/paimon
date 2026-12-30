@@ -78,7 +78,7 @@ class NativeReadBuilder(ReadBuilder):
         return read_system_table(read, splits[0]) if splits else read._empty_table()
 
     @staticmethod
-    def frame_locator(table, snapshot, splits):
+    def frame_locator(table, snapshot, plan):
         # Core applies frame predicates directly in the snapshot scan.
         return None
 

@@ -65,6 +65,13 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
         # Predicates were bound before the read schema was refreshed.
         query._predicate = rewrite_predicate_indices(
             query._predicate, query._table.new_read_builder()._table_read_fields())
+    # Ordinary managed BLOBs can be materialized in the scan, before leaving Arrow.
+    # Keep descriptor provenance for masks, external descriptors and unresolved views.
+    options = query._table.options
+    if (options.blob_as_descriptor() and not options.query_auth_enabled
+            and not options.blob_descriptor_fields() and not options.blob_view_fields()
+            and any(is_blob_file_type(field.type) for field in query._table.fields)):
+        query._table = query._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
     builder = query._configured_read_builder()
     fields = builder._output_fields()
     names = [field.name for field in fields]
@@ -89,9 +96,12 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
     map_blobs = [field.name for field in fields if is_map_blob_type(field.type)]
     array_blobs = [field.name for field in fields if is_array_blob_type(field.type)]
     read_payloads = not query._table.options.blob_as_descriptor()
-    splits = builder.new_scan().plan().splits()
-    blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
-        query._table, fields, splits, read_payloads)
+    plan = builder.new_scan().plan()
+    blob_columns, descriptor_columns, unresolved_views = [], [], []
+    if any(is_blob_file_type(field.type) for field in fields):
+        policies = plan._policy_splits(query._table)
+        blob_columns, descriptor_columns, unresolved_views = _blob_reference_columns(
+            query._table, fields, policies, read_payloads)
     read = builder.new_read()
     if read_payloads and descriptor_columns:
         # Python can also resolve legacy video descriptors in ordinary BLOB fields.
@@ -102,7 +112,7 @@ def export_lance(query, uri, *, mode, blob_mode, storage_options, blob_paralleli
 
         read._validate_blob_descriptors = validate_descriptors
     reader = read._to_managed_arrow_batch_reader(
-        splits, blob_parallelism=blob_parallelism if read_payloads else None)
+        plan, blob_parallelism=blob_parallelism if read_payloads else None)
     batches = None
     failure = None
     try:
@@ -210,7 +220,7 @@ def _export_batches(reader, names, schema, read_table, blob_columns, map_blobs,
             else:
                 array = batch.column(index)
                 if array.type != field.type:
-                    array = pa.array(array.to_pylist(), type=field.type)
+                    array = array.view(field.type)
             arrays.append(array)
         yield pa.RecordBatch.from_arrays(arrays, schema=schema)
 

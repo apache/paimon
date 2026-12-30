@@ -106,8 +106,10 @@ def test_remux_reuses_remote_source_blocks_between_episodes(video):
     from pypaimon.table.row.blob import VideoFrameDescriptor
 
     source = video.read_bytes()
-    file_io = Mock()
-    file_io.new_input_stream.side_effect = lambda _: io.BytesIO(source)
+    from pypaimon.common.options import Options
+    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
+    file_io = SourceFileIO(Options({}))
+    file_io.new_input_stream = Mock(side_effect=lambda _: io.BytesIO(source))
     factory = Mock()
     factory.create.return_value = FileUriReader(file_io)
     sources = _EpisodeVideoSources(factory)
@@ -123,6 +125,33 @@ def test_remux_reuses_remote_source_blocks_between_episodes(video):
         assert float(mapping[descriptor.frame_index][0]) == start
 
     file_io.new_input_stream.assert_called_once_with(uri)
+
+
+@pytest.mark.execution_defaults
+def test_remux_uses_source_storage_cache_for_remote_clips(tmp_path, monkeypatch):
+    from pypaimon.execution.native.file_io import RustSourceFileIO
+    from pypaimon.multimodal.lerobot.source import _SourceUriReaderFactory
+    from pypaimon.multimodal.video_remux import _EpisodeVideoSources
+
+    path = tmp_path / "source.mp4"
+    path.write_bytes(b"0123456789")
+    source = RustSourceFileIO({})
+    # Keep a remote URI at the remux boundary and use local storage for the test.
+    monkeypatch.setattr(RustSourceFileIO, "to_filesystem_path", staticmethod(lambda uri: str(path)))
+    clips = _EpisodeVideoSources(_SourceUriReaderFactory(source))
+    uri = "s3://source/clip.mp4"
+    try:
+        with clips._open_source(uri, 10) as first:
+            first.seek(2)
+            assert first.read(4) == b"2345"
+            path.unlink()
+            with clips._open_source(uri, 10) as second:
+                second.seek(1)
+                assert second.read(3) == b"123"
+                assert first.tell() == 6
+    finally:
+        clips.close()
+        source.close()
 
 
 def test_remux_bounds_output(video):

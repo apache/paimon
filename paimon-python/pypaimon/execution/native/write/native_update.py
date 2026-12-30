@@ -192,7 +192,7 @@ class NativeTableUpdateByRowId(TableUpdateByRowId):
         if not blob_object_columns:
             return self.update_columns(data, column_names)
         from pypaimon.execution.native.write.native_blob_rows import NativeBlobRows
-        blobs = NativeBlobRows()
+        blobs = NativeBlobRows(self.table.file_io)
         for name, values in blob_object_columns.items():
             field = self.table.field_dict[name]
             arrow_field = PyarrowFieldParser.from_paimon_field(field)
@@ -204,6 +204,8 @@ class NativeTableUpdateByRowId(TableUpdateByRowId):
                 arrow_field = pa.field(name, pa.list_(entries), nullable=arrow_field.nullable)
             data = data.append_column(arrow_field, pa.array(
                 [blobs.encode(value, field.type) for value in values], type=arrow_field.type))
+        if not blobs.readers:
+            return self.update_columns(data, column_names)
         self.writer.with_blob_uri_reader_factory(blobs)
         try:
             return self.update_columns(data, column_names)
@@ -232,13 +234,15 @@ class NativeTableUpsert:
             elif fields:
                 data = [row.copy() for row in data]
             if fields:
-                blobs = NativeBlobRows()
+                blobs = NativeBlobRows(self.table.file_io)
                 blobs.encode_rows(self.table, data, fields)
-                self.writer.with_blob_uri_reader_factory(blobs)
+                if blobs.readers:
+                    self.writer.with_blob_uri_reader_factory(blobs)
         try:
             messages = prepare_native(self.writer.upsert_by_key, data, self.keys)
         finally:
-            if blobs:
+            if blobs and blobs.readers:
+                self.writer.with_blob_uri_reader_factory(None)
                 blobs.clear()
         return from_native_commit_messages(self.table, messages)
 

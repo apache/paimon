@@ -336,11 +336,10 @@ class RayRangeJoinTest(unittest.TestCase):
             self.assertEqual(got, [("100", "v100"), ("42", "v42"), ("5", "v5")])
 
     def test_reread_budget_bounds_wide_and_unknown_splits(self):
-        Split = collections.namedtuple("Split", "files")
-        File = collections.namedtuple("File", "row_count file_size")
+        Split = collections.namedtuple("Split", "row_count file_size")
 
         def rng(lo, hi, rows=100, size=100):
-            return (Split([File(rows, size)]), lo, hi)
+            return (Split(rows, size), lo, hi)
 
         # _total_reads = bytes x ranges a split overlaps.
         self.assertEqual(rjmod._total_reads([rng(0, 10)], [], [(None, 5), (5, None)]), 200)
@@ -348,7 +347,7 @@ class RayRangeJoinTest(unittest.TestCase):
         wide_row = [rng(0, 10, rows=1, size=1000)]
         self.assertEqual(rjmod._total_reads(wide_row, [], [(None, 5), (5, None)]), 2000)
         # All-unknown collapses to a single range.
-        unknown = [(Split([File(100, 100)]), None, None)]
+        unknown = [(Split(100, 100), None, None)]
         self.assertEqual(len(rjmod._bounded_ranges(unknown, unknown, 8)), 1)
         # Wide known splits (each overlaps many ranges) are bounded by the budget.
         wide = [rng(0, 100), rng(0, 100), rng(0, 100), rng(0, 100)]
@@ -378,7 +377,9 @@ class RayRangeJoinTest(unittest.TestCase):
         ], options={"metadata.stats-mode": "full"})
 
         with mock.patch("pyarrow.parquet.read_metadata",
-                        side_effect=AssertionError("footer should not be read")):
+                        side_effect=AssertionError("footer should not be read")), \
+                mock.patch("pypaimon.execution.native.read.split_adapter.data_file",
+                           side_effect=AssertionError("materialized file metadata")):
             ranged, _ = rjmod._plan_ranged_splits(
                 "default.rj_manifest", self.catalog_options, None, "k")
         self.assertEqual([(lo, hi) for _, lo, hi in ranged], [(10, 20)])
@@ -473,7 +474,8 @@ class RayRangeJoinTest(unittest.TestCase):
             None, {"k": "CAST(0 AS BIGINT)"})
         masked = [QueryAuthSplit(split, auth) for split in splits]
 
-        self.assertFalse(rjmod._range_stats_trusted(table, masked, "k"))
+        from pypaimon.execution.python.read.split_bounds import _range_stats_trusted
+        self.assertFalse(_range_stats_trusted(table, masked, "k"))
 
     def test_partition_key_validation(self):
         loc = pa.schema([("k", pa.int64()), ("v", pa.string())])

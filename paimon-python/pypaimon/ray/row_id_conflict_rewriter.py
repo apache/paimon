@@ -235,23 +235,24 @@ def _rewrite_group(
     )
     from pypaimon.ray.partitioning import _resolve_num_partitions
     from pypaimon.read.datasource.ray_datasource import RayDatasource
-    from pypaimon.read.datasource.split_provider import (
-        PreResolvedSplitProvider,
-    )
-
+    from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
     from pypaimon.schema.data_types import PyarrowFieldParser
 
-    splits = group.staged.splits()
     read_type = [SpecialFields.ROW_ID] + [table.field_dict[name] for name in group.columns]
-    provider = PreResolvedSplitProvider(
-        table,
-        splits,
-        read_type,
-    )
-    estimated_size_bytes = sum(split.file_size for split in splits)
-    estimated_num_rows = sum(split.row_count for split in splits)
+    provider = PreResolvedSplitProvider(table, group.staged, read_type)
+    captured = group.staged._captured_plan()
+    if captured is not None:
+        summary = captured.summary()
+        estimated_size_bytes = summary.total_file_size
+        estimated_num_rows = summary.estimated_row_count
+        split_count = summary.split_count
+    else:
+        splits = group.staged.splits()
+        estimated_size_bytes = sum(split.file_size for split in splits)
+        estimated_num_rows = sum(split.row_count for split in splits)
+        split_count = len(splits)
     parallelism = max(1, min(
-        _resolve_num_partitions(num_partitions, estimated_size_bytes), len(splits)))
+        _resolve_num_partitions(num_partitions, estimated_size_bytes), split_count))
     staged_updates = ray.data.read_datasource(
         RayDatasource(provider),
         ray_remote_args=ray_remote_args,

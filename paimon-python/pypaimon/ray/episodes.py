@@ -35,13 +35,13 @@ def _resolve_block(batch, *, frames, dataset_id, names, columns, schema):
 
 def _to_ray(plan, concurrency):
     ray_data = _require_ray_data()
-    if not plan.splits:
+    if not plan.split_count:
         return ray_data.from_arrow(plan.output_schema.empty_table())
     # A single metadata split can still feed several independent video lookups.
-    readers = min(len(plan.splits), concurrency) if concurrency else None
+    readers = min(plan.split_count, concurrency) if concurrency else None
     workers = min(len(plan.episodes), concurrency) if concurrency and plan.episodes else concurrency
-    blocks = max(len(plan.splits), workers or 0) if plan.video_columns else len(plan.splits)
-    metadata = plan.read.to_ray(plan.splits, concurrency=readers, override_num_blocks=blocks)
+    blocks = max(plan.split_count, workers or 0) if plan.video_columns else plan.split_count
+    metadata = plan.read.to_ray(plan.metadata_plan, concurrency=readers, override_num_blocks=blocks)
     if not plan.video_columns:
         return metadata
     return metadata.map_batches(
