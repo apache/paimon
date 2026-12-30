@@ -259,6 +259,9 @@ class FixedBucketInputRouter(PartitionKeyExtractor):
         ]
 
     def _extract_bucket_row(self, values_by_name: Dict[str, Any]) -> int:
+        # A projected row may omit the hash key when the only target is bucket zero.
+        if self.num_buckets == 1:
+            return 0
         self._check_automatic_bucket_function()
         if self.bucket_function == 'mod':
             return self._mod_bucket(values_by_name[self.bucket_keys[0]])

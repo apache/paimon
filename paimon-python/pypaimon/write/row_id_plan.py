@@ -18,13 +18,14 @@
 
 """Serializable routing metadata for a captured row-ID mutation plan.
 
-Ray transports Python metadata; file grouping belongs to the selected backend.
-Workers reuse complete logical groups and the original snapshot.
+The selected backend gives Ray workers complete groups from the original snapshot.
 """
 
 from dataclasses import dataclass, field
 
-import pyarrow as pa
+from pypaimon.execution.common.row_id import capture_row_id_plan, create_row_id_plan_execution
+
+__all__ = ['CapturedRowIdPlan', 'capture_row_id_plan', 'create_row_id_plan_execution']
 
 
 @dataclass(frozen=True)
@@ -54,19 +55,19 @@ class CapturedRowIdPlan:
 
     @property
     def first_row_ids(self):
-        return [start for start, _, _ in self.groups]
+        return self._execution.first_row_ids
 
     def route(self, row_ids):
         """Return each input row's captured logical file-group owner."""
-        return self._execution.route(_row_id_array(row_ids))
+        return self._execution.route(row_ids)
 
     def route_by_bucket(self, row_ids):
         """Keep each captured partition/bucket under one deletion writer."""
-        return self._execution.route_by_bucket(_row_id_array(row_ids))
+        return self._execution.route_by_bucket(row_ids)
 
     def select(self, row_ids):
         """Select absolute row IDs while retaining complete captured groups."""
-        return self._execution.select(_row_id_array(row_ids))
+        return self._execution.select(row_ids)
 
     def iter_groups(self):
         """Yield self-contained worker plans without exposing the driver's mutable splits."""
@@ -85,46 +86,14 @@ class CapturedRowIdPlan:
 
     def for_split(self, split):
         """Keep one complete logical group and its captured snapshot metadata."""
-        names = {file.file_name for file in split.files}
-        groups = [index for index, (_, _, candidate) in enumerate(self.groups)
-                  if candidate.bucket == split.bucket and candidate.partition == split.partition
-                  and {file.file_name for file in candidate.files} == names]
-        if len(groups) != 1:
-            raise ValueError('Split is not a complete captured row-ID group')
-        return self.for_group(groups[0])
+        return CapturedRowIdPlan(self.table, self._execution.for_split(split))
 
+    def _worker_plan(self, start, end):
+        """Transfer complete groups directly to the selected shard writer."""
+        return self._execution.worker_plan(start, end)
 
-def _row_id_array(row_ids):
-    """Accept integer Arrow inputs without silently truncating floating IDs."""
-    if not isinstance(row_ids, (pa.Array, pa.ChunkedArray)) or not pa.types.is_integer(row_ids.type):
-        raise TypeError('_ROW_ID input must be an integer Arrow array')
-    from pypaimon.write.row_input import normalize_row_ids
-    row_ids = normalize_row_ids(row_ids)
-    return row_ids.combine_chunks() if isinstance(row_ids, pa.ChunkedArray) else row_ids
-
-
-def capture_row_id_plan(table, plan=None):
-    """Resolve one read view before planning, then retain it across Ray tasks."""
-    snapshot = table.resolve_snapshot()
-    if plan is not None and (snapshot.id if snapshot is not None else None) != plan.snapshot_id:
-        raise ValueError('Row-ID plan does not belong to the captured snapshot')
-    table = table.copy_with_snapshot(snapshot)
-    if plan is None:
-        plan = table.new_read_builder().new_scan().plan_all()
-    return CapturedRowIdPlan(table, create_row_id_plan_execution(table, plan))
-
-
-def create_row_id_plan_execution(table, plan):
-    """Select pure routing once; execution errors never replay another backend."""
-    return table._write.create_row_id_plan_execution(table, plan)
-
-
-def _validate_captured_row_id_plan(table, captured):
-    from pypaimon.table.table_factory import is_rust_table
-    if is_rust_table(table) != is_rust_table(captured.table):
-        raise ValueError('Captured row-ID plan and table must use the same execution backend')
-    if (table.location() != captured.table.location()
-            or table.identifier.get_branch_name_or_default() != captured.table.identifier.get_branch_name_or_default()
-            or table.schema().id != captured.table.schema().id
-            or table.fields != captured.table.fields):
-        raise ValueError('Captured row-ID plan belongs to a different table, branch or schema')
+    def group_plan(self, start, end):
+        """Return complete groups in [start, end) for a single worker."""
+        if not 0 <= start <= end <= len(self):
+            raise IndexError('Row-ID group range out of bounds')
+        return self._execution.group_plan(start, end)

@@ -19,113 +19,20 @@
 """Select the first matching MERGE action for each Python input row."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.write.merge_assignment import (
+    cast_to_schema,
+    vectorized_insert_transform,
+    vectorized_matched_transform,
+)
 from pypaimon.execution.python.write.merge_condition import (
     _load_datafusion, extract_columns, has_subquery, partition_batch, rewrite_condition,
 )
-from pypaimon.utils.arrow_utils import cast_arrow
-from pypaimon.write.merge_types import LiteralValue, SourceColumnRef, TargetColumnRef, _NormalizedClause
-from pypaimon.write.merge_transform import _merge_callable_input, build_update_schema, restore_join_keys
-
-
-def vectorized_matched_transform(
-    batch: pa.Table,
-    spec: Dict[str, Any],
-    on_pairs: Sequence[Tuple[str, str]],
-    update_cols: Sequence[str],
-    row_id_name: str,
-    update_schema: pa.Schema,
-    callable_input: Optional[pa.Table] = None,
-) -> pa.Table:
-    available = set(batch.schema.names)
-    arrays: list = [batch.column(f"t.{row_id_name}")]
-    for col in update_cols:
-        out_type = update_schema.field(col).type
-        if col in spec:
-            arrays.append(
-                _resolve_spec_array(
-                    spec[col], batch, available, on_pairs, out_type,
-                    callable_input=callable_input,
-                )
-            )
-        else:
-            arrays.append(batch.column(f"t.{col}"))
-    return pa.Table.from_arrays(arrays, schema=update_schema)
-
-
-def vectorized_insert_transform(
-    batch: pa.Table,
-    spec: Dict[str, Any],
-    target_field_names: Sequence[str],
-    target_pa_schema: pa.Schema,
-) -> pa.Table:
-    available = set(batch.schema.names)
-    arrays: list = []
-    for col in target_field_names:
-        out_type = target_pa_schema.field(col).type
-        if col in spec:
-            arrays.append(
-                _resolve_spec_array(
-                    spec[col], batch, available, (), out_type
-                )
-            )
-        else:
-            arrays.append(pa.nulls(batch.num_rows, type=out_type))
-    return pa.Table.from_arrays(arrays, schema=target_pa_schema)
-
-
-def cast_to_schema(batch: pa.Table, schema: pa.Schema) -> pa.Table:
-    return batch if batch.schema == schema else cast_arrow(batch, schema)
-
-
-def build_delete_schema(row_id_name: str) -> pa.Schema:
-    return pa.schema([pa.field(row_id_name, pa.int64(), nullable=False)])
-
-
-def _resolve_spec_array(
-    val: Any,
-    batch: pa.Table,
-    available: set,
-    on_pairs: Sequence[Tuple[str, str]],
-    out_type: pa.DataType,
-    callable_input: Optional[pa.Table] = None,
-):
-    if callable(val) and not isinstance(val, type):
-        # Public MERGE callbacks see the joined t./s. columns. The internal
-        # predicate-update adapter supplies its existing unqualified read view.
-        result = val(_merge_callable_input(batch, on_pairs) if callable_input is None else callable_input)
-        if not isinstance(result, (pa.Array, pa.ChunkedArray)):
-            raise ValueError(
-                "Callable SET values must return a pyarrow.Array or "
-                "pyarrow.ChunkedArray."
-            )
-        if len(result) != batch.num_rows:
-            raise ValueError(
-                "Callable SET result length must match matched row count: "
-                f"{len(result)} != {batch.num_rows}."
-            )
-        if result.type != out_type:
-            result = cast_arrow(result, out_type)
-        return result
-    if isinstance(val, LiteralValue):
-        return pa.array([val.value] * batch.num_rows, type=out_type)
-    if isinstance(val, SourceColumnRef):
-        ref = val.column
-        if f"s.{ref}" in available:
-            return batch.column(f"s.{ref}")
-        for sk, tk in on_pairs:
-            if sk == ref and f"t.{tk}" in available:
-                return batch.column(f"t.{tk}")
-        return pa.nulls(batch.num_rows, type=out_type)
-    if isinstance(val, TargetColumnRef):
-        col_name = f"t.{val.column}"
-        return batch.column(col_name) if col_name in available else pa.nulls(
-            batch.num_rows, type=out_type
-        )
-    raise TypeError(f"unexpected spec value type: {type(val).__name__}")
+from pypaimon.execution.common.merge_arrow import build_delete_schema, build_update_schema, restore_join_keys
+from pypaimon.write.merge_types import SourceColumnRef, TargetColumnRef, _NormalizedClause
 
 
 def _condition_columns(clauses, source_names, target_names=None):

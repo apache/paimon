@@ -17,13 +17,17 @@
 
 """Keep prepared commits in Rust until Python accesses their mutable fields."""
 
+from functools import cached_property
 
 from pypaimon.common.json_util import JSON
+from pypaimon.execution.common import commit_rows
+from pypaimon.execution.common.commit import conflict_baseline
 from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.path import resolve_path, to_file_io_path
+from pypaimon.write.commit_callback import CommitCallbackContext
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_message_serializer import serialize_commit_message
+from pypaimon.write.commit_message_serializer import VERSION
 
 
 def _check_compaction(message):
@@ -67,7 +71,7 @@ def create_native_commit(table, commit_user, overwrite_partition=None, *, batch=
     return native_table.new_stream_write_builder().with_commit_user(commit_user).new_commit()
 
 
-def to_native_commit_messages(table, messages):
+def to_native_commit_messages(table, messages, *, conflict_check=False):
     from pypaimon_rust import TableType
     if table.table_type is TableType.FORMAT_TABLE:
         from pypaimon.execution.native.file_table import staged_files
@@ -83,9 +87,11 @@ def to_native_commit_messages(table, messages):
         native = message._native if prepared else None
         materialized = native is None
         if materialized:
+            if conflict_check:
+                conflict_baseline(message)
             _check_compaction(message)
-            payload = serialize_commit_message(message, table.partition_keys_fields)
-            native = NativeCommitMessage.deserialize(payload, version=14)
+            payload = commit_rows.serialize_commit_message(message, table.partition_keys_fields)
+            native = NativeCommitMessage.deserialize(payload, version=VERSION)
 
         parent = None
         if check_target:
@@ -117,6 +123,11 @@ class _PreparedMessage(CommitMessage):
         prepared._table_location = table.location()
         prepared._native = message
         return prepared
+
+    def _serialize(self, partition_fields):
+        if self._native is not None and self._partition_fields == partition_fields:
+            return self._native.serialize()
+        return super()._serialize(partition_fields)
 
     def _materialize(self):
         if self._native is None:
@@ -198,6 +209,17 @@ class _PreparedMessage(CommitMessage):
             state["_native"] = NativeCommitMessage.deserialize(state["_native"])
         vars(self).update(state)
 
+    @staticmethod
+    def _non_empty_mask(messages):
+        # Edited messages and custom hooks must observe their current Python fields.
+        native = []
+        for message in messages:
+            if type(message) is not _PreparedMessage or message._native is None or 'is_empty' in vars(message):
+                return None
+            native.append(message._native)
+        from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
+        return NativeCommitMessage._non_empty_mask(native)
+
     def is_empty(self):
         if self._native is None:
             return super().is_empty()
@@ -250,28 +272,37 @@ def prepare_native_row_id_conflict_check(table, messages):
     """Prepare a check without creating Python publication or conflict state."""
     from pypaimon.execution.native.write.commit import NativeTableCommit
 
+    converted = to_native_commit_messages(table, messages, conflict_check=True)
     native = create_native_commit(table, 'row-id-conflict-check', batch=True)
-    try:
-        converted = to_native_commit_messages(table, messages)
-    except BaseException:
-        try:
-            native.close()
-        except BaseException:
-            pass
-        raise
     return NativeTableCommit(native, is_batch=True), converted
 
 
-def native_commit_callback(table, callbacks):
-    """Translate the native notification into the existing Python context."""
-    from pypaimon.execution.native.read.file_scan import manifest_entries
-    from pypaimon.snapshot.snapshot import Snapshot
-    from pypaimon.write.commit_callback import CommitCallbackContext
+class _NativeCommitContext(CommitCallbackContext):
+    """All listeners share the same lazily converted notification."""
 
+    def __init__(self, table, context):
+        self._table = table
+        self._context = context
+        self.identifier = context.identifier
+
+    @property
+    def snapshot_id(self):
+        return self._context.snapshot_id
+
+    @cached_property
+    def snapshot(self):
+        from pypaimon.snapshot.snapshot import Snapshot
+        return JSON.from_json(self._context._snapshot_json(), Snapshot)
+
+    @cached_property
+    def commit_entries(self):
+        from pypaimon.execution.native.read.file_scan import manifest_entries
+        return manifest_entries(self._table, self._context.commit_entries)
+
+
+def native_commit_callback(table, callbacks):
     def notify(native_context):
-        entries = manifest_entries(table, native_context.commit_entries)
-        context = CommitCallbackContext(
-            JSON.from_json(native_context._snapshot_json(), Snapshot), entries, native_context.identifier)
+        context = _NativeCommitContext(table, native_context)
         for callback in callbacks:
             callback.call(context)
 

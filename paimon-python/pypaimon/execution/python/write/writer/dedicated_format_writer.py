@@ -34,8 +34,8 @@ from pypaimon.table.row.blob import (
     BlobConsumer,
     video_payload_descriptor,
 )
+from pypaimon.execution.common.row_input import inline_blob_value, require_columns, row_to_named_values
 from pypaimon.execution.python.write.row_utils import row_values_to_arrow_table
-from pypaimon.write.row_utils import inline_blob_value, require_columns, row_to_named_values
 from pypaimon.execution.python.write.writer.composite_data_writer import CompositeDataWriter
 from pypaimon.execution.python.write.writer.video_group import VideoGroupRollingPolicy
 
@@ -252,10 +252,11 @@ class DedicatedFormatWriter(CompositeDataWriter):
             self._roll_or_defer_for_video_group()
 
     def write_row(self, row):
+        self.write_named_row(row_to_named_values(row, self.table.table_schema.fields))
+
+    def write_named_row(self, values_by_name):
         self._require_finished_flush()
         try:
-            values_by_name = row_to_named_values(
-                row, self.table.table_schema.fields)
             required_columns = (
                 list(self.normal_column_names)
                 + list(self.blob_file_column_names)
@@ -278,10 +279,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
                         self._normal_row_value(field_name, normal_values[field_name])
                     )
                 normal_data = row_values_to_arrow_table(
-                    normal_values,
-                    self.table.table_schema.fields,
-                    self.normal_column_names,
-                ).to_batches()[0]
+                    self.table, normal_values, self.normal_column_names).to_batches()[0]
                 self._validate_inline_stored_fields_input(normal_data)
                 processed_normal = self._process_normal_data(normal_data)
                 if processed_normal is not None:
@@ -295,10 +293,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
 
             if self.vector_writer is not None and self.vector_write_columns:
                 vector_data = row_values_to_arrow_table(
-                    values_by_name,
-                    self.table.table_schema.fields,
-                    self.vector_write_columns,
-                ).to_batches()[0]
+                    self.table, values_by_name, self.vector_write_columns).to_batches()[0]
                 self.vector_writer.write(vector_data)
 
             self.record_count += 1

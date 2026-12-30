@@ -17,7 +17,6 @@
 
 from typing import Dict, List, Optional
 
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table import Table, sink
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
@@ -57,11 +56,10 @@ class TableCommit:
             commit_identifier: int = BATCH_COMMIT_IDENTIFIER,
             snapshot_properties: Optional[Dict[str, str]] = None):
         """Publish prepared messages while preserving files on any failure."""
+        from pypaimon.execution.common.commit import prepare_publication
         identifier = validate_commit_identifier(commit_identifier)
-        messages = messages_for_commit(self.table, commit_messages)
-        # Static overwrites can remove a partition even without new files.
-        if (isinstance(self, BatchTableCommit) and self.overwrite_partition is None and not messages
-                and self.table.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)):
+        messages = prepare_publication(self, commit_messages)
+        if messages is None:
             return
         # Publication may already have succeeded when commit raises. Never abort on error.
         execution, messages = self._prepare(messages)
@@ -151,9 +149,5 @@ class StreamTableCommit(TableCommit):
 
 
 def messages_for_commit(table, messages):
-    # Format committers must validate even empty messages before an overwrite
-    # can clear a partition.
-    from pypaimon.table.table import Table
-    if table._table_type_name == Table.FORMAT_TABLE:
-        return list(messages)
-    return [msg for msg in messages if not msg.is_empty()]
+    from pypaimon.execution.common.commit import messages_for_commit as prepare
+    return prepare(table, messages)

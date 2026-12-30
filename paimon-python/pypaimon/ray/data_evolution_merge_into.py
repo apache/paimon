@@ -40,7 +40,7 @@ from pypaimon.ray.data_evolution_merge_join import (
     distributed_update_apply,
     distributed_write_collect_msgs,
 )
-from pypaimon.write.merge_inputs import _normalize_on, _prepare_clauses, _validate_source_columns
+from pypaimon.execution.common.merge_inputs import _normalize_on, _prepare_clauses, _validate_source_columns
 from pypaimon.write.merge_types import OnSpec, WhenMatched, WhenNotMatched
 from pypaimon.write.update_validation import check_update_access
 from pypaimon.ray.partitioning import (

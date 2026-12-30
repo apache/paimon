@@ -71,7 +71,6 @@ class NativeTableCommit:
     def _register_callbacks(self, table, callbacks):
         if callbacks and not self._callbacks_registered:
             from pypaimon.execution.native.write.native_commit import native_commit_callback
-
             self._native_commit.add_commit_callback(native_commit_callback(table, callbacks))
             self._callbacks_registered = True
 
