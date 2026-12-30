@@ -294,9 +294,11 @@ public class AggregationFieldsTable implements ReadonlyTable {
                 }
             }
 
-            Multimap<String, String> function = extractFieldMultimap(options, Map.Entry::getValue);
+            Set<String> fields = new HashSet<>(schema.fieldNames());
+            Multimap<String, String> function =
+                    extractFieldMultimap(options, fields, Map.Entry::getValue);
             Multimap<String, String> functionOptions =
-                    extractFieldMultimap(options, Map.Entry::getKey);
+                    extractFieldMultimap(options, fields, Map.Entry::getKey);
             List<InternalRow> internalRows = new ArrayList<>();
 
             GenericRow genericRow;
@@ -318,12 +320,22 @@ public class AggregationFieldsTable implements ReadonlyTable {
     protected static Multimap<String, String> extractFieldMultimap(
             Map<String, String> inputMap,
             Function<Map.Entry<String, String>, String> contentSelector) {
+        return extractFieldMultimap(inputMap, Collections.emptySet(), contentSelector);
+    }
+
+    private static Multimap<String, String> extractFieldMultimap(
+            Map<String, String> inputMap,
+            Set<String> fields,
+            Function<Map.Entry<String, String>, String> contentSelector) {
         Multimap<String, String> fieldMultimap = ArrayListMultimap.create();
 
         for (Map.Entry<String, String> entry : inputMap.entrySet()) {
             String[] keys = entry.getKey().split("\\.");
             if (keys.length > 2 && keys[0].equals(CoreOptions.FIELDS_PREFIX)) {
-                String fieldKey = keys.length == 3 ? keys[1] : fieldName(entry.getKey(), keys[1]);
+                String fieldKey =
+                        keys.length == 3
+                                ? keys[1]
+                                : fieldName(entry.getKey(), keys[1], fields, inputMap);
                 String content = contentSelector.apply(entry);
                 fieldMultimap.put(fieldKey, content);
             }
@@ -331,14 +343,29 @@ public class AggregationFieldsTable implements ReadonlyTable {
         return fieldMultimap;
     }
 
-    private static String fieldName(String key, String firstSegment) {
+    private static String fieldName(
+            String key, String firstSegment, Set<String> fields, Map<String, String> options) {
         // Both the column name and the option (e.g. sum.fail-on-overflow) can contain dots.
         for (String suffix : AGGREGATION_OPTION_SUFFIXES) {
             if (key.endsWith(suffix)) {
-                return key.substring(
-                        CoreOptions.FIELDS_PREFIX.length() + 1, key.length() - suffix.length());
+                String column =
+                        key.substring(
+                                CoreOptions.FIELDS_PREFIX.length() + 1,
+                                key.length() - suffix.length());
+                // A dropped column can leave its own function and parameters behind.
+                if (fields.contains(column) || options.containsKey(aggregateFunctionKey(column))) {
+                    return column;
+                }
+
+                // Without a column or its declaration, this may be a custom aggregate option
+                // such as fields.price.my-collect.distinct. Keep its original grouping.
+                return firstSegment;
             }
         }
         return firstSegment;
+    }
+
+    private static String aggregateFunctionKey(String field) {
+        return CoreOptions.FIELDS_PREFIX + "." + field + "." + CoreOptions.AGG_FUNCTION;
     }
 }

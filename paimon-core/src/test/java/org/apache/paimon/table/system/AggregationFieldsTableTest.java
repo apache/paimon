@@ -31,6 +31,7 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.SchemaUtils;
 import org.apache.paimon.schema.TableSchema;
@@ -301,6 +302,73 @@ public class AggregationFieldsTableTest extends TableTestBase {
                         "fields.amount.usd.aggregate-function",
                         "fields.amount.usd.sum.fail-on-overflow");
         assertThat(rows.get(3).getString(3).toString()).isEqualTo("[]");
+    }
+
+    @Test
+    public void testNamespacedAggregateOption() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.STRING())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.price.aggregate-function", "custom")
+                        .option("fields.price.custom.inputs.distinct", "false")
+                        .option("fields.price.usd.distinct", "true")
+                        .option("fields.price.custom.distinct", "true")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).contains("custom", "true", "false");
+        assertThat(rows.get(1).getString(3).toString())
+                .contains(
+                        "fields.price.aggregate-function",
+                        "fields.price.custom.distinct",
+                        "fields.price.custom.inputs.distinct",
+                        "fields.price.usd.distinct");
+    }
+
+    @Test
+    public void testDefaultAggregateNamespace() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("price", DataTypes.STRING())
+                        .column("price.custom", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.default-aggregate-function", "custom")
+                        .option("fields.price.custom.inputs.distinct", "true")
+                        .option("fields.price.custom.distinct", "false")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).isEqualTo("[true]");
+        assertThat(rows.get(1).getString(3).toString())
+                .isEqualTo("[fields.price.custom.inputs.distinct]");
+        assertThat(rows.get(2).getString(2).toString()).isEqualTo("[false]");
+        assertThat(rows.get(2).getString(3).toString()).isEqualTo("[fields.price.custom.distinct]");
+    }
+
+    @Test
+    public void testDroppedColumnNamedAfterAggregate() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .column("amount.sum", DataTypes.INT())
+                        .primaryKey("id")
+                        .option("merge-engine", "aggregation")
+                        .option("fields.amount.aggregate-function", "sum")
+                        .option("fields.amount.sum.aggregate-function", "max")
+                        .option("fields.amount.sum.ignore-retract", "true")
+                        .build();
+        catalog.createTable(identifier("orders"), schema, false);
+        catalog.alterTable(identifier("orders"), SchemaChange.dropColumn("amount.sum"), false);
+        List<InternalRow> rows = read(catalog.getTable(identifier("orders$aggregation_fields")));
+        assertThat(rows.get(1).getString(2).toString()).isEqualTo("[sum]");
+        assertThat(rows.get(1).getString(3).toString())
+                .isEqualTo("[fields.amount.aggregate-function]");
     }
 
     @Test
