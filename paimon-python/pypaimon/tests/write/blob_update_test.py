@@ -543,6 +543,25 @@ def test_row_update_streams_blob_objects_without_materializing(tmp_path, kind):
     assert [row['payload'] for row in _read(table)] == [original[0], expected, original[2], original[3]]
 
 
+def test_one_live_blob_can_update_multiple_file_groups(tmp_path):
+    from pypaimon.tests.blob_table_test import _StreamingOnlyBlob
+
+    table, _ = _table(tmp_path)
+    ids = {row['id']: row['_ROW_ID'] for row in _read(table, projection=['id', '_ROW_ID'])}
+    fields = [table.field_dict['payload']]
+    value = _StreamingOnlyBlob(b'shared')
+    unused = _StreamingOnlyBlob(b'unused')
+    builder = table.new_batch_write_builder()
+    with _native_only():
+        updater = builder.new_update().new_update_by_row_id()
+        messages = updater.update_rows_columns(
+            [GenericRow([value], fields), GenericRow([unused], fields)],
+            [[ids[3], ids[0]], []], ['payload'])
+    assert value.opened and not unused.opened
+    _commit(builder, messages, False)
+    assert [row['payload'] for row in _read(table)] == [b'shared', None, b'', b'shared']
+
+
 def test_blob_row_failure_preserves_prepared_columns_and_can_retry(tmp_path):
     from pypaimon.tests.blob_table_test import _StreamingOnlyBlob
 

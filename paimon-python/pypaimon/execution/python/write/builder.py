@@ -66,11 +66,7 @@ def row_id_updater(table, commit_user, commit_identifier, precomputed):
     return TableUpdateByRowId(table, commit_user, commit_identifier, precomputed)
 
 
-def new_shard_updator(update, shard, count, stream):
-    return shard_update(update.table, update.projection, update.update_cols, update.commit_user, shard, count, None)
-
-
-def row_update(update, columns, commit_identifier):
+def row_update(update, commit_identifier):
     from pypaimon.execution.python.write.table_update import PythonTableUpdate
     return PythonTableUpdate(update, commit_identifier)
 
@@ -96,7 +92,7 @@ def row_id_delete(request, commit_identifier):
     return PythonTableUpdate(request, commit_identifier)
 
 
-def shard_update(table, projection, columns, commit_user, shard, count, plan):
+def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan):
     from pypaimon.execution.python.write.table_update import ShardTableUpdator
     _authorize_update(table)
     return ShardTableUpdator(table, projection, columns, commit_user, shard, count,

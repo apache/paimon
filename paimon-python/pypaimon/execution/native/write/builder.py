@@ -64,15 +64,9 @@ def row_id_updater(table, commit_user, commit_identifier, precomputed):
     return create_row_id_update_execution(table, commit_user, commit_identifier, precomputed)
 
 
-def new_shard_updator(update, shard, count, stream):
-    from pypaimon.execution.native.write.native_update import create_native_shard_updator
-    return prepare_native(create_native_shard_updator, update.table, update.commit_user,
-                          update.projection, update.update_cols, shard, count, stream=stream)
-
-
-def row_update(update, columns, commit_identifier):
+def row_update(update, commit_identifier):
     from pypaimon.execution.native.write.native_update import create_native_update
-    return prepare_native(create_native_update, update.table, update.commit_user, columns)
+    return prepare_native(create_native_update, update.table, update.commit_user, update.update_cols)
 
 
 def predicate_update(request, predicate, assignments, commit_identifier, read_columns):
@@ -90,10 +84,10 @@ def row_id_delete(request, commit_identifier):
     return prepare_native(create_native_delete, request.table, request.commit_user)
 
 
-def shard_update(table, projection, columns, commit_user, shard, count, plan):
+def shard_update(table, projection, columns, commit_user, shard, count, *, stream, plan):
     from pypaimon.execution.native.write.native_update import create_native_shard_updator
     return prepare_native(create_native_shard_updator, table, commit_user,
-                          projection, columns, shard, count, plan=plan)
+                          projection, columns, shard, count, stream=stream, plan=plan)
 
 
 def update_columns_by_row_id(operation, table, source, columns):

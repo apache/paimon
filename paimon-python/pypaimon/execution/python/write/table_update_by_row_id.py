@@ -43,7 +43,8 @@ from pypaimon.table.row.blob import Blob
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.special_fields import SpecialFields
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_input import RowIdUpdateInputMixin
+from pypaimon.write.row_input import row_update_values
+from pypaimon.write.row_utils import inline_blob_value, value_for_arrow
 from pypaimon.execution.python.write.file_store_write import FileStoreWrite
 from pypaimon.execution.python.write.row_id_file_index import RowIdFileIndex
 from pypaimon.execution.python.write.writer.blob_writer import BlobWriter
@@ -187,7 +188,7 @@ class _RowIdUpdateFileWriter:
         self._data_writer.close()
 
 
-class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
+class PythonTableUpdateByRowId:
     FIRST_ROW_ID_COLUMN = '_FIRST_ROW_ID'
 
     def __init__(
@@ -242,6 +243,42 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
             if col_name not in self.table.field_names:
                 raise ValueError(f"Column {col_name} not found in table schema")
 
+        return self._stage_columns(data, column_names)
+
+    def update_rows_columns(self, rows, row_ids_by_row, column_names):
+        values = row_update_values(self.table, rows, row_ids_by_row, column_names)
+        entries = [(row_id, row) for row, ids in zip(values, row_ids_by_row) for row_id in ids]
+        if not entries:
+            return []
+        entries.sort(key=lambda item: item[0])
+        column_names = list(dict.fromkeys(column_names))
+        arrays = [pa.array([row_id for row_id, _ in entries], type=pa.int64())]
+        fields = [pa.field(SpecialFields.ROW_ID.name, pa.int64())]
+        # Keep dedicated BLOB inputs live until their file group is written.
+        blobs = {}
+        descriptors = self.table.options.blob_descriptor_fields()
+        views = self.table.options.blob_view_fields()
+        for name in column_names:
+            if name not in self.table.field_dict:
+                raise ValueError(f"Column {name} not found in table schema")
+            if self._is_blob_column(name):
+                blobs[name] = [row[name] for _, row in entries]
+                continue
+            field = self.table.field_dict[name]
+            arrow_field = PyarrowFieldParser.from_paimon_field(field)
+            fields.append(arrow_field)
+            arrays.append(pa.array([
+                value_for_arrow(inline_blob_value(row[name], name in descriptors, name in views), field)
+                for _, row in entries
+            ], type=arrow_field.type))
+        return self._stage_columns(pa.Table.from_arrays(arrays, schema=pa.schema(fields)), column_names, blobs)
+
+    def _is_blob_column(self, name):
+        return (name not in self.table.options.blob_descriptor_fields()
+                and name not in self.table.options.blob_view_fields()
+                and is_blob_file_field(self.table.field_dict[name]))
+
+    def _stage_columns(self, data, column_names, blob_object_columns=None):
         data_with_first_row_id = self._calculate_first_row_id(data)
         first_row_ids = set(
             data_with_first_row_id[self.FIRST_ROW_ID_COLUMN].to_pylist()
@@ -257,17 +294,10 @@ class PythonTableUpdateByRowId(RowIdUpdateInputMixin):
                 "Input batches contain overlapping first_row_ids by column: "
                 f"{overlapping}"
             )
-        self._write_by_first_row_id(data_with_first_row_id, column_names)
+        self._write_by_first_row_id(data_with_first_row_id, column_names, blob_object_columns)
         for col_name in column_names:
             self._updated_first_row_ids_by_column.setdefault(
                 col_name, set()).update(first_row_ids)
-
-        return self.commit_messages
-
-    def _write_row_columns(self, update_data, column_names, blob_object_columns):
-        data_with_first_row_id = self._calculate_first_row_id(update_data)
-        self._write_by_first_row_id(
-            data_with_first_row_id, column_names, blob_object_columns)
 
         return self.commit_messages
 

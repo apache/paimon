@@ -127,13 +127,34 @@ class PythonTableUpdate:
         self._has_array = has_array
 
     def update_by_arrow_with_row_id(self, data):
-        context = self._context
-        columns = context.update_cols if context.update_cols is not None else [
-            name for name in data.column_names if name != SpecialFields.ROW_ID.name]
+        columns = self._columns_for_input(data)
+        if not data.num_rows:
+            return []
         return self._new_row_id_updater(self._commit_identifier).update_columns(data, columns)
 
     def update_by_arrow_batches_with_row_id(self, tables):
         return self._update_by_arrow_batches_with_row_id(tables, self._commit_identifier)
+
+    def _columns_for_input(self, table):
+        columns = self._context.update_cols
+        if columns is None:
+            columns = [name for name in table.column_names if name != SpecialFields.ROW_ID.name]
+        if not columns:
+            raise ValueError("column_names cannot be empty")
+        if SpecialFields.ROW_ID.name not in table.column_names:
+            raise ValueError(f"Input data must contain {SpecialFields.ROW_ID.name} column")
+        return columns
+
+    def _update_by_arrow_batches_with_row_id(
+            self, tables: Iterable[pa.Table], commit_identifier: int
+    ) -> List[CommitMessage]:
+        updater = None
+        for table in tables:
+            columns = self._columns_for_input(table)
+            if updater is None:
+                updater = self._new_row_id_updater(commit_identifier)
+            updater.update_columns(table, columns)
+        return [] if updater is None else updater.commit_messages
 
     def delete_by_row_id(self, row_ids):
         return self._delete_rows_with_python(row_ids)
@@ -172,26 +193,6 @@ class PythonTableUpdate:
         if matched.num_rows == 0:
             return []
         return matched[SpecialFields.ROW_ID.name].to_pylist()
-
-    def _update_by_arrow_batches_with_row_id(
-            self, tables: Iterable[pa.Table], commit_identifier: int
-    ) -> List[CommitMessage]:
-        context = self._context
-        updater = None
-        try:
-            for table in tables:
-                cols = context.update_cols if context.update_cols is not None else [
-                    c for c in table.column_names
-                    if c != SpecialFields.ROW_ID.name
-                ]
-                if updater is None:
-                    updater = self._new_row_id_updater(commit_identifier)
-                updater.update_columns(table, cols)
-            return [] if updater is None else updater.commit_messages
-        except Exception:
-            # Never delete files from CommitMessage on failure.
-            # A commit can succeed even when its response raises an exception.
-            raise
 
     @staticmethod
     def _predicate_update_file_groups(splits):

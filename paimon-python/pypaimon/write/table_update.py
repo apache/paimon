@@ -28,8 +28,7 @@ from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.table.table import Table
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.row_input import RowIdInput, normalize_row_ids
-from pypaimon.table.special_fields import SpecialFields
+from pypaimon.write.row_input import RowIdInput
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 from pypaimon.write.table_upsert_by_key import TableUpsertByKey
@@ -68,26 +67,12 @@ class TableUpdate:
 
     def new_shard_updator(self, shard_num: int, total_shard_count: int):
         """Create a shard updater for scan and rewrite style updates."""
-        if total_shard_count <= 0 or shard_num < 0 or shard_num >= total_shard_count:
-            raise ValueError('Shard index must be smaller than a positive shard count')
-        if self.update_cols == []:
-            raise ValueError('Shard update columns must not be empty')
-        return self.table._write.new_shard_updator(
-            self, shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate))
+        return create_shard_update_execution(
+            self.table, self.projection, self.update_cols, self.commit_user,
+            shard_num, total_shard_count, stream=isinstance(self, StreamTableUpdate))
 
     def _update_by_arrow_with_row_id(self, table: pa.Table, commit_identifier: int) -> List[CommitMessage]:
-        cols = self.update_cols if self.update_cols is not None else [
-            c for c in table.column_names if c != SpecialFields.ROW_ID.name]
-        if not cols:
-            raise ValueError("column_names cannot be empty")
-        if SpecialFields.ROW_ID.name not in table.column_names:
-            raise ValueError(f"Input data must contain {SpecialFields.ROW_ID.name} column")
-        if not table.num_rows:
-            return []
-        return self._row_update(cols, commit_identifier).update_by_arrow_with_row_id(table)
-
-    def _row_update(self, columns, commit_identifier):
-        return self.table._write.row_update(self, columns, commit_identifier)
+        return self.table._write.row_update(self, commit_identifier).update_by_arrow_with_row_id(table)
 
     def _upsert_by_key(self, data, upsert_keys: List[str], commit_identifier: int) -> List[CommitMessage]:
         return TableUpsertByKey(self.table, self.commit_user, commit_identifier).upsert(
@@ -117,7 +102,6 @@ class TableUpdate:
         return operation.delete()
 
     def _delete_by_row_id(self, row_ids: RowIdInput, commit_identifier: int) -> List[CommitMessage]:
-        row_ids = normalize_row_ids(row_ids)
         operation = self.table._write.row_id_delete(self, commit_identifier)
         return operation.delete_by_row_id(row_ids)
 
@@ -143,7 +127,8 @@ class BatchTableUpdate(TableUpdate):
         file groups. Conflicting overlap is rejected. Files staged by earlier
         batches are retained if a later batch fails.
         """
-        return self._row_update(self.update_cols, BATCH_COMMIT_IDENTIFIER).update_by_arrow_batches_with_row_id(tables)
+        operation = self.table._write.row_update(self, BATCH_COMMIT_IDENTIFIER)
+        return operation.update_by_arrow_batches_with_row_id(tables)
 
     def upsert_by_key(self, rows, upsert_keys: List[str]) -> List[CommitMessage]:
         """Upsert an Arrow table or rows into an append-only table by key."""
@@ -177,11 +162,6 @@ class BatchTableUpdate(TableUpdate):
     def delete_by_row_id(self, row_ids: RowIdInput) -> List[CommitMessage]:
         """Delete sequence or integer Arrow ``_ROW_ID`` values using deletion vectors."""
         return self._delete_by_row_id(row_ids, BATCH_COMMIT_IDENTIFIER)
-
-    def _delete_by_row_id(
-            self, row_ids: RowIdInput, commit_identifier: int
-    ) -> List[CommitMessage]:
-        return super()._delete_by_row_id(row_ids, commit_identifier)
 
     def merge_into(
             self,
@@ -293,10 +273,6 @@ class ShardTableUpdator:
 
     def __init__(self, table, projection: Optional[List[str]],
                  write_cols: List[str], commit_user, shard_num: int, total_shard_count: int):
-        if total_shard_count <= 0 or shard_num < 0 or shard_num >= total_shard_count:
-            raise ValueError('Shard index must be smaller than a positive shard count')
-        if write_cols == []:
-            raise ValueError('Shard update columns must not be empty')
         self._execution = create_shard_update_execution(
             table, projection, write_cols, commit_user, shard_num, total_shard_count)
 
@@ -317,6 +293,12 @@ class ShardTableUpdator:
         return self._execution.update_by_arrow_batch(data)
 
 
-def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *, plan=None):
-    """Select the direct shard constructor's backend before capturing files."""
-    return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count, plan)
+def create_shard_update_execution(table, projection, columns, commit_user, shard, shard_count, *,
+                                  stream=False, plan=None):
+    """Validate builder, direct and worker requests before capturing files."""
+    if not 0 <= shard < shard_count:
+        raise ValueError('Shard index must be smaller than a positive shard count')
+    if columns == []:
+        raise ValueError('Shard update columns must not be empty')
+    return table._write.shard_update(table, projection, columns, commit_user, shard, shard_count,
+                                     stream=stream, plan=plan)

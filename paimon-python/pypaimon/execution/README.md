@@ -367,6 +367,13 @@ persisted explicitly or after the caller resumes a yielded plan. Cancelling a
 yielded plan preserves its unacknowledged consumer position. Snapshot gaps must
 preserve the configured changelog sequence.
 
+Incremental row-ID updates share the same captured file groups and overlap
+checks across Arrow and row inputs. The public API keeps one set of named
+values per source row. Python execution expands and sorts the target IDs
+and separates live BLOB values. Native passes the rows and their ID groups
+to Rust, which encodes selected columns and orders matches within each file.
+Arrow delete inputs reach Rust with their original integer types and chunks.
+
 Both shard updaters expose `arrow_reader()`, `update_by_arrow_batch(data)`,
 `prepare_commit()` and `close()`. They track actual visible row IDs, require a
 complete read/update cycle before preparation and preserve prepared files when

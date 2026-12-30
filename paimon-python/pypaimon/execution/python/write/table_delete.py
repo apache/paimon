@@ -104,21 +104,11 @@ class PythonTableDeleteByRowId:
 
     @staticmethod
     def _deduplicate_row_ids(row_ids: Sequence[int]) -> List[int]:
+        from pypaimon.write.row_input import normalize_row_ids
+        row_ids = normalize_row_ids(row_ids)
         if isinstance(row_ids, (pa.Array, pa.ChunkedArray)):
-            from pypaimon.write.row_input import normalize_row_ids
-            # Python's bitmap writer needs Python integers. Native retains
-            # the Arrow buffers through the SDK and never enters this path.
-            row_ids = normalize_row_ids(row_ids).to_pylist()
-        result = []
-        seen = set()
-        for row_id in row_ids:
-            if row_id is None:
-                raise ValueError("_ROW_ID value must not be null.")
-            row_id = int(row_id)
-            if row_id not in seen:
-                result.append(row_id)
-                seen.add(row_id)
-        return result
+            row_ids = row_ids.to_pylist()
+        return list(dict.fromkeys(row_ids))
 
     def _load_anchor_ranges(self) -> Tuple[int, List[_AnchorRange]]:
         if self._plan is None:
