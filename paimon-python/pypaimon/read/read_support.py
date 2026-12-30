@@ -25,13 +25,6 @@ import pyarrow
 from pypaimon.read.constants import ROW_KIND_COLUMN
 
 
-def read_row_ids(read, index, row_ids, id_column, *, blob_parallelism=None, exact=False):
-    """Read the selected rows once and map their positions back to the request."""
-    requested = pyarrow.array(row_ids, type=pyarrow.int64())
-    data = read.to_arrow(index.select(requested, exact=exact), blob_parallelism=blob_parallelism)
-    return data, index.take_indices(data.column(id_column), requested)
-
-
 def _add_row_kind_to_schema(schema: pyarrow.Schema, column_name=ROW_KIND_COLUMN) -> pyarrow.Schema:
     """Prepend the row-kind transport column, normally named _row_kind."""
     row_kind_field = pyarrow.field(column_name, pyarrow.string())
@@ -78,13 +71,6 @@ def _resolve_blob_parallelism(runtime: Optional[int]) -> int:
     if runtime < 1:
         raise ValueError(f"blob_parallelism must be >= 1, got {runtime}")
     return runtime
-
-
-def _cap_blob_parallelism(cls, workers: int, blob_parallelism: int) -> int:
-    """Reduce per-split concurrency toward the budget, keeping at least one."""
-    if blob_parallelism <= 1 or workers * blob_parallelism <= cls._MAX_TOTAL_BLOB_WORKERS:
-        return blob_parallelism
-    return max(1, cls._MAX_TOTAL_BLOB_WORKERS // workers)
 
 
 def convert_rows_to_arrow_batch(row_tuples: List[tuple], schema: pyarrow.Schema) -> pyarrow.RecordBatch:

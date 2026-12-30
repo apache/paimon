@@ -23,7 +23,7 @@ import pytest
 
 from pypaimon.tests.table_utils import python_table
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.index.index_file_handler import IndexFileHandler
 from pypaimon.execution.native.write.native_commit import from_native_commit_messages
 from pypaimon.execution.native.write.native_write import NativeTableWrite

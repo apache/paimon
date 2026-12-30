@@ -67,7 +67,7 @@ def create_global_index(
         commit.commit(messages)
     finally:
         commit.close()
-    return sum(len(message.index_adds) for message in messages)
+    return sum(message._added_index_count() for message in messages)
 
 
 class GlobalIndexBuilder(IndexRequest):

@@ -18,7 +18,7 @@
 import bisect
 import struct
 
-from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.uri_reader import UriReader
 from pypaimon.table.row.blob import Blob, VideoFrameDescriptor
 from pypaimon.table.row.generic_row import GenericRow

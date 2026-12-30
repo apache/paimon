@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import json
 import sys
 from types import ModuleType
 from unittest.mock import Mock, patch
@@ -26,8 +27,8 @@ from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.read.table_read import TableRead
 from pypaimon.execution.native.read.table_read import NativeTableRead
-from pypaimon.read.read_type import (
-    OutputProjection, extract_array, project_read_type, reader_adapter)
+from pypaimon.execution.python.read.projection import extract_array, reader_adapter
+from pypaimon.read.read_type import OutputProjection, project_read_type
 from pypaimon.read.variant_read_type import with_variant_extractions
 from pypaimon.schema.data_types import AtomicType, DataField, MapType, RowType
 
@@ -42,14 +43,12 @@ def _table_read(limit=None):
     read._reader_type = NativeTableRead
     read.table = Mock()
     read.table.is_primary_key_table = False
-    read.table.options.read_batch_size.return_value = 1024
+    read.table.options.get.side_effect = CoreOptions.from_dict({}).get
     read.table.options.sequence_field.return_value = []
     read.table.options.file_format.return_value = 'parquet'
-    read.table.options.data_file_path_directory.return_value = None
     read.table.options.blob_as_descriptor.return_value = False
     read.table.options.blob_descriptor_fields.return_value = set()
     read.table.options.blob_view_fields.return_value = set()
-    read.table.options.blob_view_resolve_enabled.return_value = True
     read.table.options.data_evolution_enabled.return_value = False
     read.predicate = None
     read.read_type = [DataField(0, 'id', AtomicType('INT'))]
@@ -97,7 +96,7 @@ def test_extract_array_skips_mask_for_valid_parent():
     ], type=pa.struct([('value', pa.int32())]))
     batch = pa.record_batch([parent.slice(1)], names=['payload'])
 
-    with patch('pypaimon.read.read_type.pc.is_null',
+    with patch('pypaimon.execution.python.read.projection.pc.is_null',
                side_effect=AssertionError('unneeded parent null mask')):
         assert extract_array(batch, ['payload', 'value']).to_pylist() == [None, 3]
 
@@ -296,6 +295,7 @@ def test_read_flattens_nested_rows_and_map_keys_with_parent_nulls():
 
 def test_read_preserves_physical_row_kinds():
     read = _table_read()
+    read.read_type = list(read.table.fields)
     read.include_row_kind = True
     split = _Split()
     split._native_split = object()
@@ -439,10 +439,12 @@ def test_read_transports_explicit_order_without_opening_groups(ordered):
 
 
 @pytest.mark.parametrize('ordered', [None, False, True])
-def test_read_bridge_transports_current_ordered_api(ordered):
+@pytest.mark.parametrize('nullable', [False, True])
+def test_read_bridge_transports_current_ordered_api(ordered, nullable):
     from pypaimon.execution.native.read import table_read as native
 
     read = _table_read(limit=2)
+    read.table.fields[0].type.nullable = nullable
     splits = [object(), object()]
     builder = Mock()
     reader = builder.new_read.return_value
@@ -454,7 +456,12 @@ def test_read_bridge_transports_current_ordered_api(ordered):
     assert result is reader.read_arrow.return_value
     result.project.assert_not_called()
     builder.with_limit.assert_called_once_with(2)
-    builder.with_read_type.assert_called_once()
+    if nullable:
+        builder.with_read_type.assert_not_called()
+    else:
+        builder.with_read_type.assert_called_once()
+        assert json.loads(builder.with_read_type.call_args.args[0])['fields'][0]['type'] == 'INT'
+        assert not read.table.fields[0].type.nullable
     reader.read_arrow.assert_called_once_with(splits, parallelism=2, ordered=bool(ordered))
 
 

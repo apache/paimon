@@ -15,55 +15,23 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from datetime import datetime
-from typing import Dict, List, Optional, Set, Union
+"""Field references and index binding for public predicates."""
 
-from pypaimon.common.predicate import ARRAY_METHODS, Predicate
+from typing import Dict, List, Optional, Set
+
+from pypaimon.common.predicate import Predicate
 from pypaimon.common.predicate_builder import PredicateBuilder
 from pypaimon.schema.data_types import DataField
 
-_UNSAFE_ARROW_FILTER_METHODS = frozenset([
-    'startsWith',
-    'endsWith',
-    'contains',
-    'like',
-    'notLike',
-    'isNaN',
-]) | ARRAY_METHODS
 
-# Large boolean trees can overflow or crash native Dataset scanners even when
-# balanced. Keep complex predicates on Paimon's exact row-filter path instead.
-_MAX_ARROW_FILTER_LEAVES = 256
-
-
-def extract_partition_spec_from_predicate(
-    predicate: Predicate, partition_keys: List[str]
-) -> Optional[Dict[str, Union[str, datetime]]]:
-    if not predicate or not partition_keys:
+def trim_and_transform_predicate(predicate, keys):
+    """Bind by name, including predicates already built against the key layout."""
+    if not keys:
         return None
-    parts = _split_and(predicate)
-    spec: Dict[str, Union[str, datetime]] = {}
-    for p in parts:
-        if p.method != "equal" or p.field is None or p.literals is None or len(p.literals) != 1:
-            continue
-        if p.field in partition_keys:
-            value = p.literals[0]
-            spec[p.field] = value if isinstance(value, datetime) and value.tzinfo is None else str(value)
-    if set(spec.keys()) == set(partition_keys):
-        return spec
-    return None
-
-
-def trim_and_transform_predicate(input_predicate: Predicate, all_fields: List[str], trimmed_keys: List[str]):
-    if not trimmed_keys:
+    trimmed = trim_predicate_by_fields(predicate, keys)
+    if trimmed is None:
         return None
-    new_predicate = trim_predicate_by_fields(input_predicate, trimmed_keys)
-    part_to_index = {element: idx for idx, element in enumerate(trimmed_keys)}
-    mapping: Dict[int, int] = {
-        i: part_to_index.get(all_fields[i], -1)
-        for i in range(len(all_fields))
-    }
-    return _change_index(new_predicate, mapping)
+    return bind_predicate_indices(trimmed, {name: i for i, name in enumerate(keys)})
 
 
 def trim_predicate_by_fields(input_predicate: Predicate, trimmed_keys: List[str]):
@@ -71,7 +39,7 @@ def trim_predicate_by_fields(input_predicate: Predicate, trimmed_keys: List[str]
         return None
 
     predicates: list[Predicate] = _split_and(input_predicate)
-    predicates = [element for element in predicates if _get_all_fields(element).issubset(trimmed_keys)]
+    predicates = [element for element in predicates if predicate_field_names(element).issubset(trimmed_keys)]
     return PredicateBuilder.and_predicates(predicates)
 
 
@@ -130,18 +98,6 @@ def bind_predicate_indices(input_predicate: Predicate, name_to_pos: Dict[str, in
     return result[0]
 
 
-def _change_index(input_predicate: Predicate, mapping: Dict[int, int]):
-    if input_predicate is None or input_predicate.constant_value() is not None:
-        return input_predicate
-
-    if input_predicate.method == 'and' or input_predicate.method == 'or':
-        predicates: list[Predicate] = input_predicate.literals
-        new_predicates = [_change_index(element, mapping) for element in predicates]
-        return input_predicate.new_literals(new_predicates)
-
-    return input_predicate.new_index(mapping[input_predicate.index])
-
-
 def predicate_field_names(predicate: Predicate) -> Set[str]:
     """Return all column names referenced by predicate leaves."""
     involved_fields = set()
@@ -195,102 +151,3 @@ def predicate_matches_physical_names(predicate: Optional[Predicate]) -> bool:
     if predicate.method in ('and', 'or'):
         return all(predicate_matches_physical_names(child) for child in predicate.literals or [])
     return not predicate.field_path or predicate.field_path == [predicate.field]
-
-
-def _get_all_fields(predicate: Predicate) -> Set[str]:
-    return predicate_field_names(predicate)
-
-
-def has_array_predicate(predicate):
-    if predicate is None:
-        return False
-    if predicate.method in ('and', 'or'):
-        return any(has_array_predicate(child) for child in predicate.literals)
-    return predicate.method in ARRAY_METHODS
-
-
-def predicate_supports_arrow_filter(predicate: Optional[Predicate]) -> bool:
-    """Whether ``predicate.to_arrow()`` is safe for batch filtering.
-
-    PyArrow 6 accepts dataset expressions for comparisons, null checks, and
-    isin, but string match compute functions do not accept dataset expressions.
-    Predicate.to_arrow() currently falls back to a truthy expression or None for
-    those methods, which is safe for file pruning but not for final row filters.
-    NOT LIKE and IS_NAN are evaluated by the row reader.
-    """
-    if predicate is None:
-        return True
-
-    leaves = 0
-    pending = [predicate]
-    while pending:
-        current = pending.pop()
-        if current.method == 'and' or current.method == 'or':
-            pending.extend(current.literals or [])
-            continue
-        if current.method in _UNSAFE_ARROW_FILTER_METHODS:
-            return False
-        leaves += 1
-        if leaves > _MAX_ARROW_FILTER_LEAVES:
-            return False
-    return True
-
-
-def remove_row_id_filter(predicate: Predicate) -> Optional[Predicate]:
-    from pypaimon.table.special_fields import SpecialFields
-
-    if not predicate:
-        return None
-    if predicate.field == SpecialFields.ROW_ID.name:
-        return None
-    if predicate.method == "and":
-        parts = _split_and(predicate)
-        non_row_id = [
-            p for p in parts
-            if _get_all_fields(p) != {SpecialFields.ROW_ID.name}
-        ]
-        if not non_row_id:
-            return None
-        filtered = []
-        for p in non_row_id:
-            r = remove_row_id_filter(p)
-            if r is None:
-                return None
-            filtered.append(r)
-        return PredicateBuilder.and_predicates(filtered)
-    if predicate.method == "or":
-        fields = _get_all_fields(predicate)
-        if (
-            SpecialFields.ROW_ID.name in fields
-            and fields != {SpecialFields.ROW_ID.name}
-        ):
-            return predicate
-        new_children = []
-        for c in predicate.literals or []:
-            r = remove_row_id_filter(c)
-            if r is not None:
-                new_children.append(r)
-        if not new_children:
-            return None
-        if len(new_children) == 1:
-            return new_children[0]
-        return PredicateBuilder.or_predicates(new_children)
-    return predicate
-
-
-def exclude_predicate_with_fields(predicate: Optional[Predicate], fields: Set[str]) -> Optional[Predicate]:
-    """Drop predicate parts referencing any of ``fields`` (mirrors Java
-    PredicateBuilder.excludePredicateWithFields)."""
-    if not predicate or not fields:
-        return predicate
-    if predicate.method == "and":
-        kept = []
-        for p in _split_and(predicate):
-            r = exclude_predicate_with_fields(p, fields)
-            if r is not None:
-                kept.append(r)
-        return PredicateBuilder.and_predicates(kept) if kept else None
-    # leaf or OR: drop the whole thing if it touches any field (OR isn't split apart)
-    if _get_all_fields(predicate) & fields:
-        return None
-    return predicate

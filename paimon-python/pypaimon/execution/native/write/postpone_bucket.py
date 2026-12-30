@@ -54,16 +54,6 @@ class NativePostponeBucketPlanner:
     def __init__(self, table, known_num_buckets=None):
         self.table = table
         self._planner = None
-        # Preserve the attributes exposed by the existing public planner.
-        options = table.options
-        self.default_bucket_num = options.postpone_default_bucket_num()
-        self.target_row_num_per_bucket = None
-        self.target_size_per_bucket = None
-        if self.default_bucket_num is None:
-            self.max_num_buckets = options.postpone_batch_write_fixed_bucket_max_parallelism()
-            self.target_row_num_per_bucket = options.postpone_target_row_num_per_bucket()
-            if self.target_row_num_per_bucket is None:
-                self.target_size_per_bucket = options.postpone_target_size_per_bucket()
         native_table = _native_table(table)
         if known_num_buckets is None:
             known_num_buckets = self._load_bucket_metadata(table, native_table)

@@ -22,6 +22,11 @@ from pypaimon.read.split import Split
 from pypaimon.read.scan_stats import ScanStats
 
 
+def resolve_read_input(splits):
+    """Keep captured plans lazy and pass explicit splits through unchanged."""
+    return splits._read_input() if isinstance(splits, Plan) else splits
+
+
 @dataclass(eq=False)
 class Plan:
     """A scan result whose public splits may be materialized on first access."""
@@ -35,6 +40,22 @@ class Plan:
         if type(self) is not type(other):
             return NotImplemented
         return self.snapshot_id == other.snapshot_id and self.splits() == other.splits()
+
+    def _captured_plan(self):
+        """The public list takes precedence once the caller can mutate it."""
+        if callable(self._splits):
+            capture = getattr(self._splits, "captured_plan", None)
+            if capture is not None:
+                return capture(self.snapshot_id)
+
+    def _read_input(self):
+        captured = self._captured_plan()
+        return captured if captured is not None else self.splits()
+
+    def _explain_splits(self):
+        if self._captured_plan() is not None:
+            return self._splits.explain_splits()
+        return self.splits()
 
     def _row_id_input(self, table):
         # A captured plan is usable until the mutable list escapes. Restricted
@@ -65,12 +86,18 @@ class Plan:
         # Keep the actual planning work while describing the returned splits.
         if self._scan_stats is None or self._scan_stats.planning_counters is None:
             return
-        files, data_bytes = 0, 0
-        splits = self.splits()
-        for split in splits:
-            for file in split.files:
-                files += 1
-                data_bytes += max(0, file.file_size)
+        splits = self._captured_plan()
+        if splits is not None:
+            # Core refreshes the output counters when selecting row IDs.
+            stats = splits.stats()
+            files, data_bytes = stats.final_files, stats.planned_data_file_bytes
+        else:
+            files, data_bytes = 0, 0
+            splits = self.splits()
+            for split in splits:
+                for file in split.files:
+                    files += 1
+                    data_bytes += max(0, file.file_size)
         counters = self._scan_stats.planning_counters
         counters.update(final_splits=len(splits), splits_after_limit=len(splits),
                         final_files=files, planned_data_file_bytes=min(data_bytes, 2 ** 64 - 1))

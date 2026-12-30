@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common.external_path_provider import IndexPathProvider
 from pypaimon.execution.python.rest.api_response import GetTableSnapshotResponse
 from pypaimon.globalindex.create_global_index import GlobalIndexBuilder
 from pypaimon.execution.python.globalindex.create_global_index import PythonGlobalIndexBuilder
@@ -155,7 +156,7 @@ def test_invalid_parallelism_fails_before_output_creation(rest_catalog, kind, op
     with pytest.raises(Exception, match='parallelism|integer|invalid literal'):
         _build(table, kind, {PARALLELISM: value} if option_source == 'build' else None)
     assert table.snapshot_manager().get_latest_snapshot().id == 1
-    root = table.path_factory().global_index_path_factory().global_index_root_path()
+    root = IndexPathProvider(table).root
     assert not table.file_io.exists(root) or table.file_io.list_status(root) == []
 
 
@@ -174,7 +175,7 @@ def test_failed_parallel_preparation_retains_previous_caller_outputs(rest_catalo
     assert table.snapshot_manager().get_latest_snapshot().id == before
     assert indexes._files(table) == []
     assert all(table.file_io.exists(indexes._path(table, file)) for file in handed_off)
-    directory = root if external else table.path_factory().global_index_path_factory().global_index_root_path()
+    directory = root if external else IndexPathProvider(table).root
     assert len(table.file_io.list_status(directory)) == len(handed_off)
 
 

@@ -33,7 +33,7 @@ from pypaimon.execution.python.read.reader.concat_batch_reader import (
     DataEvolutionMergeReader,
     MergeAllBatchReader,
 )
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.sliced_split import SlicedSplit
 from pypaimon.read.split import DataSplit
 from pypaimon.execution.python.read.split_read import (
@@ -46,7 +46,7 @@ from pypaimon.table.row.blob import Blob, BlobData
 from pypaimon.table.row.generic_row import GenericRow
 from pypaimon.table.source.deletion_file import DeletionFile
 from pypaimon.utils.range import Range
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
+from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
 
 
 class _OneBatchReader(RecordBatchReader):

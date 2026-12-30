@@ -22,9 +22,9 @@ import pyarrow as pa
 
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.utils.data_evolution_utils import retrieve_anchor_file
+from pypaimon.execution.python.utils.data_evolution_utils import retrieve_anchor_file
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 
 
 def _file_groups(split):
@@ -181,6 +181,12 @@ class PythonRowIdPlan:
             else:
                 splits.append(IndexedSplit(split, ranges))
         return self.plan._with_splits(splits)
+
+    def for_first_row_id(self, first_row_id):
+        index = int(self._starts.searchsorted(first_row_id))
+        if index == len(self) or self._starts[index] != first_row_id:
+            raise KeyError(first_row_id)
+        return self.for_group(index)
 
     def for_group(self, index):
         group = self.groups[index]

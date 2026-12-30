@@ -216,7 +216,7 @@ class LimitPushdownTest(unittest.TestCase):
         """Verify that RawFileSplitRead.create_reader() returns a
         LimitedRecordBatchReader (inherits RecordBatchReader) when limit
         is set, so the arrow-batch read path is taken."""
-        from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
         from pypaimon.execution.python.read.reader.limited_record_reader import (LimitedRecordBatchReader)
 
         table = self._create_ao_table('limit_ao_split_read')

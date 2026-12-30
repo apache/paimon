@@ -52,6 +52,31 @@ def table(tmp_path):
     return _write_table(tmp_path, pa.table({"id": [1]}))
 
 
+def test_manifest_paths_preserve_logical_uri_without_rebuilding_bucket_paths(tmp_path):
+    table = _write_table(tmp_path.as_uri(), pa.table({"pt": ["a/b"], "id": [1]}), partition_keys=["pt"])
+    entry, = table.manifest_file_reader().read_snapshot(table.latest_snapshot())
+    metadata = table.metadata_reader()
+    with patch.object(metadata, "path_factory", side_effect=AssertionError("Path already resolved")):
+        logical = metadata.data_file_path(entry)
+    assert logical.startswith("file:")
+    assert "/pt=a%2Fb/bucket-0/" in logical
+    assert entry.file.physical_path().startswith(str(tmp_path))
+    assert table.file_io.exists(entry.file.file_path)
+    with table.file_io.new_input_stream(entry.file.file_path) as stream:
+        assert stream.read(4) == b"PAR1"
+
+
+def test_default_reader_does_not_serialize_a_full_projection(table):
+    from pypaimon.execution.native.read import builder
+    with patch.object(builder, "runtime_read_type", wraps=builder.runtime_read_type) as convert:
+        read = table.new_read_builder()
+        assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+        convert.assert_not_called()
+        read.with_read_type(list(table.fields))
+        assert read.new_read().to_arrow(read.new_scan().plan()).to_pylist() == [{"id": 1}]
+        convert.assert_called_once()
+
+
 def test_dropping_value_stats_preserves_readable_key_stats(tmp_path):
     data = pa.table({"pt": ["p", "p"], "id": [10, 20], "v": [1, 2]})
     table = _write_table(tmp_path, data, partition_keys=["pt"], primary_keys=["pt", "id"], options={"bucket": "1"})
@@ -173,6 +198,68 @@ def test_tag_manager_keeps_the_supplied_snapshot_across_branches(tmp_path):
     assert tags.get("replaced").trim_to_snapshot() == source
 
 
+def test_explain_expands_splits_only_for_details(tmp_path):
+    from pypaimon.execution.python.read.explain import summarize_splits
+
+    table = _write_table(tmp_path, pa.table({"id": [10, 20, 30]}))
+    builder = table.new_read_builder()
+    with patch('pypaimon.execution.native.read.split_adapter.from_native_split',
+               side_effect=AssertionError("materialized Python splits")):
+        result = builder.explain()
+    expected = summarize_splits(builder.new_scan().plan().splits())
+    verbose = builder.explain(verbose=True)
+    for field, value in expected.items():
+        assert getattr(result, field) == getattr(verbose, field) == value
+    assert result.splits is None
+    assert verbose.splits[0].data_files
+
+
+def test_format_explain_details_keep_unknown_row_counts(tmp_path):
+    table = _write_table(tmp_path, pa.table({"pt": ["a", "b"], "id": [1, 2]}),
+                         partition_keys=["pt"], options={"type": "format-table", "file.format": "parquet"})
+    result = table.new_read_builder().explain(verbose=True)
+    assert result.file_count == sum(s.file_count for s in result.splits) == 2
+    assert result.estimated_merged_row_count is None
+    assert result.estimated_row_count is None
+    assert table.new_read_builder().explain().estimated_row_count is None
+    assert "Estimated rows: unknown" in " ".join(str(result).split())
+    assert sorted(s.partition["pt"] for s in result.splits) == ["a", "b"]
+    assert all(s.merged_row_count is None and len(s.file_paths) == 1 for s in result.splits)
+
+
+def test_torch_prefetch_uses_one_ordered_reader_with_a_shared_limit(tmp_path):
+    pytest.importorskip('torch')
+    from pypaimon.execution.native.read.table_read import NativeTableRead
+    from pypaimon.read.datasource.torch_dataset import TorchIterDataset
+
+    table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40], "pt": [1, 2, 3, 4]}),
+                         partition_keys=["pt"])
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    expected = builder.new_read().to_arrow(plan)["id"].to_pylist()[:2]
+    reader = builder.with_limit(2).new_read()
+    dataset = reader.to_torch(plan, streaming=True, prefetch_concurrency=3)
+    read_batches = NativeTableRead.read_batches
+    with patch.object(TorchIterDataset, '_iter_rows', side_effect=AssertionError("Python prefetch")), \
+            patch.object(NativeTableRead, 'read_batches', autospec=True, side_effect=read_batches) as read:
+        assert [row['id'] for row in dataset] == expected
+        read.assert_called_once()
+        assert read.call_args[1] == {'parallelism': 3, 'ordered': True}
+
+
+def test_unsorted_and_overlapping_row_ranges_are_frozen_at_selection(tmp_path):
+    from pypaimon.utils.range import Range
+
+    table = _write_table(tmp_path, pa.table({"id": [10, 20, 30, 40, 50]}), options={
+        "data-evolution.enabled": "true", "row-tracking.enabled": "true", "bucket": "-1"})
+    builder = table.new_read_builder()
+    ranges = [Range(3, 3), Range(1, 2), Range(0, 1)]
+    scan = builder.new_scan().with_row_ranges(ranges)
+    ranges.clear()
+    assert builder.new_read().to_arrow(scan.plan())["id"].to_pylist() == [10, 20, 30, 40]
+    assert not builder.new_scan().with_row_ranges([]).plan().splits()
+
+
 def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     import pickle
 
@@ -201,12 +288,13 @@ def test_changed_row_ranges_apply_to_reads_and_pickled_plans(tmp_path):
     assert index.take([0]).equals(pa.array([1]))
     with patch('pypaimon.execution.native.read.split_adapter.read_split',
                side_effect=AssertionError("converted already selected native splits")):
-        assert reader.to_arrow(index.select(index.take([0])))["id"].to_pylist() == [20]
+        indexed_read = builder.with_projection(["id", "_ROW_ID"]).new_read()
+        assert index.read(indexed_read, index.take([0])).to_pylist() == [{"id": 20, "_ROW_ID": 1}]
 
 
 def test_snapshot_publication_uses_the_table_branch_and_rejects_pinned_reads(table):
     snapshot = table.latest_snapshot()
-    with patch('pypaimon.catalog.catalog_environment.CatalogEnvironment.snapshot_commit',
+    with patch('pypaimon.execution.python.catalog.catalog_environment.CatalogEnvironment.snapshot_commit',
                side_effect=AssertionError("Python publisher")):
         with table.new_snapshot_commit() as publisher:
             assert not publisher.commit(None, snapshot, [])
@@ -227,7 +315,7 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
     assert reader.file_io is io
     blobs = [BlobRef(reader, BlobDescriptor(path.as_uri(), 2, 3)), None, BlobData(b'inline'),
              BlobRef(reader, BlobDescriptor(path.as_uri(), 0, 2))]
-    with patch('pypaimon.execution.python.file_io.read_blobs_concurrent',
+    with patch('pypaimon.execution.python.file_io.PythonFileIO.read_blobs_concurrent',
                side_effect=AssertionError("Python BLOB scheduler")):
         assert io.read_blobs_concurrent(blobs, 2) == [b'234', None, b'inline', b'01']
 
@@ -237,14 +325,57 @@ def test_blob_reads_keep_the_source_file_io(table, tmp_path):
     read.assert_called_once_with([descriptor.serialize()], 2)
 
 
-def test_catalog_translates_options_only_on_change(tmp_path):
+def test_loader_keeps_the_original_catalog_when_options_change(tmp_path):
     catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
     loader = catalog.catalog_loader()
-    current = loader.native_catalog()
-    with patch.object(loader, '_translate_options', wraps=loader._translate_options) as translate:
-        for _ in range(3):
-            catalog.list_databases()
-        translate.assert_not_called()
-        loader.context().options.to_map()["warehouse"] = str(tmp_path / 'other')
-        assert loader.native_catalog() is not current
-        translate.assert_called_once()
+    context = catalog.context
+    other = tmp_path / "other"
+    context.options.to_map()["warehouse"] = str(other)
+    assert loader.context().options.to_map() == catalog._native.options()
+    loader.context().options.to_map()["warehouse"] = str(other)
+    loaded = loader.load()
+    assert loaded._native is catalog._native is catalog.file_io._owner
+    assert loaded.warehouse == catalog.warehouse == str(tmp_path)
+    assert loaded.file_io.properties.to_map()['warehouse'] == str(tmp_path)
+    assert loader.context().options.to_map() == catalog._native.options()
+    assert loaded.context.options is not catalog.context.options
+    loaded.create_database("db", False)
+    assert "db" in catalog.list_databases()
+    assert not other.exists()
+
+
+def test_empty_copy_resolves_inherited_snapshot_schema(tmp_path):
+    from pypaimon.schema.data_types import AtomicType
+    from pypaimon.schema.schema_change import SchemaChange
+
+    _write_table(tmp_path, pa.table({"id": [1, 2]}))
+    catalog = CatalogFactory.create({"warehouse": str(tmp_path), "native.enabled": True})
+    catalog.alter_table("db.t", [SchemaChange.add_column("v", AtomicType("INT"))], False)
+    latest = catalog.get_table("db.t")
+    deferred = latest.copy_without_time_travel({"scan.snapshot-id": "1"})
+    assert deferred.field_names == ["id", "v"]
+    historical = deferred.copy({})
+    assert historical.schema().id == 0
+    builder = historical.new_read_builder()
+    assert builder.new_read().to_arrow(builder.new_scan().plan()).to_pydict() == {"id": [1, 2]}
+    assert latest.copy({}).field_names == ["id", "v"]
+
+
+def test_tag_reflects_nested_refresh_state_changes(table):
+    from dataclasses import replace
+    from uuid import uuid4
+
+    previous = table.latest_snapshot()
+    snapshot = replace(previous, id=2, commit_identifier=2, uuid=str(uuid4()),
+                       refresh_state={"sourceSnapshots": {"db.source": 42}})
+    commit = table.new_snapshot_commit()
+    try:
+        assert commit.commit(previous.uuid, snapshot, [])
+    finally:
+        commit.close()
+
+    current = table.latest_snapshot()
+    current.refresh_state["sourceSnapshots"]["db.source"] = 43
+    table.tag_manager().create_tag(current, "updated")
+    assert table.get_tag("updated").refresh_state == {"sourceSnapshots": {"db.source": 43}}
+    assert table.latest_snapshot().refresh_state == {"sourceSnapshots": {"db.source": 42}}

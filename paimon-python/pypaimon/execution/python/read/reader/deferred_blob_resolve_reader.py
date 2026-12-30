@@ -20,7 +20,7 @@ from typing import List, Optional
 import pyarrow as pa
 from pyarrow import RecordBatch
 
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.table.row.blob import Blob
 
 

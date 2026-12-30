@@ -21,11 +21,12 @@ from urllib.parse import urlparse
 
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.common.uri_reader import UriReaderFactory
+from pypaimon.execution.python.file_io import PythonFileIO
 
 
-class ResolvingFileIO(FileIO):
+class ResolvingFileIO(PythonFileIO):
     """A FileIO that dynamically selects the appropriate FileIO based on the
     URI scheme of the given path. Caches FileIO instances by (scheme, authority)
     to avoid repeated creation.

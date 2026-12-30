@@ -81,8 +81,8 @@ assert not loaded, loaded
     (pa.date32(), {'name': 'YEAR', 'fieldRef': {'name': 'value', 'type': 'DATE'}}),
 ])
 def test_temporal_mask_schema_matches_actual_python_mask(data_type, transform):
-    from pypaimon.common.transform_schema import effective_masked_schema
-    from pypaimon.common.arrow_predicate import _apply_predicate_transform
+    from pypaimon.execution.python.common.transform_schema import effective_masked_schema
+    from pypaimon.execution.python.read.arrow_predicate import _apply_predicate_transform
 
     schema = pa.schema([pa.field('value', data_type, nullable=False, metadata={b'field': b'value'})],
                        metadata={b'schema': b'value'})
@@ -105,7 +105,7 @@ def test_temporal_mask_schema_matches_actual_python_mask(data_type, transform):
     {'name': 'LENGTH', 'inputs': [{'name': 'value', 'type': 'INT'}]},
 ])
 def test_temporal_mask_schema_rejects_invalid_rules(transform):
-    from pypaimon.common.transform_schema import effective_masked_schema
+    from pypaimon.execution.python.common.transform_schema import effective_masked_schema
 
     with pytest.raises((ValueError, KeyError, TypeError)):
         effective_masked_schema(pa.schema([('value', pa.string())]), {'value': transform})

@@ -1374,7 +1374,7 @@ class VideoFrameCollatorTest(unittest.TestCase):
             for packet in stream.encode():
                 container.mux(packet)
         payload = target.getvalue()
-        from pypaimon.common.mp4_moov import MoovLocator
+        from pypaimon.execution.python.common.mp4_moov import MoovLocator
         locator = MoovLocator()
         locator.feed(payload)
         moov_offset, moov_length = locator.finish()

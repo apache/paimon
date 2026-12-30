@@ -25,7 +25,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from pypaimon.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
+from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
 from pypaimon.filesystem.local_file_io import LocalFileIO
 from pypaimon.execution.python.snapshot_manager import SnapshotManager
 
@@ -68,7 +68,7 @@ class SnapshotManagerTest(unittest.TestCase):
 
     def test_only_unsupported_rest_snapshot_loader_falls_back(self):
         from pypaimon.execution.python.rest.rest_exception import NotImplementedException, RESTException
-        from pypaimon.snapshot.snapshot_loader import SnapshotLoader
+        from pypaimon.execution.python.snapshot.snapshot_loader import SnapshotLoader
         from pypaimon.execution.python.snapshot_manager import SnapshotManager
         catalog_loader = Mock()
         catalog_loader.load.return_value.load_snapshot.side_effect = NotImplementedError('unsupported')
@@ -414,7 +414,7 @@ class SnapshotManagerFilesystemHintTest(unittest.TestCase):
         self.assertIsNone(manager._get_latest_snapshot_from_filesystem())
 
     def test_missing_directory_does_not_require_legacy_oss_listing(self):
-        from pypaimon.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
+        from pypaimon.execution.python.filesystem.pyarrow_file_io import LegacyOssDirectoryListingError
 
         file_io = Mock()
         file_io.read_file_utf8.side_effect = FileNotFoundError(self.LATEST)

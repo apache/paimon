@@ -39,7 +39,7 @@ from pypaimon.execution.python.read.reader.reducer_merge_function_wrapper import
     ReducerMergeFunctionWrapper,
 )
 from pypaimon.schema.data_types import AtomicType, DataField
-from pypaimon.table.row.key_value import KeyValue
+from pypaimon.execution.python.table.row.key_value import KeyValue
 from pypaimon.table.row.row_kind import RowKind
 
 

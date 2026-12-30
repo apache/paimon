@@ -100,14 +100,15 @@ def test_partition_truncate_does_not_consume_the_append_commit(backend):
         core.commit.assert_called_once_with([])
     else:
         core.drop_partitions.assert_called_once_with(partitions, BATCH_COMMIT_IDENTIFIER)
-        core.commit.assert_called_once_with(commit_messages=[], commit_identifier=BATCH_COMMIT_IDENTIFIER)
+        core.commit.assert_called_once_with(
+            commit_messages=[], commit_identifier=BATCH_COMMIT_IDENTIFIER, allow_empty_commit=True)
 
 
 @pytest.mark.parametrize('backend', ['python', 'native'])
 @pytest.mark.parametrize('failure', [False, True])
 def test_public_commit_calls_one_executor_protocol_without_replay(backend, failure):
     options = Mock()
-    options.snapshot_ignore_empty_commit.return_value = False
+    options.get.return_value = False
     table = Mock(options=options, identifier='default.test')
     owner = BatchTableCommit(table, 'user', None)
     executor = Mock()

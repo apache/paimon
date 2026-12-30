@@ -20,9 +20,10 @@ from typing import Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, ChangelogProducer
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
-from pypaimon.schema.arrow_schema import project_arrow_batch
+from pypaimon.execution.python.schema.arrow_schema import project_arrow_batch
 from pypaimon.schema.data_types import (
     PyarrowFieldParser,
     VectorType,
@@ -33,12 +34,8 @@ from pypaimon.table.row.blob import (
     BlobConsumer,
     video_payload_descriptor,
 )
-from pypaimon.write.row_utils import (
-    inline_blob_value,
-    require_columns,
-    row_to_named_values,
-    row_values_to_arrow_table,
-)
+from pypaimon.execution.python.write.row_utils import row_values_to_arrow_table
+from pypaimon.write.row_utils import inline_blob_value, require_columns, row_to_named_values
 from pypaimon.execution.python.write.writer.composite_data_writer import CompositeDataWriter
 from pypaimon.execution.python.write.writer.video_group import VideoGroupRollingPolicy
 
@@ -135,7 +132,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
         self.write_cols = (
             None
             if options.data_evolution_enabled(False)
-            and options.data_evolution_write_cols_optimization_enabled(False)
+            and options.get(CoreOptions.DATA_EVOLUTION_WRITE_COLS_OPTIMIZATION_ENABLED, False)
             and self.normal_column_names == all_normal_column_names
             else self.normal_column_names
         )
@@ -172,7 +169,7 @@ class DedicatedFormatWriter(CompositeDataWriter):
                 bucket=self.bucket,
                 max_seq_number=max_seq_number,
                 vector_columns=self.vector_write_columns,
-                vector_file_format=options.vector_file_format(),
+                vector_file_format=py_options.vector_file_format(options),
                 options=options,
                 rolling_managed_by_parent=bool(self.video_frame_columns),
             )

@@ -17,12 +17,12 @@
 
 from typing import Dict, List, Optional
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.table import Table, sink
 from pypaimon.write.commit_identifier import validate_commit_identifier
 from pypaimon.snapshot.snapshot import BATCH_COMMIT_IDENTIFIER
 from pypaimon.write.commit_callback import CommitCallback
 from pypaimon.write.commit_message import CommitMessage
-from pypaimon.write.commit_options import validate_commit_options
 
 
 class TableCommit:
@@ -39,7 +39,6 @@ class TableCommit:
     """
 
     def __init__(self, table: Table, commit_user: str, static_partition: Optional[dict]):
-        validate_commit_options(table.options)
         self.table = table
         self.commit_user = commit_user
         self.overwrite_partition = static_partition
@@ -61,8 +60,8 @@ class TableCommit:
         identifier = validate_commit_identifier(commit_identifier)
         messages = messages_for_commit(self.table, commit_messages)
         # Static overwrites can remove a partition even without new files.
-        if (self.overwrite_partition is None and not messages
-                and self.table.options.snapshot_ignore_empty_commit()):
+        if (isinstance(self, BatchTableCommit) and self.overwrite_partition is None and not messages
+                and self.table.options.get(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT, True)):
             return
         # Publication may already have succeeded when commit raises. Never abort on error.
         execution, messages = self._prepare(messages)
@@ -154,7 +153,7 @@ class StreamTableCommit(TableCommit):
 def messages_for_commit(table, messages):
     # Format committers must validate even empty messages before an overwrite
     # can clear a partition.
-    from pypaimon.table.format.format_table import FormatTable
-    if table._table_type_name == FormatTable._table_type_name:
+    from pypaimon.table.table import Table
+    if table._table_type_name == Table.FORMAT_TABLE:
         return list(messages)
     return [msg for msg in messages if not msg.is_empty()]

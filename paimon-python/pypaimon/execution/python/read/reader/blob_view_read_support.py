@@ -20,7 +20,7 @@
 from typing import List
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.reader.iface.record_reader import RecordReader
+from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
 from pypaimon.schema.data_types import DataField, PyarrowFieldParser
 
 
@@ -35,7 +35,7 @@ def needs_blob_inline_convert(table) -> bool:
         return False
     if CoreOptions.blob_as_descriptor(table.options):
         return True
-    return CoreOptions.blob_view_resolve_enabled(table.options)
+    return table.options.get(CoreOptions.BLOB_VIEW_RESOLVE_ENABLED)
 
 
 def wrap_record_reader_with_blob_inline_convert(

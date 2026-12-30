@@ -414,17 +414,13 @@ class DataEvolutionGroupStatsPlanningTest(unittest.TestCase):
         class _Options:
             options = {}
 
-            def data_file_path_directory(self, default=None):
-                return default
-
         class _Table:
             table_path = '/tmp/table'
             options = _Options()
 
             def path_factory(self):
                 return FileStorePathFactory(
-                    self.table_path, [], '__DEFAULT_PARTITION__', 'parquet',
-                    'data-', 'changelog-', False, False, 'zstd')
+                    self.table_path, [], '__DEFAULT_PARTITION__', False)
 
         predicate = PredicateBuilder(fields).equal('id', 5)
         group_filter = DataEvolutionGroupStatsFilter(

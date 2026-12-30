@@ -15,6 +15,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from pypaimon.filesystem import _legacy_import
+import sys
 
-__getattr__ = _legacy_import(__name__, "pypaimon.execution.python.filesystem.local_file_io")
+__all__ = ['LocalFileIO', 'FuseLocalFileIO']
+
+if sys.version_info < (3, 7):
+    from pypaimon.execution.python.filesystem.local_file_io import LocalFileIO, FuseLocalFileIO
+
+
+def __getattr__(name):
+    if name not in __all__:
+        raise AttributeError(name)
+    from pypaimon.execution.python.filesystem import local_file_io
+    return getattr(local_file_io, name)

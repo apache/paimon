@@ -29,13 +29,12 @@ from pypaimon.common.where_parser import _cast_date, _cast_time
 from pypaimon.execution.python.read.reader.filter_record_batch_reader import (
     FilterRecordBatchReader, _prepare_timestamp_predicate,
 )
-from pypaimon.read.push_down_utils import (
-    predicate_field_names, predicate_supports_arrow_filter, rewrite_predicate_indices,
-)
+from pypaimon.execution.python.read.push_down import predicate_supports_arrow_filter
+from pypaimon.read.push_down_utils import predicate_field_names, rewrite_predicate_indices
 from pypaimon.schema.data_types import ArrayType, AtomicType, DataField, PyarrowFieldParser
 from pypaimon.table.format.format_data_split import FormatDataSplit
-from pypaimon.table.format.format_read_builder import format_arrow_field
-from pypaimon.table.format.format_table import FormatTable, Format
+from pypaimon.execution.python.table.format.format_read_builder import format_arrow_field
+from pypaimon.execution.python.table.format.format_table import FormatTable, Format
 from pypaimon.utils.arrow_utils import cast_arrow
 
 

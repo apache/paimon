@@ -25,7 +25,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.write.row_id_plan import capture_row_id_plan
 
 pytestmark = pytest.mark.python_only
@@ -67,6 +67,21 @@ def test_single_group_uses_the_captured_index(table):
 
 
 @pytest.mark.execution_defaults
+def test_reused_file_scanner_keeps_the_receiving_projection(table):
+    _append(table, [1, 2])
+    write = table.new_batch_write_builder()
+    update = write.new_update().new_update_by_row_id()
+    write.new_commit().commit(update.update_columns(pa.table({'_ROW_ID': [0], 'v': [9]}), ['v']))
+
+    source = table.new_read_builder().with_projection(['id']).new_scan()
+    builder = table.new_read_builder().with_projection(['v'])
+    scan = builder.new_scan()
+    scan.file_scanner = source.file_scanner
+    assert builder.new_read().to_arrow(scan.plan())['v'].to_pylist() == [9, 0]
+    assert [field.name for field in source._scan_request().read_type] == ['id']
+
+
+@pytest.mark.execution_defaults
 def test_routing_keeps_uninspected_scan_in_rust(table):
     _append(table, [1, 2])
     _append(table, [3])
@@ -87,6 +102,10 @@ def test_routing_keeps_uninspected_scan_in_rust(table):
         restored = pickle.loads(pickle.dumps(routing))
         assert len(restored) == len(routing)
         selected = restored.select(pa.array([0]))
+        counters = selected.stats().planning_counters
+        assert counters['final_splits'] == counters['final_files'] == 1
+        assert counters['manifest_entries_read'] == plan.stats().planning_counters['manifest_entries_read']
+        assert counters['planned_data_file_bytes'] == selected._captured_plan().stats().planned_data_file_bytes
         recaptured = pickle.loads(pickle.dumps(capture_row_id_plan(table, selected)))
         assert recaptured.route(pa.array([0])).to_pylist() == [0]
     assert recaptured.plan.stats().planning_counters == selected.stats().planning_counters
@@ -123,6 +142,7 @@ def test_captured_update_and_delete_keep_snapshot_without_manifest_rescan(table)
 def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     from pypaimon.ray.data_evolution_merge_join import (
         build_self_merge_update_plan, distributed_self_merge_update_apply)
+    from pypaimon.write.merge_types import TargetColumnRef, _NormalizedClause
     from pypaimon.write.row_id_plan import CapturedRowIdPlan
     from pypaimon.write.table_update_by_row_id import TableUpdateByRowId
 
@@ -131,10 +151,12 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     messages = TableUpdateByRowId(table, 'partial', 1).update_columns(
         pa.table({'_ROW_ID': [0], 'v': [9]}), ['v'])
     table.new_batch_write_builder().new_commit().commit(messages)
-    plan = build_self_merge_update_plan(
-        table=table, clauses=[], target_field_names=table.field_names,
-        target_pa_schema=pa.schema([('id', pa.int32()), ('v', pa.int32())]),
-        update_cols=['v'], resolve_target_projection=lambda *args, **kwargs: ['v'])
+
+    clauses = [_NormalizedClause({'v': TargetColumnRef('v')})]
+    schema = pa.schema([('id', pa.int32()), ('v', pa.int32())])
+    projection = table._write.merge_transforms().plan_merge(
+        schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, []).updates
+    plan = build_self_merge_update_plan(table=table, clauses=clauses, projection=projection)
     assert len(plan.row_id_plan) == 2
     expected = {start: {file.file_name for file in split.files}
                 for start, _, split in plan.row_id_plan.groups}
@@ -142,12 +164,12 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
     _append(table, [5])
     submitted = []
 
-    def submit(context, captured, collect_row_ids):
+    def submit(context, captured):
         assert not hasattr(context, 'row_id_plan'), 'shared context includes whole-table metadata'
         assert isinstance(captured, CapturedRowIdPlan)
         captured = pickle.loads(pickle.dumps(captured))
         assert len(captured.groups) == len(captured.plan.splits()) == 1
-        assert captured.table._read_snapshot.id == captured.snapshot_id == plan.snapshot_id
+        assert captured.table._read_snapshot.id == captured.snapshot_id == plan.row_id_plan.snapshot_id
         start, _, split = captured.groups[0]
         assert {file.file_name for file in split.files} == expected[start]
         assert captured.plan.splits() == [split]
@@ -156,9 +178,9 @@ def test_self_merge_tasks_transport_only_their_complete_captured_group(table):
 
     scheduler = SimpleNamespace(
         put=lambda value: value, remote=lambda function: SimpleNamespace(remote=submit),
-        wait=lambda pending, **kwargs: (pending[:1], pending[1:]), get=lambda ref: ([], 0, []))
+        wait=lambda pending, **kwargs: (pending[:1], pending[1:]), get=lambda ref: ([], 0, None))
     with patch.dict(sys.modules, {'ray': scheduler}):
-        assert distributed_self_merge_update_apply(plan, num_partitions=2) == ([], 0, [])
+        assert distributed_self_merge_update_apply(plan, num_partitions=2) == ([], 0, None)
     assert submitted == list(expected)
 
 
@@ -307,7 +329,9 @@ def test_capture_keeps_query_auth_rules_when_normalizing_and_grouping(table):
     # A caller requesting a group by its unwrapped split cannot discard its grant.
     group = captured.groups[0][2]
     retained = captured.for_split(original).plan.splits()[0]
-    for routed in (captured.plan.splits()[0], group, retained):
+    key = captured.route(pa.array([1]))[0].as_py()
+    by_key = captured.for_first_row_id(key).plan.splits()[0]
+    for routed in (captured.plan.splits()[0], group, retained, by_key):
         assert isinstance(routed, QueryAuthSplit)
         assert routed.auth_result.filter == grant.filter
         assert routed.auth_result.column_masking == grant.column_masking

@@ -20,10 +20,11 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, TYPE_CHECKING,
 import pandas
 import pyarrow
 
+from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.arrow_schema import read_arrow_schema
 
 from pypaimon.common.predicate import Predicate
-from pypaimon.read.plan import Plan
+from pypaimon.read.plan import Plan, resolve_read_input
 from pypaimon.read.split import Split
 from pypaimon.read.read_type import output_schema
 from pypaimon.schema.data_types import DataField
@@ -42,11 +43,6 @@ class TableRead(source.TableRead):
 
     _schema_for_read = staticmethod(read_arrow_schema)
 
-    # Cap peak concurrent BLOB range reads across the whole parallel read:
-    # split workers (P) each allow blob_parallelism (B) in-flight reads, so
-    # peak connections ~= P*B. Shrink per-reader B to keep the product bounded.
-    _MAX_TOTAL_BLOB_WORKERS = 64
-
     def __init__(
         self,
         table,
@@ -56,9 +52,6 @@ class TableRead(source.TableRead):
         output_projection=None,
         limit: Optional[int] = None,
     ):
-        from pypaimon.read.merge_engine_support import check_sequence_field_valid
-        if table.is_primary_key_table:
-            check_sequence_field_valid(table)
         self.table: "Table" = table
         self.predicate = predicate
         self.read_type = read_type
@@ -66,11 +59,11 @@ class TableRead(source.TableRead):
         self.include_row_kind = include_row_kind
         self._row_kind_column = ROW_KIND_COLUMN
         self.limit = limit
-        self._read_parallelism = self.table.options.read_parallelism()
+        self._read_parallelism = self.table.options.get(CoreOptions.READ_PARALLELISM)
         self._reader_type = table._read_builder_type.reader_type(self)
 
-    def to_iterator(self, splits: List[Split]) -> Iterator:
-        """Lazily read InternalRows, using native reads when available.
+    def to_iterator(self, splits: Union[Plan, List[Split]]) -> Iterator:
+        """Lazily read InternalRows from a scan Plan or its list of splits.
 
         Rows retain their kind separately from projected fields. Like the
         Python split reader, the iterator reuses its row view and visits splits
@@ -80,7 +73,7 @@ class TableRead(source.TableRead):
         VARIANT extraction expressions require native reading.
         """
         if self.limit is None or self.limit > 0:
-            yield from self._reader_type(self).read_rows(splits)
+            yield from self._reader_type(self).read_rows(resolve_read_input(splits))
 
     def to_arrow_batch_reader(
             self,
@@ -100,7 +93,7 @@ class TableRead(source.TableRead):
         and total worker budget described in :meth:`to_arrow`.
         """
         return self._reader_type(self).to_arrow_batch_reader(
-            self._arrow_input(splits), parallelism, blob_parallelism)
+            resolve_read_input(splits), parallelism, blob_parallelism)
 
     def _to_managed_arrow_batch_reader(
             self,
@@ -109,12 +102,7 @@ class TableRead(source.TableRead):
             parallelism: Optional[int] = None):
         """Close the input on early exit, including retained Python generators."""
         return self._reader_type(self).managed_arrow_batch_reader(
-            self._arrow_input(splits), parallelism, blob_parallelism)
-
-    def _arrow_input(self, splits):
-        if isinstance(splits, Plan):
-            splits = self._reader_type.plan_input(splits)
-        return splits
+            resolve_read_input(splits), parallelism, blob_parallelism)
 
     _add_row_kind_to_schema = staticmethod(read_support._add_row_kind_to_schema)
 
@@ -154,14 +142,11 @@ class TableRead(source.TableRead):
                 toward a total budget of 64, but retains at least one read per
                 split worker; more than 64 split workers can exceed that budget.
         """
-        return self._reader_type(self)._materialize(self._arrow_input(splits), parallelism, blob_parallelism)
+        return self._reader_type(self)._materialize(resolve_read_input(splits), parallelism, blob_parallelism)
 
     @property
     def nested_name_paths(self):
-        if self.output_projection is None:
-            return None
-        paths = [path for _, path in self.output_projection.columns]
-        return paths if any(len(path) > 1 for path in paths) else None
+        return self.output_projection.nested_name_paths() if self.output_projection else None
 
     def _output_arrow_schema(self):
         """Describe the logical projection without opening a reader."""
@@ -169,7 +154,6 @@ class TableRead(source.TableRead):
 
     _resolve_parallelism = read_support._resolve_parallelism
     _resolve_blob_parallelism = staticmethod(read_support._resolve_blob_parallelism)
-    _cap_blob_parallelism = classmethod(read_support._cap_blob_parallelism)
 
     def to_pandas(
         self,
@@ -198,7 +182,7 @@ class TableRead(source.TableRead):
 
     def to_ray(
         self,
-        splits: List[Split],
+        splits: Union[Plan, List[Split]],
         *,
         ray_remote_args: Optional[Dict[str, Any]] = None,
         concurrency: Optional[int] = None,
@@ -207,7 +191,7 @@ class TableRead(source.TableRead):
     ) -> "ray.data.dataset.Dataset":
         """Convert Paimon table data to Ray Dataset.
         Args:
-            splits: List of splits to read from the Paimon table.
+            splits: Scan plan or list of splits to read from the Paimon table.
             ray_remote_args: Optional kwargs passed to :func:`ray.remote` in read tasks.
                 For example, ``{"num_cpus": 2, "max_retries": 3}``.
             concurrency: Optional max number of Ray tasks to run concurrently.
@@ -220,48 +204,12 @@ class TableRead(source.TableRead):
         See `Ray Data API <https://docs.ray.io/en/latest/data/api/doc/ray.data.read_datasource.html>`_
         for details.
         """
-        import ray
-
-        if not splits:
-            schema = self._output_arrow_schema()
-            if self.include_row_kind:
-                schema = self._add_row_kind_to_schema(schema)
-            empty_table = pyarrow.Table.from_arrays(
-                [pyarrow.array([], type=field.type) for field in schema],
-                schema=schema
-            )
-            return ray.data.from_arrow(empty_table)
-
-        if override_num_blocks is not None and override_num_blocks < 1:
-            raise ValueError(f"override_num_blocks must be at least 1, got {override_num_blocks}")
-
-        from pypaimon.read.datasource.ray_datasource import RayDatasource
+        from pypaimon.read.datasource.ray_datasource import create_ray_dataset
         from pypaimon.read.datasource.split_provider import PreResolvedSplitProvider
-
-        datasource = RayDatasource(
-            PreResolvedSplitProvider(
-                table=self.table,
-                splits=splits,
-                read_type=self.read_type,
-                predicate=self.predicate,
-                limit=self.limit,
-                output_projection=self.output_projection,
-                include_row_kind=self.include_row_kind,
-            )
-        )
-        ds = ray.data.read_datasource(
-            datasource,
-            ray_remote_args=ray_remote_args,
-            concurrency=concurrency,
-            override_num_blocks=override_num_blocks,
-            **read_args
-        )
-        # Each Ray worker applies the per-task limit independently, so N
-        # workers can collectively yield up to N * limit rows. Cap the
-        # final dataset to the user-visible limit on top.
-        if self.limit is not None:
-            ds = ds.limit(self.limit)
-        return ds
+        return create_ray_dataset(
+            PreResolvedSplitProvider.from_read(self, splits),
+            ray_remote_args=ray_remote_args, concurrency=concurrency,
+            override_num_blocks=override_num_blocks, read_args=read_args)
 
     def to_torch(
         self,
@@ -317,110 +265,15 @@ class TableRead(source.TableRead):
             sharding_rank: Explicit rank in the intended DDP process group.
             sharding_world_size: Explicit size of that process group.
         """
-        if isinstance(splits, Plan):
-            splits = splits.splits() if streaming else splits._row_id_input(self.table)
-        if streaming and (cache_blob_descriptors or descriptor_cache_max_bytes is not None):
-            raise ValueError("BLOB descriptor caching requires streaming=False")
-        if streaming and blob_parallelism is not None:
-            raise ValueError("blob_parallelism requires streaming=False")
-        valid_batch_formats = {"row", "pyarrow", "torch"}
-        if batch_format not in valid_batch_formats:
-            raise ValueError(
-                "batch_format must be one of %s, got %r"
-                % (sorted(valid_batch_formats), batch_format)
-            )
-        if (
-            auto_detect_rank
-            or sharding_rank is not None
-            or sharding_world_size is not None
-        ) and not streaming:
-            raise ValueError("distributed sharding requires streaming=True")
-        if batch_size is not None and (
-            isinstance(batch_size, bool)
-            or not isinstance(batch_size, int)
-            or batch_size <= 0
-        ):
-            raise ValueError("batch_size must be a positive int or None")
-        if batch_format == "row":
-            if batch_size is not None:
-                raise ValueError(
-                    "batch_size requires batch_format='pyarrow' or 'torch'"
-                )
-            if to_tensor_fn is not None:
-                raise ValueError("to_tensor_fn requires batch_format='torch'")
-        else:
-            if not streaming:
-                raise ValueError(
-                    "batch_format=%r requires streaming=True" % batch_format
-                )
-            if batch_format == "pyarrow" and to_tensor_fn is not None:
-                raise ValueError("to_tensor_fn requires batch_format='torch'")
-            if to_tensor_fn is not None and not callable(to_tensor_fn):
-                raise ValueError("to_tensor_fn must be callable")
-            if (
-                isinstance(prefetch_concurrency, bool)
-                or not isinstance(prefetch_concurrency, int)
-                or prefetch_concurrency != 1
-            ):
-                raise ValueError(
-                    "batch formats require prefetch_concurrency=1"
-                )
-
-            from pypaimon.read.datasource.torch_dataset import (
-                TorchBatchIterDataset,
-                TorchShuffledBatchIterDataset,
-            )
-            dataset_type = TorchShuffledBatchIterDataset if shuffle else TorchBatchIterDataset
-            shuffle_options = (dict(seed=seed, buffer_size=buffer_size,
-                                    max_buffer_input_splits=max_buffer_input_splits)
-                               if shuffle else {})
-            return dataset_type(
-                self,
-                splits,
-                batch_format=batch_format,
-                batch_size=batch_size,
-                to_tensor_fn=to_tensor_fn,
-                auto_detect_rank=auto_detect_rank,
-                sharding_rank=sharding_rank,
-                sharding_world_size=sharding_world_size,
-                **shuffle_options,
-            )
-
-        if shuffle:
-            if not streaming:
-                raise ValueError("shuffle=True only supports streaming=True")
-            if prefetch_concurrency > 1:
-                raise ValueError("shuffle=True does not support prefetch_concurrency > 1")
-            from pypaimon.read.datasource.torch_dataset import TorchShuffledIterDataset
-            dataset = TorchShuffledIterDataset(
-                self,
-                splits,
-                seed=seed,
-                buffer_size=buffer_size,
-                max_buffer_input_splits=max_buffer_input_splits,
-                auto_detect_rank=auto_detect_rank,
-                sharding_rank=sharding_rank,
-                sharding_world_size=sharding_world_size,
-            )
-            return dataset
-
-        if streaming:
-            from pypaimon.read.datasource.torch_dataset import TorchIterDataset
-            dataset = TorchIterDataset(
-                self,
-                splits,
-                prefetch_concurrency,
-                auto_detect_rank=auto_detect_rank,
-                sharding_rank=sharding_rank,
-                sharding_world_size=sharding_world_size,
-            )
-            return dataset
-        else:
-            from pypaimon.read.datasource.torch_dataset import TorchDataset
-            return TorchDataset(
-                self, splits, blob_parallelism=blob_parallelism,
-                cache_blob_descriptors=cache_blob_descriptors,
-                descriptor_cache_max_bytes=descriptor_cache_max_bytes)
+        from pypaimon.read.datasource.torch_factory import create_torch_dataset
+        return create_torch_dataset(
+            self, splits, streaming=streaming, prefetch_concurrency=prefetch_concurrency,
+            blob_parallelism=blob_parallelism, cache_blob_descriptors=cache_blob_descriptors,
+            descriptor_cache_max_bytes=descriptor_cache_max_bytes, batch_format=batch_format,
+            batch_size=batch_size, to_tensor_fn=to_tensor_fn, shuffle=shuffle, seed=seed,
+            buffer_size=buffer_size, max_buffer_input_splits=max_buffer_input_splits,
+            auto_detect_rank=auto_detect_rank, sharding_rank=sharding_rank,
+            sharding_world_size=sharding_world_size)
 
     convert_rows_to_arrow_batch = staticmethod(read_support.convert_rows_to_arrow_batch)
 

@@ -107,6 +107,7 @@ class _RemoteFileIO:
         return "%s%s" % (parsed.netloc, parsed.path)
 
     def get_file_status(self, path):
+        path = self.to_filesystem_path(path)
         if path in self.objects:
             return pafs.FileInfo(
                 path, pafs.FileType.File, size=len(self.objects[path]))
@@ -115,6 +116,7 @@ class _RemoteFileIO:
         raise FileNotFoundError(path)
 
     def list_status(self, path):
+        path = self.to_filesystem_path(path)
         result = []
         for child in self.directories[path]:
             if child in self.objects:
@@ -128,6 +130,7 @@ class _RemoteFileIO:
         return result
 
     def new_input_stream(self, path):
+        path = self.to_filesystem_path(path)
         return io.BytesIO(self.objects[path])
 
     def close(self):
@@ -545,9 +548,7 @@ def test_loads_remote_ros1_through_fileio_staging(tmp_path):
         ]
         return pa.table({"value": values})
 
-    with patch(
-            "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
-            return_value=remote):
+    with patch.object(connection.catalog, "_source_file_io", return_value=remote):
         result = connection.load_from_rosbag(
             table.identifier,
             "s3://bucket/recording.bag",
@@ -591,9 +592,7 @@ def test_loads_remote_ros2_directory_from_manifest_members(tmp_path):
             for ros_connection, _, rawdata in reader.messages()
         ]})
 
-    with patch(
-            "pypaimon.execution.python.filesystem.source_file_io.ResolvingFileIO",
-            return_value=remote):
+    with patch.object(connection.catalog, "_source_file_io", return_value=remote):
         result = connection.load_from_rosbag(
             table.identifier,
             "s3://bucket/recording",

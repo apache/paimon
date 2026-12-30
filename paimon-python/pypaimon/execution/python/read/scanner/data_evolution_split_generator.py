@@ -20,7 +20,7 @@ from typing import List, Optional, Tuple
 
 from pypaimon.globalindex.indexed_split import IndexedSplit, scores_for_ranges
 from pypaimon.utils.range import Range
-from pypaimon.utils.range_helper import RangeHelper
+from pypaimon.execution.python.utils.range_helper import RangeHelper
 from pypaimon.manifest.schema.data_file_meta import DataFileMeta
 from pypaimon.manifest.schema.manifest_entry import ManifestEntry
 from pypaimon.execution.python.read.scanner.split_generator import AbstractSplitGenerator

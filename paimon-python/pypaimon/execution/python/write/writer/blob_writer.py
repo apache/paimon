@@ -20,10 +20,10 @@ import uuid
 import pyarrow as pa
 from typing import Optional, Tuple, Dict
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.execution.python.write.format_file_writer import (
     write_blob_file
 )
-from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.data.timestamp import Timestamp
 from pypaimon.table.row.blob import (
     BlobConsumer,
@@ -50,18 +50,18 @@ class BlobWriter(AppendOnlyDataWriter):
                 f"BlobConsumer is not supported for video frame field '{blob_column}'."
             )
         self.file_format = (
-            CoreOptions.FILE_FORMAT_VIDEO
+            py_options.FILE_FORMAT_VIDEO
             if video
-            else CoreOptions.FILE_FORMAT_BLOB
+            else py_options.FILE_FORMAT_BLOB
         )
 
         # Store blob column name for use in metadata creation
         self.blob_column = blob_column
 
         options = self.table.options
-        self.blob_target_file_size = CoreOptions.blob_target_file_size(options)
+        self.blob_target_file_size = py_options.target_file_size(options, file_option=py_options.BLOB_TARGET_FILE_SIZE)
         # Use the effective options (constructor-provided), consistent with the other accessors.
-        self.blob_copy_buffer_size = self.options.blob_copy_buffer_size()
+        self.blob_copy_buffer_size = py_options.blob_copy_buffer_size(self.options)
 
         self._blob_consumer = blob_consumer
         self._uri_reader_factory = uri_reader_factory
@@ -133,7 +133,7 @@ class BlobWriter(AppendOnlyDataWriter):
                 self.close_current_writer()
 
     def open_current_writer(self):
-        file_name = (f"{CoreOptions.data_file_prefix(self.options)}"
+        file_name = (f"{self.options.get(py_options.DATA_FILE_PREFIX)}"
                      f"{self.file_uuid}-{self.file_count}.{self.file_format}")
         self.file_count += 1  # Increment counter for next file
         file_path = self._generate_file_path(file_name)

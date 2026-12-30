@@ -227,3 +227,11 @@ class IllegalArgumentError(CatalogException):
 class IllegalStateError(CatalogException):
     """Illegal state exception"""
     pass
+
+
+def is_native_catalog_error(error, code, *resources):
+    """Match a specific SDK failure without importing Rust on the Python path."""
+    import sys
+    runtime = sys.modules.get('pypaimon_rust')
+    return (runtime is not None and isinstance(error, runtime.CatalogError)
+            and error.code == code and error.resource_type in resources)

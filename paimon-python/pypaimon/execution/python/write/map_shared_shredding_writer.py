@@ -23,7 +23,9 @@ from collections import deque
 
 import pyarrow as pa
 
-from pypaimon.data.map_shared_shredding import (
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.common.options import field_option, map_storage_layout
+from pypaimon.execution.python.schema.map_shared_shredding import (
     _normalized_offsets,
     shared_shredding_metadata,
 )
@@ -67,7 +69,7 @@ class MapSharedShreddingWriter:
                 raise ValueError(
                     "Column '{}' is configured with map.storage-layout but "
                     "its type is not MAP.".format(name))
-            layout = options.map_storage_layout(name)
+            layout = map_storage_layout(options, name)
             if layout not in ("default", "shared-shredding"):
                 raise ValueError(
                     "Unsupported MAP storage layout for '{}': {}".format(
@@ -76,10 +78,14 @@ class MapSharedShreddingWriter:
                 continue
             self._validate_field(field)
             self._fields[name] = field
-            self._max_columns[name] = \
-                options.map_shared_shredding_max_columns(name)
-            self._policies[name] = \
-                options.map_shared_shredding_column_placement_policy(name)
+            maximum = field_option(options, name, 'map.shared-shredding.max-columns', int, 256)
+            if maximum <= 0:
+                raise ValueError('map.shared-shredding.max-columns must be greater than 0')
+            policy = field_option(options, name, 'map.shared-shredding.column-placement-policy', str, 'lru').lower()
+            if policy not in ('plain', 'sequential', 'lru'):
+                raise ValueError(f"Unsupported shared-shredding column placement policy: {policy}")
+            self._max_columns[name] = maximum
+            self._policies[name] = policy
             self._recent_widths[name] = deque(maxlen=20)
 
         if configured.difference(field_by_name):
@@ -93,12 +99,12 @@ class MapSharedShreddingWriter:
         self._validate_format("file.format", file_format)
         self._validate_format("changelog.file.format", changelog_format)
         self._parquet_writer_options = create_parquet_writer_options(options)
-        block_size = options.file_block_size()
+        block_size = options.get(py_options.FILE_BLOCK_SIZE)
         self._row_group_bytes = (block_size.get_bytes() if block_size is not None
                                  else _DEFAULT_ROW_GROUP_BYTES)
         if self._row_group_bytes <= 0:
             raise ValueError('file.block-size must be positive')
-        self._validate_compression("file.compression", options.file_compression())
+        self._validate_compression("file.compression", options.get(py_options.FILE_COMPRESSION))
         if options.bucket() == BucketMode.POSTPONE_BUCKET.value:
             raise ValueError(
                 "MAP shared-shredding does not support postpone bucket mode.")
@@ -150,7 +156,7 @@ class MapSharedShreddingWriter:
                 converter.overflow_set,
                 num_columns,
                 converter.max_row_width,
-                self._options.file_compression(),
+                self._options.get(py_options.FILE_COMPRESSION),
             ))
             metadata.update(_field_id_metadata(logical_field.id))
             fields[index] = pa.field(

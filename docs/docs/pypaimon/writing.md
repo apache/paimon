@@ -170,9 +170,9 @@ Batch `prepare_commit()` accepts no arguments and can be called once. Stream
 `prepare_commit(identifier)` requires an integer-like value in the signed
 64-bit range. These call boundaries are the same for Python and Native writers.
 
-Native commits support standard filesystem and REST catalogs and tables
-opened with `Table.from_path()`. JDBC catalogs and custom Python FileIO
-implementations use Python. Binary partition keys require `partition.legacy-name=false` for
+Native commits support filesystem, JDBC and REST catalogs and tables
+opened with `Table.from_path()`. Set `native.enabled=false` for custom Python
+FileIO implementations. Binary partition keys require `partition.legacy-name=false` for
 portable names across implementations.
 
 To replace data, configure overwrite on the write builder before creating the

@@ -19,6 +19,7 @@
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import GlobalIndexSearchMode
 from pypaimon.schema.data_types import PyarrowFieldParser
 
@@ -43,7 +44,7 @@ def prepare_lookup(table, key):
     dtype = PyarrowFieldParser.from_paimon_schema(table.fields).field(key).type
     if not (pa.types.is_signed_integer(dtype) or pa.types.is_string(dtype)):
         raise ValueError("indexed_lookup_join supports only integer or string keys")
-    if not table.options.global_index_enabled():
+    if not table.options.get(py_options.GLOBAL_INDEX_ENABLED):
         raise ValueError("Global indexes are disabled; use an ordinary Ray join")
     snapshot = table.resolve_snapshot()
     if snapshot is None:
@@ -72,7 +73,7 @@ class LookupIndex:
         )
         from pypaimon.index.index_file_handler import IndexFileHandler
         from pypaimon.execution.python.filesystem.caching_file_io import CachingFileIO, LocalMemoryCacheManager
-        from pypaimon.utils.file_type import FileType
+        from pypaimon.execution.python.utils.file_type import FileType
 
         # Cache only this scanner's reads, including externally named index files.
         # Scoped scanners still close remote streams after each bounded group.

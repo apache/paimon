@@ -74,7 +74,8 @@ assert type(result).__module__ == 'pypaimon.write.ray_datasink'
 
 def test_format_table_write_without_snapshot_callback(tmp_path):
     from pypaimon import CatalogFactory
-    from pypaimon.table.format import Format, FormatTable
+    from pypaimon.table.format import Format
+    from pypaimon.execution.python.table.format.format_table import FormatTable
     from pypaimon.write.ray_datasink import write_paimon_dataset
 
     catalog = CatalogFactory.create({"warehouse": str(tmp_path / "warehouse")})

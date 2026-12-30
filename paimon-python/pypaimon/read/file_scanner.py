@@ -18,9 +18,7 @@
 
 from dataclasses import replace
 
-from pypaimon.common.options.core_options import StartupMode
-from pypaimon.read.scan_request import capture_row_ranges, scan_partition_predicate
-from pypaimon.table.bucket_mode import BucketMode
+from pypaimon.read.push_down_utils import predicate_for_physical_fields, trim_and_transform_predicate
 from pypaimon.utils.range import Range
 
 
@@ -35,16 +33,21 @@ def _option(name):
     return property(get, set_value)
 
 
+def _scan_option(name):
+    return property(lambda scanner: getattr(scanner._scan, name),
+                    lambda scanner, value: setattr(scanner._scan, name, value))
+
+
 class FileScanner:
     """A file-level view of the TableScan request."""
 
     _EXECUTION_HOOKS = frozenset(('scan', 'scan_with_stats', 'plan_files'))
-    _user_predicate = _option('user_predicate')
-    _explicit_partition_filter = _option('explicit_partition_filter')
-    auth_has_non_partition_filter = _option('auth_has_non_partition_filter')
-    limit = _option('limit')
+    predicate = _scan_option('predicate')
+    limit = _scan_option('limit')
+    _partition_predicate = _scan_option('partition_predicate')
+    skip_level0 = _option('skip_level0')
+    only_read_real_buckets = _option('only_read_real_buckets')
     data_evolution = _option('data_evolution')
-    deletion_vectors_enabled = _option('deletion_vectors_enabled')
     idx_of_this_subtask = _option('idx_of_this_subtask')
     number_of_para_subtasks = _option('number_of_para_subtasks')
     start_pos_of_this_subtask = _option('start_pos_of_this_subtask')
@@ -56,11 +59,9 @@ class FileScanner:
         self._scan = scan
         self._set_row_ranges(scan._scan_configuration.row_ranges)
         self.table = scan.table
-        self._partition_predicate = scan.partition_predicate
-        self.is_streaming = self.table.options.startup_mode() in (StartupMode.INCREMENTAL, StartupMode.LATEST_DELTA)
-        self._default_filters = (False if self.is_streaming else self.table.options.batch_scan_skip_level0(),
-                                 self.table.options.bucket() == BucketMode.POSTPONE_BUCKET.value)
+        self.deletion_vectors_enabled = self.table.options.deletion_vectors_enabled()
         self.auth_partition_predicate = None
+        self.auth_has_non_partition_filter = False
         self.scan_stats = None
         self._scanned_snapshot = None
         self._scanned_snapshot_id = None
@@ -69,52 +70,25 @@ class FileScanner:
         self._scan._configure(replace(self._scan._scan_configuration, **changes))
 
     @property
-    def predicate(self):
-        return self._scan._scan_configuration.predicate
-
-    @predicate.setter
-    def predicate(self, value):
-        changes = dict(predicate=value, user_predicate=value)
-        if not self._explicit_partition_filter:
-            changes['partition_key_predicate'] = scan_partition_predicate(self.table, value, self._partition_predicate)
-        self._update(**changes)
+    def _explicit_partition_filter(self):
+        return self._partition_predicate is not None
 
     @property
     def partition_key_predicate(self):
-        return self._scan._scan_configuration.partition_key_predicate
+        # Only callers inspecting the scanner need partition-row indices.
+        selector = self._partition_predicate
+        if isinstance(selector, dict):
+            return selector
+        if selector is None:
+            selector = predicate_for_physical_fields(self.predicate, self.table.fields)
+        return trim_and_transform_predicate(selector, self.table.partition_keys)
 
     @partition_key_predicate.setter
     def partition_key_predicate(self, value):
-        if value is None:
-            self._partition_predicate = None
-            self._update(explicit_partition_filter=False,
-                         partition_key_predicate=scan_partition_predicate(self.table, self.predicate, None))
-        else:
-            self._update(explicit_partition_filter=True, partition_key_predicate=value)
+        self._partition_predicate = self.table._read_builder_type._partition_selector(self.table, value)
 
     def _set_row_ranges(self, ranges):
         self._row_ranges = [Range(start, end) for start, end in ranges] if isinstance(ranges, tuple) else ranges
-
-    def _request(self):
-        request = self._scan._scan_configuration
-        # The list and its Range objects remain mutable until planning.
-        return replace(request, row_ranges=capture_row_ranges(self._row_ranges))
-
-    @property
-    def skip_level0(self):
-        return (self._scan._scan_configuration.file_filters or self._default_filters)[0]
-
-    @skip_level0.setter
-    def skip_level0(self, value):
-        self._update(file_filters=(value, self.only_read_real_buckets))
-
-    @property
-    def only_read_real_buckets(self):
-        return (self._scan._scan_configuration.file_filters or self._default_filters)[1]
-
-    @only_read_real_buckets.setter
-    def only_read_real_buckets(self, value):
-        self._update(file_filters=(self.skip_level0, value))
 
     def scan(self):
         return self._scan._planner().file_scanner_call(self, 'scan')

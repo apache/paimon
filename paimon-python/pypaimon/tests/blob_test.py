@@ -33,10 +33,11 @@ from unittest.mock import MagicMock, call, patch
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.python.write.format_file_writer import write_blob_file
 from pypaimon.execution.python.read.table_read import PythonTableRead
-from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 from pypaimon.common.file_io import FileIO
 from pypaimon.common.options import Options
 from pypaimon.filesystem.local_file_io import LocalFileIO
@@ -220,22 +221,20 @@ class BlobTest(unittest.TestCase):
                 BlobFormatWriter(io.BytesIO(), copy_buffer_size=bad)
         BlobFormatWriter(io.BytesIO(), copy_buffer_size=8).close()
 
-        self.assertEqual(CoreOptions(Options({})).blob_copy_buffer_size(), 256 * 1024)
+        self.assertEqual(py_options.blob_copy_buffer_size(CoreOptions(Options({}))), 256 * 1024)
         self.assertEqual(BlobFormatWriter.BUFFER_SIZE, 256 * 1024)
         self.assertEqual(
-            CoreOptions(Options({'blob.copy-buffer-size': '4 kb'})).blob_copy_buffer_size(),
+            py_options.blob_copy_buffer_size(CoreOptions(Options({'blob.copy-buffer-size': '4 kb'}))),
             4 * 1024)
         self.assertEqual(
-            CoreOptions(Options({'blob.copy-buffer-size': '512 mb'})).blob_copy_buffer_size(),
+            py_options.blob_copy_buffer_size(CoreOptions(Options({'blob.copy-buffer-size': '512 mb'}))),
             512 * 1024 * 1024)
         self.assertEqual(
-            CoreOptions(Options({
-                'blob.copy-buffer-size': f'{(1 << 31) - 1} bytes'
-            })).blob_copy_buffer_size(),
+            py_options.blob_copy_buffer_size(CoreOptions(Options({'blob.copy-buffer-size': f'{(1 << 31) - 1} bytes'}))),
             (1 << 31) - 1)
         for bad in ['0 bytes', '2 gb', '3 gb']:
             with self.assertRaises(ValueError):
-                CoreOptions(Options({'blob.copy-buffer-size': bad})).blob_copy_buffer_size()
+                py_options.blob_copy_buffer_size(CoreOptions(Options({'blob.copy-buffer-size': bad})))
 
     def test_blob_writer_bounds_short_reads_and_writes_inline_bytes_directly(self):
         from pypaimon.execution.python.write.blob_format_writer import BlobFormatWriter
@@ -1816,7 +1815,7 @@ class BlobTest(unittest.TestCase):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (BlobInlineConvertReader)
-        from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 
         data = b"convert table blob"
         descriptor = BlobDescriptor("file-backed/convert.bin", 0, len(data))
@@ -1886,7 +1885,7 @@ class BlobTest(unittest.TestCase):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (BlobInlineConvertReader)
-        from pypaimon.read.reader.iface.record_batch_reader import (
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import (
             RecordBatchReader)
 
         data = b"convert video blob"
@@ -1934,7 +1933,7 @@ class BlobTest(unittest.TestCase):
     def test_read_blobs_concurrent_preserves_blob_ref_readers(self):
         from unittest.mock import MagicMock
 
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.python.file_io import PythonFileIO
         from pypaimon.common.uri_reader import FileUriReader, UriReader
 
         shared_uri = "s3://shared/blob"
@@ -1968,7 +1967,7 @@ class BlobTest(unittest.TestCase):
         ]
         target_file_io = MagicMock()
 
-        result = FileIO.read_blobs_concurrent(target_file_io, blobs, 4)
+        result = PythonFileIO.read_blobs_concurrent(target_file_io, blobs, 4)
 
         self.assertEqual(result, [b"AAAA", b"BBBB", b"HTTP", b"SUBC"])
         source_a.read_ranges_coalesced.assert_called_once_with(
@@ -1983,7 +1982,7 @@ class BlobTest(unittest.TestCase):
         from typing import Optional
 
         from pypaimon.execution.python.read.reader.deferred_blob_resolve_reader import (DeferredBlobResolveReader)
-        from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 
         data = b"deferred table blob"
         descriptor = BlobDescriptor("file-backed/blob.bin", 0, len(data))
@@ -2190,7 +2189,7 @@ class BlobTest(unittest.TestCase):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (BlobInlineConvertReader)
-        from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
         from pypaimon.table.row.blob import BlobData
 
         v1_shaped_inline = (
@@ -2267,9 +2266,9 @@ class BlobTest(unittest.TestCase):
         from pypaimon.execution.python.read.reader.blob_view_read_support import (
             wrap_record_reader_with_blob_inline_convert,
         )
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
-        from pypaimon.read.reader.iface.record_iterator import RecordIterator
-        from pypaimon.read.reader.iface.record_reader import RecordReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+        from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
 
@@ -2345,9 +2344,9 @@ class BlobTest(unittest.TestCase):
         from pypaimon.execution.python.read.reader.blob_view_read_support import (
             wrap_record_reader_with_blob_inline_convert,
         )
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
-        from pypaimon.read.reader.iface.record_iterator import RecordIterator
-        from pypaimon.read.reader.iface.record_reader import RecordReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+        from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
         from pypaimon.table.row.row_kind import RowKind
@@ -2432,9 +2431,9 @@ class BlobTest(unittest.TestCase):
         from pypaimon.execution.python.read.reader.blob_view_read_support import (
             wrap_record_reader_with_blob_inline_convert,
         )
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
-        from pypaimon.read.reader.iface.record_iterator import RecordIterator
-        from pypaimon.read.reader.iface.record_reader import RecordReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+        from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
         from pypaimon.execution.python.read.reader.limited_record_reader import (LimitedRecordReader)
         from pypaimon.schema.data_types import AtomicType, DataField
         from pypaimon.table.row.offset_row import OffsetRow
@@ -2552,9 +2551,9 @@ class BlobTest(unittest.TestCase):
         from pypaimon.execution.python.read.reader.blob_view_read_support import (
             wrap_record_reader_with_blob_inline_convert,
         )
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
-        from pypaimon.read.reader.iface.record_iterator import RecordIterator
-        from pypaimon.read.reader.iface.record_reader import RecordReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+        from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
         from pypaimon.execution.python.read.reader.limited_record_reader import (LimitedRecordReader)
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
         from pypaimon.table.row.blob import BlobData
@@ -2642,8 +2641,8 @@ class BlobTest(unittest.TestCase):
             BatchToRecordReaderAdapter,
             RecordReaderToBatchAdapter,
         )
-        from pypaimon.read.reader.iface.record_iterator import RecordIterator
-        from pypaimon.read.reader.iface.record_reader import RecordReader
+        from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+        from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
         from pypaimon.table.row.offset_row import OffsetRow
 
@@ -2713,7 +2712,7 @@ class BlobTest(unittest.TestCase):
         self.assertIsNone(obj._blob_view_prescan_limit())
 
     def test_merge_blob_view_prescan_empty_projection_uses_batch_reader(self):
-        from pypaimon.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import EmptyRecordBatchReader
         from pypaimon.execution.python.read.split_read import (MergeFileSplitRead)
         from pypaimon.schema.data_types import AtomicType, DataField
 
@@ -2752,8 +2751,8 @@ class BlobTest(unittest.TestCase):
 
     def test_refresh_blob_view_lookup_does_not_clobber_descriptor_indices(self):
         from pypaimon.execution.python.read.reader.auth_masking_reader import (RecordReaderToBatchAdapter)
-        from pypaimon.read.reader.iface.record_iterator import RecordIterator
-        from pypaimon.read.reader.iface.record_reader import RecordReader
+        from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+        from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
         from pypaimon.execution.python.read.reader.limited_record_reader import (LimitedRecordReader)
         from pypaimon.execution.python.read.reader.outer_projection_record_reader import (OuterProjectionRecordReader)
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
@@ -2811,7 +2810,7 @@ class BlobTest(unittest.TestCase):
         from pypaimon.common.options import Options
         from pypaimon.common.options.core_options import CoreOptions
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (BlobInlineConvertReader)
-        from pypaimon.read.reader.iface.record_batch_reader import (
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import (
             EmptyRecordBatchReader, RecordBatchReader)
 
         batch = RecordBatch.from_arrays(
@@ -2883,7 +2882,7 @@ class BlobTest(unittest.TestCase):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
-        from pypaimon.common.file_io import FileIO
+        from pypaimon.execution.python.file_io import PythonFileIO
         from pypaimon.common.identifier import Identifier
         from pypaimon.common.uri_reader import UriReader
         from pypaimon.execution.python.read.reader.blob_descriptor_convert_reader import (BlobInlineConvertReader)
@@ -2905,7 +2904,7 @@ class BlobTest(unittest.TestCase):
 
         class TargetFileIO:
             def read_blobs_concurrent(self, blobs, parallelism):
-                return FileIO.read_blobs_concurrent(self, blobs, parallelism)
+                return PythonFileIO.read_blobs_concurrent(self, blobs, parallelism)
 
             def read_ranges_coalesced(self, ranges, parallelism):
                 raise AssertionError("HTTP blobs must not use the target FileIO")
@@ -2935,7 +2934,7 @@ class BlobTest(unittest.TestCase):
     def test_internal_row_wrapper_iterator_passes_blob_view_lookup(self):
         from unittest.mock import MagicMock
 
-        from pypaimon.read.reader.iface.record_batch_reader import InternalRowWrapperIterator
+        from pypaimon.execution.python.read.reader.iface.record_batch_reader import InternalRowWrapperIterator
         from pypaimon.table.row.blob import BlobViewStruct
         from pypaimon.common.identifier import Identifier
 
@@ -2971,7 +2970,7 @@ class BlobTest(unittest.TestCase):
 
     def test_offset_row_get_blob_view_keeps_per_table_uri_reader(self):
         from pypaimon.common.identifier import Identifier
-        from pypaimon.common.uri_reader import FileUriReader, UriReaderFactory
+        from pypaimon.common.uri_reader import UriReaderFactory
         from pypaimon.table.row.offset_row import OffsetRow
         from pypaimon.execution.python.read.blob_view_lookup import BlobViewLookup
 
@@ -2994,8 +2993,6 @@ class BlobTest(unittest.TestCase):
         file_io_a = TokenFileIO(data_a)
         file_io_b = TokenFileIO(data_b)
         lookup = BlobViewLookup(object())
-        lookup._uri_reader_cache["db.src_a"] = FileUriReader(file_io_a)
-        lookup._uri_reader_cache["db.src_b"] = FileUriReader(file_io_b)
         lookup._uri_reader_factory_cache["db.src_a"] = (
             UriReaderFactory.from_file_io(file_io_a))
         lookup._uri_reader_factory_cache["db.src_b"] = (
@@ -3181,8 +3178,8 @@ class BlobTest(unittest.TestCase):
             BatchToRecordReaderAdapter,
             RecordReaderToBatchAdapter,
         )
-        from pypaimon.read.reader.iface.record_iterator import RecordIterator
-        from pypaimon.read.reader.iface.record_reader import RecordReader
+        from pypaimon.execution.python.read.reader.iface.record_iterator import RecordIterator
+        from pypaimon.execution.python.read.reader.iface.record_reader import RecordReader
         from pypaimon.execution.python.read.reader.limited_record_reader import (LimitedRecordReader)
         from pypaimon.schema.data_types import AtomicType, DataField, PyarrowFieldParser
         from pypaimon.table.row.offset_row import OffsetRow
@@ -3288,7 +3285,7 @@ class BlobEndToEndTest(unittest.TestCase):
             writer.close()
 
     def test_blob_index_cache_size_controls_repeated_file_reads(self):
-        from pypaimon.catalog.catalog_context import CatalogContext
+        from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 
         field = DataField(0, "blob_field", AtomicType("BLOB"))
         file_io = LocalFileIO(self.temp_dir, Options({}))
@@ -3302,7 +3299,7 @@ class BlobEndToEndTest(unittest.TestCase):
             ("0 b", 34, 0),
         ]:
             with self.subTest(max_size=max_size):
-                cache = CatalogContext.create_from_options(
+                cache = PythonCatalogContext(
                     Options({"cache.blob-index.max-size": max_size})).blob_index_cache
                 streams = []
 
@@ -3335,7 +3332,7 @@ class BlobEndToEndTest(unittest.TestCase):
                         self.assertEqual(len(cache), expected_entries)
 
     def test_blob_index_cache_skips_oversized_entry(self):
-        from pypaimon.common.blob_index_cache import BlobIndexCache
+        from pypaimon.execution.python.common.blob_index_cache import BlobIndexCache
         from pypaimon.common.memory_size import MemorySize
 
         cache = BlobIndexCache(MemorySize.of_kibi_bytes(1))
@@ -3348,7 +3345,7 @@ class BlobEndToEndTest(unittest.TestCase):
         self.assertEqual(((1,), (0,)), cache.get("small.blob"))
 
     def test_blob_index_cache_accounts_for_many_small_entries(self):
-        from pypaimon.common.blob_index_cache import BlobIndexCache
+        from pypaimon.execution.python.common.blob_index_cache import BlobIndexCache
         from pypaimon.common.memory_size import MemorySize
 
         cache = BlobIndexCache(MemorySize.of_mebi_bytes(1))
@@ -3363,17 +3360,17 @@ class BlobEndToEndTest(unittest.TestCase):
     def test_blob_index_cache_catalog_scope_and_serialization(self):
         import pickle
         from pypaimon import CatalogFactory, Schema
-        from pypaimon.catalog.catalog_context import CatalogContext
+        from pypaimon.execution.python.catalog.catalog_context import PythonCatalogContext
 
         self.assertEqual(
             64 * 1024 * 1024,
-            CatalogContext.create_from_options(
+            PythonCatalogContext(
                 Options({})).blob_index_cache.max_size_bytes,
         )
         for value in ("-1 mb", "invalid"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                CatalogContext.create_from_options(
-                    Options({"cache.blob-index.max-size": value}))
+                CatalogFactory.create({"warehouse": self.temp_dir, "native.enabled": False,
+                                       "cache.blob-index.max-size": value})
 
         options = {"warehouse": self.temp_dir, "cache.blob-index.max-size": "64 kb", "native.enabled": False}
         catalog = CatalogFactory.create(options)
@@ -3855,7 +3852,7 @@ class BlobEndToEndTest(unittest.TestCase):
         evolution_read = DataEvolutionSplitRead(
             table, None, [field], split, False)
 
-        from pypaimon.common.blob_index_cache import BlobIndexCache
+        from pypaimon.execution.python.common.blob_index_cache import BlobIndexCache
         from pypaimon.common.memory_size import MemorySize
         cache = BlobIndexCache(MemorySize.of_kibi_bytes(32))
         with patch.object(table.catalog_environment, "blob_index_cache", return_value=cache), \
@@ -4090,7 +4087,7 @@ class BlobEndToEndTest(unittest.TestCase):
     def test_blob_advanced_scenarios(self):
         """Test advanced blob scenarios: corruption, truncation, zero-length, large blobs, compression, cross-format."""
         from pypaimon.schema.data_types import DataField, AtomicType
-        from pypaimon.common.delta_varint_compressor import DeltaVarintCompressor
+        from pypaimon.execution.python.common.delta_varint_compressor import DeltaVarintCompressor
 
         # Set up file I/O
         file_io = LocalFileIO(self.temp_dir, Options({}))
@@ -6088,12 +6085,11 @@ class BlobParallelismTest(unittest.TestCase):
 
 class CapBlobParallelismTest(unittest.TestCase):
     """Peak blob threads on the parallel path (workers * blob_parallelism)
-    must stay within TableRead._MAX_TOTAL_BLOB_WORKERS."""
+    must stay within the shared BLOB budget."""
 
     def test_cap(self):
-        from pypaimon.read.table_read import TableRead
-        cap = TableRead._MAX_TOTAL_BLOB_WORKERS
-        f = TableRead._cap_blob_parallelism
+        from pypaimon.execution.python.read.blob_read_support import cap_blob_parallelism as f
+        from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS as cap
         self.assertEqual(f(1, 1), 1)             # serial blobs, untouched
         self.assertEqual(f(16, 1), 1)            # B<=1 untouched
         self.assertEqual(f(4, 8), 8)             # 32 <= cap, untouched
@@ -6214,7 +6210,7 @@ class CoalesceRangesTest(unittest.TestCase):
         self.assertTrue(stream.closed)
 
     def test_coalesce_limits_from_file_io_options(self):
-        from pypaimon.common.options.config import FileIOOptions
+        from pypaimon.execution.python.common.options import FileIOOptions
         self.assertEqual(1 << 20, Options({}).get(
             FileIOOptions.READ_COALESCE_MAX_GAP).get_bytes())
         self.assertEqual(8 << 20, Options({}).get(

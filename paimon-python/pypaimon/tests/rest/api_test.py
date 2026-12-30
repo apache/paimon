@@ -27,7 +27,7 @@ from pypaimon.execution.python.rest.rest_api import RESTApi
 from pypaimon.execution.python.rest.token_loader import DLFToken, DLFTokenLoaderFactory
 from pypaimon.execution.python.rest.table_metadata import TableMetadata
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import CatalogOptions
+from pypaimon.execution.python.common.options import CatalogOptions
 from pypaimon.common.identifier import Identifier
 from pypaimon.common.json_util import JSON
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType,

@@ -19,12 +19,13 @@ under the License.
 
 # Python and Native execution backends
 
-`execution` contains the Python and Native implementations of corresponding
-Paimon operations. A module belongs here because it implements one of those
-backends, not merely because it performs work at runtime.
+`execution` contains the Python and Native implementations of Paimon operations
+and the execution logic they share.
 
 Keep this boundary when adding or moving code:
 
+* `execution/common` contains implementations used by both backends. These
+  modules depend only on shared contracts and must load neither backend.
 * `execution/python` implements Paimon scanning, file reading, merging, writing,
   updates, commits and indexes in Python.
 * `execution/native` adapts the corresponding operations to `pypaimon_rust`.
@@ -41,34 +42,61 @@ Keep this boundary when adding or moving code:
 
 ```text
 pypaimon/
+  branch/                       BranchManager contract, validation and paths
   catalog/                      Public factory, shared catalog contracts and models
   common/
-    arrow_predicate.py          Standalone Arrow predicate and transform helpers
-    external_path_provider.py   Shared external file placement strategies
+    binary_io.py                Java data streams and Paimon BinaryArray encodings
+    data_file_meta_serializer.py DataFileMeta and SimpleStats for splits and commits
+    file_io.py                  Storage contract and filesystem factory entry point
+    options/                    Shared option definitions and typed conversion
+    predicate.py                Predicate tree and literal validation
+    uri_reader.py               HTTP and file readers for BLOB references
   read/                         Public read/scan APIs, Arrow output and explain
+    query_auth_split.py         Split and captured authorization result
+    split_serializer.py         Cross-language SplitSerializer frames
     read_support.py             Shared output, schema and reader ownership
     read_explain.py             ExplainResult construction and rendering
     datasource/                 Public Ray/Torch framework adapters
   write/                        Public write/update/commit APIs and shared inputs
     input_adapter.py            Pandas transport and distributed input conversion
     merge_condition.py          Shared MERGE condition parsing and Arrow batch filtering
-    merge_transform.py          Shared Arrow assignments and callable inputs
+    merge_transform.py          MERGE callback inputs and update schemas
     ray_datasink.py              Ray worker writes and coordinator commits
   globalindex/                  Public index contracts and backend coordination
     vindex_input.py             Python SDK/Native callback streams and ownership
-  index/                        Shared index metadata, definitions and input routing
+  index/                        Shared index metadata and input routing
   manifest/                     Reader contracts, manifest entries and schemas
   table/source/
   table/system/                 System table schemas, SystemSplit and Arrow output
   ray/
     vector_index_build.py       Ray index tasks, shard workers and failure draining
   execution/
+    common/
+      catalog.py                Load data and system tables on the selected branch
     python/
-      catalog/                  Filesystem and REST catalog implementations
+      catalog_branch_manager.py Catalog-managed branches for Python tables
+      file_io.py                PythonFileIO range reads, BLOB scheduling and format writers
+      filesystem_branch_manager.py Filesystem branches for Python tables
+      catalog/                  Filesystem, JDBC and REST catalogs and loaders
+      common/                   Range reads, blob index cache and transform schema
+        external_path_provider.py Placement of new data and index files
+        options.py              Python catalog, storage and per-field options
+        table_options.py        Python scan, writer, cache and index settings
+      schema/                   Type casts, field defaults, column directives and physical schemas
+      snapshot/                 Snapshot loaders, time travel and publication
+      table/                    Format, Object and Iceberg tables and rollback
+      partition_spec.py         Typed partition values for reads and commits
       casting/                  Old-file array value casts
       map_blob_key_serializer.py Physical MAP BLOB key encoding for readers/writers
       manifest/                 Manifest I/O, sidecars, statistics and partition listing
-      read/                     File scanners/readers and merge execution
+      read/                     File scanners, readers, predicate evaluation and merge execution
+        explain.py              Split summaries and pruning counts from Python scans
+        projection.py           Flat file-reader fields and nested Arrow extraction
+        push_down.py            Predicate pruning and Arrow filter eligibility
+        predicate.py            Row evaluation, statistics pruning and Arrow expressions
+        arrow_predicate.py      Arrow predicate and transform helpers
+        auth_support.py         Resolve access rules and attach them to planned splits
+        query_auth_rules.py     Validate schemas and resolve columns required by access rules
         search/                 Vector/text/hybrid search, hit selection and batch lookup
         system/                 System table materialization, filtering and projection
         temporal.py             As-of, interpolation and window matching
@@ -78,7 +106,8 @@ pypaimon/
         variant_shredding.py    Physical VARIANT reconstruction and shredding
       deletionvectors/          DV bitmap codecs, file I/O and deleted-row filtering
       write/                    Row-kind filtering, file writers, commits and updates
-      globalindex/              Index file codecs, readers, writers and build algorithms
+        merge_transform.py      Python MERGE action selection and Arrow assignments
+      globalindex/              Index file codecs, option translation, readers and writers
       index/                    Primary-key index source selection and sorted-index grouping
       merge_engine_dispatch.py  Python merge-function selection
     native/
@@ -92,17 +121,27 @@ pypaimon/
 
 ## Public APIs and dependencies
 
+Use `CatalogFactory` and table builders to select a backend. Tests of concrete
+implementations import them from `pypaimon.execution.python` or
+`pypaimon.execution.native`. Shared models can be used without loading either backend.
+
 Corresponding Paimon APIs keep configuration, validation and explicit delegation;
 they do not inherit either backend. Documented public method signatures, defaults, class
 paths and supported subclass/instance hooks remain stable. Shared input/result
 contracts include schemas, predicates, plans, splits and commit messages.
 
-The factory selects the built-in filesystem or REST catalog before importing
-its concrete implementation. Both backends share filesystem paths, system
-table routing, REST response conversion and error mapping. Each backend owns
-its table construction, partition operations and external schema resolution.
-Explicit imports of the existing catalog classes remain available. JDBC and
-custom catalog registrations keep their own constructors.
+The public factory selects the backend before loading a built-in catalog.
+`CatalogFactory.CATALOG_REGISTRY` is a dictionary of custom registrations.
+An entry overrides the built-in catalog with the same name. Removing the entry
+restores the default selection based on `native.enabled`. Native passes the
+metastore to Rust, including JDBC connections for SQLite, MySQL and PostgreSQL.
+Set `native.enabled=false` to use Python DB-API drivers for JDBC catalogs.
+Only its REST client needs `config_required` to reuse resolved options for
+BLOB dependency reads.
+
+Both backends share system table routing. Each backend owns branch operations,
+schema validation, table construction, partition operations and conversion
+between catalog models and its transport types.
 
 Neither backend imports the other. Native adapters do not construct or retain
 Python executors. Python implementations do not load the optional Native SDK
@@ -175,10 +214,10 @@ execution, corresponding to Rust Core's deletion-vector implementation.
 `DeletionFile` and `DeletionVectorMeta` remain shared metadata in `table/source`
 and `index`; importing or transporting them does not load either backend.
 
-Primary-key index source selection, payload eligibility and sorted-index coverage
-planning belong to `execution/python/index`. Index definitions, source metadata
-and their wire formats remain in `index`, shared with public builders and Native
-adapters. Native index planning performs source selection and grouping in Rust.
+Python builds primary-key index definitions and selects index sources in
+`execution/python/index`. Native search builders ask Rust whether a query
+uses primary-key file positions or global row IDs, even when the plan is empty.
+The public adapters wrap the resulting plans and scores in `table/source`.
 
 Arrow read schemas and logical type-change rules stay in `schema`. Shared
 numeric, calendar and metadata text helpers stay in `utils`; Native read and
@@ -188,11 +227,16 @@ type changes using the shared static executable-cast rules. Python commit
 partition-spec parsing also belongs to its
 executor; Native commits pass the spec to Rust.
 
-Physical MAP/VARIANT codecs and Blob View resolution belong to Python
-execution. Public value objects, schema/spec parsing and selected-key metadata
-stay in `data`. Table MERGE action selection belongs to the selected backend.
-Standalone Arrow condition filtering, SQL rewriting, callable transport and
-shared Arrow assignment adapters stay in `write`.
+Public MAP projections and VARIANT values remain in `data`. The Python
+executor owns Parquet shredding schemas, physical field IDs, offset handling
+and column comment conversion. Native execution uses the Rust schema and
+file reader. The shared MERGE layer defines callback inputs and the update
+schema. Each backend selects actions and builds its own result batches.
+
+Ray routes Data Evolution updates by the first row ID of each captured file
+group. The worker passes the complete group and its snapshot to the updater.
+Deletion vectors are shared within a partition and bucket, so deletes keep
+their bucket-level routing. Row IDs must be integers before any payload casts.
 
 Dynamic bucket HASH index publication and writer-owned pending state belong
 to the Python writer. The shared input bucket assigner remains in `index`:
@@ -200,26 +244,54 @@ distributed producers use it to route inputs before either backend writes.
 `input_routing` and `bucket_planning` similarly serve both backends' input
 protocols without retaining a file writer or publishing data.
 
-External-path round-robin, weighted selection and entropy directories are shared
-path utilities in `common`. Shared path factories retain configuration and
-existing-file resolution, loading a provider when a caller allocates a new file.
-MAP BLOB key serializers implement the physical file format and are
-shared within the Python backend. Generic URI/FileIO contracts, resource
-caches and integer codecs stay in `common`; Native Blob inputs also use the
-URI reader contract. FileIO supplies streams and locations. Physical Row, Blob
-and Vortex codec construction belongs to the selected Python executor, rather
-than to format-specific FileIO convenience methods.
+Shared option definitions use `ConfigOption` directly. Keep definitions needed
+by the shared table model or Native adapter in `common/options`. Python readers
+and writers use `CoreOptions.get` with the keys in `execution/python/common/table_options.py`.
+That module also handles Python-specific validation and defaults. Catalog and
+filesystem settings live in `execution/python/common/options.py` alongside the
+aggregate and MAP field helpers. Python formats tag retention for display.
+Both backends parse durations in nanoseconds.
+Only callers that ask for milliseconds round the result.
 
-Standalone Arrow predicate and transform helpers live in `common/arrow_predicate`.
-JSON field-reference extraction and rule/schema validation remain independent
-of that Arrow evaluator. The public authorization result creates an Arrow
-filter lazily when explicitly requested without selecting either backend.
-Python readers use the shared evaluator; Native reads pass the original rules to Rust.
+Shared path factories resolve existing files using their recorded locations.
+Python writers select external data and index paths in
+`execution/python/common/external_path_provider.py`. Each Python index build
+or bucket index writer owns its directory rotation. Native writes use Rust
+for file placement.
+
+MAP BLOB key serializers implement the physical file format and are
+shared within the Python backend.
+
+`FileIO` defines the storage operations shared by both backends. `PythonFileIO`
+provides the Python implementations and format writers. `RustFileIO` delegates
+to the SDK. A `UriReaderFactory` created from a FileIO reuses that instance for
+all non-HTTP URIs and leaves it open when the factory closes. A factory created
+from options owns the FileIOs it opens and closes them together.
+
+The shared `Predicate` describes a filter. Python readers evaluate rows, check
+file statistics and build Arrow expressions in `execution/python/read/predicate`.
+Native readers pass the filter to Rust.
+
+The catalog returns a `TableQueryAuthResult` containing the original row filters
+and column masks. `QueryAuthSplit` carries that result across serialization.
+Python scans and readers use `QueryAuthRules` to validate schemas and projections.
+Python readers compile row filters in `execution/python/read/arrow_predicate`.
+Lance export shares the JSON mask parser to identify BLOB sources.
+Native execution evaluates the rules in Rust.
 
 Framework adapters keep their actual implementation in their original modules,
 including their public class identities, serialization and worker closures.
-Local and Ray MERGE take their executors from the target table. Ray prepares
-the update, delete and insert transforms before sending work to workers.
+Local and Ray MERGE use the target table's executor. A mixed UPDATE and
+DELETE joins the target and source once. Ray routes the joined rows by target
+file group so each worker can validate the selected actions before staging
+updates. Only deletion IDs continue to bucket routing. Self-merges read the
+captured group once and return references to the deletion batches.
+
+Native primary-key batch searches pass all selections to Rust. Compatible
+lookups share reads of overlapping files and retain per-query row limits.
+Native BLOB batches pass Arrow ARRAYs and MAPs to FileIO with scalar columns.
+The backend reads visible children and restores row boundaries and MAP keys.
+
 Both backends plan a single lightweight `SystemSplit`. Its row count of one
 represents a task. The reader materializes the metadata and applies filters
 before projection and limit. Native readers pass these operations to Rust.

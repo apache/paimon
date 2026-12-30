@@ -24,9 +24,9 @@ import pytest
 from pypaimon import CatalogFactory, Schema
 from pypaimon.execution.native.table import _native_table
 from pypaimon.filesystem.local_file_io import LocalFileIO
-from pypaimon.table.format import FormatTable
-from pypaimon.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.python.table.format.format_table import FormatTable
+from pypaimon.execution.python.table.object.object_table_read import OBJECT_TABLE_ARROW_SCHEMA
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.table import Table
 
 pytestmark = pytest.mark.execution_defaults
@@ -137,6 +137,8 @@ def test_table_types_share_builders(tmp_path):
             assert table.uuid() == table.copy({}).uuid() == identifier
             with pytest.raises(NotImplementedError, match='snapshots'):
                 view.latest_snapshot()
+            with pytest.raises(NotImplementedError, match='snapshots'):
+                view.resolve_snapshot()
             with pytest.raises(NotImplementedError, match='tags'):
                 view.list_tags()
             with pytest.raises(NotImplementedError, match='branches'):

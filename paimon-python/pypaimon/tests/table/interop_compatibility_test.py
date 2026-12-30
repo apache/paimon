@@ -26,7 +26,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.data.map_shared_shredding import is_shared_shredding
+from pypaimon.execution.python.schema.map_shared_shredding import is_shared_shredding
 from pypaimon.data.generic_variant import GenericVariant
 from pypaimon.execution.native.read.table_read import NativeTableRead, native_read
 from pypaimon.execution.native.runtime import native_runtime_available

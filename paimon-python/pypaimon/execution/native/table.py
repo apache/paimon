@@ -17,7 +17,7 @@
 
 """Use the Rust table directly and resolve manually supplied views when needed."""
 
-from pypaimon.execution.native.catalog.rust_catalog import _options_to_native, native_filesystem_path, schema_json
+from pypaimon.execution.native.catalog.rust_catalog import _options_to_native, schema_json
 from pypaimon.table.table_factory import is_rust_table
 
 
@@ -46,6 +46,6 @@ def _from_schema(table):
             table.table_path, _resolved_schema_json(table), branch=branch,
             options=_options_to_native(table.file_io.properties.to_map()))
     name = table.identifier
-    path = native_filesystem_path(table.table_path) if loader.metastore == 'filesystem' else table.table_path
     return loader.native_catalog().table_from_resolved_schema(
-        (name.get_database_name(), name.get_object_name()), path, _resolved_schema_json(table), branch=branch)
+        (name.get_database_name(), name.get_object_name()), table.table_path,
+        _resolved_schema_json(table), branch=branch)

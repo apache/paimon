@@ -18,7 +18,7 @@
 """Python-planned file slices remain selectors when read with Native."""
 
 from pypaimon.tests.table_utils import python_table
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.python.write.table_delete import PythonTableDeleteByRowId
 import json
 from contextlib import ExitStack
@@ -33,8 +33,7 @@ from pypaimon.execution.python.rest.api_response import AuthTableQueryResponse
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
 from pypaimon.common.identifier import Identifier
 from pypaimon.execution.python.deletionvectors.bitmap_deletion_vector import BitmapDeletionVector
-from pypaimon.globalindex.indexed_split import IndexedSplit
-from pypaimon.execution.native.read.split_adapter import (_native_read_split)
+from pypaimon.globalindex.indexed_split import IndexedSplit, normalize_file_slices
 from pypaimon.read.query_auth_split import QueryAuthSplit
 from pypaimon.execution.python.read.reader.data_file_batch_reader import (DataFileBatchReader)
 from pypaimon.read.sliced_split import SlicedSplit
@@ -119,6 +118,28 @@ def _read(table, splits, projection, limit=2, predicate=None):
 
 
 @pytest.mark.parametrize('tracked', [False, True], ids=['positions', 'row-ids'])
+@pytest.mark.parametrize('indexed_outside', [False, True])
+@pytest.mark.parametrize('deleted', [False, True], ids=['ordinary', 'dv'])
+def test_slice_and_index_count_the_same_intersection_as_the_reader(rest_catalog, tracked, indexed_outside, deleted):
+    from pypaimon.read.datasource.split_provider import _chunk_metadata
+
+    catalog, _ = rest_catalog
+    table = _table(catalog, tracked, deleted)
+    sliced, = _plan(table, 'slice')
+    # The slice keeps ids 2, 3, 8, 9, 10. The index keeps 0, 1, 2, 3, 8, 11.
+    second = 8 if tracked else 4
+    ranges = [Range(0, 3), Range(second, second), Range(second + 3, second + 3)]
+    split = (IndexedSplit(sliced, ranges) if indexed_outside else
+             SlicedSplit(IndexedSplit(sliced.data_split(), ranges), sliced.shard_file_idx_map()))
+    # Split metadata alone doesn't tell us which coordinate system the reader uses.
+    assert split.merged_row_count() is None
+    rows = table.new_read_builder().with_projection(['id']).new_read().to_arrow([split])
+    assert rows.column('id').to_pylist() == ([2, 3] if deleted else [2, 3, 8])
+    # A file-wide deletion count can't tell which selected rows were removed.
+    assert _chunk_metadata([split], table)[0] == (None if deleted else rows.num_rows)
+
+
+@pytest.mark.parametrize('tracked', [False, True], ids=['positions', 'row-ids'])
 @pytest.mark.parametrize('deleted', [False, True], ids=['ordinary', 'dv'])
 @pytest.mark.parametrize('selection', ['slice', 'shard'])
 def test_python_planned_append_slices_read_natively_without_changing_selected_rows(
@@ -126,6 +147,7 @@ def test_python_planned_append_slices_read_natively_without_changing_selected_ro
     catalog, _ = rest_catalog
     table = _table(catalog, tracked, deleted)
     splits = _plan(table, selection)
+    assert splits[0].merged_row_count() == (None if deleted else splits[0].row_count)
     expected = ([9, 10] if selection == 'slice' else [9]) if deleted else [8, 9]
     columns = ['id', 'p'] + (['_ROW_ID'] if tracked else [])
     result = _read(table, splits, columns)
@@ -136,7 +158,7 @@ def test_python_planned_append_slices_read_natively_without_changing_selected_ro
     # Exercise the actual existing indexed selector with the Python reader too,
     # so its file offsets, deletion-vector positions and predicate/LIMIT order
     # are checked even when the local Native extension is unavailable.
-    converted = [deserialize_split_v1(serialize_split_v1(_native_read_split(split, tracked)),
+    converted = [deserialize_split_v1(serialize_split_v1(normalize_file_slices(split, tracked)),
                                       table.partition_keys_fields) for split in splits]
     assert _read(table, converted, columns).to_pylist() == rows
     assert converted[0].data_split().snapshot_id == splits[0].snapshot_id
@@ -157,7 +179,7 @@ def test_sliced_transport_preserves_rest_row_filters_and_masks(rest_catalog, tra
         filter=[rule], column_masking={'text': mask})
     splits = _plan(table, 'slice')
     assert isinstance(splits[0], QueryAuthSplit)
-    adapted = _native_read_split(splits[0], tracked)
+    adapted = normalize_file_slices(splits[0], tracked)
     assert isinstance(adapted, QueryAuthSplit)
     assert adapted.auth_result is splits[0].auth_result
     assert isinstance(adapted.split, IndexedSplit)
@@ -194,7 +216,7 @@ def test_slice_conversion_intersects_an_existing_selector_and_preserves_authoriz
     split = (IndexedSplit(SlicedSplit(data, selected), existing) if indexed_outside else
              SlicedSplit(IndexedSplit(data, existing), selected))
     rules = TableQueryAuthResult(None, {'value': '{}'})
-    result = _native_read_split(QueryAuthSplit(split, rules), tracked)
+    result = normalize_file_slices(QueryAuthSplit(split, rules), tracked)
     assert isinstance(result, QueryAuthSplit)
     assert result.auth_result is rules
     assert result.split.data_split() is data
@@ -208,10 +230,10 @@ def test_slice_conversion_requires_the_readers_coordinate_system():
                      GenericRow([], []), 0)
     split = SlicedSplit(data, {'data.parquet': (1, 3)})
     with pytest.raises(ValueError, match='reader row-tracking mode'):
-        _native_read_split(split, None)
+        normalize_file_slices(split, None)
     # A read option can disable metadata even when a file has first_row_id.
-    assert _native_read_split(split, False).row_ranges() == [Range(1, 2)]
-    assert _native_read_split(split, True).row_ranges() == [Range(101, 102)]
+    assert normalize_file_slices(split, False).row_ranges() == [Range(1, 2)]
+    assert normalize_file_slices(split, True).row_ranges() == [Range(101, 102)]
 
 
 @pytest.mark.python_only

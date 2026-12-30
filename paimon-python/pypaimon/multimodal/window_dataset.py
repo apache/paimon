@@ -32,15 +32,10 @@ import torch
 from torch.utils.data import Dataset
 
 from pypaimon.common.options.core_options import CoreOptions
-from pypaimon.read.read_support import read_row_ids
-from pypaimon.multimodal.blob_read import fetch_blob_bodies
 from pypaimon.multimodal.query import ScanQuery, _PreFilterQuery
 from pypaimon.multimodal.video import VideoFrameCollator
 from pypaimon.read.plan import Plan
 from pypaimon.read.query_auth_split import QueryAuthSplit, column_masking
-from pypaimon.schema.data_types import (
-    is_array_blob_type, is_blob_file_type, is_map_blob_type,
-)
 from pypaimon.snapshot.time_travel_util import SCAN_KEYS
 from pypaimon.table.special_fields import SpecialFields
 
@@ -193,7 +188,10 @@ class ContiguousWindowDataset(Dataset):
         self._reset_read_state()
 
     def _reset_read_state(self):
-        self._plans = {}
+        if self._table.options.blob_as_descriptor():
+            self._table = self._table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "false"})
+        self._reads = {}
+        self._row_id_index = None
         self._video_collators = {
             name: VideoFrameCollator(
                 self._table,
@@ -240,8 +238,6 @@ class ContiguousWindowDataset(Dataset):
             for name in ("frame_offsets", "column_transforms", "pad_values"):
                 setattr(dataset, name, dict(getattr(context, name)))
             dataset._read_groups = {key: list(columns) for key, columns in context._read_groups.items()}
-            # Readers, decoders and checkpoint identity belong to each view.
-            dataset._reset_read_state()
             datasets.append(dataset)
         return datasets
 
@@ -286,9 +282,12 @@ class ContiguousWindowDataset(Dataset):
 
     def __getstate__(self):
         # Reuse split metadata in workers, but rebuild process-local readers.
-        state = self.__dict__.copy()
-        state["_plans"] = {}
-        return state
+        return {name: value for name, value in self.__dict__.items()
+                if name not in ("_reads", "_row_id_index", "_video_collators", "_checkpoint_identity")}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._reset_read_state()
 
     def state_dict(self):
         """Return data identity and process state for StatefulDataLoader.
@@ -589,28 +588,22 @@ class ContiguousWindowDataset(Dataset):
         columns = self.columns if columns is None else columns
         if not len(row_ids):
             return []
-        rows, positions = self._plan_for(columns).read(row_ids)
+        if self._row_id_index is None:
+            self._row_id_index = self._table._read_builder_type.row_id_index(self._splits)
+        key = tuple(columns)
+        if key not in self._reads:
+            projection = [*columns, SpecialFields.ROW_ID.name]
+            self._reads[key] = self._table.new_read_builder().with_projection(projection).new_read()
+
+        # __getitems__ already coalesced IDs across overlapping windows.
+        arrow = self._row_id_index.read(self._reads[key], row_ids,
+                                        blob_parallelism=self.blob_parallelism)
+        rows = arrow.drop([SpecialFields.ROW_ID.name]).to_pylist()
         for name in columns:
             collator = self._video_collators.get(name)
             if collator is not None:
                 rows = collator(rows)
-        for row in rows:
-            row.pop(SpecialFields.ROW_ID.name)
-        return [rows[i] for i in positions]
-
-    def _plan_for(self, columns):
-        key = tuple(columns)
-        plan = self._plans.get(key)
-        if plan is None:
-            plan = _PinnedRowIdPlan(
-                self._table,
-                columns,
-                self.blob_parallelism,
-                self._splits,
-                self._video_columns,
-            )
-            self._plans[key] = plan
-        return plan
+        return rows
 
 
 def _checkpoint_padding(value):
@@ -628,87 +621,6 @@ def _checkpoint_padding(value):
     if type(value) is np.ndarray:
         value = value.copy(order="C")
     return ("pickle", pickle.dumps(value, protocol=4))
-
-
-class _PinnedRowIdPlan:
-    """Read a projection from the window context's authorized splits by row ID.
-
-    Every read narrows the shared splits to the requested row ranges. Neither
-    new projections nor workers need to revisit the snapshot's manifests.
-    """
-
-    def __init__(
-            self,
-            table,
-            columns,
-            blob_parallelism,
-            splits,
-            video_columns=()):
-        self._blob_parallelism = blob_parallelism
-        self._blob_columns = [
-            field.name for field in table.fields
-            if field.name in columns
-            and is_blob_file_type(field.type)
-        ]
-        self._body_blob_columns = [
-            name for name in self._blob_columns if name not in video_columns
-        ]
-        self._map_blob_columns = {
-            field.name for field in table.fields
-            if field.name in self._body_blob_columns
-            and is_map_blob_type(field.type)
-        }
-        self._array_blob_columns = {
-            field.name for field in table.fields
-            if field.name in self._body_blob_columns
-            and is_array_blob_type(field.type)
-        }
-        blob_column_set = set(self._blob_columns)
-        projection = (
-            [name for name in columns if name not in blob_column_set]
-            + [SpecialFields.ROW_ID.name]
-            + self._blob_columns
-        )
-        table = (
-            table.copy({CoreOptions.BLOB_AS_DESCRIPTOR.key(): "true"})
-            if self._blob_columns else table
-        )
-        self._read = table.new_read_builder().with_projection(projection).new_read()
-        self._row_id_index = table._read_builder_type.row_id_index(splits)
-
-    def read(self, row_ids):
-        """Decode each selected body once, even when several windows share a row."""
-        arrow, take = read_row_ids(
-            self._read, self._row_id_index, row_ids, SpecialFields.ROW_ID.name)
-        selection = take.dictionary_encode()
-        arrow = arrow.take(selection.dictionary)
-        return self._decode(arrow), selection.indices.to_pylist()
-
-    def _decode(self, arrow):
-        if not self._body_blob_columns:
-            return arrow.to_pylist()
-
-        bodies = fetch_blob_bodies(
-            self._read.table.file_io,
-            arrow,
-            self._body_blob_columns,
-            self._blob_parallelism,
-            self._map_blob_columns,
-            self._array_blob_columns,
-            descriptor_cols=self._read.table.options.blob_descriptor_fields())
-        blob_column_set = set(self._body_blob_columns)
-        rows = arrow.select([
-            name for name in arrow.column_names if name not in blob_column_set
-        ]).to_pylist()
-        for name in self._body_blob_columns:
-            values = bodies[name]
-            if len(values) != len(rows):
-                raise RuntimeError(
-                    "BLOB column %s is not row-aligned with a window read."
-                    % name)
-            for row, value in zip(rows, values):
-                row[name] = value
-        return rows
 
 
 def _reject_masked_row_ids(splits):
@@ -828,7 +740,7 @@ def _pin_table(table, snapshot_id):
         # Search already captured the complete read view. Replacing it with
         # a raw ID would lose tag-retained metadata after snapshot expiration.
         return table
-    tag_name = table.options.scan_tag_name()
+    tag_name = table.options.get(CoreOptions.SCAN_TAG_NAME)
     scan_keys = set(SCAN_KEYS + CoreOptions.INCREMENTAL_SCAN_KEYS)
     scan_keys.add(CoreOptions.SCAN_MODE.key())
     if tag_name is not None:

@@ -30,10 +30,12 @@ from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.execution.python.read.table_read import PythonTableRead
 from pypaimon.common.options import CoreOptions, Options
 from pypaimon.read.query_auth_split import QueryAuthSplit
-from pypaimon.read.reader.iface.record_batch_reader import RecordBatchReader
+from pypaimon.execution.python.read.reader.iface.record_batch_reader import RecordBatchReader
 from pypaimon.read.table_read import TableRead
 from pypaimon.schema.data_types import PyarrowFieldParser
 from pypaimon.catalog.table_query_auth import TableQueryAuthResult
+from pypaimon.execution.python.read import query_auth_rules
+from pypaimon.execution.python.read.query_auth_rules import QueryAuthRules
 from pypaimon.read.table_scan import TableScan
 from pypaimon.execution.python.read.table_scan import PythonTableScan
 from pypaimon.execution.python.read.auth_support import validate_auth_rules
@@ -141,7 +143,7 @@ def _make_read(table, read_type, nested_name_paths=None):
     if nested_name_paths:
         from pypaimon.read.read_type import project_read_type
         read.read_type = project_read_type(table.fields, nested_name_paths)
-    from pypaimon.read.read_type import reader_adapter
+    from pypaimon.execution.python.read.projection import reader_adapter
     read._adapter_read_type, read._adapter_paths = reader_adapter(read.read_type, table.fields)
     if nested_name_paths:
         from pypaimon.read.read_type import OutputProjection
@@ -155,7 +157,7 @@ class TestValidateAgainstSchema(unittest.TestCase):
         result = TableQueryAuthResult(None, {"email": _null_mask()})
         fields = [_string_field(0, "id"), _string_field(1, "mail")]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("email", str(ctx.exception))
         self.assertIn("rename or drop", str(ctx.exception))
 
@@ -163,7 +165,7 @@ class TestValidateAgainstSchema(unittest.TestCase):
         result = TableQueryAuthResult([_filter_json("dept")], None)
         fields = [_string_field(0, "id"), _string_field(1, "team")]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("Row filter", str(ctx.exception))
         self.assertIn("dept", str(ctx.exception))
 
@@ -171,7 +173,7 @@ class TestValidateAgainstSchema(unittest.TestCase):
         result = TableQueryAuthResult(None, {"gone": _null_mask()})
         fields = [_string_field(0, "id")]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("gone", str(ctx.exception))
         self.assertIn("does not exist in table schema", str(ctx.exception))
 
@@ -179,7 +181,7 @@ class TestValidateAgainstSchema(unittest.TestCase):
         result = TableQueryAuthResult([_filter_json("gone")], None)
         fields = [_string_field(0, "id")]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("gone", str(ctx.exception))
         self.assertIn("does not exist in table schema", str(ctx.exception))
 
@@ -194,7 +196,7 @@ class TestValidateAgainstSchema(unittest.TestCase):
             _string_field(2, "alias"),
         ]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         message = str(ctx.exception)
         self.assertIn("alias", message)
         self.assertIn("email", message)
@@ -203,7 +205,7 @@ class TestValidateAgainstSchema(unittest.TestCase):
     def test_mask_reading_itself_is_allowed(self):
         result = TableQueryAuthResult(None, {"email": _field_ref_mask("email", 1)})
         fields = [_string_field(0, "id"), _string_field(1, "email")]
-        result.validate_against_schema(fields)
+        QueryAuthRules(result).validate_against_schema(fields)
 
     def test_mask_reading_an_unmasked_column_is_allowed(self):
         result = TableQueryAuthResult(None, {"alias": _field_ref_mask("email", 1)})
@@ -212,7 +214,7 @@ class TestValidateAgainstSchema(unittest.TestCase):
             _string_field(1, "email"),
             _string_field(2, "alias"),
         ]
-        result.validate_against_schema(fields)
+        QueryAuthRules(result).validate_against_schema(fields)
 
     def test_a_system_column_is_never_missing_from_the_schema(self):
         fields = [_string_field(0, "id")]
@@ -220,7 +222,7 @@ class TestValidateAgainstSchema(unittest.TestCase):
                 (None, {SpecialFields.ROW_ID.name: _null_mask()}),
                 (None, {"id": _field_ref_mask("_SEQUENCE_NUMBER", 1)}),
                 ([_filter_json("_VALUE_KIND", "x")], None)):
-            TableQueryAuthResult(*rules).validate_against_schema(fields)
+            QueryAuthRules(TableQueryAuthResult(*rules)).validate_against_schema(fields)
 
     def test_valid_rules_pass(self):
         result = TableQueryAuthResult([_filter_json("dept")], {"email": _null_mask()})
@@ -229,11 +231,11 @@ class TestValidateAgainstSchema(unittest.TestCase):
             _string_field(1, "email"),
             _string_field(2, "dept"),
         ]
-        result.validate_against_schema(fields)
+        QueryAuthRules(result).validate_against_schema(fields)
 
     def test_no_rules_pass(self):
         result = TableQueryAuthResult(None, None)
-        result.validate_against_schema([_string_field(0, "id")])
+        QueryAuthRules(result).validate_against_schema([_string_field(0, "id")])
 
 
 class TestValidateReadableWithoutRename(unittest.TestCase):
@@ -243,7 +245,7 @@ class TestValidateReadableWithoutRename(unittest.TestCase):
         latest = [_string_field(0, "id"), _string_field(1, "mail")]
         read = [_string_field(0, "id"), _string_field(1, "email")]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_readable_without_rename(latest, read)
+            QueryAuthRules(result).validate_readable_without_rename(latest, read)
         message = str(ctx.exception)
         self.assertIn("mail", message)
         self.assertIn("email", message)
@@ -254,7 +256,7 @@ class TestValidateReadableWithoutRename(unittest.TestCase):
         latest = [_string_field(0, "id"), _string_field(1, "team")]
         read = [_string_field(0, "id"), _string_field(1, "dept")]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_readable_without_rename(latest, read)
+            QueryAuthRules(result).validate_readable_without_rename(latest, read)
         self.assertIn("Row filter", str(ctx.exception))
         self.assertIn("renamed since", str(ctx.exception))
 
@@ -263,19 +265,19 @@ class TestValidateReadableWithoutRename(unittest.TestCase):
         latest = [_string_field(0, "id"), _string_field(7, "email")]
         read = [_string_field(0, "id"), _string_field(1, "email")]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_readable_without_rename(latest, read)
+            QueryAuthRules(result).validate_readable_without_rename(latest, read)
         self.assertIn("dropped and re-added", str(ctx.exception))
 
     def test_matching_ids_pass(self):
         result = TableQueryAuthResult(None, {"email": _null_mask()})
         latest = [_string_field(0, "id"), _string_field(1, "email")]
-        result.validate_readable_without_rename(latest, list(latest))
+        QueryAuthRules(result).validate_readable_without_rename(latest, list(latest))
 
     def test_column_absent_from_read_schema_is_inert(self):
         result = TableQueryAuthResult(None, {"email": _null_mask()})
         latest = [_string_field(0, "id"), _string_field(1, "email")]
         read = [_string_field(0, "id")]
-        result.validate_readable_without_rename(latest, read)
+        QueryAuthRules(result).validate_readable_without_rename(latest, read)
 
     def test_mask_input_renamed_is_rejected_when_target_readable(self):
         result = TableQueryAuthResult(None, {"alias": _field_ref_mask("email", 1)})
@@ -290,13 +292,13 @@ class TestValidateReadableWithoutRename(unittest.TestCase):
             _string_field(2, "alias"),
         ]
         with self.assertRaises(ValueError) as ctx:
-            result.validate_readable_without_rename(latest, read)
+            QueryAuthRules(result).validate_readable_without_rename(latest, read)
         self.assertIn("renamed since", str(ctx.exception))
 
     def test_column_absent_from_latest_schema_is_skipped(self):
         result = TableQueryAuthResult(None, {"gone": _null_mask()})
         latest = [_string_field(0, "id")]
-        result.validate_readable_without_rename(latest, list(latest))
+        QueryAuthRules(result).validate_readable_without_rename(latest, list(latest))
 
 
 class TestValidateReadType(unittest.TestCase):
@@ -308,11 +310,24 @@ class TestValidateReadType(unittest.TestCase):
             _string_field(4, "dept"),
         ]
 
+    def test_projection_parses_each_set_of_rules_once(self):
+        result = TableQueryAuthResult([_filter_json("id")], {"dept": _field_ref_mask("s", 1)})
+        fields = self._table_fields()
+        with patch.object(query_auth_rules, "extract_referenced_fields",
+                          wraps=query_auth_rules.extract_referenced_fields) as filters, \
+                patch.object(query_auth_rules, "parse_column_masking",
+                             wraps=query_auth_rules.parse_column_masking) as masks:
+            rules = validate_auth_rules(_FakeTable(fields), result, fields)
+            rules.validate_read_type(fields, fields)
+            rules.get_extra_fields(fields, fields)
+        filters.assert_called_once_with(result.filter[0])
+        masks.assert_called_once_with(result.column_masking)
+
     def test_nested_subfield_projection_of_mask_target_is_rejected(self):
         result = TableQueryAuthResult(None, {"s": _null_mask()})
         read = [_string_field(0, "id"), _string_field(2, "s_a")]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(
+            QueryAuthRules(result).validate_read_type(
                 self._table_fields(), read, [["id"], ["s", "a"]])
         message = str(ctx.exception)
         self.assertIn("'s'", message)
@@ -322,13 +337,13 @@ class TestValidateReadType(unittest.TestCase):
     def test_nested_subfield_projection_of_inactive_mask_input_is_allowed(self):
         result = TableQueryAuthResult(None, {"dept": _field_ref_mask("s", 1)})
         read = [_string_field(0, "id"), _string_field(2, "s_a")]
-        result.validate_read_type(self._table_fields(), read, [["id"], ["s", "a"]])
+        QueryAuthRules(result).validate_read_type(self._table_fields(), read, [["id"], ["s", "a"]])
 
     def test_nested_subfield_projection_of_filter_operand_is_rejected(self):
         result = TableQueryAuthResult([_filter_json("s")], None)
         read = [_string_field(0, "id"), _string_field(2, "s_a")]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(
+            QueryAuthRules(result).validate_read_type(
                 self._table_fields(), read, [["id"], ["s", "a"]])
         self.assertIn("partial column", str(ctx.exception))
 
@@ -340,7 +355,7 @@ class TestValidateReadType(unittest.TestCase):
         result = TableQueryAuthResult([_filter_json("_ROW_ID", "999")], None)
         read = [_string_field(0, "id"), _string_field(2, "_ROW_ID")]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(table_fields, read, [["id"], ["_ROW", "ID"]])
+            QueryAuthRules(result).validate_read_type(table_fields, read, [["id"], ["_ROW", "ID"]])
         self.assertIn("field id", str(ctx.exception))
 
     def test_a_duplicate_projection_of_a_masked_system_column_is_rejected(self):
@@ -351,7 +366,7 @@ class TestValidateReadType(unittest.TestCase):
             DataField(row_id.id, row_id.name + "__0", AtomicType("BIGINT")),
         ]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(self._table_fields(), read)
+            QueryAuthRules(result).validate_read_type(self._table_fields(), read)
         self.assertIn("would be raw", str(ctx.exception))
 
     def test_a_single_projection_of_a_masked_system_column_is_allowed(self):
@@ -359,7 +374,7 @@ class TestValidateReadType(unittest.TestCase):
         result = TableQueryAuthResult(None, {row_id.name: _null_mask()})
         read = [_string_field(0, "id"),
                 DataField(row_id.id, row_id.name, AtomicType("BIGINT"))]
-        result.validate_read_type(self._table_fields(), read)
+        QueryAuthRules(result).validate_read_type(self._table_fields(), read)
 
     def test_nested_subfield_beside_the_complete_filter_operand_is_allowed(self):
         result = TableQueryAuthResult([_filter_json("s")], None)
@@ -368,7 +383,7 @@ class TestValidateReadType(unittest.TestCase):
             _struct_field(1, "s", [_string_field(2, "a"), _string_field(3, "b")]),
             _string_field(2, "s_a"),
         ]
-        result.validate_read_type(
+        QueryAuthRules(result).validate_read_type(
             self._table_fields(), read, [["id"], ["s"], ["s", "a"]])
 
     def test_nested_subfield_beside_the_complete_mask_target_is_rejected(self):
@@ -379,7 +394,7 @@ class TestValidateReadType(unittest.TestCase):
             _string_field(2, "s_a"),
         ]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(
+            QueryAuthRules(result).validate_read_type(
                 self._table_fields(), read, [["id"], ["s"], ["s", "a"]])
         self.assertIn("would be raw", str(ctx.exception))
 
@@ -390,14 +405,14 @@ class TestValidateReadType(unittest.TestCase):
             _string_field(4, "dept"),
             _string_field(2, "s_a"),
         ]
-        result.validate_read_type(
+        QueryAuthRules(result).validate_read_type(
             self._table_fields(), read, [["id"], ["dept"], ["s", "a"]])
 
     def test_top_level_projection_of_mask_target_is_allowed(self):
         result = TableQueryAuthResult(None, {"s": _null_mask()})
         table_fields = self._table_fields()
         read = [table_fields[0], table_fields[1]]
-        result.validate_read_type(table_fields, read, None)
+        QueryAuthRules(result).validate_read_type(table_fields, read, None)
 
     def test_pruned_type_in_read_schema_is_rejected(self):
         result = TableQueryAuthResult(None, {"s": _null_mask()})
@@ -407,12 +422,12 @@ class TestValidateReadType(unittest.TestCase):
             _struct_field(1, "s", [_string_field(2, "a")]),
         ]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(table_fields, read, None)
+            QueryAuthRules(result).validate_read_type(table_fields, read, None)
         self.assertIn("pruned type", str(ctx.exception))
 
     def test_no_rules_pass(self):
         result = TableQueryAuthResult(None, None)
-        result.validate_read_type(
+        QueryAuthRules(result).validate_read_type(
             self._table_fields(), [_string_field(2, "s_a")], [["s", "a"]])
 
 
@@ -528,25 +543,27 @@ class TestCodexReviewFindings(unittest.TestCase):
         result = TableQueryAuthResult(None, {"s_a": _null_mask()})
         read = [_string_field(0, "id"), _string_field(3, "s_a")]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(table_fields, read, [["id"], ["s", "a"]])
+            QueryAuthRules(result).validate_read_type(table_fields, read, [["id"], ["s", "a"]])
         self.assertIn("field id", str(ctx.exception))
 
     def test_json_null_mask_is_rejected(self):
         result = TableQueryAuthResult(None, {"email": json.dumps(None)})
         with self.assertRaises(ValueError) as ctx:
-            result.parsed_column_masking()
+            QueryAuthRules(result)
         self.assertIn("JSON null", str(ctx.exception))
 
     def test_inactive_mask_inputs_are_not_rule_fields(self):
         result = TableQueryAuthResult(None, {"dept": _field_ref_mask("s", 1)})
-        self.assertNotIn("s", result.rule_field_names({"id"}))
-        self.assertIn("s", result.rule_field_names({"dept"}))
+        rules = QueryAuthRules(result)
+        fields = [_string_field(0, "id"), _string_field(1, "s"), _string_field(2, "dept")]
+        self.assertEqual(rules.get_extra_fields([fields[0]], fields), [])
+        self.assertEqual(rules.get_extra_fields([fields[2]], fields), [fields[1]])
 
     def test_a_mask_on_a_renamed_physical_system_looking_column_is_rejected(self):
         fields = [_string_field(0, "id"), _string_field(1, "renamed")]
         result = TableQueryAuthResult(None, {"rowkind": _null_mask()})
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("rowkind", str(ctx.exception))
 
     def test_a_cross_mask_on_a_physical_system_looking_column_is_rejected(self):
@@ -555,7 +572,7 @@ class TestCodexReviewFindings(unittest.TestCase):
         result = TableQueryAuthResult(None, {
             "email": _null_mask(), "_LEVEL": _field_ref_mask("email", 1)})
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("masked too", str(ctx.exception))
 
     def test_streaming_scan_validates_like_the_batch_scan(self):
@@ -576,21 +593,21 @@ class TestCodexReviewFindings(unittest.TestCase):
         result = TableQueryAuthResult(None, {"email": _null_mask()})
         read = [_string_field(1, "email"), _string_field(1, "email__0")]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(table_fields, read, None)
+            QueryAuthRules(result).validate_read_type(table_fields, read, None)
         self.assertIn("email__0", str(ctx.exception))
 
     def test_ordinary_mask_input_must_exist(self):
         fields = [_string_field(0, "id"), _string_field(1, "email")]
         result = TableQueryAuthResult(None, {"email": _field_ref_mask("gone", 2)})
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("'gone'", str(ctx.exception))
 
     def test_inputs_of_a_mask_absent_from_the_read_schema_are_inert(self):
         latest = [_string_field(0, "id"), _string_field(1, "email")]
         read = [_string_field(0, "id"), _string_field(7, "email")]
         result = TableQueryAuthResult(None, {"gone": _field_ref_mask("email", 1)})
-        result.validate_readable_without_rename(latest, read)
+        QueryAuthRules(result).validate_readable_without_rename(latest, read)
 
     def test_pruned_type_is_checked_for_filter_operands_too(self):
         table_fields = [_string_field(0, "id"),
@@ -598,14 +615,14 @@ class TestCodexReviewFindings(unittest.TestCase):
         result = TableQueryAuthResult([_filter_json("s", "x")], None)
         read = [_string_field(0, "id"), _struct_field(1, "s", [_string_field(2, "a")])]
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(table_fields, read, None)
+            QueryAuthRules(result).validate_read_type(table_fields, read, None)
         self.assertIn("pruned type", str(ctx.exception))
 
     def test_duplicate_alias_of_an_unmasked_filter_operand_is_allowed(self):
         table_fields = [_string_field(0, "id"), _string_field(1, "email")]
         result = TableQueryAuthResult([_filter_json("email", "x")], None)
         read = [_string_field(1, "email"), _string_field(1, "email__0")]
-        result.validate_read_type(table_fields, read, None)
+        QueryAuthRules(result).validate_read_type(table_fields, read, None)
 
     def test_duplicate_alias_of_an_unmasked_mask_input_is_allowed(self):
         table_fields = [_string_field(0, "id"), _string_field(1, "email"),
@@ -613,7 +630,7 @@ class TestCodexReviewFindings(unittest.TestCase):
         result = TableQueryAuthResult(None, {"alias": _field_ref_mask("email", 1)})
         read = [_string_field(2, "alias"), _string_field(1, "email"),
                 _string_field(1, "email__0")]
-        result.validate_read_type(table_fields, read, None)
+        QueryAuthRules(result).validate_read_type(table_fields, read, None)
 
 
 class TestStreamingPlanAuthorization(unittest.TestCase):
@@ -655,14 +672,14 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
     def test_a_system_column_mask_survives_a_rename_of_every_other_column(self):
         result = TableQueryAuthResult(None, {"_VALUE_KIND": _null_mask()})
         fields = [_string_field(0, "id"), _string_field(1, "renamed")]
-        result.validate_against_schema(fields)
+        QueryAuthRules(result).validate_against_schema(fields)
 
     def test_duplicate_alias_of_a_column_outside_the_rules_is_allowed(self):
         table_fields = [_string_field(0, "id"), _string_field(1, "email")]
         result = TableQueryAuthResult(None, {"email": _null_mask()})
         read = [_string_field(1, "email"), _string_field(0, "id"),
                 _string_field(0, "id__0")]
-        result.validate_read_type(table_fields, read, None)
+        QueryAuthRules(result).validate_read_type(table_fields, read, None)
 
     def test_an_indexless_transform_input_is_discovered(self):
         mask = json.dumps({"name": "CONCAT",
@@ -670,7 +687,7 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
         fields = [_string_field(0, "id"), _string_field(1, "email")]
         result = TableQueryAuthResult(None, {"email": mask})
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("'gone'", str(ctx.exception))
 
     def test_an_indexless_input_reading_a_masked_column_is_rejected(self):
@@ -679,7 +696,7 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
         fields = [_string_field(0, "email"), _string_field(1, "alias")]
         result = TableQueryAuthResult(None, {"email": _null_mask(), "alias": mask})
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("masked too", str(ctx.exception))
 
     def test_an_indexless_system_input_is_refused_when_unprojected(self):
@@ -688,9 +705,9 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
                                "inputs": [{"name": name, "type": "STRING"}]})
             fields = [_string_field(0, "id"), _string_field(1, "email")]
             result = TableQueryAuthResult(None, {"email": mask})
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
             with self.assertRaises(RuntimeError) as ctx:
-                result.validate_read_type(fields, fields)
+                QueryAuthRules(result).validate_read_type(fields, fields)
             self.assertIn(name, str(ctx.exception))
 
     def test_a_structural_input_carrying_both_index_and_inputs_is_discovered(self):
@@ -699,7 +716,7 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
         fields = [_string_field(0, "email"), _string_field(1, "alias")]
         result = TableQueryAuthResult(None, {"email": _null_mask(), "alias": mask})
         with self.assertRaises(ValueError) as ctx:
-            result.validate_against_schema(fields)
+            QueryAuthRules(result).validate_against_schema(fields)
         self.assertIn("masked too", str(ctx.exception))
 
     def test_a_structural_system_input_is_refused_when_unprojected(self):
@@ -707,9 +724,9 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
             {"name": "_ROW_ID", "index": 0, "type": "STRING", "inputs": []}]})
         fields = [_string_field(0, "id"), _string_field(1, "email")]
         result = TableQueryAuthResult(None, {"email": mask})
-        result.validate_against_schema(fields)
+        QueryAuthRules(result).validate_against_schema(fields)
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(fields, fields)
+            QueryAuthRules(result).validate_read_type(fields, fields)
         self.assertIn("_ROW_ID", str(ctx.exception))
 
     def test_a_system_input_is_allowed_once_the_query_projects_it(self):
@@ -717,12 +734,12 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
         fields = [_string_field(0, "id"), _string_field(1, "email")]
         read = fields + [_string_field(2147483642, "_ROW_ID")]
         result = TableQueryAuthResult(None, {"email": mask})
-        result.validate_read_type(fields, read)
+        QueryAuthRules(result).validate_read_type(fields, read)
 
     def test_a_mask_on_an_unprojected_system_column_stays_inert(self):
         fields = [_string_field(0, "id")]
         result = TableQueryAuthResult(None, {"_ROW_ID": _null_mask()})
-        result.validate_read_type(fields, fields)
+        QueryAuthRules(result).validate_read_type(fields, fields)
 
     def test_a_rule_naming_a_column_added_after_a_generated_alias_is_rejected(self):
         latest = [_string_field(0, "email"), _string_field(3, "email__0")]
@@ -730,7 +747,7 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
         snapshot = [_string_field(0, "email")]
         result = TableQueryAuthResult(None, {"email__0": _null_mask()})
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(latest, read, None, snapshot)
+            QueryAuthRules(result).validate_read_type(latest, read, None, snapshot)
         self.assertIn("field id", str(ctx.exception))
 
     def test_a_filter_naming_a_column_added_after_a_generated_alias_is_rejected(self):
@@ -739,13 +756,13 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
         snapshot = [_string_field(0, "email"), _string_field(2, "s_a")]
         result = TableQueryAuthResult([_filter_json("s_a", "eng")], None)
         with self.assertRaises(RuntimeError):
-            result.validate_read_type(latest, read, None, snapshot)
+            QueryAuthRules(result).validate_read_type(latest, read, None, snapshot)
 
     def test_a_widened_column_type_is_still_readable(self):
         latest = [DataField(0, "n", AtomicType("BIGINT"))]
         snapshot = [DataField(0, "n", AtomicType("INT"))]
         result = TableQueryAuthResult(None, {"n": _null_mask()})
-        result.validate_read_type(latest, snapshot, None, snapshot)
+        QueryAuthRules(result).validate_read_type(latest, snapshot, None, snapshot)
 
     def test_a_pruned_type_is_still_rejected_against_the_snapshot(self):
         latest = [_string_field(0, "id"),
@@ -754,17 +771,15 @@ class TestStreamingPlanAuthorization(unittest.TestCase):
         read = [_string_field(0, "id"), _struct_field(1, "s", [_string_field(2, "a")])]
         result = TableQueryAuthResult(None, {"s": _null_mask()})
         with self.assertRaises(RuntimeError) as ctx:
-            result.validate_read_type(latest, read, None, snapshot)
+            QueryAuthRules(result).validate_read_type(latest, read, None, snapshot)
         self.assertIn("pruned type", str(ctx.exception))
 
     def test_an_unrestricted_result_needs_no_latest_schema(self):
-        from pypaimon.execution.python.read.auth_support import validate_auth_rules
         table = _FakeTable([_string_field(0, "id")],
                            latest_error=RuntimeError("must not be read"))
         validate_auth_rules(table, TableQueryAuthResult(None, None))
 
     def test_a_filter_only_result_is_still_validated(self):
-        from pypaimon.execution.python.read.auth_support import validate_auth_rules
         table = _FakeTable([_string_field(0, "id")])
         auth = TableQueryAuthResult([_filter_json("gone", "x")], None)
         with self.assertRaises(ValueError):
@@ -820,8 +835,7 @@ class TestSchemaRefreshAsksTheCatalog(unittest.TestCase):
         fields = [_string_field(0, "id"), _string_field(1, "email")]
         table = self._table(fields, fields)
         auth = TableQueryAuthResult(None, {"email": _null_mask()})
-        self.assertEqual(
-            [f.name for f in validate_auth_rules(table, auth)], ["id", "email"])
+        validate_auth_rules(table, auth)
         self.assertEqual(table.catalog_environment.get_table_calls, 1)
 
     def test_a_rename_seen_only_by_the_catalog_still_fails_closed(self):

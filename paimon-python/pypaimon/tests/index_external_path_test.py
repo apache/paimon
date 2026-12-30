@@ -18,6 +18,8 @@
 import pyarrow as pa
 import pytest
 
+from pypaimon.execution.python.common import table_options as py_options
+from pypaimon.execution.python.common.external_path_provider import global_index_external_paths
 from pypaimon import CatalogFactory, Schema
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.common.options.options import Options
@@ -73,11 +75,11 @@ def test_global_index_external_paths(tmp_path):
     roots = [(tmp_path / name).as_uri() for name in ('index-a', 'index-b')]
     options = Options({'global-index.external-path': legacy})
     core = CoreOptions(options)
-    assert core.global_index_external_paths() == [legacy]
-    options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, _multiple_paths(tmp_path))
-    assert core.global_index_external_paths() == roots
-    options.set(CoreOptions.GLOBAL_INDEX_EXTERNAL_PATHS, '')
-    assert core.global_index_external_paths() == []
+    assert global_index_external_paths(core) == [legacy]
+    options.set(py_options.GLOBAL_INDEX_EXTERNAL_PATHS, _multiple_paths(tmp_path))
+    assert global_index_external_paths(core) == roots
+    options.set(py_options.GLOBAL_INDEX_EXTERNAL_PATHS, '')
+    assert global_index_external_paths(core) == []
 
 
 def test_partition_delete_with_external_index_paths(tmp_path):

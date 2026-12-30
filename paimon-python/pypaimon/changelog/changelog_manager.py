@@ -15,23 +15,18 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Iterator, Optional
+from abc import ABC, abstractmethod
+from typing import Iterator, List, Optional
 
 from pypaimon.branch.branch_manager import BranchManager
 from pypaimon.changelog.changelog import Changelog
 from pypaimon.common.file_io import FileIO
 
 
-class ChangelogManager:
-    """Branch-relative paths for long-lived changelogs."""
+class ChangelogManager(ABC):
+    """Access long-lived changelogs through table.changelog_manager()."""
 
     CHANGELOG_PREFIX = "changelog-"
-
-    def __new__(cls, *args, **kwargs):
-        if cls is ChangelogManager:
-            from pypaimon.execution.python.changelog_manager import PythonChangelogManager
-            cls = PythonChangelogManager
-        return super().__new__(cls)
 
     def __init__(self, file_io: FileIO, table_path: str, branch: Optional[str] = None):
         self.file_io = file_io
@@ -44,11 +39,14 @@ class ChangelogManager:
     def changelog_directory(self) -> str:
         return f"{BranchManager.branch_path(self.table_path, self.branch)}/changelog"
 
-    def changelogs(self) -> Iterator[Changelog]:
-        """Get an iterator over all changelogs, sorted by ID.
+    @abstractmethod
+    def list_changelog_ids(self) -> List[int]:
+        """List changelog IDs in ascending order."""
 
-        Yields:
-            Changelog instances in ascending order of ID
-        """
+    @abstractmethod
+    def changelog(self, snapshot_id: int) -> Changelog:
+        """Read the changelog for a snapshot."""
+
+    def changelogs(self) -> Iterator[Changelog]:
         for snapshot_id in self.list_changelog_ids():
             yield self.changelog(snapshot_id)

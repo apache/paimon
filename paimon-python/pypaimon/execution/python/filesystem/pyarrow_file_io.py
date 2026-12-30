@@ -35,23 +35,20 @@ import pyarrow.fs as pafs
 from packaging.version import parse
 from pyarrow._fs import FileSystem
 
-from pypaimon.common.file_io import FileIO, LegacyOssDirectoryListingError, create_temp_path, normalize_naive_datetimes
+from pypaimon.common.file_io import LegacyOssDirectoryListingError, create_temp_path
 from pypaimon.common.options import Options
-from pypaimon.common.options.config import OssOptions, S3Options, SecurityOptions
+from pypaimon.execution.python.common.options import GcsOptions, OssOptions, S3Options, SecurityOptions
 from pypaimon.common.options.options_utils import OptionsUtils
 from pypaimon.common.uri_reader import UriReaderFactory
+from pypaimon.execution.python.file_io import PythonFileIO
 from pypaimon.execution.python.filesystem import oss_user_agent
 from pypaimon.execution.python.filesystem.jindo_file_system_handler import JindoFileSystemHandler, JINDO_AVAILABLE
-
-
-def _pyarrow_lt_7():
-    return parse(pyarrow.__version__) < parse("7.0.0")
 
 
 _S3_DELETE_TIMEOUT_SECONDS = 3600
 
 
-class PyArrowFileIO(FileIO):
+class PyArrowFileIO(PythonFileIO):
     def __init__(self, path: str, catalog_options: Options):
         self.properties = catalog_options
         self.logger = logging.getLogger(__name__)
@@ -154,16 +151,6 @@ class PyArrowFileIO(FileIO):
                 self._initialize_oss_fs(None)
                 if self._is_oss else self._initialize_s3_fs()
             )
-
-    @staticmethod
-    def parse_location(location: str):
-        uri = urlparse(location)
-        if not uri.scheme:
-            return "file", uri.netloc, os.path.abspath(location)
-        elif uri.scheme in ("hdfs", "viewfs"):
-            return uri.scheme, uri.netloc, uri.path
-        else:
-            return uri.scheme, uri.netloc, f"{uri.netloc}{uri.path}"
 
     def _create_s3_retry_config(
             self,
@@ -406,9 +393,9 @@ class PyArrowFileIO(FileIO):
                 "Please upgrade PyArrow or install a version with GCS enabled."
             )
 
-        access_token = self._get_property("gcs.access-token")
-        token_expiry = self._get_property("gcs.access-token.expiration")
-        project_id = self._get_property("gcs.project-id")
+        access_token = self._get_property(GcsOptions.GCS_ACCESS_TOKEN.key())
+        token_expiry = self._get_property(GcsOptions.GCS_ACCESS_TOKEN_EXPIRATION.key())
+        project_id = self._get_property(GcsOptions.GCS_PROJECT_ID.key())
 
         kwargs = {}
         if access_token:
@@ -895,104 +882,6 @@ class PyArrowFileIO(FileIO):
             self.mkdirs(str(target_parent))
 
         self.filesystem.copy_file(source_str, target_str)
-
-    def write_parquet(self, path: str, data: pyarrow.Table, compression: str = 'zstd',
-                      zstd_level: int = 1, **kwargs):
-        try:
-            import pyarrow.parquet as pq
-
-            with self.new_output_stream(path) as output_stream:
-                if compression.lower() == 'zstd':
-                    kwargs['compression_level'] = zstd_level
-                pq.write_table(data, output_stream, compression=compression, **kwargs)
-
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write Parquet file {path}: {e}") from e
-
-    def write_orc(self, path: str, data: pyarrow.Table, compression: str = 'zstd',
-                  zstd_level: int = 1, **kwargs):
-        try:
-            """Write ORC file using PyArrow ORC writer.
-
-            Note: PyArrow's ORC writer doesn't support compression_level parameter.
-            ORC files will use zstd compression with default level
-            (which is 3, see https://github.com/facebook/zstd/blob/dev/programs/zstdcli.c)
-            instead of the specified level.
-            """
-            import pyarrow.orc as orc
-
-            data = self._cast_time_columns_for_orc(data)
-
-            with self.new_output_stream(path) as output_stream:
-                # ORC compression= was added in PyArrow 7.0; PyArrow 6 lacks it.
-                if _pyarrow_lt_7():
-                    orc.write_table(data, output_stream, **kwargs)
-                else:
-                    orc.write_table(
-                        data,
-                        output_stream,
-                        compression=compression,
-                        **kwargs
-                    )
-
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write ORC file {path}: {e}") from e
-
-    def write_avro(
-            self, path: str, data: pyarrow.Table,
-            avro_schema: Optional[Dict[str, Any]] = None,
-            compression: str = 'zstd', zstd_level: int = 1, **kwargs):
-        import fastavro
-        if avro_schema is None:
-            from pypaimon.schema.data_types import PyarrowFieldParser
-            avro_schema = PyarrowFieldParser.to_avro_schema(data.schema)
-
-        records_dict = data.to_pydict()
-
-        def record_generator():
-            num_rows = len(list(records_dict.values())[0])
-            for i in range(num_rows):
-                record = {}
-                for col in records_dict.keys():
-                    value = records_dict[col][i]
-                    record[col] = normalize_naive_datetimes(value)
-                yield record
-
-        records = record_generator()
-
-        codec_map = {
-            'null': 'null',
-            'deflate': 'deflate',
-            'snappy': 'snappy',
-            'bzip2': 'bzip2',
-            'xz': 'xz',
-            'zstandard': 'zstandard',
-            'zstd': 'zstandard',  # zstd is commonly used in Paimon
-        }
-        compression_lower = compression.lower()
-
-        codec = codec_map.get(compression_lower)
-        if codec is None:
-            raise ValueError(
-                f"Unsupported compression '{compression}' for Avro format. "
-                f"Supported compressions: {', '.join(sorted(codec_map.keys()))}."
-            )
-
-        with self.new_output_stream(path) as output_stream:
-            if codec == 'zstandard':
-                kwargs['codec_compression_level'] = zstd_level
-            fastavro.writer(output_stream, avro_schema, records, codec=codec, **kwargs)
-
-    def write_mosaic(self, path: str, data: pyarrow.Table, **kwargs):
-        try:
-            import mosaic
-            with self.new_output_stream(path) as output_stream:
-                mosaic.write_table(data, output_stream, options=kwargs.get("options"))
-        except Exception as e:
-            self.delete_quietly(path)
-            raise RuntimeError(f"Failed to write Mosaic file {path}: {e}") from e
 
     def to_filesystem_path(self, path: str) -> str:
         import re

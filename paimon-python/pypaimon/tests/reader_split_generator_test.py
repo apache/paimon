@@ -28,8 +28,9 @@ import unittest
 
 import pyarrow as pa
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon import CatalogFactory, Schema
-from pypaimon.common.options.core_options import CoreOptions, MergeEngine
+from pypaimon.common.options.core_options import MergeEngine
 
 
 class SplitGeneratorTest(unittest.TestCase):
@@ -59,9 +60,9 @@ class SplitGeneratorTest(unittest.TestCase):
             'deletion-vectors.enabled': str(deletion_vectors_enabled).lower()
         }
         if split_target_size is not None:
-            options[CoreOptions.SOURCE_SPLIT_TARGET_SIZE.key()] = split_target_size
+            options[py_options.SOURCE_SPLIT_TARGET_SIZE.key()] = split_target_size
         if split_open_file_cost is not None:
-            options[CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST.key()] = split_open_file_cost
+            options[py_options.SOURCE_SPLIT_OPEN_FILE_COST.key()] = split_open_file_cost
         
         schema = Schema.from_pyarrow_schema(
             pa_schema,

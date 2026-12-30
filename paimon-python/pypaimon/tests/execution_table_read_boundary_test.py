@@ -26,8 +26,10 @@ def test_importing_and_configuring_special_table_readers_is_lazy():
     result = subprocess.run(
         [sys.executable, "-c", textwrap.dedent("""
             import sys
-            from pypaimon.table.format import FormatTableRead, FormatTableScan
-            from pypaimon.table.object import ObjectTableRead, ObjectTableScan
+            from pypaimon.execution.python.table.format.format_table_read import FormatTableRead
+            from pypaimon.execution.python.table.format.format_table_scan import FormatTableScan
+            from pypaimon.execution.python.table.object.object_table_read import ObjectTableRead
+            from pypaimon.execution.python.table.object.object_table_scan import ObjectTableScan
             from pypaimon.table.system.system_table_read import SystemTableRead
             from pypaimon.table.system.system_table_scan import SystemTableScan
 

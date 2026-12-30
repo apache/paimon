@@ -226,7 +226,7 @@ def test_python_scanner_uses_private_cache_and_captured_configuration(table):
     execution = PythonTableScan(scan)
     with patch.object(PythonTableScan, '_create_file_scanner', return_value=scanner) as create:
         assert execution._file_scanner() is scanner
-        assert execution._scanner(None) is scanner
+        assert execution._file_scanner() is scanner
     create.assert_called_once()
     scanner.with_shard.assert_called_once_with(1, 3)
     ranges, = scanner.with_row_ranges.call_args.args

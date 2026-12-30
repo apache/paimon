@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon import CatalogFactory, Schema
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.execution.native.runtime import (native_runtime_available)
 from pypaimon.execution.native.table import _native_table
 from pypaimon.execution.native.write.native_write import NativeTableWrite
@@ -125,7 +125,7 @@ def test_native_write_commit_and_truncate_keep_rest_binding(tmp_path, rest_clien
     if fuse:
         mount = tmp_path / 'mount'
         (mount / 'default' / 't').mkdir(parents=True)
-        options = table.catalog_loader.context().options.to_map()
+        options = table.catalog_loader.context().options.to_map().copy()
         options.update({'fuse.enabled': 'true', 'fuse.root': str(mount), 'fuse.validation-mode': 'none'})
         table = CatalogFactory.create(options).get_table(table.identifier)
     if copied_branch:
@@ -275,7 +275,7 @@ def test_merge_callable_validates_complete_clause_result(tmp_path, result_kind):
 
 
 def test_merge_callback_aliases_use_coalesced_key_type():
-    from pypaimon.ray.data_evolution_merge_transform import _merge_callable_input
+    from pypaimon.write.merge_transform import _merge_callable_input
     dictionary = pa.array([1, 2], pa.int32()).dictionary_encode()
     batch = pa.table({'t.id': pa.array([1, 2], pa.int32()), 's.source_id': dictionary,
                       's.value': [10, 20], '_scratch': [0, 0]})
@@ -288,13 +288,15 @@ def test_merge_callback_aliases_use_coalesced_key_type():
 
 
 def test_explicit_callable_read_columns_keep_self_merge_projection_narrow():
-    from pypaimon.ray.data_evolution_merge_into import _resolve_target_projection
-    from pypaimon.ray.data_evolution_merge_transform import _NormalizedClause
+    from pypaimon.execution.python.write.merge_transform import plan_merge
+    from pypaimon.write.merge_types import _NormalizedClause
     clauses = [_NormalizedClause({'value': lambda rows: rows['value']})]
     fields = ['id', 'value', 'large_blob']
-    assert _resolve_target_projection(clauses, ['_ROW_ID'], ['value'], fields,
-                                      callable_columns=['value']) == ['value']
-    assert _resolve_target_projection(clauses, ['id'], ['value'], fields) == fields
+    schema = pa.schema([(field, pa.int64()) for field in fields])
+    plan = plan_merge(schema, None, {'_ROW_ID': '_ROW_ID'}, clauses, [], ['value'])
+    assert plan.updates.target_columns == ['_ROW_ID', 'value']
+    plan = plan_merge(schema, fields, {'id': 'id'}, clauses, [])
+    assert plan.updates.target_columns == ['_ROW_ID'] + fields
 
 
 def test_consumed_blob_rows_are_released_without_losing_unplanned_inputs():

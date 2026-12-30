@@ -28,7 +28,7 @@ from pypaimon.catalog.catalog_exception import (
     TableNotExistException,
 )
 from pypaimon.catalog.catalog_utils import get_table_if_exists
-from pypaimon.common.native_support import is_native_catalog_error
+from pypaimon.catalog.catalog_exception import is_native_catalog_error
 from pypaimon.table.table import Table as InnerTable
 
 from daft.catalog import Catalog, Function, Identifier, NotFoundError, Properties, Schema, Table

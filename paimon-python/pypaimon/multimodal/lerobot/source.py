@@ -30,7 +30,6 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
-from pypaimon.common.options import Options
 from pypaimon.common.uri_reader import FileUriReader
 from pypaimon.common.file_io import LegacyOssDirectoryListingError
 from pypaimon.multimodal.lerobot.schema import _video_feature_names
@@ -59,7 +58,7 @@ class _RemoteLeRobotMeta:
 
 
 @contextmanager
-def _resolved_source(source, source_options):
+def _resolved_source(source, open_source):
     if isinstance(source, Path):
         root = source.expanduser().resolve()
         if not root.is_dir():
@@ -84,8 +83,7 @@ def _resolved_source(source, source_options):
         return
 
     source_uri = _normalize_source_path(value).rstrip("/")
-    from pypaimon.execution.python.filesystem.source_file_io import SourceFileIO
-    source_file_io = SourceFileIO(Options(source_options))
+    source_file_io = open_source()
     try:
         try:
             status = source_file_io.get_file_status(source_uri)

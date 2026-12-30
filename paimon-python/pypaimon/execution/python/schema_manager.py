@@ -19,6 +19,7 @@ import re
 from collections import Counter
 from typing import List, Optional, Union
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.catalog.catalog_exception import (ColumnAlreadyExistException,
                                                 ColumnNotExistException)
 from pypaimon.common.file_io import FileIO
@@ -28,10 +29,10 @@ from pypaimon.common.json_util import JSON
 from pypaimon.common.options import CoreOptions, Options
 from pypaimon.common.options.core_options import JAVA_TRIM_CHARACTERS, MergeEngine
 from pypaimon.common.options.options_utils import OptionsUtils
-from pypaimon.schema.column_directive_utils import (
+from pypaimon.execution.python.schema.column_directive_utils import (
     apply_add_column_directive, apply_directives,
     remove_dropped_directive_options)
-from pypaimon.schema.data_type_casts import can_execute_cast, supports_cast
+from pypaimon.execution.python.schema.data_type_casts import can_execute_cast, supports_cast
 from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, DataField,
                                         DataType, MapType, MultisetType, RowType,
                                         VectorType, contains_decimal256,
@@ -39,7 +40,7 @@ from pypaimon.schema.data_types import (ArrayType, AtomicInteger, AtomicType, Da
                                         is_blob_file_type, is_blob_type,
                                         is_map_blob_type, reassign_field_id)
 from pypaimon.schema.schema import Schema
-from pypaimon.schema.default_value import validate_default_value
+from pypaimon.execution.python.schema.default_value import validate_default_value
 from pypaimon.schema.schema_change import (AddColumn, DropColumn, RemoveOption,
                                            RenameColumn, SchemaChange,
                                            SetOption, UpdateColumnComment,
@@ -355,7 +356,7 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
     # Booleans are read from the raw values, the way PyPaimon reads them.
     raw_old, raw_new = old_value, new_value
     old_value, new_value = _option_text(old_value), _option_text(new_value)
-    if key in CoreOptions.IMMUTABLE_OPTIONS:
+    if key in py_options.IMMUTABLE_OPTIONS:
         raise NotImplementedError(f"Change '{key}' is not supported yet.")
 
     if key == "data-evolution.nested-field.enabled":
@@ -398,7 +399,7 @@ def _check_alter_table_option(options: dict, key: str, old_value: Optional[str],
 
 
 def _check_reset_table_option(options: dict, key: str):
-    if key in CoreOptions.IMMUTABLE_OPTIONS:
+    if key in py_options.IMMUTABLE_OPTIONS:
         raise NotImplementedError(f"Change '{key}' is not supported yet.")
 
     if key == "bucket":
@@ -476,7 +477,7 @@ def _validate_blob_fields(
 
     core_options = CoreOptions(Options(options))
 
-    configured_blob_fields = core_options.blob_field()
+    configured_blob_fields = py_options.blob_field(core_options)
     for field in configured_blob_fields:
         if field not in blob_field_names:
             raise ValueError(
@@ -710,14 +711,14 @@ def _validate_primary_key_blob_fields(
                 "Primary-key managed BLOB tables only support the deduplicate, "
                 "partial-update or first-row merge engine."
             )
-        if core_options.changelog_producer() != ChangelogProducer.NONE:
+        if core_options.get(CoreOptions.CHANGELOG_PRODUCER) != ChangelogProducer.NONE:
             raise ValueError(
                 "Primary-key managed BLOB tables only support changelog-producer 'none'."
             )
-        if core_options.data_file_external_paths() is not None:
+        if py_options.data_file_external_paths(core_options) is not None:
             raise ValueError(
                 f"Primary-key managed BLOB tables do not support "
-                f"'{CoreOptions.DATA_FILE_EXTERNAL_PATHS.key()}'."
+                f"'{py_options.DATA_FILE_EXTERNAL_PATHS.key()}'."
             )
         if str(options.get('pk-clustering-override', 'false')).lower() == 'true':
             raise ValueError(
@@ -788,10 +789,10 @@ def validate_decimal_formats(schema: Union[Schema, TableSchema]):
     if not any(contains_decimal256(field.type) and (not is_blob_file_field(field) or field.name in inline)
                for field in schema.fields):
         return
-    levels = schema.options.get(CoreOptions.FILE_FORMAT_PER_LEVEL.key(), '')
+    levels = schema.options.get(py_options.FILE_FORMAT_PER_LEVEL.key(), '')
     formats = list(levels.values()) if isinstance(levels, dict) else [
         entry.partition(':')[2] for entry in levels.split(',')]
-    formats.extend([options.file_format(), options.changelog_file_format()])
+    formats.extend([options.file_format(), options.get(py_options.CHANGELOG_FILE_FORMAT)])
     if any(fmt and fmt.strip().lower() == 'orc' for fmt in formats):
         raise ValueError("ORC does not support DECIMAL precision above 38.")
 
@@ -839,7 +840,7 @@ def _validate_options(options: dict, previous_options: Optional[dict] = None):
     from pypaimon.common.options.core_options import MergeEngine
 
     for key in options:
-        CoreOptions.validate_schema_option(key)
+        py_options.validate_schema_option(key)
 
     key = CoreOptions.MERGE_ENGINE.key()
     # Older schemas may contain an enum member name. Allow unrelated schema changes on those tables.
@@ -851,23 +852,24 @@ def _validate_options(options: dict, previous_options: Optional[dict] = None):
             raise ValueError(f"Invalid value {value!r} for '{key}'. Expected one of {', '.join(valid_values)}.")
 
     core_options = CoreOptions(Options(options))
-    target_file_row_num = core_options.target_file_row_num()
-    max_value = CoreOptions.TARGET_FILE_ROW_NUM.default_value()
+    target_file_row_num = core_options.get(py_options.TARGET_FILE_ROW_NUM)
+    max_value = py_options.TARGET_FILE_ROW_NUM.default_value()
     if target_file_row_num < 1:
         raise ValueError(
-            f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} should be at least 1"
+            f"{py_options.TARGET_FILE_ROW_NUM.key()} should be at least 1"
         )
     if target_file_row_num > max_value:
         raise ValueError(
-            f"{CoreOptions.TARGET_FILE_ROW_NUM.key()} "
+            f"{py_options.TARGET_FILE_ROW_NUM.key()} "
             f"should be at most {max_value}"
         )
 
 
 def _validate_sequence_group_sort_order(schema: TableSchema):
-    from pypaimon.common.options.core_options import MergeEngine, SortOrder
+    from pypaimon.common.options.core_options import MergeEngine
+    from pypaimon.execution.python.common.table_options import SortOrder
 
-    prefix = CoreOptions.FIELDS_PREFIX + "."
+    prefix = py_options.FIELDS_PREFIX + "."
     suffix = ".sequence-group.sort-order"
     options = CoreOptions.from_dict(schema.options)
     for key, value in schema.options.items():
@@ -1135,7 +1137,7 @@ class SchemaManager(SchemaPaths):
                 raise ValueError(
                     "External table {} do not match the existing schema.".format(key.replace('_', ' ')))
         for key, value in schema.options.items():
-            if key not in ('owner', CoreOptions.PATH.key()) and (
+            if key not in ('owner', py_options.PATH.key()) and (
                     key not in existing.options or existing.options[key] != value):
                 raise ValueError("External table option '{}' does not match the existing schema.".format(key))
 
@@ -1271,7 +1273,7 @@ class SchemaManager(SchemaPaths):
         sequence_option_fields = old_table_schema.fields
 
         # Get add_column_before_partition option
-        add_column_before_partition = CoreOptions(Options(old_table_schema.options)).add_column_before_partition()
+        add_column_before_partition = Options(old_table_schema.options).get(py_options.ADD_COLUMN_BEFORE_PARTITION)
         partition_keys = old_table_schema.partition_keys
         # Converting a nullable column to NOT NULL is unsafe for existing
         # data and is disabled by default; the table option below opts in.

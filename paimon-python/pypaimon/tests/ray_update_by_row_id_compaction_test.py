@@ -582,7 +582,7 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
     def _check_inner_snapshot_retry_revalidates_update_fields(self, with_delete):
         from pypaimon.execution.python.write.file_store_commit import FileStoreCommit
         from pypaimon.ray.row_id_conflict_rewriter import commit_updates_with_compaction_retry
-        from pypaimon.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
+        from pypaimon.execution.python.snapshot.renaming_snapshot_commit import RenamingSnapshotCommit
 
         changes_by_case = {
             'recreate': [SchemaChange.drop_column('age'), SchemaChange.add_column('age', AtomicType('INT'))],
@@ -775,8 +775,9 @@ class RayUpdateByRowIdCompactionTest(unittest.TestCase):
         ) as recover:
             _commit_update_messages(table, messages, num_partitions=1)
 
-        staged, _, columns = recover.call_args[0]
-        self.assertEqual(staged.schema().names, ['_ROW_ID'] + columns)
+        staged, _, update_schema = recover.call_args[0]
+        self.assertEqual(update_schema.names[0], '_ROW_ID')
+        self.assertEqual(staged.schema().names, update_schema.names)
         rows = self._read_sorted(target)
         self.assertEqual(rows['age'], [99, 10, 10, 10])
         self.assertEqual(rows['name'], ['new', 'x', 'x', 'x'])

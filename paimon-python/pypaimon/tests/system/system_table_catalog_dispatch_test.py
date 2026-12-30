@@ -33,11 +33,11 @@ from unittest.mock import Mock
 from pypaimon.tests.catalog_errors import raises_catalog_error
 from pypaimon import CatalogFactory, Schema, Table
 from pypaimon.catalog.catalog_exception import TableNotExistException
-from pypaimon.catalog.rust_catalog import RustCatalog
+from pypaimon.execution.native.catalog.rust_catalog import RustCatalog
 from pypaimon.common.options.core_options import CoreOptions
 from pypaimon.schema.data_types import DataField
-from pypaimon.table.file_store_table import FileStoreTable
-from pypaimon.table.rust_table import RustTable
+from pypaimon.execution.python.file_store_table import FileStoreTable
+from pypaimon.execution.native.rust_table import RustTable
 from pypaimon.table.system import system_table_loader
 
 
@@ -139,7 +139,7 @@ class RestCatalogSystemTableDispatchTest(unittest.TestCase):
     """
 
     def _build_catalog(self, options=None):
-        from pypaimon.catalog.rest.rest_catalog import RESTCatalog
+        from pypaimon.execution.python.catalog.rest_catalog import RESTCatalog
         catalog = RESTCatalog.__new__(RESTCatalog)
 
         loaded_identifiers = []

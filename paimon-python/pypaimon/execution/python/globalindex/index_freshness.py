@@ -19,7 +19,9 @@
 
 import logging
 
+from pypaimon.execution.python.common import table_options as py_options
 from pypaimon.common.options.core_options import CoreOptions, GlobalIndexColumnUpdateAction
+from pypaimon.execution.python.read.predicate import evaluate
 from pypaimon.table.special_fields import SpecialFields
 
 logger = logging.getLogger(__name__)
@@ -27,28 +29,28 @@ logger = logging.getLogger(__name__)
 
 def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
     """Check whether IGNORE may have left indexed match keys stale."""
-    if table.options.global_index_column_update_action() != GlobalIndexColumnUpdateAction.IGNORE:
+    if table.options.get(CoreOptions.GLOBAL_INDEX_COLUMN_UPDATE_ACTION) != GlobalIndexColumnUpdateAction.IGNORE:
         return True
     if snapshot is None or not match_keys:
         return True
     from pypaimon.execution.python.globalindex.data_evolution_global_index_scanner import (
         is_supported_scalar_index,
     )
-    from pypaimon.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
+    from pypaimon.execution.python.index.data_evolution_index_source_meta import DataEvolutionIndexSourceMeta
     from pypaimon.index.index_file_handler import IndexFileHandler
     from pypaimon.read.push_down_utils import trim_and_transform_predicate
 
     try:
         key_ids = {table.field_dict[key].id for key in match_keys}
         partition_filter = trim_and_transform_predicate(
-            partition_predicate, table.field_names, table.partition_keys)
+            partition_predicate, table.partition_keys)
 
         def relevant_index(entry):
             meta = entry.index_file.global_index_meta
             return (is_supported_scalar_index(entry.index_file)
                     and bool(key_ids.intersection(
                         [meta.index_field_id] + (meta.extra_field_ids or [])))
-                    and (partition_filter is None or partition_filter.test(entry.partition)))
+                    and (partition_filter is None or evaluate(partition_filter, entry.partition)))
 
         indexes = IndexFileHandler(table).scan(snapshot, relevant_index)
         if not indexes:
@@ -64,7 +66,7 @@ def key_indexes_are_fresh(table, snapshot, match_keys, partition_predicate):
         # Inspect active file metadata before either key stats or an index can
         # hide the files containing changed keys. Both plans use this snapshot.
         builder = table.copy_without_time_travel({
-            CoreOptions.GLOBAL_INDEX_ENABLED.key(): 'false',
+            py_options.GLOBAL_INDEX_ENABLED.key(): 'false',
         }).new_read_builder().with_filter(partition_predicate)
         indexed_groups = {(tuple(index.partition.values), index.bucket) for index, _ in baselines}
         files_by_group = {}

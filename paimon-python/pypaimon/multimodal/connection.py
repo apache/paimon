@@ -23,7 +23,7 @@ from pypaimon import CatalogFactory, Schema as PaimonSchema
 from pypaimon.catalog.catalog import Catalog
 from pypaimon.catalog.catalog_exception import TableAlreadyExistException
 from pypaimon.catalog.catalog_utils import get_table_if_exists
-from pypaimon.common.native_support import is_native_catalog_error
+from pypaimon.catalog.catalog_exception import is_native_catalog_error
 from pypaimon.multimodal.table import MultimodalTable, _to_arrow_table
 
 _DEFAULT_OPTIONS = {

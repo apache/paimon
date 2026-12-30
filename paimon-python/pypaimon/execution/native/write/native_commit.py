@@ -19,9 +19,10 @@
 
 
 from pypaimon.common.json_util import JSON
-from pypaimon.common.native_support import unsupported_native
+from pypaimon.execution.native.runtime import unsupported_native
 from pypaimon.execution.native.table import _native_table
 from pypaimon.utils.file_store_path_factory import canonical_data_file_path
+from pypaimon.utils.path import resolve_path
 from pypaimon.write.commit_message import CommitMessage
 from pypaimon.write.commit_message_serializer import serialize_commit_message
 
@@ -61,13 +62,11 @@ def to_native_commit_messages(table, messages):
     from pypaimon_rust.datafusion import CommitMessage as NativeCommitMessage
 
     def convert(message):
-        if isinstance(message, _PreparedMessage) and message._native is not None:
-            # Java v14 does not carry the source table of a worker message.
-            if message._table is None:
-                target = canonical_data_file_path(table, message.partition, message.bucket, "")
-                if target.rstrip("/") != message._bucket_path:
-                    raise ValueError("Commit message belongs to a different table")
-            return message._native
+        if isinstance(message, _PreparedMessage) and message._table_location is not None:
+            if message._table is not table:
+                message._validate_target(table)
+            if message._native is not None:
+                return message._native
         validate_file_store_messages(table, [message])
         payload = serialize_commit_message(message, table.partition_keys_fields)
         return NativeCommitMessage.deserialize(payload, version=14)
@@ -81,6 +80,8 @@ class _PreparedMessage(CommitMessage):
     # dataclasses.replace reconstructs a message from its public fields.
     # Keep CommitMessage.__init__ for that path.
     _native = None
+    _table = None
+    _table_location = None
 
     @classmethod
     def from_native(cls, table, message):
@@ -88,8 +89,18 @@ class _PreparedMessage(CommitMessage):
         prepared._partition_fields = table.partition_keys_fields
         prepared._key_fields = table.trimmed_primary_keys_fields
         prepared._table = table
+        prepared._table_location = table.location()
         prepared._native = message
         return prepared
+
+    def _validate_target(self, table):
+        # Different tables can share a data directory. Conversely, dynamic
+        # partition options can change the bucket path under the same root.
+        if resolve_path(self._table_location, ".") != resolve_path(table.location(), "."):
+            raise ValueError("Commit message belongs to a different table")
+        target = canonical_data_file_path(table, self.partition, self.bucket, "")
+        if self._path("").rstrip("/") != target.rstrip("/"):
+            raise ValueError("Commit message was prepared for a different bucket path")
 
     def _materialize(self):
         if self._native is None:
@@ -152,10 +163,13 @@ class _PreparedMessage(CommitMessage):
 
     def __getstate__(self):
         if self._native is None:
-            return {name: getattr(self, name) for name in CommitMessage.__dataclass_fields__}
+            state = {name: getattr(self, name) for name in CommitMessage.__dataclass_fields__}
+            if self._table_location is not None:
+                state.update(_table_location=self._table_location, _bucket_path=self._path("").rstrip("/"))
+            return state
         # Transport only the Java v14 body and the layout needed for field access.
         # Neither the catalog nor its credentials belong in a commit message.
-        return dict(_native=self._native.serialize(), _table=None,
+        return dict(_native=self._native.serialize(), _table=None, _table_location=self._table_location,
                     _partition_fields=self._partition_fields, _key_fields=self._key_fields,
                     _bucket_path=self._path("").rstrip("/"))
 
@@ -169,6 +183,16 @@ class _PreparedMessage(CommitMessage):
         if self._native is None:
             return super().is_empty()
         return self._native.is_empty()
+
+    def _added_index_count(self):
+        if self._native is None:
+            return super()._added_index_count()
+        return len(self._native.new_files_increment().new_index_files())
+
+    def _deleted_index_count(self):
+        if self._native is None:
+            return super()._deleted_index_count()
+        return len(self._native.new_files_increment().deleted_index_files())
 
     def written_files(self):
         if self._native is None:

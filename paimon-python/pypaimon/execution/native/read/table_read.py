@@ -21,20 +21,33 @@ from typing import List, Optional
 
 import pyarrow as pa
 
-from pypaimon.read.read_support import close_read_source, read_row_ids
+from pypaimon.read.constants import MAX_TOTAL_BLOB_WORKERS
+from pypaimon.read.read_support import close_read_source
 from pypaimon.execution.native import runtime
 from pypaimon.execution.native.read import builder as native_builder
 from pypaimon.read.split import Split
+from pypaimon.schema.data_types import AtomicType
 
 
-def _table_reader(read, blob_parallelism=None):
+def read_builder(read):
     from pypaimon_rust import TableType
     # Object metadata has a fixed schema, including the required path and size.
     objects = read.table.table_type is TableType.OBJECT_TABLE
-    builder = native_builder._configure_native_read_builder(
+    # Missing columns and casts can produce NULL even for required fields.
+    # Nested fields also need the runtime projection to widen their children.
+    read_type = read.read_type
+    if objects or (read_type is read.table.fields and
+                   all(isinstance(f.type, AtomicType) and f.type.nullable for f in read_type)):
+        read_type = None
+    return native_builder._configure_native_read_builder(
         native_builder._native_read_builder(read.table), read.predicate, read.limit,
         [field.name for field in read.read_type] if objects else None,
-        read_type=None if objects else read.read_type, include_row_kind=read.include_row_kind)
+        read_type=read_type,
+        include_row_kind=read.include_row_kind)
+
+
+def _table_reader(read, blob_parallelism=None):
+    builder = read_builder(read)
     if blob_parallelism is not None:
         builder = builder.with_blob_parallelism(blob_parallelism)
     return builder._new_merge_read() if vars(read).get('_for_merge') else builder.new_read()
@@ -64,6 +77,15 @@ def project_reader(reader, read):
     return reader.project(aliases)
 
 
+def arrow_reader(reader, read):
+    if read.include_row_kind:
+        # Row kind is positional, even when a projection repeats field names.
+        names = reader.schema.names
+        if names[0] != read._row_kind_column:
+            reader.rename_columns([read._row_kind_column, *names[1:]])
+    return pa.RecordBatchReader.from_stream(reader)
+
+
 class NativeTableRead:
     """Adapt one configured read to Core without constructing Python readers."""
 
@@ -81,12 +103,6 @@ class NativeTableRead:
     def shuffle_rows(rows, buffer_size, seed):
         from pypaimon_rust.data import shuffle_rows
         return shuffle_rows(rows, buffer_size, seed)
-
-    @staticmethod
-    def plan_input(plan):
-        from pypaimon.execution.native.read.plan import captured_plan
-        captured = captured_plan(plan)
-        return captured if captured is not None else plan.splits()
 
     @staticmethod
     def supports_row_id_projection(read):
@@ -110,14 +126,14 @@ class NativeTableRead:
 
     @staticmethod
     def read_cached_blobs(dataset, refs):
-        limit = min(dataset.table_read._MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
+        limit = min(MAX_TOTAL_BLOB_WORKERS, dataset._blob_parallelism or 1)
         return dataset.table_read.table._native_table().file_io().read_blobs(refs, parallelism=limit)
 
     @staticmethod
     def read_torch_rows(dataset, row_ids):
-        batch, take = read_row_ids(dataset._row_id_read, dataset._row_id_index, row_ids, -1,
-                                   blob_parallelism=dataset._blob_parallelism, exact=True)
-        return batch.remove_column(batch.num_columns - 1).take(take).to_pylist()
+        batch = dataset._row_id_index.read(
+            dataset._row_id_read, row_ids, blob_parallelism=dataset._blob_parallelism)
+        return batch.remove_column(batch.num_columns - 1).to_pylist()
 
     def __init__(self, read):
         self._read = read
@@ -134,12 +150,7 @@ class NativeTableRead:
     def _arrow_reader(self, splits, parallelism, blob_parallelism, *, ordered):
         reader = self.read_batches(splits, parallelism=parallelism, blob_parallelism=blob_parallelism,
                                    ordered=ordered)
-        if self._read.include_row_kind:
-            # Row kind is positional, even when a projection repeats field names.
-            names = reader.schema.names
-            if names[0] != self._read._row_kind_column:
-                reader.rename_columns([self._read._row_kind_column, *names[1:]])
-        return pa.RecordBatchReader.from_stream(reader)
+        return arrow_reader(reader, self._read)
 
     def read_batches(
             self,
@@ -163,10 +174,13 @@ class NativeTableRead:
                 read, splits, parallelism=parallelism,
                 ordered=ordered, blob_parallelism=blob_parallelism)
         except Exception as error:
-            runtime._raise_if_native_fork_safety_error(error)
+            runtime.propagate_fork_safety_error(error)
             raise
 
     def read_rows(self, splits):
+        return self.prefetch_rows(splits, 1)
+
+    def prefetch_rows(self, splits, parallelism):
         read = self._read
         from copy import copy
         from pypaimon.execution.native.read.row_iterator import native_rows
@@ -179,7 +193,7 @@ class NativeTableRead:
         fields = output_fields(read.read_type, read.output_projection)
         if not splits:
             return iter(())
-        batches = NativeTableRead(read).read_batches(splits, parallelism=1, ordered=True)
+        batches = NativeTableRead(read).read_batches(splits, parallelism=parallelism, ordered=True)
 
         def rows():
             failure = None

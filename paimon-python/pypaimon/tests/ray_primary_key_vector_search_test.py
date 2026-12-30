@@ -626,7 +626,7 @@ def test_mixed_index_and_raw_buckets_share_persisted_metric(table, ray_cluster, 
 
 
 def _retry_at_snapshot(context, item):
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
     operation, original_item, marker, snapshot_id = item
     assert TimeTravelUtil.resolve_snapshot(context[0]).id == snapshot_id
@@ -641,7 +641,7 @@ def _retry_at_snapshot(context, item):
 @pytest.mark.parametrize("batch", [False, True])
 def test_task_retry_does_not_resolve_latest_snapshot(table, ray_cluster, tmp_path, batch):
     from contextlib import closing
-    from pypaimon.snapshot.time_travel_util import TimeTravelUtil
+    from pypaimon.execution.python.snapshot.time_travel_util import TimeTravelUtil
 
     request = (batch_builder if batch else builder)(table, options={"ivf.refine_factor": "2"})
     plan = request.new_vector_search_scan().scan()

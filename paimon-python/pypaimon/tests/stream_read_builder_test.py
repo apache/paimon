@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from pypaimon.common.options import CoreOptions
 from pypaimon.execution.python.file_store_table import PythonReadBuilder
 from pypaimon.read.read_type import OutputProjection
 
@@ -42,7 +43,7 @@ def mock_table():
     """Create a mock table for unit tests."""
     table = MagicMock()
     table.fields = []
-    table.options.row_tracking_enabled.return_value = False
+    table.options = CoreOptions.from_dict({})
     table._read_builder_type = PythonReadBuilder
     table.new_read_builder.side_effect = lambda: table._read_builder_type(table)
     return table
@@ -58,11 +59,10 @@ def builder(mock_table):
 def mock_scan_table():
     """Create mock table for AsyncStreamingTableScan."""
     table = MagicMock()
-    table.options.changelog_producer.return_value = MagicMock()
     table.file_io = MagicMock()
     table.table_path = "/tmp/test"
     table.fields = []
-    table.options.row_tracking_enabled.return_value = False
+    table.options = CoreOptions.from_dict({})
     table._read_builder_type = PythonReadBuilder
     table.new_read_builder.side_effect = lambda: table._read_builder_type(table)
     table.catalog_environment.table_query_auth.return_value = None
@@ -120,7 +120,7 @@ class TestStreamReadBuilderValidation:
         })
         scan = builder.new_streaming_scan()
         assert [field.name for field in scan._read_type] == ['id', 'payload']
-        with patch('pypaimon.read.stream_read_builder.TableRead') as read:
+        with patch('pypaimon.read.read_builder.TableRead') as read:
             builder.new_read()
         assert read.call_args.kwargs['output_projection'] == OutputProjection([
             ('id_alias', ['id']), ('ratio', ['payload', '0'])], True)

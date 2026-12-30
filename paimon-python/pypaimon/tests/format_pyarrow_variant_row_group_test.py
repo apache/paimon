@@ -28,7 +28,7 @@ import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
 from pypaimon.data.generic_variant import GenericVariant
-from pypaimon.data.variant_shredding import (
+from pypaimon.execution.python.schema.variant_shredding import (
     parse_shredding_schema_option,
     shredding_schema_to_arrow_type,
 )
